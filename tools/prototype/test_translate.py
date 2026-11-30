@@ -359,10 +359,29 @@ class ClaudeApprovals(unittest.TestCase):
 
     def test_a_standing_choice_is_recorded_as_that_choice(self):
         claude = translate.Claude()
-        self.ask(claude, "r1", "ls", suggestions=[{"type": "addRules"}])
+        self.ask(claude, "r1", "ls", suggestions=[self.rule("ls")])
         answered = self.reply(claude, "r1", "c1")
         self.assertEqual(answered["body"]["answer"], {"choice": "c1"})
-        self.assertEqual(answered["text"], "Answered: Allow, and don't ask again")
+        self.assertEqual(answered["text"], "Answered: Always allow ls")
+
+    @staticmethod
+    def rule(content, destination="localSettings", behavior="allow", tool="Bash"):
+        return {"type": "addRules", "rules": [{"toolName": tool, **({"ruleContent": content} if content else {})}],
+                "behavior": behavior, "destination": destination}
+
+    def test_each_standing_choice_names_what_it_allows_and_repeats_are_dropped(self):
+        claude = translate.Claude()
+        self.ask(claude, "r1", "ls", suggestions=[
+            self.rule("python3 greet.py"), self.rule("python3 greet.py"), self.rule("rm *", behavior="deny"),
+            self.rule("python3 -c ' *", "session"), self.rule(None, "userSettings", tool="WebSearch"),
+            {"type": "addDirectories", "directories": ["/srv/data"], "destination": "session"},
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"}])
+        choices = translate.crate_shape(claude.events[-1])["body"]["choices"]
+        self.assertEqual([(c["id"], c["label"]) for c in choices], [
+            ("c0", "Allow once"), ("c1", "Always allow python3 greet.py"),
+            ("c4", "Allow python3 -c ' * for this session"), ("c5", "Always allow WebSearch everywhere"),
+            ("c6", "Allow access to /srv/data for this session"), ("c7", "Allow, and switch to acceptEdits mode"),
+            ("c8", "Deny")])
 
 
 class ClaudeResumedTurns(unittest.TestCase):

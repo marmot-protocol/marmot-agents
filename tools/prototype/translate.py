@@ -103,12 +103,59 @@ def decision_choice(d):
                 "decline": ("deny", "Deny"), "cancel": ("deny", "Deny and stop")}.get(d)
     if isinstance(d, dict) and len(d) == 1:
         if "acceptWithExecpolicyAmendment" in d:
-            return "allow", "Allow, and don't ask again for this command"
+            prefix = " ".join(str(a) for a in (d["acceptWithExecpolicyAmendment"] or {}).get("execpolicy_amendment") or [])
+            return "allow", f"Always allow {shown(prefix)}" if prefix else "Allow, and don't ask again for this command"
         rule = (d.get("applyNetworkPolicyAmendment") or {}).get("network_policy_amendment") or {}
         host, action = rule.get("host"), rule.get("action")
         if isinstance(host, str) and action in ("allow", "deny"):
             return action, f"Always {action} {host}"
     return None
+
+
+SCOPE_NAMES = 40
+
+
+def shown(text):
+    """A rule, command or directory as a button shows it, cut short when it is long."""
+    flat = " ".join(str(text).split())
+    return flat[:SCOPE_NAMES - 1] + "\u2026" if len(flat) > SCOPE_NAMES else flat
+
+
+def named(things):
+    """Names up to two things and counts the rest."""
+    first = [shown(t) for t in things[:2]]
+    more = len(things) - len(first)
+    return ", ".join(first) + (f" and {more} more" if more > 0 else "")
+
+
+def suggestion_label(s):
+    """What a Claude Code permission suggestion says on its button, or None when it is not offered: it must
+    say what it allows, so a rule that denies or asks, a removal and a kind the driver does not know are
+    left out (the person can still allow once or deny). The label says how long it lasts: the project is
+    the default and goes unsaid, a session or everywhere is named."""
+    s = s if isinstance(s, dict) else {}
+    dest = s.get("destination")
+    if s.get("type") == "setMode":
+        return f"Allow, and switch to {s.get('mode')} mode"
+    if s.get("type") == "addRules" and s.get("behavior") == "allow":
+        rules = []
+        for r in s.get("rules") or []:
+            r = r if isinstance(r, dict) else {}
+            tool, content = str(r.get("toolName")), r.get("ruleContent")
+            rules.append(tool if not content else content if tool == "Bash" else f"{tool}({content})")
+        if not rules:
+            return None
+        what = named(rules)
+    elif s.get("type") == "addDirectories":
+        dirs = [str(d) for d in s.get("directories") or []]
+        if not dirs:
+            return None
+        what = "access to " + named(dirs)
+    else:
+        return None
+    if dest in ("session", "cliArg"):
+        return f"Allow {what} for this session"
+    return f"Always allow {what}" + (" everywhere" if dest == "userSettings" else "")
 
 
 class Translator:
@@ -492,6 +539,8 @@ class Codex(Translator):
             if known is None:
                 continue  # a decision the driver does not know is not offered: its effect would be a guess
             effect, label = known
+            if any(c["label"] == label and c["effect"] == effect for c in choices):
+                continue  # two buttons that read the same would hide what each does
             cid = f"c{n}"
             native_choices[cid] = d
             choices.append({"id": cid, "label": label, "effect": effect})
@@ -1013,11 +1062,14 @@ class Claude(Translator):
                              {"answer_via": "request", "subject": subject, "questions": qs}, "canUseTool [AskUserQuestion]", m)
         if tool == "ExitPlanMode" and inp.get("plan"):
             self.emit(f"plan:{subject}", "plan", "done", "Plan", inp.get("plan"), {"text": inp.get("plan")}, "canUseTool [ExitPlanMode]", m)
+        suggestions = opts.get("suggestions") or []
         choices = [{"id": "c0", "label": "Allow once", "effect": "allow"}]
-        for n, s in enumerate(opts.get("suggestions") or []):
-            label = "Allow, and don't ask again" if s.get("type") == "addRules" else f"Allow, and switch to {s.get('mode')} mode" if s.get("type") == "setMode" else "Allow, with a rule"
+        for n, s in enumerate(suggestions):
+            label = suggestion_label(s)
+            if label is None or any(c["label"] == label for c in choices):
+                continue
             choices.append({"id": f"c{n + 1}", "label": label, "effect": "allow"})
-        choices.append({"id": f"c{len(choices)}", "label": "Deny", "effect": "deny"})
+        choices.append({"id": f"c{len(suggestions) + 1}", "label": "Deny", "effect": "deny"})
         item = f"approval:{opts.get('requestId')}"
         self.approvals[tool] = item
         self.approval_ids[opts.get("requestId")] = item

@@ -335,7 +335,9 @@ From `approval_denied`:
   permission rules the user could add so as not to be asked again.
 - The answer is `allow`, optionally with changed input, or `deny` with a message.
 - **There is no list of choices.** The choices are fixed by the SDK: allow, deny, and whatever the suggestions
-  offer.
+  offer. A suggestion is a `PermissionUpdate`: `addRules` (or `replaceRules`, `removeRules`) with `rules`, a
+  `behavior` and a `destination`, `setMode`, or `addDirectories` (`removeDirectories`). Two suggestions on one
+  request are common, so the driver's button names the rule ("Always allow python3 greet.py"), not the kind.
 
 ### Questions and plans are tool calls answered through the approval callback
 

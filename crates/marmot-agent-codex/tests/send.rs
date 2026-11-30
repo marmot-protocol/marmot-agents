@@ -404,7 +404,7 @@ fn a_decision_codex_offers_as_an_object_is_sent_back_whole() {
         panic!("an approval");
     };
     let choice = (approval.choices.iter())
-        .find(|c| c.label == "Allow, and don't ask again for this command")
+        .find(|c| c.label == "Always allow python3 greet.py")
         .expect("the object's choice");
     let reply = translator
         .reply(&answer(&events[0], Given::Choice(choice.id.clone())))
@@ -413,6 +413,40 @@ fn a_decision_codex_offers_as_an_object_is_sent_back_whole() {
     assert_eq!(
         json(&reply),
         json!({"id": 3, "result": {"decision": offered}})
+    );
+}
+
+// Two amendments offered on one approval must read differently, and each must send back its own object.
+#[test]
+fn two_execpolicy_amendments_read_differently_and_a_repeat_is_dropped() {
+    let request = r#"{"id": 4, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1", "itemId": "c", "command": "python3 greet.py", "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["python3", "greet.py"]}}, {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["python3", "greet.py"]}}, {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["python3"]}}, "cancel"]}}"#;
+    let mut translator = Translator::new();
+    started(&mut translator);
+    let events = translator.feed(Direction::In, request);
+    let Body::Approval(approval) = events[0].body() else {
+        panic!("an approval");
+    };
+    let labels: Vec<&str> = approval.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Allow once",
+            "Always allow python3 greet.py",
+            "Always allow python3",
+            "Deny and stop",
+            "Deny"
+        ]
+    );
+    let second = (approval.choices.iter())
+        .find(|c| c.label == "Always allow python3")
+        .expect("the second amendment");
+    let reply = translator
+        .reply(&answer(&events[0], Given::Choice(second.id.clone())))
+        .expect("a reply");
+    let offered = json(request)["params"]["availableDecisions"][3].clone();
+    assert_eq!(
+        json(&reply),
+        json!({"id": 4, "result": {"decision": offered}})
     );
 }
 

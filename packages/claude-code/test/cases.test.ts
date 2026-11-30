@@ -191,12 +191,88 @@ test("two approvals waiting for one tool are answered each by its own reply", ()
   assert.equal(reply(translator, "r1", "c0")?.item, "approval:r1");
 });
 
+const rule = (content: string | undefined, destination = "localSettings", behavior = "allow", tool = "Bash") => ({
+  type: "addRules",
+  rules: [{ toolName: tool, ...(content === undefined ? {} : { ruleContent: content }) }],
+  behavior,
+  destination,
+});
+
+function labels(translator: Translator, request: string, command: string, suggestions: unknown[]): [string, string][] {
+  const events = feed(translator, {
+    dir: "in",
+    via: "callback",
+    msg: { kind: "can_use_tool", toolName: "Bash", input: { command }, options: { toolUseID: `t-${request}`, requestId: request, suggestions } },
+  });
+  const choices = (events.at(-1)?.body as Record<string, unknown>)["choices"] as { id: string; label: string }[];
+  return choices.map((c) => [c.id, c.label]);
+}
+
 test("a standing choice is recorded as that choice", () => {
   const translator = new Translator();
-  ask(translator, "r1", "ls", [{ type: "addRules" }]);
+  ask(translator, "r1", "ls", [rule("ls")]);
   const answered = reply(translator, "r1", "c1");
   assert.deepEqual((answered?.body as Record<string, unknown>)["answer"], { choice: "c1" });
-  assert.equal(answered?.text, "Answered: Allow, and don't ask again");
+  assert.equal(answered?.text, "Answered: Always allow ls");
+});
+
+test("each standing choice names what it allows, so two suggestions read differently", () => {
+  const long = "x".repeat(60);
+  const shown = labels(new Translator(), "r1", "ls", [
+    rule("python3 greet.py"),
+    rule("python3 -c ' *", "session"),
+    rule(undefined, "userSettings", "allow", "WebSearch"),
+    rule("domain:example.com", "localSettings", "allow", "WebFetch"),
+    { ...rule("a"), rules: [{ toolName: "Bash", ruleContent: "a" }, { toolName: "Bash", ruleContent: "b" }, { toolName: "Bash", ruleContent: "c" }] },
+    rule(long),
+    { type: "addDirectories", directories: ["/srv/data"], destination: "session" },
+    { type: "setMode", mode: "acceptEdits", destination: "session" },
+  ]);
+  assert.deepEqual(
+    shown.map(([, label]) => label),
+    [
+      "Allow once",
+      "Always allow python3 greet.py",
+      "Allow python3 -c ' * for this session",
+      "Always allow WebSearch everywhere",
+      "Always allow WebFetch(domain:example.com)",
+      "Always allow a, b and 1 more",
+      `Always allow ${"x".repeat(39)}\u2026`,
+      "Allow access to /srv/data for this session",
+      "Allow, and switch to acceptEdits mode",
+      "Deny",
+    ],
+  );
+  assert.equal(new Set(shown.map(([, label]) => label)).size, shown.length);
+});
+
+test("identical suggestions collapse to one choice, and the ids still follow the suggestion list", () => {
+  const shown = labels(new Translator(), "r1", "ls", [
+    rule("ls"),
+    rule("ls"),
+    rule("ls", "projectSettings"),
+    rule("rm *", "localSettings", "deny"),
+    { type: "removeRules", rules: [{ toolName: "Bash" }], behavior: "allow", destination: "session" },
+    { type: "someNewKind" },
+    rule("pwd"),
+  ]);
+  // Suggestions 2 and 3 repeat suggestion 1; 4 to 6 are not offered. Ids are the suggestion's place + 1,
+  // and Deny is last, as the connector reads them.
+  assert.deepEqual(shown, [
+    ["c0", "Allow once"],
+    ["c1", "Always allow ls"],
+    ["c7", "Always allow pwd"],
+    ["c8", "Deny"],
+  ]);
+});
+
+test("answering the second of two distinct suggestions records that choice", () => {
+  const translator = new Translator();
+  const shown = labels(translator, "r1", "ls", [rule("ls"), rule("pwd")]);
+  assert.deepEqual(shown.map(([id]) => id), ["c0", "c1", "c2", "c3"]);
+  const answered = reply(translator, "r1", "c2");
+  assert.deepEqual((answered?.body as Record<string, unknown>)["answer"], { choice: "c2" });
+  assert.equal(answered?.text, "Answered: Always allow pwd");
 });
 
 test("a resumed session's first turn has its own id", () => {

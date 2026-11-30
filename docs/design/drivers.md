@@ -397,6 +397,12 @@ session per chat:
   turn, the turn ends cancelled and the next prompt resumes the session.
 - An approval waits in Claude Code's `canUseTool` callback until the answer comes. "Allow once" allows the
   call as asked, a standing choice allows it with the rule Claude Code suggested, and the last choice denies.
+  A standing choice names what it allows, such as "Always allow python3 greet.py" (a session or every
+  project is said: "Allow x for this session", "Always allow x everywhere"), so two suggestions never read
+  alike. A suggestion that denies or asks, removes a rule, or is of a kind the driver does not know is not
+  offered, and a repeat of one already offered is dropped. Each choice keeps the id of its suggestion's place
+  in the list, which is how the connector finds the suggestion again. The Codex driver names an execpolicy
+  amendment by its command prefix in the same way.
   A question from `AskUserQuestion` is answered the same way. Each waits under the id the SDK gives the
   request; one that came without, or with an empty one, would get one of the connector's own, so two never
   share an item.
