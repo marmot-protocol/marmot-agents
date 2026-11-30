@@ -63,6 +63,13 @@ impl Translator {
             let Some((effect, label)) = decision_choice(&decision) else {
                 continue;
             };
+            // Two buttons that read the same would hide what each does: the first stays.
+            if choices
+                .iter()
+                .any(|c: &Choice| c.label == label && c.effect == effect)
+            {
+                continue;
+            }
             let id = format!("c{n}");
             choices.push(Choice {
                 id: id.clone(),
@@ -635,9 +642,24 @@ fn decision_choice(decision: &Value) -> Option<(Effect, String)> {
             _ => return None,
         },
         Value::Object(one) if one.len() == 1 => {
-            if one.contains_key("acceptWithExecpolicyAmendment") {
-                let label = "Allow, and don't ask again for this command";
-                (Effect::Allow, label.to_string())
+            if let Some(amendment) = one.get("acceptWithExecpolicyAmendment") {
+                // The command prefix the rule allows, so two amendments read differently.
+                let prefix = amendment["execpolicy_amendment"]
+                    .as_array()
+                    .map(|words| {
+                        words
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let label = if prefix.is_empty() {
+                    "Allow, and don't ask again for this command".to_string()
+                } else {
+                    format!("Always allow {}", shown(&prefix))
+                };
+                (Effect::Allow, label)
             } else {
                 let rule = &one.get("applyNetworkPolicyAmendment")?["network_policy_amendment"];
                 let host = rule["host"].as_str()?;
@@ -651,6 +673,18 @@ fn decision_choice(decision: &Value) -> Option<(Effect, String)> {
         _ => return None,
     };
     Some((effect, label))
+}
+
+/// A command as a button shows it: on one line, cut short when it is long.
+fn shown(text: &str) -> String {
+    const LIMIT: usize = 40;
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > LIMIT {
+        let head: String = flat.chars().take(LIMIT - 1).collect();
+        format!("{head}\u{2026}")
+    } else {
+        flat
+    }
 }
 
 /// Whether a permission grant grants anything: a true flag or a non-empty list somewhere in it.

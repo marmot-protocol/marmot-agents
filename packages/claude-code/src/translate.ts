@@ -281,6 +281,51 @@ const TASK_TITLES: Record<State, string> = {
  * Claude Code reports it when the session is resumed (`restart_mid_turn.jsonl`). When it stops in the
  * middle of a turn, the transport calls {@link Translator.stopped}.
  */
+const SCOPE_NAMES = 40;
+
+/** A rule or directory as a button shows it, cut short when it is long. */
+function shown(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > SCOPE_NAMES ? `${flat.slice(0, SCOPE_NAMES - 1)}…` : flat;
+}
+
+/** Names up to two things and counts the rest. */
+function named(things: string[]): string {
+  const first = things.slice(0, 2).map(shown);
+  const more = things.length - first.length;
+  return first.join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+/**
+ * What a Claude Code permission suggestion says on its button, or null when it is not offered: it must
+ * say what it allows, so a rule that denies or asks, a removal and a kind the driver does not know are
+ * left out (the person can still allow once or deny). The label says how long it lasts: the project is
+ * the default and goes unsaid, a session or everywhere is named.
+ */
+function suggestionLabel(s: Json): string | null {
+  const dest = s["destination"];
+  const session = dest === "session" || dest === "cliArg";
+  const where = dest === "userSettings" ? " everywhere" : "";
+  if (s["type"] === "setMode") return `Allow, and switch to ${word(s["mode"])} mode`;
+  let what: string;
+  if (s["type"] === "addRules" && s["behavior"] === "allow") {
+    const rules = list(s["rules"]).map(object).map((r) => {
+      const tool = word(r["toolName"]);
+      const content = truthy(r["ruleContent"]) ? word(r["ruleContent"]) : "";
+      return content === "" ? tool : tool === "Bash" ? content : `${tool}(${content})`;
+    });
+    if (rules.length === 0) return null;
+    what = named(rules);
+  } else if (s["type"] === "addDirectories") {
+    const dirs = list(s["directories"]).map((d) => word(d));
+    if (dirs.length === 0) return null;
+    what = `access to ${named(dirs)}`;
+  } else {
+    return null;
+  }
+  return session ? `Allow ${what} for this session` : `Always allow ${what}${where}`;
+}
+
 export class Translator {
   /** Messages with no rule, by kind. */
   readonly unknown = new Map<string, number>();
@@ -747,18 +792,16 @@ export class Translator {
     if (tool === "ExitPlanMode" && truthy(inp["plan"])) {
       this.emit(`plan:${word(subject)}`, "plan", "done", "Plan", inp["plan"], { text: inp["plan"] }, "canUseTool [ExitPlanMode]", m);
     }
+    // Choice ids follow the suggestion's place in the list, whether or not it is offered: the connector
+    // maps "c<n>" back to suggestion n - 1, and the last id (the number of suggestions + 1) to deny.
+    const suggestions = list(opts["suggestions"]);
     const choices: Json[] = [{ id: "c0", label: "Allow once", effect: "allow" }];
-    for (const [n, suggestion] of list(opts["suggestions"]).entries()) {
-      const s = object(suggestion);
-      const label =
-        s["type"] === "addRules"
-          ? "Allow, and don't ask again"
-          : s["type"] === "setMode"
-            ? `Allow, and switch to ${word(s["mode"])} mode`
-            : "Allow, with a rule";
+    for (const [n, suggestion] of suggestions.entries()) {
+      const label = suggestionLabel(object(suggestion));
+      if (label === null || choices.some((c) => c["label"] === label)) continue;
       choices.push({ id: `c${n + 1}`, label, effect: "allow" });
     }
-    choices.push({ id: `c${choices.length}`, label: "Deny", effect: "deny" });
+    choices.push({ id: `c${suggestions.length + 1}`, label: "Deny", effect: "deny" });
     const item = `approval:${word(opts["requestId"])}`;
     this.approvals.set(tool, item);
     this.approvalIds.set(opts["requestId"], item);

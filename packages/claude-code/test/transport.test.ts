@@ -396,6 +396,33 @@ test("a standing choice allows with Claude Code's suggestion, and the last choic
   await done();
 });
 
+test("the second of two distinct suggestions is the one that is applied, after a duplicate and an unoffered one", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  const add = (content: string, behavior = "allow") => ({ type: "addRules", rules: [{ toolName: "Bash", ruleContent: content }], behavior, destination: "localSettings" });
+  const suggestions = [add("ls"), add("ls"), add("rm *", "deny"), add("pwd")];
+  const asked = q.ask("Bash", BASH, { suggestions, toolUseID: "t1", requestId: "r1" });
+  await until(() => core.event((e) => e["item"] === "approval:r1") !== undefined, "the approval");
+  const choices = ((core.event((e) => e["item"] === "approval:r1")!["body"] as Json)["choices"] as Json[]).map((c) => [c["id"], c["label"]]);
+  assert.deepEqual(choices, [["c0", "Allow once"], ["c1", "Always allow ls"], ["c4", "Always allow pwd"], ["c5", "Deny"]]);
+  await core.request("answer", { request: "a1", item: "approval:r1", by: { id: "p1", name: "Alice" }, given: { choice: "c4" } });
+  assert.deepEqual(await asked, { behavior: "allow", updatedInput: BASH, updatedPermissions: [suggestions[3]] });
+  await done();
+});
+
+test("the last choice denies when suggestions were left out", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  const suggestions = [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "rm *" }], behavior: "deny", destination: "localSettings" }];
+  const asked = q.ask("Bash", BASH, { suggestions, toolUseID: "t1", requestId: "r1" });
+  await until(() => core.event((e) => e["item"] === "approval:r1") !== undefined, "the approval");
+  const choices = ((core.event((e) => e["item"] === "approval:r1")!["body"] as Json)["choices"] as Json[]).map((c) => c["id"]);
+  assert.deepEqual(choices, ["c0", "c2"]);
+  await core.request("answer", { request: "a1", item: "approval:r1", by: { id: "p1", name: "Alice" }, given: { choice: "c2" } });
+  assert.equal((await asked).behavior, "deny");
+  await done();
+});
+
 test("an interrupt reaches Claude Code and settles on the event that ends the turn", async () => {
   const { core, queries, done } = await start();
   const { q, turn: id } = await turn(core, queries);
