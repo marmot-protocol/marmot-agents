@@ -74,8 +74,9 @@ impl Launch {
 /// Makes, or brings up to date, the shadow home `shadow` for the account whose login is in
 /// `account`, sharing `base`, the agent's Codex home. A settings file in the shadow home that is
 /// in the way of a link is replaced, and a directory is left alone, and fails. A login file in
-/// the way is kept under another name, so no login is ever deleted. An account whose home is its
-/// shadow home, or a shadow home that is the agent's Codex home, is refused. The agent's Codex
+/// the way is kept under another name, so no login is ever deleted. An account whose home is a
+/// shadow home, its own or another account's, or a shadow home that is the agent's Codex home, is
+/// refused. The agent's Codex
 /// home may hold an account's login: its shadow home links to it like any other.
 pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()> {
     std::fs::create_dir_all(shadow)?;
@@ -83,7 +84,15 @@ pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()>
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    if same(account, shadow) || same(shadow, base) {
+    // Shadow homes are made side by side: an account in any of them would be led elsewhere.
+    let among_shadows = match (
+        account.canonicalize(),
+        shadow.parent().map(Path::canonicalize),
+    ) {
+        (Ok(a), Some(Ok(shadows))) => a.starts_with(shadows),
+        _ => false,
+    };
+    if among_shadows || same(shadow, base) {
         return Err(io::Error::other("an account's home is its shadow home"));
     }
     for dir in SHARED_DIRS {
@@ -339,12 +348,16 @@ mod tests {
     #[test]
     fn a_shadow_home_never_deletes_a_login() {
         let dir = tempfile::tempdir().expect("a folder");
-        let (base, shadow) = (dir.path().join("base"), dir.path().join("shadow"));
+        let (base, shadow) = (dir.path().join("base"), dir.path().join("shadows/one"));
         std::fs::create_dir_all(&base).expect("base");
         std::fs::create_dir_all(&shadow).expect("shadow");
         std::fs::write(shadow.join("auth.json"), "login").expect("login");
         assert!(shadow_home(&shadow, &shadow, &base).is_err());
         assert!(shadow_home(&base, &shadow, &base).is_err());
+        // Nor may an account's home be another account's shadow home.
+        let other = dir.path().join("shadows/two");
+        std::fs::create_dir_all(&other).expect("other");
+        assert!(shadow_home(&shadow, &other, &base).is_err());
         assert_eq!(
             std::fs::read_to_string(shadow.join("auth.json")).expect("kept"),
             "login"
@@ -404,7 +417,7 @@ mod tests {
     #[test]
     fn the_agents_codex_home_may_hold_an_account() {
         let dir = tempfile::tempdir().expect("a folder");
-        let (base, shadow) = (dir.path().join("base"), dir.path().join("shadow"));
+        let (base, shadow) = (dir.path().join("base"), dir.path().join("shadows/one"));
         std::fs::create_dir_all(&base).expect("base");
         shadow_home(&shadow, &base, &base).expect("made");
         assert_eq!(

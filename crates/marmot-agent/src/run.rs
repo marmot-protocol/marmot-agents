@@ -1827,7 +1827,15 @@ impl<D: Driver, M: Side> Core<D, M> {
                     if now < since + DRAIN_SECS {
                         return Ok(());
                     }
-                    for chat in self.conversation.chats_running() {
+                    // A prompt handed over whose turn has not shown yet ends too.
+                    let prompted = accounts.prompted.keys().cloned();
+                    let stopped: BTreeSet<String> = self
+                        .conversation
+                        .chats_running()
+                        .into_iter()
+                        .chain(prompted)
+                        .collect();
+                    for chat in stopped {
                         let owed = Owed {
                             tried_in: None,
                             moved: true,
@@ -1903,16 +1911,16 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// drops what the chat was owed, and a continuation the driver refused is not sent again,
     /// unless the driver had ended (D-180, D-192).
     fn prompt_went(&mut self, prompt: &Prompt, result: &Result<(), Refusal>) {
-        if self.accounts.is_none() {
-            return;
-        }
         let chat = &prompt.chat.id.0;
+        // Also with no accounts listed, so a list put back later owes it nothing.
+        if prompt.origin == Origin::Person && result.is_ok() {
+            self.rotation.owed.remove(chat);
+        }
+        let Some(accounts) = self.accounts.as_mut() else {
+            return;
+        };
         match (prompt.origin, result) {
             (_, Ok(())) => {
-                if prompt.origin == Origin::Person {
-                    self.rotation.owed.remove(chat);
-                }
-                let accounts = self.accounts.as_mut().expect("accounts");
                 accounts.prompted.insert(chat.clone(), unix_now());
             }
             (Origin::Core, Err(refusal)) if refusal.ended => {

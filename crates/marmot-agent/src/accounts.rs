@@ -40,6 +40,9 @@ pub const NEARLY_USED_PERCENT: f64 = 90.0;
 pub const DRAIN_SECS: u64 = 5 * 60;
 /// A window's length when nothing is known of it: a week, so it ranks last.
 const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
+/// The shortest window, in minutes, that counts as the weekly one: shorter ones are the
+/// five-hour kind.
+const LONG_WINDOW_MINUTES: u64 = 24 * 60;
 
 /// What the agent knows of its accounts, kept across restarts.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -77,7 +80,8 @@ pub struct Standing {
     /// Whether it may still be used on the plan's ordinary terms, as last reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usable: Option<bool>,
-    /// When its use was reported, in seconds since the Unix epoch.
+    /// When whether it may be used was last reported, in seconds since the Unix epoch: a report
+    /// of its windows alone does not renew the word.
     #[serde(default)]
     pub read_at: u64,
 }
@@ -113,8 +117,8 @@ impl Standing {
         }
         if quota.usable.is_some() {
             self.usable = quota.usable;
+            self.read_at = now;
         }
-        self.read_at = now;
     }
 
     /// The windows as they stand at `now`: a window whose reset has passed counts as unused. Use
@@ -162,13 +166,13 @@ impl Standing {
         let nearly = windows
             .iter()
             .any(|w| w.used_percent >= NEARLY_USED_PERCENT);
-        let longest = windows.iter().max_by_key(|w| w.minutes);
-        let shortest = windows.iter().min_by_key(|w| w.minutes);
-        let weekly = longest.map_or(now + WEEK_SECS, |w| w.resets_at);
-        let short = match (shortest, windows.len()) {
-            (Some(w), 2..) => w.resets_at,
-            _ => now + WEEK_SECS,
-        };
+        // Each kind is told by its length: an account that reported only its five-hour window
+        // has no weekly reset known, and ranks as if it were a week away.
+        let (long, short): (Vec<_>, Vec<_>) =
+            (windows.iter()).partition(|w| w.minutes >= LONG_WINDOW_MINUTES);
+        let reset = |ws: Vec<&SavedWindow>| ws.iter().map(|w| w.resets_at).min();
+        let weekly = reset(long).unwrap_or(now + WEEK_SECS);
+        let short = reset(short).unwrap_or(now + WEEK_SECS);
         (nearly, weekly / 3600, short / 3600)
     }
 }
@@ -267,6 +271,11 @@ impl Rotation {
     pub fn moved(&mut self, to: &str, now: u64, chosen: bool) {
         self.current = Some(to.to_string());
         self.epoch += 1;
+        // A limit already over begins no other epoch under it.
+        let standing = self.accounts.entry(to.to_string()).or_default();
+        if standing.limited_until.is_some_and(|u| u <= now) {
+            standing.limited_until = None;
+        }
         if chosen {
             self.moved_at = Some(now);
         }
@@ -280,19 +289,18 @@ impl Rotation {
         standing.limited_until = Some(until.unwrap_or(now + UNKNOWN_LIMIT_SECS));
     }
 
-    /// Whether the account the agent works under is past the limit it reached at `now`: then
-    /// the limit is cleared, and a new epoch begins. True if it began.
+    /// Whether the account the agent works under is past the limit it reached and usable at
+    /// `now`: then the limit is cleared, and a new epoch begins. True if it began. A limit over
+    /// while a window is still used up is kept until that window resets too.
     pub fn limit_over(&mut self, names: &[String], now: u64) -> bool {
         let Some(current) = self.current(names).map(String::from) else {
             return false;
         };
         let standing = self.accounts.entry(current).or_default();
-        if standing.limited_until.is_some_and(|u| u <= now) {
+        if standing.limited_until.is_some_and(|u| u <= now) && standing.usable_at(now) {
             standing.limited_until = None;
-            if standing.usable_at(now) {
-                self.epoch += 1;
-                return true;
-            }
+            self.epoch += 1;
+            return true;
         }
         false
     }
@@ -410,6 +418,34 @@ mod tests {
         );
         assert!(!blocked.usable_at(NOW + FRESH_SECS));
         assert!(blocked.usable_at(NOW + FRESH_SECS + 1));
+        // Reports of its windows alone do not renew that word.
+        blocked.reported(&quota(&[(300, 10.0, NOW + 4 * HOUR)]), NOW + 20 * 60);
+        assert!(blocked.usable_at(NOW + FRESH_SECS + 1));
+    }
+
+    // A five-hour reset is never taken for a weekly one.
+    #[test]
+    fn an_account_with_only_its_short_window_known_ranks_as_a_week_away() {
+        let names = names(2);
+        let mut rotation = Rotation::default();
+        let a0 = quota(&[(300, 10.0, NOW + HOUR), (10080, 20.0, NOW + 2 * 24 * HOUR)]);
+        let a1 = quota(&[(300, 0.0, NOW + 2 * HOUR)]);
+        (rotation.accounts.entry("a0".into()).or_default()).reported(&a0, NOW);
+        (rotation.accounts.entry("a1".into()).or_default()).reported(&a1, NOW);
+        assert_eq!(rotation.choose(&names, NOW, true), Choice::Stay);
+    }
+
+    // A limit over while a window is still used up begins its epoch at that window's reset.
+    #[test]
+    fn a_limit_over_under_a_used_up_window_waits_for_its_reset() {
+        let names = names(1);
+        let mut rotation = Rotation::default();
+        rotation.limited("a0", None, NOW);
+        let used_up = quota(&[(300, 100.0, NOW + 2 * HOUR)]);
+        (rotation.accounts.entry("a0".into()).or_default()).reported(&used_up, NOW + 60);
+        assert!(!rotation.limit_over(&names, NOW + UNKNOWN_LIMIT_SECS));
+        assert!(rotation.limit_over(&names, NOW + 2 * HOUR));
+        assert_eq!(rotation.epoch, 1);
     }
 
     // Only the account the agent works under reports its use; another is ranked on what it

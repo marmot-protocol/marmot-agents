@@ -4575,7 +4575,7 @@ account. `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are taken ou
 key or token stands in for the login, and Codex is told to keep the login in its file, not in the system's
 keyring, whose entry would be the shadow home's own. A login file found in a shadow home is kept aside under
 another name, never deleted. The service's Codex home may hold one of the accounts' logins. Every shadow home is
-made when the agent starts, so an account whose home cannot have one, such as its own shadow home, stops the
+made when the agent starts, so an account whose home cannot have one, such as a shadow home, its own or another account's, stops the
 start and is named. One Codex ends before the next starts.
 
 The driver reports what Codex says of the account: a usage limit Codex will not retry (`usageLimitExceeded`), a
@@ -4586,17 +4586,19 @@ no window and no word on whether the plan may be used changes nothing. The core 
 
 - An account can be used when its login works, the limit it reached is over, the use it last reported has no
   window used up whose reset is still to come, and Codex did not say in the last 30 minutes that the plan may not
-  be used. Only the account the agent works under reports its use; use only grows until a window resets, so what
+  be used; a report of windows alone does not renew that word. Only the account the agent works under reports its use; use only grows until a window resets, so what
   another account last reported still holds, and it is ranked on that. A limit whose end Codex did not give is
-  taken to last 30 minutes.
-- The agent moves off an account that cannot be used to the best one that can, at once. Turns still running there
-  have five minutes to end; then the core ends them and continues them under the next account
+  taken to last 30 minutes. A limit counts as over only once no window is used up either, and its end begins one
+  epoch ([D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+- The agent moves off an account that cannot be used to the best one that can, at once. Turns still running there,
+  and prompts handed to Codex whose turn has not shown yet, have five minutes to end; then the core ends them and continues them under the next account
   ([D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
 - Between turns, at most once an hour, the agent moves by its own choice when its account has used 90% of a
   window and another has not, or when another's weekly quota resets at least 12 hours sooner.
 - The best account is the one whose weekly window resets soonest, among those with at least a tenth of every
   window left; then the soonest five-hour reset; then the next after the current one in the settings' order. With
-  nothing reported, that takes the accounts in turn.
+  nothing reported, that takes the accounts in turn. A window of a day or longer counts as the weekly one; an
+  account that reported none ranks as if its weekly reset were a week away.
 - A login that stopped working is not chosen until the agent starts again: log in to it, then restart the agent.
 
 No file inside an account's home is sent, whatever the owner allows of the agent's home
@@ -4632,6 +4634,7 @@ owed is kept in the state file and saved before the continuation is sent.
 - After a limit, the first continuation goes alone; the others follow once its turn ends without reaching a limit,
   so an account that cannot work after all stops one turn, not all of them.
 - A person's prompt in the chat, a new session, or a continuation the driver refuses drops what the chat was owed.
+  A person's prompt drops it also while no accounts are listed, so a list put back owes nothing older.
   A Stop drops it once the continuation's turn runs; a Stop sent before then finds nothing to stop, and the next
   message or a new session drops it.
 
