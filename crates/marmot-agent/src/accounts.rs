@@ -444,7 +444,12 @@ mod tests {
         let used_up = quota(&[(300, 100.0, NOW + 2 * HOUR)]);
         (rotation.accounts.entry("a0".into()).or_default()).reported(&used_up, NOW + 60);
         assert!(!rotation.limit_over(&names, NOW + UNKNOWN_LIMIT_SECS));
+        let stale = NOW + 60 + FRESH_SECS + 1;
+        assert!(!rotation.standing("a0").usable_at(stale));
+        assert!(!rotation.limit_over(&names, stale));
         assert!(rotation.limit_over(&names, NOW + 2 * HOUR));
+        assert!(rotation.standing("a0").usable_at(NOW + 2 * HOUR));
+        assert!(!rotation.limit_over(&names, NOW + 2 * HOUR));
         assert_eq!(rotation.epoch, 1);
     }
 
