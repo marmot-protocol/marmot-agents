@@ -333,6 +333,7 @@ async fn from_the_core() -> Vec<Example> {
                 reply_to: None,
                 attachments: Vec::new(),
                 session: None,
+                origin: Default::default(),
             },
         ),
         (
@@ -353,6 +354,7 @@ async fn from_the_core() -> Vec<Example> {
                     media_type: "image/png".into(),
                 }],
                 session: Some("s-1".into()),
+                origin: Default::default(),
             },
         ),
     ];

@@ -58,6 +58,7 @@ fn prompt(text: &str, group: bool) -> Prompt {
         reply_to: None,
         attachments: Vec::new(),
         session: None,
+        origin: Default::default(),
     }
 }
 

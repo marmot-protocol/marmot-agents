@@ -779,6 +779,9 @@ impl From<&driver::Prompt> for PromptParams {
             reply_to,
             attachments,
             session,
+            // Only a driver the core runs under several accounts is sent its own continuations
+            // (D-192), and a connector is not one yet.
+            origin: _,
         } = prompt;
         Self {
             message: message.0.clone(),

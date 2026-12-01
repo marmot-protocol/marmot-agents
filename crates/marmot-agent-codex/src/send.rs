@@ -192,7 +192,8 @@ pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
 /// who wrote it, and a reply quotes the message it answers (D-062). A slash command goes exactly
 /// as typed (D-031).
 fn text(prompt: &Prompt) -> String {
-    if prompt.text.starts_with('/') {
+    // The core's own words, continuing a stopped turn, are no one's message (D-192).
+    if prompt.text.starts_with('/') || prompt.origin == marmot_agent_driver::Origin::Core {
         return prompt.text.clone();
     }
     let mut text = String::new();

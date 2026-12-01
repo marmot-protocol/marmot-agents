@@ -67,6 +67,7 @@ fn prompt(chat: &str, message: &str, text: &str) -> Prompt {
         reply_to: None,
         attachments: Vec::new(),
         session: None,
+        origin: Default::default(),
     }
 }
 
@@ -748,6 +749,7 @@ async fn file_request(pi: &mut Pi) -> SendFile {
                 !matches!(e.event.body(), Body::Question(_)),
                 "the tool's dialog was shown as a question"
             ),
+            Output::Account(_) => {}
         }
     }
 }

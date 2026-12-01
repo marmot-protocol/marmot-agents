@@ -6,6 +6,7 @@
 //! run raises. A failing case is kept in `tests/proptest-regressions/`, in the file named after its
 //! module, and committed, so it runs first from then on.
 
+mod accounts;
 mod carrier;
 mod conversation;
 mod debug;

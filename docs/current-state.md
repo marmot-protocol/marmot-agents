@@ -196,6 +196,10 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
 - Claude Code: a TypeScript program on the Agent SDK, over the socket, loading none of the owner's Claude Code
   settings files ([D-005](decisions.md#d-005-which-driver-each-harness-gets), [D-082](decisions.md#d-082-the-claude-code-driver-loads-no-claude-code-settings-files)).
 - A prompt names a session only to resume one ([D-065](decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)).
+- Codex can work under several accounts, listed in the settings: one at a time, each in a Codex home that links
+  its login and shares the sessions. The agent moves off one that reached its usage limit, prefers the quota that
+  resets soonest, and continues the turns a limit or a move stopped
+  ([D-191](decisions.md#d-191-an-agent-can-work-under-several-accounts-of-its-harness), [D-192](decisions.md#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)). Other harnesses take one account.
 
 ## Subagents
 
@@ -282,6 +286,7 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   `mcpCapabilities` is omitted, unless explicitly disabled) ([D-108](decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built), [D-110](decisions.md#d-110-an-acp-agent-gets-the-file-tool-from-a-loopback-mcp-server-on-by-default), [D-170](decisions.md#d-170-google-antigravity-cli-is-driven-through-acp)).
 - Files inside the agent's own home are refused unless the owner allows them; a bind mount is an accepted
   limit ([D-099](decisions.md#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them), [D-103](decisions.md#d-103-a-bind-mount-into-the-agents-home-is-an-accepted-limit-of-d-099)).
+- No file inside the home of one of the harness's logins is sent ([D-191](decisions.md#d-191-an-agent-can-work-under-several-accounts-of-its-harness)).
 - The core passes no files to a harness yet ([D-083](decisions.md#d-083-the-core-passes-no-files-to-a-harness-yet)).
 
 ## Folders

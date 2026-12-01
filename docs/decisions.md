@@ -1309,6 +1309,9 @@ Extended by
 [D-124](#d-124-what-keeps-subagents-reliable-closes-harnesses-that-do-not-tell-them-apart-and-late-joiners): when a
 harness stops, its session ends or the core restarts, every open `task` item is edited to `cancelled`.
 
+Amended by [D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped): the core continues a turn a
+usage limit, or its move to another account, stopped.
+
 Decided 2026-11-21.
 
 ## D-071 What may be logged
@@ -4550,3 +4553,90 @@ installing. Putting those steps in the approved plan keeps what the rules protec
 happens without the user seeing it first, and works with every setup.
 
 Decided 2026-12-03 by the project owner.
+
+## D-191 An agent can work under several accounts of its harness
+
+**Decision.** The settings may list several logins of the agent's harness, each by a name and the folder that holds
+it:
+
+```toml
+[[accounts]]
+name = "work"
+home = "~/.codex-work"
+```
+
+The agent works under one at a time and moves to another when it chooses. For now only Codex takes them; any
+other harness refuses the setting. The core never reads, copies or refreshes a login: each account's Codex runs
+in a home of its own under the agent's home, `codex-homes/<name>`, whose `auth.json` and `auth.lock` are links to
+the account's own files, so Codex reads and refreshes the login where it lives. Its sessions, skills, prompts,
+rules, plugins, cache, `config.toml` and `AGENTS.md` are links to the Codex home the service runs with
+(`CODEX_HOME`, or `~/.codex`), and so is its sessions database (`CODEX_SQLITE_HOME`), so a session goes on under any
+account. `OPENAI_API_KEY` and `CODEX_API_KEY` are taken out of Codex's environment, so no key stands in for the
+login. One Codex ends before the next starts.
+
+The driver reports what Codex says of the account: a usage limit Codex will not retry (`usageLimitExceeded`), a
+login that no longer works (`unauthorized`), and the use of each window (`account/rateLimits`), read when Codex
+starts and as Codex sends it. A report with no window and no word on whether the plan may be used changes
+nothing. The core keeps what it knows of each account in its state file and chooses:
+
+- An account can be used when its login works, the limit it reached is over, and the use it last reported, if no
+  older than 30 minutes, has no window used up. A limit whose end Codex did not give is taken to last 30 minutes.
+- The agent moves off an account that cannot be used to the best one that can, at once. Turns still running there
+  have five minutes to end; then the core ends them and continues them under the next account
+  ([D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+- Between turns, at most once an hour, the agent moves by its own choice when its account has used 90% of a
+  window and another has not, or when another's weekly quota resets at least 12 hours sooner.
+- The best account is the one whose weekly window resets soonest, among those with at least a tenth of every
+  window left; then the soonest five-hour reset; then the next after the current one in the settings' order. With
+  nothing reported, that takes the accounts in turn.
+- A login that stopped working is not chosen until the agent starts again: log in to it, then restart the agent.
+
+No file inside an account's home is sent, whatever the owner allows of the agent's home
+([D-099](#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them)).
+
+**Why.** A person who pays for several subscriptions of a harness wants the agent to keep working when one reaches
+its limit, without logging in by hand. Codex keeps the login it uses in its home and refreshes it there, so a copy
+would go stale or log the original out; a link leaves the login in one place. A usage limit ends the turn and
+Codex does not retry it, so only the core can move on. Codex reports each window's use and reset, so the agent
+can spend a quota that would otherwise reset unused first, which is what the ordering does; moving costs a session
+its cached context, so the agent moves by choice rarely and only between turns. Tools that hold several
+subscriptions today move between them by hand.
+
+**Provisional, for the project owner.** That no file in an account's home is sent, with no setting to allow it;
+that the agent says nothing in a chat when it moves; and the thresholds above.
+
+Decided 2026-12-01. The project owner asked for several subscriptions, with automatic failover and the quota that
+resets soonest used first; the builder chose the design ([#297](https://github.com/marmot-protocol/marmot-agents/issues/297),
+[#298](https://github.com/marmot-protocol/marmot-agents/issues/298)).
+
+## D-192 The core continues a turn a usage limit or a move stopped
+
+**Decision.** A turn that a usage limit stopped, or that the core ended to move to another account
+([D-191](#d-191-an-agent-can-work-under-several-accounts-of-its-harness)), is owed a continuation. Once the agent
+can work again, the core sends the chat's session a prompt of its own: a fixed text telling the model its last
+turn stopped and to continue where it left off, and, after a move, that a command running then may have been cut
+off. The driver sends the text as it is, under no one's name, and the turn it starts is the agent's own. What is
+owed is kept in the state file and saved before the continuation is sent.
+
+- A continuation goes to a chat with no turn running, at most once in each epoch: an epoch begins at each start of
+  the core and each time the account it works under can be used again. A crash after the send sends it again only
+  in the next epoch.
+- After a limit, the first continuation goes alone; the others follow once its turn ends without reaching a limit,
+  so an account that cannot work after all stops one turn, not all of them.
+- A person's prompt in the chat, a new session, or a continuation the driver refuses drops what the chat was owed.
+  A Stop drops it once the continuation's turn runs; a Stop sent before then finds nothing to stop, and the next
+  message or a new session drops it.
+
+This amends [D-070](#d-070-a-restart-closes-the-turn-as-interrupted) for these turns only: a restart still closes
+a turn as interrupted and sends nothing, and a person's prompt still reaches the harness at most once (S4).
+
+**Why.** A usage limit can stop a turn in the middle of its work, often when the person has gone; with another
+account ready, or the limit soon over, waiting for them to come back and say "go on" loses the time the agent was
+set to use. The session holds the turn's context, so a short prompt is enough. D-070 kept the core from writing
+prompts because a restart's continuation would put words in the agent's mouth; here the turn stopped for a
+reason the agent knows and the model is told why, which it needs to check a command that was cut off.
+
+**Provisional, for the project owner.** The texts, and that nothing is said in the chat while a turn is owed.
+
+Decided 2026-12-01. The builder chose it under the project owner's request for failover
+([#298](https://github.com/marmot-protocol/marmot-agents/issues/298)).

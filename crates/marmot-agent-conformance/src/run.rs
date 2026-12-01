@@ -283,6 +283,7 @@ impl<S: Subject> Run<S> {
             reply_to: None,
             attachments: Vec::new(),
             session: session.map(SessionId::from),
+            origin: Default::default(),
         };
         self.notice_deaths();
         let frames = self.fake().frames();
@@ -527,7 +528,7 @@ impl<S: Subject> Run<S> {
         match &output {
             Some(Output::Event(e)) => self.seen.push(e.clone()),
             Some(Output::SendFile(file)) => self.files.push_back(file.clone()),
-            None => {}
+            Some(Output::Account(_)) | None => {}
         }
         output
     }

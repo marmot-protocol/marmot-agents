@@ -252,6 +252,7 @@ async fn a_connector_states_its_folder_and_is_given_each_chats() {
             reply_to: None,
             attachments: Vec::new(),
             session: None,
+            origin: Default::default(),
         };
         driver.prompt(prompt).await.unwrap();
     }

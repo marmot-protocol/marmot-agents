@@ -36,7 +36,7 @@ use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::{Right, Rights, needed_for};
 use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, Given, MessageId,
-    Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
+    Origin, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
 };
 use marmot_agent_events::body::{Body, Notice, NoticeKind, Session, Setting};
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
@@ -779,6 +779,7 @@ impl Conversation {
             reply_to,
             attachments: heard.attachments,
             session,
+            origin: Origin::Person,
         })]
     }
 
@@ -790,6 +791,8 @@ impl Conversation {
                 self.taken.insert(prompt.chat.id.0.clone());
                 Vec::new()
             }
+            // Nobody wrote the core's own continuation, so nobody is told (D-192).
+            Err(_) if prompt.origin == Origin::Core => Vec::new(),
             Err(refusal) => {
                 let Some(group) = self.group_of(&prompt.chat.id.0) else {
                     return Vec::new();
@@ -2230,6 +2233,45 @@ impl Conversation {
                 .and_then(|r| r.last.header().turn.clone())
         };
         newest(false).or_else(|| newest(true))
+    }
+
+    /// The chats whose turn is running: a turn shown and not yet ended.
+    pub fn chats_running(&self) -> BTreeSet<String> {
+        (self.saved.items.values())
+            .filter(|r| r.open() && matches!(r.last.body(), Body::Turn(_)))
+            .map(|r| r.chat.clone())
+            .collect()
+    }
+
+    /// A prompt from the core itself that continues `chat`'s session with `text`, as after a
+    /// usage limit stopped its turn (D-192): sent as it is, by no one, so the turn is the agent's
+    /// own. None for a chat the core no longer knows.
+    pub fn continuation(&mut self, chat: &str, text: &str) -> Option<Prompt> {
+        self.group_of(chat)?;
+        let session = if self.taken.contains(chat) {
+            None
+        } else {
+            self.saved.sessions.get(chat).cloned()
+        };
+        let folder = (self.saved.folders.get(chat)).filter(|_| self.folders.is_some());
+        let folder = self.moving_to(chat).or_else(|| folder.cloned());
+        let agent = self.agent.clone();
+        let message = self.make_id("m");
+        Some(Prompt {
+            message: MessageId(message),
+            text: text.to_string(),
+            chat: Chat {
+                id: ChatId(chat.to_string()),
+                group: false,
+                name: None,
+                folder,
+            },
+            sender: self.person(&agent, String::new()),
+            reply_to: None,
+            attachments: Vec::new(),
+            session,
+            origin: Origin::Core,
+        })
     }
 
     /// The folder a move the driver took is starting `chat`'s new session in, before the session

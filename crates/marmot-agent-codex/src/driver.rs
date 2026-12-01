@@ -31,13 +31,15 @@
 //! that one is followed until Codex says what came of the interrupt and of its turn, which settle
 //! the Stop, and its items close then. They close too when Codex stops.
 
+use crate::account::{self, Launch};
 use crate::{
     Direction, SEND_FILE, Setup, Translator, collaboration_mode_list, initialize, initialized,
     model_list, tool_reply,
 };
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MessageId,
-    MidTurn, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile, Sessions,
+    AccountNote, Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness,
+    MessageId, MidTurn, Origin, Output, Prompt, Quota, Ready, Reason, Refusal, RequestId, SendFile,
+    Sessions,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
@@ -265,6 +267,9 @@ pub struct Codex {
     /// The last `seq` handed over in each chat's session: a subagent's events are numbered with
     /// the session's own (D-059, point 4).
     seq: HashMap<(ChatId, Option<String>), u64>,
+    /// The number each session's events reached before this Codex started, by session (`""` for
+    /// events that name none): a session that goes on under another Codex goes on from there.
+    floor: HashMap<String, u64>,
     /// Events, and files to send, read and not yet handed to the core.
     ready: Ready,
     /// Codex's calls of the driver's own tool that the core has not answered yet: the chat each
@@ -279,13 +284,33 @@ pub struct Codex {
     deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
+    /// The requests that start a turn continuing one a usage limit stopped: the core's, so the
+    /// turn is shown as the agent's (D-192).
+    continuing: HashSet<i64>,
+    /// The request reading the account's use, while it waits for its reply.
+    quota_read: Option<i64>,
+    /// What the account's use was last said to be (D-191).
+    quota: Option<Quota>,
 }
 
 impl Codex {
     /// Starts `codex app-server` from `program`, with Codex's own settings for subagents, and
     /// greets it.
     pub async fn start(program: &str, setup: Setup) -> io::Result<Self> {
-        let mut child = Command::new(program)
+        Self::start_as(program, setup, &Launch::default()).await
+    }
+
+    /// [`Codex::start`], with the environment `launch` gives, such as one account's home, and
+    /// asks for that account's use (D-191).
+    pub async fn start_as(program: &str, setup: Setup, launch: &Launch) -> io::Result<Self> {
+        let mut command = Command::new(program);
+        for name in &launch.remove {
+            command.env_remove(name);
+        }
+        for (name, value) in &launch.set {
+            command.env(name, value);
+        }
+        let mut child = command
             .args(["app-server"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -299,6 +324,9 @@ impl Codex {
         };
         let mut codex = Self::connect(stdout, stdin, setup).await?;
         codex.child = Some(child);
+        if !launch.set.is_empty() {
+            codex.read_quota().await?;
+        }
         Ok(codex)
     }
 
@@ -331,12 +359,16 @@ impl Codex {
             resuming: HashSet::new(),
             leaving: HashMap::new(),
             seq: HashMap::new(),
+            floor: HashMap::new(),
             ready: Ready::default(),
             calls: HashMap::new(),
             gone: false,
             patience: PATIENCE,
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
+            continuing: HashSet::new(),
+            quota_read: None,
+            quota: None,
         };
         let id = codex.id();
         codex.queue(&initialize(id), None);
@@ -372,6 +404,43 @@ impl Codex {
         codex.queue(&initialized(), None);
         codex.flush().await?;
         Ok(codex)
+    }
+
+    /// Asks Codex for the account's use. The answer comes as a note for the core.
+    pub async fn read_quota(&mut self) -> io::Result<()> {
+        let id = self.id();
+        self.quota_read = Some(id);
+        let request = json!({"id": id, "method": "account/rateLimits/read"});
+        self.queue(&request.to_string(), None);
+        self.flush().await
+    }
+
+    /// What a message from Codex says of the account: noted for the core. A usage limit is the
+    /// chat's whose turn it stopped, and lasts until the windows used up reset.
+    fn note_account(&mut self, message: &Value, chat: Option<&ChatId>) {
+        let Some(note) = account::note(message) else {
+            return;
+        };
+        let note = match note {
+            AccountNote::Quota(quota) => {
+                self.quota = Some(quota.clone());
+                AccountNote::Quota(quota)
+            }
+            AccountNote::Limited { .. } => AccountNote::Limited {
+                chat: chat.cloned(),
+                until: self.quota.as_ref().and_then(Quota::limited_until),
+            },
+            other => other,
+        };
+        self.ready.push(now(), Output::Account(note));
+    }
+
+    /// Numbers each session's events after `last`, the number each reached before this Codex
+    /// started: a session goes on under the next Codex, as after a move to another account, and
+    /// a later event must never take an earlier one's number (D-059).
+    pub fn numbered_after(mut self, last: HashMap<String, u64>) -> Self {
+        self.floor = last;
+        self
     }
 
     /// How long a request waits for Codex before the driver gives up on it: a minute unless set.
@@ -545,6 +614,18 @@ impl Codex {
         self.deadline = tokio::time::Instant::now() + self.patience;
     }
 
+    /// Ends Codex and waits until it has exited, so the next Codex, as under another account,
+    /// never works on the sessions beside it (D-191). Codex is asked to end by closing its input,
+    /// and killed if it has not ended `within` that.
+    pub async fn finish(mut self, within: Duration) {
+        self.writer = Box::new(tokio::io::sink());
+        if let Some(mut child) = self.child.take()
+            && tokio::time::timeout(within, child.wait()).await.is_err()
+        {
+            let _ = child.kill().await;
+        }
+    }
+
     /// Ends the connection with a Codex that stopped working: it is stopped, nothing more is
     /// written to it or read from it, and each chat closes what it had open. Nothing Codex says
     /// later is read, even when the driver did not start it and cannot stop it.
@@ -565,6 +646,13 @@ impl Codex {
         if message.get("method").is_some() {
             let thread = thread_of(line);
             let thread = thread.as_deref();
+            if message["method"] == "account/rateLimits/updated" {
+                self.note_account(&message, None);
+            }
+            if message["method"] == "error" {
+                let chat = thread.and_then(|t| self.whose(t)).map(|(chat, _)| chat);
+                self.note_account(&message, chat.as_ref());
+            }
             let calls_tool = message["method"] == "item/tool/call" && message.get("id").is_some();
             let to = thread.and_then(|t| self.whose(t));
             let to = to.or_else(|| thread.and_then(|t| self.started_under(&message, t)));
@@ -623,6 +711,18 @@ impl Codex {
             return;
         }
         let id = message["id"].as_i64();
+        if id.is_some() && id == self.quota_read {
+            self.quota_read = None;
+            let limits = &message["result"]["rateLimits"];
+            let quota = account::quota(limits);
+            if !quota.is_empty() {
+                self.quota = Some(quota.clone());
+                let at = now();
+                self.ready
+                    .push(at, Output::Account(AccountNote::Quota(quota)));
+            }
+            return;
+        }
         let Some((chat, who, purpose)) = id.and_then(|id| self.requests.remove(&id)) else {
             self.unrouted += 1;
             return;
@@ -1179,6 +1279,28 @@ impl Codex {
     /// core settles it so (D-058).
     /// `ended` is the turn whose end the event shows, if it shows one: the chat's own or a
     /// subagent's.
+    /// A turn the core started to continue a stopped one, shown as the agent's (D-192).
+    fn continued(&mut self, chat: &ChatId, event: AgentEvent) -> AgentEvent {
+        let Body::Turn(turn) = event.body() else {
+            return event;
+        };
+        let request = (event.header().turn.as_ref())
+            .and_then(|t| self.chats.get(chat)?.translator.turn_request(t.as_str()));
+        if !request.is_some_and(|r| self.continuing.contains(&r)) {
+            return event;
+        }
+        let ended = !matches!(event.header().state, State::Running | State::Waiting);
+        if ended {
+            self.continuing.remove(&request.expect("a request"));
+        }
+        let body = Body::Turn(marmot_agent_events::body::Turn {
+            started_by: marmot_agent_events::body::StartedBy::Agent,
+            ..turn.clone()
+        });
+        let (header, native) = (event.header().clone(), event.native().cloned());
+        AgentEvent::new(header, body, native).unwrap_or(event)
+    }
+
     fn ready_event(
         &mut self,
         chat: &ChatId,
@@ -1188,6 +1310,7 @@ impl Codex {
         ended_turn: Option<&Part>,
     ) {
         let event = self.numbered(chat, event);
+        let event = self.continued(chat, event);
         let c = self.chats.get_mut(chat).expect("a chat that was fed");
         let header = event.header();
         let turn = header.turn.as_ref().map(|t| t.as_str().to_string());
@@ -1282,7 +1405,9 @@ impl Codex {
     fn numbered(&mut self, chat: &ChatId, event: AgentEvent) -> AgentEvent {
         let mut header = event.header().clone();
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
-        let seq = self.seq.entry((chat.clone(), session)).or_default();
+        let floor = self.floor.get(session.as_deref().unwrap_or_default());
+        let floor = floor.copied().unwrap_or(0);
+        let seq = self.seq.entry((chat.clone(), session)).or_insert(floor);
         *seq += 1;
         if header.seq == *seq {
             return event;
@@ -1741,8 +1866,12 @@ impl Driver for Codex {
         let message = prompt.message.clone();
         let purpose =
             |t: &Translator, _| Purpose::Prompt(message.clone(), t.turn().map(String::from));
-        self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
+        let id = self
+            .ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
             .await?;
+        if prompt.origin == Origin::Core {
+            self.continuing.insert(id);
+        }
         Ok(())
     }
 
