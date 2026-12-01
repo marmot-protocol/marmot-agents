@@ -114,7 +114,8 @@ name = "spare"
 home = "~/.codex-spare"
 ```
 
-The agent works under one at a time. When one reaches its usage limit, the agent waits up to five minutes for the
+The Codex home the agent runs with, `~/.codex` unless `CODEX_HOME` says otherwise, may be one of them. The agent
+works under one at a time. When one reaches its usage limit, the agent waits up to five minutes for the
 turns still running, moves to another account that can be used, the one whose quota resets soonest or else the
 next in the list, and continues there the turn the limit stopped. Between turns, at most once an hour, it moves
 to an account whose weekly quota resets sooner, so a quota is used before it resets. A session goes on under any account: the sessions stay in the Codex home the agent runs with.

@@ -250,6 +250,16 @@ async fn codex_accounts(
     store
         .save(&kept)
         .map_err(|_| "the state file could not be written")?;
+    // Every account's Codex home is made before the first start, so one that cannot be is found
+    // now, not at the move to it.
+    for account in &config.accounts {
+        shadow_home(&shadow_of(&shadows, &account.name), &account.home, &base).map_err(|e| {
+            format!(
+                "a Codex home for the account {} could not be made: {e}",
+                account.name
+            )
+        })?;
+    }
     let since = live.since;
     let mut live = Some(live);
     let mut started = false;

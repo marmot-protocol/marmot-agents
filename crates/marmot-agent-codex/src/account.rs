@@ -74,18 +74,17 @@ impl Launch {
 /// Makes, or brings up to date, the shadow home `shadow` for the account whose login is in
 /// `account`, sharing `base`, the agent's Codex home. A settings file in the shadow home that is
 /// in the way of a link is replaced, and a directory is left alone, and fails. A login file in
-/// the way is kept under another name, so no login is ever deleted. An account whose home is the
-/// shadow home, or the agent's Codex home itself, is refused.
+/// the way is kept under another name, so no login is ever deleted. An account whose home is its
+/// shadow home, or a shadow home that is the agent's Codex home, is refused. The agent's Codex
+/// home may hold an account's login: its shadow home links to it like any other.
 pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()> {
     std::fs::create_dir_all(shadow)?;
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    if same(account, shadow) || same(account, base) || same(shadow, base) {
-        return Err(io::Error::other(
-            "an account's home is the agent's own Codex home",
-        ));
+    if same(account, shadow) || same(shadow, base) {
+        return Err(io::Error::other("an account's home is its shadow home"));
     }
     for dir in SHARED_DIRS {
         std::fs::create_dir_all(base.join(dir))?;
@@ -231,7 +230,9 @@ pub fn merged(known: Option<&Quota>, update: Quota) -> Quota {
     windows.sort_by_key(|w| w.minutes);
     Quota {
         windows,
-        usable: update.usable.or(known.usable),
+        // A word on whether the plan may be used holds only while recent (D-191): an update
+        // that does not repeat it lets it lapse.
+        usable: update.usable,
     }
 }
 
@@ -343,7 +344,7 @@ mod tests {
         std::fs::create_dir_all(&shadow).expect("shadow");
         std::fs::write(shadow.join("auth.json"), "login").expect("login");
         assert!(shadow_home(&shadow, &shadow, &base).is_err());
-        assert!(shadow_home(&shadow, &base, &base).is_err());
+        assert!(shadow_home(&base, &shadow, &base).is_err());
         assert_eq!(
             std::fs::read_to_string(shadow.join("auth.json")).expect("kept"),
             "login"
@@ -388,7 +389,7 @@ mod tests {
         };
         let known = Quota {
             windows: vec![window(300, 10.0), window(10080, 40.0)],
-            usable: Some(true),
+            usable: Some(false),
         };
         let update = Quota {
             windows: vec![window(300, 20.0)],
@@ -396,6 +397,19 @@ mod tests {
         };
         let quota = merged(Some(&known), update);
         assert_eq!(quota.windows, vec![window(300, 20.0), window(10080, 40.0)]);
-        assert_eq!(quota.usable, Some(true));
+        assert_eq!(quota.usable, None, "a word not repeated lapses");
+    }
+
+    // The agent's own Codex home may hold an account's login.
+    #[test]
+    fn the_agents_codex_home_may_hold_an_account() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let (base, shadow) = (dir.path().join("base"), dir.path().join("shadow"));
+        std::fs::create_dir_all(&base).expect("base");
+        shadow_home(&shadow, &base, &base).expect("made");
+        assert_eq!(
+            std::fs::read_link(shadow.join("auth.json")).expect("a link"),
+            base.join("auth.json")
+        );
     }
 }

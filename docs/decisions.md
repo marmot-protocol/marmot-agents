@@ -4574,8 +4574,9 @@ rules, plugins, cache, `config.toml` and `AGENTS.md` are links to the Codex home
 account. `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are taken out of Codex's environment, so no
 key or token stands in for the login, and Codex is told to keep the login in its file, not in the system's
 keyring, whose entry would be the shadow home's own. A login file found in a shadow home is kept aside under
-another name, never deleted, and an account whose home is its shadow home or the service's Codex home is refused.
-One Codex ends before the next starts.
+another name, never deleted. The service's Codex home may hold one of the accounts' logins. Every shadow home is
+made when the agent starts, so an account whose home cannot have one, such as its own shadow home, stops the
+start and is named. One Codex ends before the next starts.
 
 The driver reports what Codex says of the account: a usage limit Codex will not retry (`usageLimitExceeded`), a
 login that no longer works (`unauthorized`), the use of each window of the bucket Codex's own models count
