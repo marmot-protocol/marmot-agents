@@ -79,22 +79,28 @@ impl Launch {
 /// refused. Each shadow home must be a directory entry of its own. The login home must already
 /// exist. The agent's Codex home may also hold an account's login.
 pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()> {
+    let (parent, name) = shadow
+        .parent()
+        .zip(shadow.file_name())
+        .ok_or_else(|| io::Error::other("the shadow home must have a directory name"))?;
+    // Check the directory entry itself, even if the input ends in a slash or `/.`.
+    let shadow = parent.join(name);
     let login_home = account.canonicalize()?;
     if !login_home.is_dir() {
         return Err(io::Error::other("the account's home is not a directory"));
     }
-    std::fs::create_dir_all(shadow)?;
+    std::fs::create_dir_all(&shadow)?;
     if !shadow.symlink_metadata()?.is_dir() {
         return Err(io::Error::other(
             "the shadow home must be a directory of its own",
         ));
     }
-    let shadow_home = shadow.canonicalize()?;
-    if login_home == shadow_home
-        || shadow_home
+    let shadow = shadow.canonicalize()?;
+    if login_home == shadow
+        || shadow
             .parent()
             .is_some_and(|dir| login_home.starts_with(dir))
-        || base.canonicalize().is_ok_and(|base| shadow_home == base)
+        || base.canonicalize().is_ok_and(|base| shadow == base)
     {
         return Err(io::Error::other("an account's home is its shadow home"));
     }
@@ -402,14 +408,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("a folder");
         let account = dir.path().join("account");
         let base = dir.path().join("base");
-        let elsewhere = dir.path().join("elsewhere");
+        // Keep the login outside the resolved target's parent so the containment check
+        // cannot reject the path on behalf of the directory-entry check.
+        let elsewhere = dir.path().join("outside/elsewhere");
         let shadows = dir.path().join("shadows");
         for path in [&account, &base, &elsewhere, &shadows] {
-            std::fs::create_dir(path).expect("directory");
+            std::fs::create_dir_all(path).expect("directory");
         }
-        let shadow = shadows.join("one");
-        std::os::unix::fs::symlink(&elsewhere, &shadow).expect("alias");
-        assert!(shadow_home(&shadow, &account, &base).is_err());
+        std::os::unix::fs::symlink(&elsewhere, shadows.join("one")).expect("alias");
+        for path in ["one", "one/", "one/.", "../"] {
+            let shadow = shadows.join(path);
+            assert!(shadow_home(&shadow, &account, &base).is_err(), "{path}");
+        }
         assert_eq!(std::fs::read_dir(elsewhere).expect("directory").count(), 0);
     }
 
