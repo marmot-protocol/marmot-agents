@@ -116,9 +116,11 @@ home = "~/.codex-spare"
 
 The Codex home the agent runs with, `~/.codex` unless `CODEX_HOME` says otherwise, may be one of them. The agent
 works under one at a time. When one reaches its usage limit, the agent waits up to five minutes for the
-turns still running, moves to another account that can be used, the one whose quota resets soonest or else the
-next in the list, and continues there the turn the limit stopped. Between turns, at most once an hour, it moves
-to an account whose weekly quota resets sooner, so a quota is used before it resets. A session goes on under any account: the sessions stay in the Codex home the agent runs with.
+turns still running, moves to another usable account, and continues the stopped turn there. Accounts with at
+least 10% left in every quota window rank first. The weekly reset breaks ties, followed by the five-hour reset
+and the order in the settings. Between turns, at most once an hour, the agent can move to use a weekly quota
+that resets at least 12 hours sooner or leave a nearly used account for one with more quota, even if it resets
+later. A session goes on under any account because the sessions stay in the Codex home the agent runs with.
 The core never reads a login; Codex reads and refreshes each in its own home, in its `auth.json`, so a login kept
 in the system's keyring is not seen. When a login stops working, the
 agent's log says so: log in to it again and restart the agent

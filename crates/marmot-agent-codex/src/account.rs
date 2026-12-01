@@ -76,21 +76,20 @@ impl Launch {
 /// in the way of a link is replaced, and a directory is left alone, and fails. A login file in
 /// the way is kept under another name, so no login is ever deleted. An account whose home is a
 /// shadow home, its own or another account's, or a shadow home that is the agent's Codex home, is
-/// refused. The agent's Codex
-/// home may hold an account's login: its shadow home links to it like any other.
+/// refused. The login home must already exist. The agent's Codex home may hold an account's
+/// login: its shadow home links to it like any other.
 pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()> {
+    let login_home = account.canonicalize()?;
+    if !login_home.is_dir() {
+        return Err(io::Error::other("the account's home is not a directory"));
+    }
     std::fs::create_dir_all(shadow)?;
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    // Shadow homes are made side by side: an account in any of them, made yet or not, would be
-    // led elsewhere.
-    let resolved = |p: &Path| p.canonicalize().or_else(|_| std::path::absolute(p));
-    let among_shadows = shadow.parent().is_some_and(|shadows| {
-        matches!((resolved(account), resolved(shadows)), (Ok(a), Ok(s)) if a.starts_with(s))
-    });
-    if among_shadows || same(shadow, base) {
+    let shadow_home = shadow.canonicalize()?;
+    let shadows = shadow.parent().map(Path::canonicalize).transpose()?;
+    if login_home == shadow_home
+        || shadows.is_some_and(|dir| login_home.starts_with(dir))
+        || base.canonicalize().is_ok_and(|base| shadow_home == base)
+    {
         return Err(io::Error::other("an account's home is its shadow home"));
     }
     for dir in SHARED_DIRS {
@@ -310,7 +309,7 @@ mod tests {
         let (base, account, shadow) = (
             dir.path().join("base"),
             dir.path().join("account"),
-            dir.path().join("shadow"),
+            dir.path().join("shadows/one"),
         );
         std::fs::create_dir_all(&account).expect("account");
         std::fs::create_dir_all(&base).expect("base");
@@ -374,6 +373,19 @@ mod tests {
             })
             .expect("kept aside");
         assert_eq!(std::fs::read_to_string(kept.path()).expect("read"), "login");
+    }
+
+    #[test]
+    fn a_shadow_home_rejects_an_unmade_login_home_through_a_symlink() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let root = dir.path().join("root");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&root).expect("root");
+        std::os::unix::fs::symlink(&root, &alias).expect("alias");
+        let shadow = root.join("shadows/one");
+        let account = alias.join("shadows/two");
+        assert!(shadow_home(&shadow, &account, &root.join("base")).is_err());
+        assert!(!is_link(&shadow.join("auth.json")));
     }
 
     #[test]

@@ -74,6 +74,10 @@ const STOP_WAIT: Duration = Duration::from_secs(60);
 /// waits for it to move to another account.
 const TURN_SHOWS_SECS: u64 = 120;
 
+fn waiting_for_turn(prompted_at: u64, now: u64) -> bool {
+    now.saturating_sub(prompted_at) < TURN_SHOWS_SECS
+}
+
 /// What the core tells the harness to continue a turn a usage limit stopped (D-192). The model
 /// reads it; no person does.
 const CONTINUE_LIMITED: &str = "Your last turn stopped because the account reached its usage \
@@ -1481,6 +1485,9 @@ impl<D: Driver, M: Side> Core<D, M> {
                 // A new session drops what the chat's stopped turn was owed (D-192).
                 if let Action::NewSession { chat, .. } = &control.action {
                     self.rotation.owed.remove(&chat.id.0);
+                    if let Some(accounts) = &mut self.accounts {
+                        accounts.prompted.remove(&chat.id.0);
+                    }
                 }
                 let request = control.request.clone();
                 let result = self.driver.control(control).await;
@@ -1788,20 +1795,6 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
     }
 
-    /// Whether no turn is running, and none is about to show: the agent can move to another
-    /// account without stopping anything.
-    fn idle(&mut self) -> bool {
-        let now = unix_now();
-        let Some(accounts) = &mut self.accounts else {
-            return true;
-        };
-        // A prompt whose turn never showed holds nothing up for long.
-        accounts
-            .prompted
-            .retain(|_, at| now < *at + TURN_SHOWS_SECS);
-        accounts.prompted.is_empty() && self.conversation.chats_running().is_empty()
-    }
-
     /// Chooses the account to work under now, and moves to it, or continues the turns owed
     /// (D-191, D-192). A move off an account that cannot be used waits for the turns running to
     /// end, for [`DRAIN_SECS`] at most: then they end, and are owed. The move is saved first, so
@@ -1818,8 +1811,14 @@ impl<D: Driver, M: Side> Core<D, M> {
         if self.rotation.limit_over(&names, now) {
             self.save()?;
         }
-        let idle = self.idle();
+        let running = self.conversation.chats_running();
         let accounts = self.accounts.as_mut().expect("accounts");
+        // An old prompt stops holding up a move, but its chat is still owed if we leave.
+        let idle = running.is_empty()
+            && !accounts
+                .prompted
+                .values()
+                .any(|at| waiting_for_turn(*at, now));
         match self.rotation.choose(&names, now, idle) {
             Choice::Move { to, forced } => {
                 if forced && !idle {
@@ -1827,21 +1826,13 @@ impl<D: Driver, M: Side> Core<D, M> {
                     if now < since + DRAIN_SECS {
                         return Ok(());
                     }
-                    // A prompt handed over whose turn has not shown yet ends too.
-                    let prompted = accounts.prompted.keys().cloned();
-                    let stopped: BTreeSet<String> = self
-                        .conversation
-                        .chats_running()
-                        .into_iter()
-                        .chain(prompted)
-                        .collect();
-                    for chat in stopped {
-                        let owed = Owed {
-                            tried_in: None,
-                            moved: true,
-                        };
-                        self.rotation.owed.insert(chat, owed);
-                    }
+                }
+                for chat in running.into_iter().chain(accounts.prompted.keys().cloned()) {
+                    let owed = Owed {
+                        tried_in: None,
+                        moved: true,
+                    };
+                    self.rotation.owed.insert(chat, owed);
                 }
                 eprintln!("marmot-agent: moving to another account");
                 self.rotation.moved(&to, now, !forced);
@@ -1878,7 +1869,10 @@ impl<D: Driver, M: Side> Core<D, M> {
             .filter(|(chat, o)| {
                 o.tried_in != Some(epoch)
                     && !running.contains(*chat)
-                    && !accounts.prompted.contains_key(*chat)
+                    && !accounts
+                        .prompted
+                        .get(*chat)
+                        .is_some_and(|at| waiting_for_turn(*at, now))
             })
             .map(|(chat, o)| (chat.clone(), o.moved))
             .take(if passed { usize::MAX } else { 1 })
@@ -3074,6 +3068,30 @@ mod tests {
             told: told.clone(),
         };
         (driver, outputs, prompts, told)
+    }
+
+    #[tokio::test]
+    async fn a_move_owes_a_prompt_whose_turn_never_showed() {
+        let desk = Desked::start();
+        let (driver, _, _, _) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::new(state.path());
+        let mut core = Core::new(desk.side.clone(), driver, &desk.config, store)
+            .unwrap()
+            .with_accounts(vec!["first".into(), "second".into()], "first".into());
+        let now = unix_now();
+        core.rotation.limited("first", None, now);
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert("unshown".into(), now - TURN_SHOWS_SECS);
+
+        core.consider_accounts().await.unwrap();
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.rotation.current.as_deref(), Some("second"));
+        assert!(kept.rotation.owed.get("unshown").is_some_and(|o| o.moved));
     }
 
     impl Desked {
