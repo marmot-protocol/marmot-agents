@@ -84,14 +84,12 @@ pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()>
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    // Shadow homes are made side by side: an account in any of them would be led elsewhere.
-    let among_shadows = match (
-        account.canonicalize(),
-        shadow.parent().map(Path::canonicalize),
-    ) {
-        (Ok(a), Some(Ok(shadows))) => a.starts_with(shadows),
-        _ => false,
-    };
+    // Shadow homes are made side by side: an account in any of them, made yet or not, would be
+    // led elsewhere.
+    let resolved = |p: &Path| p.canonicalize().or_else(|_| std::path::absolute(p));
+    let among_shadows = shadow.parent().is_some_and(|shadows| {
+        matches!((resolved(account), resolved(shadows)), (Ok(a), Ok(s)) if a.starts_with(s))
+    });
     if among_shadows || same(shadow, base) {
         return Err(io::Error::other("an account's home is its shadow home"));
     }
@@ -358,6 +356,8 @@ mod tests {
         let other = dir.path().join("shadows/two");
         std::fs::create_dir_all(&other).expect("other");
         assert!(shadow_home(&shadow, &other, &base).is_err());
+        // Also one not made yet.
+        assert!(shadow_home(&shadow, &dir.path().join("shadows/three"), &base).is_err());
         assert_eq!(
             std::fs::read_to_string(shadow.join("auth.json")).expect("kept"),
             "login"
