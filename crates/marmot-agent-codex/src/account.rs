@@ -33,9 +33,17 @@ const SHARED_DIRS: &[&str] = &[
 /// The settings files the shadow homes share, when the agent's Codex home has them.
 const SHARED_FILES: &[&str] = &["config.toml", "AGENTS.md"];
 
-/// The variables that would make Codex use a key other than the account's login. They are taken
-/// out of Codex's environment.
-const CREDENTIALS: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY"];
+/// The variables that would make Codex use a key or token other than the account's login. They
+/// are taken out of Codex's environment.
+const CREDENTIALS: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
+
+/// Codex keeps the login in its file, never in the system's keyring: a keyring entry is the
+/// shadow home's own, so Codex would refresh the login there and not where the account keeps it,
+/// and a later login in the account's home would not be seen.
+const FILE_STORE: &str = "cli_auth_credentials_store=\"file\"";
+
+/// The bucket of use Codex's own models count against.
+const CODEX_BUCKET: &str = "codex";
 
 /// How Codex is started for an account.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +52,8 @@ pub struct Launch {
     pub set: Vec<(OsString, OsString)>,
     /// The variables taken out of Codex's environment.
     pub remove: Vec<OsString>,
+    /// Arguments given to `codex app-server`, after it.
+    pub args: Vec<OsString>,
 }
 
 impl Launch {
@@ -56,15 +66,27 @@ impl Launch {
                 ("CODEX_SQLITE_HOME".into(), base.as_os_str().to_owned()),
             ],
             remove: CREDENTIALS.iter().map(OsString::from).collect(),
+            args: vec!["-c".into(), FILE_STORE.into()],
         }
     }
 }
 
 /// Makes, or brings up to date, the shadow home `shadow` for the account whose login is in
-/// `account`, sharing `base`, the agent's Codex home. A file in the shadow home that is in the
-/// way of a link is replaced; a directory is left alone, and fails.
+/// `account`, sharing `base`, the agent's Codex home. A settings file in the shadow home that is
+/// in the way of a link is replaced, and a directory is left alone, and fails. A login file in
+/// the way is kept under another name, so no login is ever deleted. An account whose home is the
+/// shadow home, or the agent's Codex home itself, is refused.
 pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()> {
     std::fs::create_dir_all(shadow)?;
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same(account, shadow) || same(account, base) || same(shadow, base) {
+        return Err(io::Error::other(
+            "an account's home is the agent's own Codex home",
+        ));
+    }
     for dir in SHARED_DIRS {
         std::fs::create_dir_all(base.join(dir))?;
         link(&base.join(dir), &shadow.join(dir))?;
@@ -79,7 +101,13 @@ pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()>
         }
     }
     for file in LOGIN {
-        link(&account.join(file), &shadow.join(file))?;
+        let place = shadow.join(file);
+        if place.symlink_metadata().is_ok() && !is_link(&place) {
+            let secs = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+                .map_or(0, |d| d.as_secs());
+            std::fs::rename(&place, shadow.join(format!("{file}.kept-{secs}")))?;
+        }
+        link(&account.join(file), &place)?;
     }
     Ok(())
 }
@@ -112,7 +140,14 @@ pub fn shadow_of(dir: &Path, name: &str) -> PathBuf {
 pub fn note(message: &Value) -> Option<AccountNote> {
     match message["method"].as_str()? {
         "account/rateLimits/updated" => {
-            let quota = quota(&message["params"]["rateLimits"]);
+            let limits = &message["params"]["rateLimits"];
+            if limits["limitId"]
+                .as_str()
+                .is_some_and(|id| id != CODEX_BUCKET)
+            {
+                return None;
+            }
+            let quota = quota(limits);
             (!quota.is_empty()).then_some(AccountNote::Quota(quota))
         }
         "error" => {
@@ -142,8 +177,26 @@ fn error_kind(info: &Value) -> Option<&str> {
     }
 }
 
+/// The account's use from Codex's answer to `account/rateLimits/read`: the bucket of Codex's own
+/// models, and whether the plan may be used.
+pub fn quota_read(result: &Value) -> Quota {
+    let bucket = &result["rateLimitsByLimitId"][CODEX_BUCKET];
+    let limits = if bucket.is_object() {
+        bucket
+    } else {
+        &result["rateLimits"]
+    };
+    let mut quota = quota(limits);
+    match result["ordinaryUsageAllowed"].as_bool() {
+        Some(false) => quota.usable = Some(false),
+        Some(true) if quota.usable.is_none() => quota.usable = Some(true),
+        _ => {}
+    }
+    quota
+}
+
 /// The account's use from a Codex rate limit snapshot. A window with no length or no reset says
-/// nothing, and is left out.
+/// nothing, and is left out. A spending cap reached says the plan may not be used.
 pub fn quota(limits: &Value) -> Quota {
     let windows = ["primary", "secondary"]
         .iter()
@@ -159,8 +212,27 @@ pub fn quota(limits: &Value) -> Quota {
             })
         })
         .collect();
-    let usable = limits["ordinaryUsageAllowed"].as_bool();
+    let usable = (limits["spendControlReached"].as_bool() == Some(true)).then_some(false);
     Quota { windows, usable }
+}
+
+/// What is known of the account's use once `update` comes: Codex may send only the windows that
+/// changed, so each window it leaves out keeps what was known of it.
+pub fn merged(known: Option<&Quota>, update: Quota) -> Quota {
+    let Some(known) = known else {
+        return update;
+    };
+    let mut windows = update.windows;
+    for old in &known.windows {
+        if !windows.iter().any(|w| w.minutes == old.minutes) {
+            windows.push(old.clone());
+        }
+    }
+    windows.sort_by_key(|w| w.minutes);
+    Quota {
+        windows,
+        usable: update.usable.or(known.usable),
+    }
 }
 
 #[cfg(test)]
@@ -235,7 +307,7 @@ mod tests {
         std::fs::create_dir_all(&account).expect("account");
         std::fs::create_dir_all(&base).expect("base");
         std::fs::write(base.join("config.toml"), "").expect("config");
-        // A copy left in the shadow home is replaced by the link.
+        // A copy left in the shadow home is kept aside, and the link takes its place.
         std::fs::create_dir_all(&shadow).expect("shadow");
         std::fs::write(shadow.join("auth.json"), "{}").expect("stale");
         shadow_home(&shadow, &account, &base).expect("made");
@@ -253,5 +325,77 @@ mod tests {
         assert!(!shadow.join("AGENTS.md").exists());
         let launch = Launch::in_shadow(&shadow, &base);
         assert!(launch.remove.contains(&OsString::from("OPENAI_API_KEY")));
+        assert!(
+            launch
+                .remove
+                .contains(&OsString::from("CODEX_ACCESS_TOKEN"))
+        );
+        assert!(launch.args.contains(&OsString::from(FILE_STORE)));
+    }
+
+    // A login is never deleted: not when the account's home is its shadow home or the agent's
+    // Codex home, nor when a login file stands in the shadow home.
+    #[test]
+    fn a_shadow_home_never_deletes_a_login() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let (base, shadow) = (dir.path().join("base"), dir.path().join("shadow"));
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&shadow).expect("shadow");
+        std::fs::write(shadow.join("auth.json"), "login").expect("login");
+        assert!(shadow_home(&shadow, &shadow, &base).is_err());
+        assert!(shadow_home(&shadow, &base, &base).is_err());
+        assert_eq!(
+            std::fs::read_to_string(shadow.join("auth.json")).expect("kept"),
+            "login"
+        );
+        let account = dir.path().join("account");
+        std::fs::create_dir_all(&account).expect("account");
+        shadow_home(&shadow, &account, &base).expect("made");
+        let kept = (std::fs::read_dir(&shadow).expect("listed"))
+            .filter_map(Result::ok)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("auth.json.kept-")
+            })
+            .expect("kept aside");
+        assert_eq!(std::fs::read_to_string(kept.path()).expect("read"), "login");
+    }
+
+    #[test]
+    fn a_read_takes_codex_bucket_and_whether_the_plan_may_be_used() {
+        let window =
+            |used: u64| json!({"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1000});
+        let read = json!({"ordinaryUsageAllowed": false,
+            "rateLimits": {"limitId": "other", "primary": window(90)},
+            "rateLimitsByLimitId": {"codex": {"limitId": "codex", "primary": window(10)}}});
+        let quota = quota_read(&read);
+        assert_eq!(quota.windows[0].used_percent, 10.0);
+        assert_eq!(quota.usable, Some(false));
+        let capped = json!({"rateLimits": {"spendControlReached": true}});
+        assert_eq!(quota_read(&capped).usable, Some(false));
+        let other = json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "limitId": "other", "primary": window(100)}}});
+        assert_eq!(note(&other), None);
+    }
+
+    #[test]
+    fn an_update_keeps_the_windows_it_leaves_out() {
+        let window = |minutes: u64, used: f64| Window {
+            minutes,
+            used_percent: used,
+            resets_at: 9,
+        };
+        let known = Quota {
+            windows: vec![window(300, 10.0), window(10080, 40.0)],
+            usable: Some(true),
+        };
+        let update = Quota {
+            windows: vec![window(300, 20.0)],
+            usable: None,
+        };
+        let quota = merged(Some(&known), update);
+        assert_eq!(quota.windows, vec![window(300, 20.0), window(10080, 40.0)]);
+        assert_eq!(quota.usable, Some(true));
     }
 }

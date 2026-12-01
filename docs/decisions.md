@@ -4571,16 +4571,23 @@ in a home of its own under the agent's home, `codex-homes/<name>`, whose `auth.j
 the account's own files, so Codex reads and refreshes the login where it lives. Its sessions, skills, prompts,
 rules, plugins, cache, `config.toml` and `AGENTS.md` are links to the Codex home the service runs with
 (`CODEX_HOME`, or `~/.codex`), and so is its sessions database (`CODEX_SQLITE_HOME`), so a session goes on under any
-account. `OPENAI_API_KEY` and `CODEX_API_KEY` are taken out of Codex's environment, so no key stands in for the
-login. One Codex ends before the next starts.
+account. `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are taken out of Codex's environment, so no
+key or token stands in for the login, and Codex is told to keep the login in its file, not in the system's
+keyring, whose entry would be the shadow home's own. A login file found in a shadow home is kept aside under
+another name, never deleted, and an account whose home is its shadow home or the service's Codex home is refused.
+One Codex ends before the next starts.
 
 The driver reports what Codex says of the account: a usage limit Codex will not retry (`usageLimitExceeded`), a
-login that no longer works (`unauthorized`), and the use of each window (`account/rateLimits`), read when Codex
-starts and as Codex sends it. A report with no window and no word on whether the plan may be used changes
-nothing. The core keeps what it knows of each account in its state file and chooses:
+login that no longer works (`unauthorized`), the use of each window of the bucket Codex's own models count
+against (`account/rateLimits`), read when Codex starts and as Codex sends it, and whether the plan may be used
+(`ordinaryUsageAllowed`, or a spending cap reached). An update keeps the windows it leaves out, and a report with
+no window and no word on whether the plan may be used changes nothing. The core keeps what it knows of each account in its state file and chooses:
 
-- An account can be used when its login works, the limit it reached is over, and the use it last reported, if no
-  older than 30 minutes, has no window used up. A limit whose end Codex did not give is taken to last 30 minutes.
+- An account can be used when its login works, the limit it reached is over, the use it last reported has no
+  window used up whose reset is still to come, and Codex did not say in the last 30 minutes that the plan may not
+  be used. Only the account the agent works under reports its use; use only grows until a window resets, so what
+  another account last reported still holds, and it is ranked on that. A limit whose end Codex did not give is
+  taken to last 30 minutes.
 - The agent moves off an account that cannot be used to the best one that can, at once. Turns still running there
   have five minutes to end; then the core ends them and continues them under the next account
   ([D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).

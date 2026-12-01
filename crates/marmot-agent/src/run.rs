@@ -1278,6 +1278,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             Output::SendFile(file) => self.send_file(file).await,
             Output::Account(note) => {
+                if self.accounts.is_none() {
+                    return Ok(());
+                }
                 self.account_noted(note);
                 self.save()?;
                 self.consider_accounts().await
@@ -1872,12 +1875,14 @@ impl<D: Driver, M: Side> Core<D, M> {
             .map(|(chat, o)| (chat.clone(), o.moved))
             .take(if passed { usize::MAX } else { 1 })
             .collect();
+        let mut changed = false;
         for (chat, moved) in due {
             let text = if moved {
                 CONTINUE_MOVED
             } else {
                 CONTINUE_LIMITED
             };
+            changed = true;
             let Some(prompt) = self.conversation.continuation(&chat, text) else {
                 self.rotation.owed.remove(&chat);
                 continue;
@@ -1888,7 +1893,10 @@ impl<D: Driver, M: Side> Core<D, M> {
             // Saved before it goes, so a crash sends it again only in a new epoch.
             self.carry_out(vec![Act::Prompt(prompt)]).await?;
         }
-        self.save()
+        if changed {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// What became of a prompt the driver was handed, for the accounts: a person's own prompt

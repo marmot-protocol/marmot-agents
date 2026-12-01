@@ -118,7 +118,8 @@ The agent works under one at a time. When one reaches its usage limit, the agent
 turns still running, moves to another account that can be used, the one whose quota resets soonest or else the
 next in the list, and continues there the turn the limit stopped. Between turns, at most once an hour, it moves
 to an account whose weekly quota resets sooner, so a quota is used before it resets. A session goes on under any account: the sessions stay in the Codex home the agent runs with.
-The core never reads a login; Codex reads and refreshes each in its own home. When a login stops working, the
+The core never reads a login; Codex reads and refreshes each in its own home, in its `auth.json`, so a login kept
+in the system's keyring is not seen. When a login stops working, the
 agent's log says so: log in to it again and restart the agent
 ([D-191](decisions.md#d-191-an-agent-can-work-under-several-accounts-of-its-harness),
 [D-192](decisions.md#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).

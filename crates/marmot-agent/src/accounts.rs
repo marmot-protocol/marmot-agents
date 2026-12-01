@@ -7,7 +7,9 @@
 //! The choice is a pure function of what the drivers reported, kept in [`Rotation`], and the
 //! time, so it is tested on its own:
 //! - An account is *usable* when its login works, no limit it reached is still running, and the
-//!   last use it reported, while recent, has no window used up.
+//!   last use it reported has no window used up whose reset is still to come. A window's use only
+//!   grows until its reset, so an old report still holds: the accounts the agent does not work
+//!   under report nothing, and are ranked on what they last reported.
 //! - When the current account is not usable, the agent moves to the best usable one, if any.
 //! - Otherwise it moves only when no turn is running, at most once an hour, and only when the
 //!   current account is nearly used up and another is not, or another's quota resets 12 hours
@@ -24,7 +26,8 @@ use std::collections::BTreeMap;
 
 /// How long a limit lasts when the harness does not say: the agent looks again then.
 pub const UNKNOWN_LIMIT_SECS: u64 = 30 * 60;
-/// How long a report of an account's use counts for.
+/// How long a report that the plan may not be used counts for: unlike a window's use, it can
+/// change at any time.
 pub const FRESH_SECS: u64 = 30 * 60;
 /// The least time between two moves the agent chooses itself.
 pub const MOVE_GAP_SECS: u64 = 60 * 60;
@@ -114,12 +117,9 @@ impl Standing {
         self.read_at = now;
     }
 
-    /// The windows as they stand at `now`: none if the report is old, and a window whose reset
-    /// has passed counts as unused.
+    /// The windows as they stand at `now`: a window whose reset has passed counts as unused. Use
+    /// only grows until the reset, so what was reported holds until then, however old.
     fn windows_at(&self, now: u64) -> Vec<SavedWindow> {
-        if now.saturating_sub(self.read_at) > FRESH_SECS {
-            return Vec::new();
-        }
         (self.windows.iter())
             .map(|w| {
                 let mut w = w.clone();
@@ -395,9 +395,50 @@ mod tests {
         assert!(!standing.usable_at(NOW + 10));
         // Once its reset passed, a window counts as unused.
         assert!(standing.usable_at(NOW + HOUR));
-        // An old report says nothing.
+        // An old report still holds until its window resets, as use only grows until then.
         standing.reported(&quota(&[(10080, 100.0, NOW + 9 * HOUR)]), NOW);
-        assert!(standing.usable_at(NOW + FRESH_SECS + 1));
+        assert!(!standing.usable_at(NOW + FRESH_SECS + 1));
+        assert!(standing.usable_at(NOW + 9 * HOUR));
+        // A word that the plan may not be used counts only while recent.
+        let mut blocked = Standing::default();
+        blocked.reported(
+            &Quota {
+                windows: Vec::new(),
+                usable: Some(false),
+            },
+            NOW,
+        );
+        assert!(!blocked.usable_at(NOW + FRESH_SECS));
+        assert!(blocked.usable_at(NOW + FRESH_SECS + 1));
+    }
+
+    // Only the account the agent works under reports its use; another is ranked on what it
+    // reported when the agent last worked under it, however long ago.
+    #[test]
+    fn an_account_left_hours_ago_still_ranks_by_its_reset() {
+        let names = names(2);
+        let mut rotation = Rotation::default();
+        let a0 = quota(&[(300, 10.0, NOW + HOUR), (10080, 20.0, NOW + 5 * 24 * HOUR)]);
+        let a1 = quota(&[(300, 0.0, NOW - HOUR), (10080, 40.0, NOW + 6 * HOUR)]);
+        (rotation.accounts.entry("a1".into()).or_default()).reported(&a1, NOW - 3 * HOUR);
+        (rotation.accounts.entry("a0".into()).or_default()).reported(&a0, NOW);
+        assert_eq!(
+            rotation.choose(&names, NOW, true),
+            Choice::Move {
+                to: "a1".into(),
+                forced: false
+            }
+        );
+        // And a limit moves to the one whose quota resets soonest, not the next in turn.
+        let names = self::names(3);
+        rotation.limited("a0", Some(NOW + HOUR), NOW);
+        assert_eq!(
+            rotation.choose(&names, NOW, false),
+            Choice::Move {
+                to: "a1".into(),
+                forced: true
+            }
+        );
     }
 
     #[test]

@@ -310,11 +310,14 @@ async fn codex_accounts(
 const CODEX_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The Codex home the service runs Codex with: `CODEX_HOME`, or `~/.codex`.
+/// A relative one is taken from the folder the agent was started in, as Codex takes it, so the
+/// shadow homes' links point to it from anywhere.
 fn codex_home() -> Option<PathBuf> {
-    match std::env::var_os("CODEX_HOME") {
-        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
-        _ => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")),
-    }
+    let home = match std::env::var_os("CODEX_HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".codex"),
+    };
+    std::path::absolute(home).ok()
 }
 
 /// Tells the service manager, if there is one, that the store is open and the driver started

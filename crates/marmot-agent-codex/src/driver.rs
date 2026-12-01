@@ -312,6 +312,7 @@ impl Codex {
         }
         let mut child = command
             .args(["app-server"])
+            .args(&launch.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -423,6 +424,7 @@ impl Codex {
         };
         let note = match note {
             AccountNote::Quota(quota) => {
+                let quota = account::merged(self.quota.as_ref(), quota);
                 self.quota = Some(quota.clone());
                 AccountNote::Quota(quota)
             }
@@ -713,9 +715,9 @@ impl Codex {
         let id = message["id"].as_i64();
         if id.is_some() && id == self.quota_read {
             self.quota_read = None;
-            let limits = &message["result"]["rateLimits"];
-            let quota = account::quota(limits);
+            let quota = account::quota_read(&message["result"]);
             if !quota.is_empty() {
+                let quota = account::merged(self.quota.as_ref(), quota);
                 self.quota = Some(quota.clone());
                 let at = now();
                 self.ready
@@ -1274,11 +1276,6 @@ impl Codex {
         }
     }
 
-    /// Makes an event ready for the core. An event Codex sent shows the effect of a control; one
-    /// the driver made when Codex stopped does not (`seen` false): that control failed, and the
-    /// core settles it so (D-058).
-    /// `ended` is the turn whose end the event shows, if it shows one: the chat's own or a
-    /// subagent's.
     /// A turn the core started to continue a stopped one, shown as the agent's (D-192).
     fn continued(&mut self, chat: &ChatId, event: AgentEvent) -> AgentEvent {
         let Body::Turn(turn) = event.body() else {
@@ -1301,6 +1298,11 @@ impl Codex {
         AgentEvent::new(header, body, native).unwrap_or(event)
     }
 
+    /// Makes an event ready for the core. An event Codex sent shows the effect of a control; one
+    /// the driver made when Codex stopped does not (`seen` false): that control failed, and the
+    /// core settles it so (D-058).
+    /// `ended` is the turn whose end the event shows, if it shows one: the chat's own or a
+    /// subagent's.
     fn ready_event(
         &mut self,
         chat: &ChatId,
