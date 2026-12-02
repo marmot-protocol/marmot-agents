@@ -4,8 +4,10 @@
 
 use marmot_agent_codex::{Codex, Sandbox, Setup};
 use marmot_agent_driver::{
-    Action, Answer, Chat, Control, Driver, Emitted, Given, Output, Person, Prompt, Reason, Refusal,
+    Action, Answer, Chat, Control, Driver, Emitted, Given, Origin, Output, Person, Prompt, Reason,
+    Refusal,
 };
+use marmot_agent_events::body::StartedBy;
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, WriteHalf, duplex};
@@ -897,6 +899,43 @@ async fn a_prompt_naming_a_session_resumes_it() {
         .await;
     assert_eq!(next["params"]["threadId"], "th0");
     driver.await.unwrap();
+}
+
+#[tokio::test]
+async fn both_versions_of_a_continued_turn_belong_to_the_agent() {
+    let (mut codex, mut fake) = connect().await;
+    let driver = tokio::spawn(async move {
+        let mut continuation = prompt("core-1", "Continue where you left off.");
+        continuation.session = Some("th1".into());
+        continuation.origin = Origin::Core;
+        codex.prompt(continuation).await.unwrap();
+        codex
+    });
+    fake.answer("thread/resume", json!({"thread": {"id": "th1"}}))
+        .await;
+    fake.answer("turn/start", json!({"turn": {"id": "t1"}}))
+        .await;
+    fake.say(turn("turn/started", "inProgress")).await;
+    fake.say(turn("turn/completed", "completed")).await;
+    let mut codex = driver.await.unwrap();
+    let events = until(&mut codex, is_turn(State::Done)).await;
+    let versions: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e.event.body() {
+            Body::Turn(turn) => Some((e, turn)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(versions.len(), 2);
+    for (event, turn) in versions {
+        assert_eq!(
+            turn.started_by,
+            StartedBy::Agent,
+            "{:?}",
+            event.event.header().state
+        );
+        assert!(event.prompts.is_empty());
+    }
 }
 
 // While two chats pick sessions at once, what one session's thread said before its reply reaches

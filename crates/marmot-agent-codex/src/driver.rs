@@ -284,9 +284,6 @@ pub struct Codex {
     deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
-    /// The requests that start a turn continuing one a usage limit stopped: the core's, so the
-    /// turn is shown as the agent's (D-192).
-    continuing: HashSet<i64>,
     /// The request reading the account's use, while it waits for its reply.
     quota_read: Option<i64>,
     /// What the account's use was last said to be (D-191).
@@ -367,7 +364,6 @@ impl Codex {
             patience: PATIENCE,
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
-            continuing: HashSet::new(),
             quota_read: None,
             quota: None,
         };
@@ -1276,28 +1272,6 @@ impl Codex {
         }
     }
 
-    /// A turn the core started to continue a stopped one, shown as the agent's (D-192).
-    fn continued(&mut self, chat: &ChatId, event: AgentEvent) -> AgentEvent {
-        let Body::Turn(turn) = event.body() else {
-            return event;
-        };
-        let request = (event.header().turn.as_ref())
-            .and_then(|t| self.chats.get(chat)?.translator.turn_request(t.as_str()));
-        if !request.is_some_and(|r| self.continuing.contains(&r)) {
-            return event;
-        }
-        let ended = !matches!(event.header().state, State::Running | State::Waiting);
-        if ended {
-            self.continuing.remove(&request.expect("a request"));
-        }
-        let body = Body::Turn(marmot_agent_events::body::Turn {
-            started_by: marmot_agent_events::body::StartedBy::Agent,
-            ..turn.clone()
-        });
-        let (header, native) = (event.header().clone(), event.native().cloned());
-        AgentEvent::new(header, body, native).unwrap_or(event)
-    }
-
     /// Makes an event ready for the core. An event Codex sent shows the effect of a control; one
     /// the driver made when Codex stopped does not (`seen` false): that control failed, and the
     /// core settles it so (D-058).
@@ -1312,7 +1286,6 @@ impl Codex {
         ended_turn: Option<&Part>,
     ) {
         let event = self.numbered(chat, event);
-        let event = self.continued(chat, event);
         let c = self.chats.get_mut(chat).expect("a chat that was fed");
         let header = event.header();
         let turn = header.turn.as_ref().map(|t| t.as_str().to_string());
@@ -1866,13 +1839,21 @@ impl Driver for Codex {
         }
         // Built during a turn, it joins that turn: the translator builds it that way.
         let message = prompt.message.clone();
-        let purpose =
-            |t: &Translator, _| Purpose::Prompt(message.clone(), t.turn().map(String::from));
+        let continuation = prompt.origin == Origin::Core;
+        let purpose = |t: &Translator, _| {
+            if continuation {
+                Purpose::Plain // The continuation names no person's message (D-192).
+            } else {
+                Purpose::Prompt(message.clone(), t.turn().map(String::from))
+            }
+        };
         let id = self
             .ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
             .await?;
-        if prompt.origin == Origin::Core {
-            self.continuing.insert(id);
+        if continuation {
+            // The outgoing request was fed while it was written. No reply has been read yet.
+            let translator = &mut self.chats.get_mut(&chat).expect("a chat").translator;
+            translator.agent_starts(id);
         }
         Ok(())
     }
