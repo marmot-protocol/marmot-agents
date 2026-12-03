@@ -33,4 +33,9 @@ harness_settings() {
     say "cwd = $(toml_str "$CWD")"
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    say "Antigravity asks here when its own settings say to."
+}
+
 main "$@"

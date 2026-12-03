@@ -36,6 +36,7 @@ use crate::marmot::{
     FileFailed, Incoming, Live, Marmot, Message, NotNow, Outcome, SendFailed, Side, Subscribed,
 };
 use crate::socket::SocketDriver;
+use crate::welcome::Welcome;
 use marmot_agent_driver::{Driver, Output, Reason, Refusal, SendFile};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -472,6 +473,8 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// Whether the chats' members are to be read again, as MDK could not list them last time
     /// ([`Core::show_rights`]).
     members_again: bool,
+    /// The welcome the owner is to be sent in their two-person chat, until it is queued (D-192).
+    welcome: Option<Welcome>,
     /// Whether the driver refused a prompt as one that has ended: nothing more is read for it,
     /// and what it still has is taken until it ends (D-139, D-180).
     gone: bool,
@@ -565,6 +568,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             early: None,
             ended: false,
             members_again: false,
+            welcome: config.welcome.clone().filter(|w| !w.sent()),
             gone: false,
             #[cfg(feature = "sim-bugs")]
             bugs: Bugs::default(),
@@ -972,12 +976,52 @@ impl<D: Driver, M: Side> Core<D, M> {
                 Ok(Some(members)) => {
                     let acts = self.conversation.chat_members(&group, members);
                     self.carry_out(acts).await?;
+                    self.welcome(&group).await?;
                 }
                 Ok(None) => {}
                 Err(NotNow) => self.members_again = true,
             }
         }
         Ok(())
+    }
+
+    /// Queues the welcome in `group` if it is the owner's two-person chat with the agent, after
+    /// the chat's session item, once (D-192). Each try to send it reads who is in the chat again,
+    /// and drops it if the chat is no longer theirs ([`Conversation::members_now`]). The file
+    /// that says it was queued is made first: a crash in between loses it rather than sending it
+    /// twice, and one that cannot be made sends nothing.
+    async fn welcome(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
+        if self.welcome.is_none() {
+            return Ok(());
+        }
+        let two = match self.marmot.two_people(group) {
+            Ok(two) => two,
+            Err(NotNow) => {
+                self.members_again = true;
+                return Ok(());
+            }
+        };
+        // As before each send: what the chat is sent follows who is in it now (D-136).
+        self.conversation.members_now(group, two.as_deref());
+        let agent = self.marmot.agent();
+        if !crate::activity::owners_chat(agent, &self.config.owner, two.as_deref()) {
+            return Ok(());
+        }
+        let Some(welcome) = self.welcome.take() else {
+            return Ok(());
+        };
+        // Made only where nothing is: another core started on this folder since this one read it
+        // may have made it, and that core sends the welcome.
+        match welcome.mark() {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(_) => {
+                eprintln!("marmot-agent: the welcome is not sent: it could not be noted as sent");
+                return Ok(());
+            }
+        }
+        let acts = self.conversation.welcome(group, welcome.text());
+        self.carry_out(acts).await
     }
 
     /// Reads what was stored for each group after its mark: what arrived while the core was down,

@@ -46,10 +46,15 @@ fn main() -> ExitCode {
             Err(why) => fail(&why),
         };
     }
-    let config = match Config::read(Path::new(path)) {
+    let mut config = match Config::read(Path::new(path)) {
         Ok(config) => config,
         Err(error) => return fail(&error.to_string()),
     };
+    if command == "run" {
+        // The agent's folder is the one its settings are in, never the account home (D-192).
+        let folder = Path::new(path).parent().unwrap_or(Path::new(""));
+        config.welcome = marmot_agent::welcome::Welcome::load(folder);
+    }
     // MDK's unoptimised OpenMLS code needs more stack than Rust's default.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

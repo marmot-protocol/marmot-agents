@@ -81,4 +81,15 @@ harness_env() {
     say "MODEL_NAME=$MODEL"
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    local where=""
+    [ "$CONTAINER" != 1 ] || where=", in a throwaway container"
+    if [ "$GOOSE_MODE" = approve ]; then
+        say "Goose asks here before each tool it runs$where."
+    else
+        say "Goose runs its tools without asking$where."
+    fi
+}
+
 main "$@"

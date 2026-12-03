@@ -4465,3 +4465,53 @@ passage it marked as inferred was checked against MDK and the core.
 
 Decided 2026-11-28. The project owner decided to adopt it.
 
+## D-191 One install guide for agents, and apps point a single prompt at it
+
+**Decision.** [`INSTALL.md`](../INSTALL.md), at the root of this repository, is the one guide for an AI agent whose
+user asks it to connect itself to White Noise. An app gives the user one prompt to paste into their agent, which
+points at the guide on `canary` and restates its rules: change nothing before the user approves a plan, never run
+`sudo` or gain admin rights another way, keep the agent's approval settings on, never show or share a secret, and make only the user's own key the
+owner. The guide has the agent pin `canary` to one commit and use only that commit, check the machine without
+changing it, explain what the install means for privacy and control, ask once for an exact plan, run the script's
+`--dry-run` before the install, and check the result: the service ready, the owner the user's key, the user paired
+from White Noise and answered. In support of it, an install script given `--owner` for an agent that already has
+settings stops before it changes anything unless the key, hex or npub, is the owner those settings name; before,
+it ignored `--owner` there with a warning. The scripts also print the agent's key as an npub, which White Noise
+starts a chat with.
+
+**Why.** An agent that installs itself saves the user the terminal, but only if what it does is the same for
+everyone, can be checked against one text, and does nothing the user did not approve. One guide in this repository
+keeps the steps beside the scripts they describe, so they change together, and lets every app use the same short
+prompt. Pinning one commit makes the guide, the scripts and the code the agent builds come from the same reviewed
+state. A rerun that named another owner would otherwise keep the old owner silently, after the user was told
+otherwise.
+
+Decided 2026-12-02. The project owner asked for one prompt for every harness, explained to the user by the
+agent; the guide's steps and the stricter `--owner` check are the builder's, for the owner to review in the pull
+request.
+
+## D-192 The agent welcomes its owner once, in their two-person chat
+
+**Decision.** On a first install, the installer writes `welcome.md` into the agent's folder, beside
+`settings.toml`, from the reviewed template `install/welcome.md`, with the harness's title and a line about how it
+asks put in as written. A run again keeps the file, edited or not, and writes none for an agent that already had
+settings. The core reads the file once as it starts, only if it is a regular file, not a link, of at most 8 KB of
+UTF-8 that is not blank; otherwise it logs why, without the text, and sends nothing. When it finds the owner's
+two-person chat with it, it first creates the file `welcomed` beside it, only where nothing is, so of two cores one
+queues it, then queues the text as ordinary words of the agent, after that chat's session item, in no turn. A send
+is checked again before each attempt: if the chat is no longer the owner's two-person chat, the welcome is dropped,
+with no notice. Once anything is at `welcomed`, a link included, the core never reads the welcome again, so it is
+not queued again. No setting is added.
+
+**Why.** A new user does not know how to prompt, approve, stop or start over, nor what a group sees, and the chat
+is where they will look. The owner's two-person chat is the only one that is theirs alone. The mark is a file in
+the agent's folder, not the saved state in its account home, because an upgrade that fails puts that state back
+([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)), and an
+older core rewrites it without fields it does not know: either would send the welcome again. Writing the mark
+before the send means a crash loses the welcome rather than repeating it. A welcome still queued is words an older
+core reads and sends as such, though without checking the chat again. One narrow case sends it twice: if an
+upgrade's copy of the store holds the welcome still queued, the new core sends it, and the upgrade is then put
+back, the old core sends it once more. That is rare and harmless, and accepted.
+
+Decided 2026-12-02. The project owner accepted the direction; the template's text and the limits are the
+builder's, for the owner to review in the pull request.

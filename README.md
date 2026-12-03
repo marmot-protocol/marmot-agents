@@ -28,6 +28,10 @@ what it is doing, approve what it asks, and control it as fully as you could at 
 
 ## Installing an agent
 
+To have your agent install itself, paste White Noise's setup prompt into it, or ask it to follow
+[`INSTALL.md`](INSTALL.md). Once it runs, [Using your agent](docs/using.md) says how to work with it. To install
+by hand:
+
 Each harness has an install script in [`install/`](install): `codex.sh`, `claude-code.sh`, `opencode.sh`,
 `cursor.sh`, `antigravity.sh`, `goose.sh`, `pi.sh`, `openclaw.sh` and `hermes.sh`. They work the same on Linux, on x86_64 or
 arm64, and on macOS with Apple silicon. Intel Macs are not supported: the Odin compiler the core needs to build
@@ -101,7 +105,11 @@ home, makes no new one, and runs the agent as a service
 - `--dry-run` shows every file and command the script would write and run, and does nothing.
 - Running the script again updates `marmot-agent` and the service, and keeps the agent's settings and
   identity. Until there is a release, give it `--from-source` each time. A `--cwd` or `--model-key` given
-  again replaces the old one, and nothing else in the settings.
+  again replaces the old one, and nothing else in the settings. An `--owner` given again must be the agent's
+  owner, in hex or as an npub, or the script stops before it changes anything
+  ([D-191](docs/decisions.md#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it)).
+  A first install also writes the welcome the agent sends you once, `welcome.md` in its folder, which a run
+  again keeps ([D-192](docs/decisions.md#d-192-the-agent-welcomes-its-owner-once-in-their-two-person-chat)).
   Every agent on your account uses the same `marmot-agent` and support files, so an update that fails or is
   stopped puts back the ones it found, with Pi's or Goose's container image, the plugin in your Hermes or
   OpenClaw, and the agent's account store as it was before the new `marmot-agent` opened it, and running it
@@ -137,6 +145,8 @@ by [GitHub Actions](.github/workflows/release.yml) from a version tag, and are n
 
 | You want | Read |
 | --- | --- |
+| Have your agent install itself | [`INSTALL.md`](INSTALL.md) |
+| Use an agent from White Noise | [`docs/using.md`](docs/using.md) |
 | The design in three minutes | [`docs/README.md`](docs/README.md) |
 | What is true of the system now | [`docs/current-state.md`](docs/current-state.md) |
 | What has been decided, and why | [`docs/decisions.md`](docs/decisions.md) |

@@ -126,6 +126,11 @@ pub struct Config {
     /// An agent over ACP, built in: OpenCode, Goose, Cursor or Antigravity.
     #[serde(default)]
     pub acp: Option<AcpConfig>,
+    /// The welcome the owner is sent once, read from the agent's folder as the core starts
+    /// (D-192). Never a setting: the file is the installer's, and a settings file an older core
+    /// may read after an upgrade is put back names nothing it would refuse (D-134).
+    #[serde(skip)]
+    pub welcome: Option<crate::welcome::Welcome>,
 }
 
 /// How an agent over ACP runs.
