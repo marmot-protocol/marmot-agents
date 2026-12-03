@@ -2515,8 +2515,9 @@ fn repeated_settles_on_held_words_do_not_consume_tag_budget() {
         event("t1", State::Running, turn()),
         "e-t1",
     );
-    // 63 requests plus the `turn` tag is the exact 64-tag limit (`WORDS_TAGS_MAX`).
-    let requests: Vec<_> = (0..63)
+    // `WORDS_TAGS_MAX - 1` requests plus the `turn` tag is the exact tag limit.
+    let budget = marmot_agent::carrier::WORDS_TAGS_MAX - 1;
+    let requests: Vec<_> = (0..budget)
         .map(|n| interrupt_taken(&mut talk, &format!("r{n}")))
         .collect();
     let mut running = emitted(&chat, words(State::Running));
@@ -2526,7 +2527,7 @@ fn repeated_settles_on_held_words_do_not_consume_tag_budget() {
     let mut said = emitted(&chat, words(State::Done));
     said.settles = requests;
     let (_, settles) = the_words(&mut talk, |t| t.emitted(said));
-    assert_eq!(settles.len(), 63);
+    assert_eq!(settles.len(), budget);
 }
 
 // The first chat message for an item still carries its settled requests directly even when
@@ -2563,7 +2564,7 @@ fn refusing_other_words_does_not_cancel_another_messages_turn_settlement() {
         event("t1", State::Running, turn()),
         "e-t1",
     );
-    let (_, _) = the_words(&mut talk, |t| t.emitted(emitted(&chat, words(State::Done))));
+    the_words(&mut talk, |t| t.emitted(emitted(&chat, words(State::Done))));
     talk.sent(&format!("{chat}/w1"), EventKey::from("e-w1"));
 
     // Queue an unrelated message's words and leave them in the outbox.
