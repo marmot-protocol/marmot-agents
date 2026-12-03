@@ -1289,10 +1289,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                         marmot_agent_events::State::Running | marmot_agent_events::State::Waiting
                     );
                 let acts = self.conversation.emitted(emitted);
-                self.carry_out(acts).await?;
                 if let Some((chat, open)) = turn {
-                    self.turn_seen(chat, open)?;
+                    self.turn_seen(chat, open);
                 }
+                // Save a finished turn and retire its continuation in the same write.
+                self.carry_out(acts).await?;
                 turn_ended || subagent_ended
             }
             Output::SendFile(file) => {
@@ -1959,21 +1960,19 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// A turn in `chat` showed, still running if `open`. One that ended a continuation tried in
     /// this epoch without reaching a limit pays what was owed, and lets the others go (D-194).
-    fn turn_seen(&mut self, chat: String, open: bool) -> Result<(), Unsaved> {
+    fn turn_seen(&mut self, chat: String, open: bool) {
         let Some(accounts) = &mut self.accounts else {
-            return Ok(());
+            return;
         };
         accounts.prompted.remove(&chat);
         if open {
-            return Ok(());
+            return;
         }
         let epoch = self.rotation.epoch;
         if (self.rotation.owed.get(&chat)).is_some_and(|o| o.tried_in == Some(epoch)) {
             self.rotation.owed.remove(&chat);
             accounts.passed = Some(epoch);
-            self.save()?;
         }
-        Ok(())
     }
 
     fn save(&self) -> Result<(), Unsaved> {
@@ -3244,6 +3243,64 @@ mod tests {
         assert_eq!(kept.rotation.standing("first").limited_until, Some(until));
         assert_eq!(kept.rotation.current.as_deref(), Some("first"));
         assert!(!core.accounts.as_ref().unwrap().leaving);
+    }
+
+    #[tokio::test]
+    async fn a_finished_continuation_is_saved_with_its_owed_entry_retired() {
+        use marmot_agent_events::{
+            AgentEvent, Header, State,
+            body::{StartedBy, Turn},
+        };
+
+        let desk = Desked::start();
+        let (driver, _outputs, mut prompts, _) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let (store, failed) = Store::failing_when(state.path(), |kept| {
+            kept.conversation.last_numbers().get("s1") == Some(&2) && !kept.rotation.owed.is_empty()
+        });
+        let mut core = Core::new(desk.side.clone(), driver, &desk.config, store)
+            .unwrap()
+            .with_accounts(vec!["first".into()], "first".into());
+        desk.side.say("go");
+        core.catch_up().await.unwrap();
+        let chat = prompts.try_recv().unwrap().chat.id;
+        core.rotation.owed.insert(
+            chat.0.clone(),
+            Owed {
+                tried_in: Some(core.rotation.epoch),
+                moved: false,
+            },
+        );
+        for (seq, state) in [(1, State::Running), (2, State::Done)] {
+            let header = Header {
+                harness: "hand".into(),
+                session: Some("s1".into()),
+                turn: Some("t1".into()),
+                subagent: None,
+                item: "t1".into(),
+                seq,
+                state,
+                title: "continuation".into(),
+                text: String::new(),
+            };
+            let body = Body::Turn(Turn {
+                started_by: StartedBy::Agent,
+                duration_ms: None,
+                usage: None,
+            });
+            let output = Output::Event(Emitted {
+                event: AgentEvent::new(header, body, None).unwrap(),
+                chat: Some(chat.clone()),
+                prompts: Vec::new(),
+                settles: Vec::new(),
+            });
+            core.take(output, false).await.unwrap();
+        }
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.conversation.last_numbers().get("s1"), Some(&2));
+        assert!(kept.rotation.owed.is_empty());
+        assert!(!failed.load(SeqCst));
     }
 
     #[tokio::test]
