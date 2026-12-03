@@ -27,6 +27,7 @@
 //! and is read again from its mark, a little later each time, while the other groups go on (S10,
 //! L3).
 
+use crate::accounts::{Choice, DRAIN_SECS, Owed, Rotation};
 use crate::chat_folder::FolderRule;
 use crate::config::Config;
 use crate::conversation::{Act, AgentInfo, Conversation, Saved, Sending};
@@ -37,7 +38,10 @@ use crate::marmot::{
 };
 use crate::socket::SocketDriver;
 use crate::welcome::Welcome;
-use marmot_agent_driver::{Driver, Output, Reason, Refusal, SendFile};
+use marmot_agent_driver::{
+    AccountNote, Action, Driver, Emitted, Origin, Output, Prompt, Reason, Refusal, SendFile,
+};
+use marmot_agent_events::body::Body;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -65,6 +69,42 @@ const FILES_HELD: usize = 16;
 
 /// How long a stop waits, in all, for MDK to take into its engine the sends it has queued.
 const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a prompt the driver took may go without its turn showing before the core no longer
+/// waits for it to move to another account.
+const TURN_SHOWS_SECS: u64 = 120;
+
+fn waiting_for_turn(prompted_at: u64, now: u64) -> bool {
+    now.saturating_sub(prompted_at) < TURN_SHOWS_SECS
+}
+
+/// What the core tells the harness to continue a turn a usage limit stopped (D-196). The model
+/// reads it; no person does.
+const CONTINUE_LIMITED: &str = "Your last turn stopped because the account reached its usage \
+     limit. The limit is over now. Continue where you left off.";
+
+/// What the core tells the harness to continue a turn it ended to move to another account
+/// (D-196): a command running then may have been cut off.
+const CONTINUE_MOVED: &str = "Your last turn was stopped while the agent moved to another \
+     account, so a command running then may have been cut off: check what it did before you rely \
+     on it. Continue where you left off.";
+
+/// The accounts a core chooses between, and what it tracks of them while it runs (D-195).
+struct Accounts {
+    /// Their names, in the settings' order.
+    names: Vec<String>,
+    /// The one the driver works under.
+    under: String,
+    /// When the move off an account that cannot be used began waiting for the turns running.
+    draining: Option<u64>,
+    /// The epoch in which a continuation's turn ended without reaching a limit: the other turns
+    /// owed are continued then (D-196).
+    passed: Option<u64>,
+    /// The chats a prompt was handed to whose turn has not shown yet, with when.
+    prompted: HashMap<String, u64>,
+    /// Whether the core has chosen another account, and ends.
+    leaving: bool,
+}
 
 /// How many tries of one send MDK may take and drop before it went out, before the core gives
 /// it up as refused. Each such try sent nothing, so the next is made under a new token.
@@ -245,6 +285,9 @@ pub struct Kept {
     /// group's first mark, so it holds after a restart too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history: BTreeMap<GroupKey, u64>,
+    /// What the core knows of the harness's accounts, and the turns it owes (D-195, D-196).
+    #[serde(default, skip_serializing_if = "Rotation::is_unused")]
+    pub rotation: Rotation,
 }
 
 /// Which save fails: one that would write a state it matches.
@@ -478,6 +521,10 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// Whether the driver refused a prompt as one that has ended: nothing more is read for it,
     /// and what it still has is taken until it ends (D-139, D-180).
     gone: bool,
+    /// What the core knows of the harness's accounts: kept with the conversation (D-195).
+    rotation: Rotation,
+    /// The accounts this core chooses between, when the settings list some.
+    accounts: Option<Accounts>,
     /// Faults put back for the simulator, to show its checks find them: none in use.
     #[cfg(feature = "sim-bugs")]
     bugs: Bugs,
@@ -570,9 +617,30 @@ impl<D: Driver, M: Side> Core<D, M> {
             members_again: false,
             welcome: config.welcome.clone().filter(|w| !w.sent()),
             gone: false,
+            rotation: kept.rotation,
+            accounts: None,
             #[cfg(feature = "sim-bugs")]
             bugs: Bugs::default(),
         })
+    }
+
+    /// Chooses between the accounts named in `names`, in the settings' order, with the driver
+    /// working under `under`, one of them (D-195). The core ends once it chooses another; the
+    /// program running it starts the driver again under the one it chose, which
+    /// [`Rotation::current`] gives from the state file. Each start begins a new epoch, in which each
+    /// turn owed may be continued once more (D-196).
+    pub fn with_accounts(mut self, names: Vec<String>, under: String) -> Self {
+        self.rotation.current = Some(under.clone());
+        self.rotation.epoch += 1;
+        self.accounts = Some(Accounts {
+            names,
+            under,
+            draining: None,
+            passed: None,
+            prompted: HashMap::new(),
+            leaving: false,
+        });
+        self
     }
 
     /// Puts back the bugs in `bugs`, for the simulator.
@@ -617,6 +685,22 @@ impl<D: Driver, M: Side> Core<D, M> {
         })
     }
 
+    /// [`Core::run`], handing the driver back once the core has ended, so the program can end
+    /// the harness before it starts the next one: under another account, it works on the same
+    /// sessions (D-195).
+    pub async fn run_and_return(
+        mut self,
+        live: Subscribed<M::Events>,
+        stop: impl Future<Output = ()>,
+    ) -> (Result<(), String>, D) {
+        self.since = live.since;
+        let ran = self.run_until(live.events, stop).await.map_err(|Unsaved| {
+            eprintln!("marmot-agent: {UNSAVED}");
+            UNSAVED.to_string()
+        });
+        (ran, self.driver)
+    }
+
     async fn run_until(
         &mut self,
         events: M::Events,
@@ -633,11 +717,10 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.files.stop().await;
             return Err(unsaved);
         }
-        // What the core took from the driver to look at is read before the stop, so a file it asks
-        // to send is answered with the others (D-145). A save that fails meanwhile ends the files
-        // as the loop's does.
+        // Apply the buffered output before closing, so a file request is answered with the
+        // others (D-145). A save failure ends the files as it does in the loop.
         if let Some((output, _)) = self.early.take()
-            && let Err(unsaved) = self.take(output).await
+            && let Err(unsaved) = self.apply_output(output).await
         {
             self.files.stop().await;
             return Err(unsaved);
@@ -681,6 +764,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         tokio::pin!(stop);
         let mut clock = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
+            // A committed account move ends this driver's turn in the loop (D-195).
+            if self.accounts.as_ref().is_some_and(|a| a.leaving) {
+                break;
+            }
             // Each group may send a few more events in this turn.
             self.drained.clear();
             let sends = self.retry.values().map(|(at, _)| *at);
@@ -705,6 +792,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             if self.ended && self.early.is_none() {
                 break;
             }
+            let buffered = self.early.is_some();
             let woke = {
                 let mut tick = pin!(clock.tick());
                 let mut retry = pin!(retry);
@@ -759,13 +847,17 @@ impl<D: Driver, M: Side> Core<D, M> {
                     if self.listing.is_none() {
                         self.catch_up().await?;
                     }
+                    self.consider_accounts().await?;
                 }
                 Woke::Retry => {
                     self.flush_all().await?;
                     self.read_again().await?;
                 }
                 Woke::Driver(Some(output)) => {
-                    self.take(output).await?;
+                    self.take(output, buffered).await?;
+                    if self.accounts.as_ref().is_some_and(|a| a.leaving) {
+                        break;
+                    }
                     self.settle_overdue().await?;
                 }
                 Woke::Driver(None) => break,
@@ -1179,15 +1271,48 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
     }
 
-    /// An output the driver handed over: an event, or a file to send.
-    async fn take(&mut self, output: Output) -> Result<(), Unsaved> {
-        match output {
-            Output::Event(emitted) => {
-                let acts = self.conversation.emitted(emitted);
-                self.carry_out(acts).await
-            }
-            Output::SendFile(file) => self.send_file(file).await,
+    /// Applies driver output. A buffered output may have deferred an account decision.
+    async fn take(&mut self, output: Output, buffered: bool) -> Result<(), Unsaved> {
+        let reconsider = self.apply_output(output).await?;
+        if buffered || reconsider {
+            self.consider_accounts().await?;
         }
+        Ok(())
+    }
+
+    /// Applies driver output and returns whether it affects account selection while running.
+    async fn apply_output(&mut self, output: Output) -> Result<bool, Unsaved> {
+        let reconsider = match output {
+            Output::Event(emitted) => {
+                let turn = turn_of(&emitted);
+                let turn_ended = turn.as_ref().is_some_and(|(_, open)| !open);
+                let subagent_ended = matches!(emitted.event.body(), Body::Task(task) if task.kind == "subagent")
+                    && !matches!(
+                        emitted.event.header().state,
+                        marmot_agent_events::State::Running | marmot_agent_events::State::Waiting
+                    );
+                let acts = self.conversation.emitted(emitted);
+                if let Some((chat, open)) = turn {
+                    self.turn_seen(chat, open);
+                }
+                // Save a finished turn and retire its continuation in the same write.
+                self.carry_out(acts).await?;
+                turn_ended || subagent_ended
+            }
+            Output::SendFile(file) => {
+                self.send_file(file).await?;
+                false
+            }
+            Output::Account(note) => {
+                if self.accounts.is_none() {
+                    return Ok(false);
+                }
+                self.account_noted(note);
+                self.save()?;
+                true
+            }
+        };
+        Ok(reconsider)
     }
 
     /// The `no_effect` net (D-087): settles each control the driver took whose effect has not
@@ -1366,6 +1491,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         Ok(match act {
             Act::Prompt(prompt) => {
                 let result = self.driver.prompt(prompt.clone()).await;
+                self.prompt_went(&prompt, &result);
                 // A driver that had ended was never given it, and nobody is told (D-180).
                 if result.as_ref().is_err_and(|r| r.ended) {
                     self.gone = true;
@@ -1379,8 +1505,21 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.requested(&request, result, self.clock())
             }
             Act::Control(control) => {
+                let new_session = match &control.action {
+                    Action::NewSession { chat, .. } => Some(chat.id.0.clone()),
+                    _ => None,
+                };
                 let request = control.request.clone();
                 let result = self.driver.control(control).await;
+                // Only an accepted new session drops the chat's stopped turn (D-196).
+                if result.is_ok()
+                    && let Some(chat) = new_session
+                {
+                    self.rotation.owed.remove(&chat);
+                    if let Some(accounts) = &mut self.accounts {
+                        accounts.prompted.remove(&chat);
+                    }
+                }
                 self.conversation.requested(&request, result, self.clock())
             }
             Act::Send { group } => {
@@ -1657,14 +1796,210 @@ impl<D: Driver, M: Side> Core<D, M> {
         failed
     }
 
+    /// Takes in what the driver said of the account it works under (D-195). A turn a usage
+    /// limit stopped is owed: it is continued once the agent can work again (D-196).
+    fn account_noted(&mut self, note: AccountNote) {
+        let Some(accounts) = &self.accounts else {
+            return;
+        };
+        let now = unix_now();
+        let under = accounts.under.clone();
+        match note {
+            AccountNote::Limited { chat, until } => {
+                // Neither the account nor the chat is printed (D-071).
+                eprintln!("marmot-agent: the account reached its usage limit");
+                self.rotation.limited(&under, until, now);
+                if let Some(chat) = chat {
+                    self.rotation.owed.insert(chat.0, Owed::default());
+                }
+            }
+            AccountNote::Quota(quota) => {
+                let standing = self.rotation.accounts.entry(under).or_default();
+                standing.reported(&quota, now);
+            }
+            AccountNote::LoggedOut => {
+                eprintln!(
+                    "marmot-agent: an account's login no longer works. Log in to it again, then restart the agent."
+                );
+                self.rotation.accounts.entry(under).or_default().logged_out = true;
+            }
+        }
+    }
+
+    /// Chooses the account to work under now, and moves to it, or continues the turns owed
+    /// (D-195, D-196). A move off an account that cannot be used waits for the turns running to
+    /// end, for [`DRAIN_SECS`] at most: then they end, and are owed. The move is saved first, so
+    /// the next start runs under the account chosen.
+    async fn consider_accounts(&mut self) -> Result<(), Unsaved> {
+        let Some(accounts) = &self.accounts else {
+            return Ok(());
+        };
+        // Catch-up may already have read a completion the conversation has yet to see.
+        if accounts.leaving || self.early.is_some() {
+            return Ok(());
+        }
+        let now = unix_now();
+        let names = accounts.names.clone();
+        if self.rotation.limit_over(&names, now) {
+            self.save()?;
+        }
+        let running = self.conversation.chats_running();
+        let accounts = self.accounts.as_mut().expect("accounts");
+        // An old prompt stops holding up a move, but its chat is still owed if we leave.
+        let idle = running.is_empty()
+            && !accounts
+                .prompted
+                .values()
+                .any(|at| waiting_for_turn(*at, now));
+        match self.rotation.choose(&names, now, idle) {
+            Choice::Move { to, forced } => {
+                if forced && !idle {
+                    let since = *accounts.draining.get_or_insert(now);
+                    if now < since + DRAIN_SECS {
+                        return Ok(());
+                    }
+                }
+                for chat in running.into_iter().chain(accounts.prompted.keys().cloned()) {
+                    let owed = Owed {
+                        tried_in: None,
+                        moved: true,
+                    };
+                    self.rotation.owed.insert(chat, owed);
+                }
+                eprintln!("marmot-agent: moving to another account");
+                self.rotation.moved(&to, now, !forced);
+                accounts.leaving = true;
+                self.save()
+            }
+            Choice::Stay => {
+                accounts.draining = None;
+                self.continue_owed().await
+            }
+        }
+    }
+
+    /// Sends the continuation of each turn owed whose chat has no turn running, once in each
+    /// epoch, while the account can be used (D-196). The first goes alone: the rest follow once
+    /// its turn ends without reaching a limit, so an account that cannot work after all stops
+    /// one turn, not all of them.
+    async fn continue_owed(&mut self) -> Result<(), Unsaved> {
+        let now = unix_now();
+        let Some(accounts) = &self.accounts else {
+            return Ok(());
+        };
+        if !self.rotation.standing(&accounts.under).usable_at(now) {
+            return Ok(());
+        }
+        let epoch = self.rotation.epoch;
+        let passed = accounts.passed == Some(epoch);
+        let tried = (self.rotation.owed.values()).any(|o| o.tried_in == Some(epoch));
+        if tried && !passed {
+            return Ok(());
+        }
+        let running = self.conversation.chats_running();
+        let due: Vec<(String, bool)> = (self.rotation.owed.iter())
+            .filter(|(chat, o)| {
+                o.tried_in != Some(epoch)
+                    && !running.contains(*chat)
+                    && !accounts
+                        .prompted
+                        .get(*chat)
+                        .is_some_and(|at| waiting_for_turn(*at, now))
+            })
+            .map(|(chat, o)| (chat.clone(), o.moved))
+            .take(if passed { usize::MAX } else { 1 })
+            .collect();
+        let mut changed = false;
+        for (chat, moved) in due {
+            let text = if moved {
+                CONTINUE_MOVED
+            } else {
+                CONTINUE_LIMITED
+            };
+            changed = true;
+            let Some(prompt) = self.conversation.continuation(&chat, text) else {
+                self.rotation.owed.remove(&chat);
+                continue;
+            };
+            if let Some(owed) = self.rotation.owed.get_mut(&chat) {
+                owed.tried_in = Some(epoch);
+            }
+            // Saved before it goes, so a crash sends it again only in a new epoch.
+            self.carry_out(vec![Act::Prompt(prompt)]).await?;
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// What became of a prompt the driver was handed, for the accounts: a person's own prompt
+    /// drops what the chat was owed, and a continuation the driver refused is not sent again,
+    /// unless the driver had ended (D-180, D-196).
+    fn prompt_went(&mut self, prompt: &Prompt, result: &Result<(), Refusal>) {
+        let chat = &prompt.chat.id.0;
+        // Also with no accounts listed, so a list put back later owes it nothing.
+        if prompt.origin == Origin::Person && result.is_ok() {
+            self.rotation.owed.remove(chat);
+        }
+        let Some(accounts) = self.accounts.as_mut() else {
+            return;
+        };
+        match (prompt.origin, result) {
+            (_, Ok(())) => {
+                accounts.prompted.insert(chat.clone(), unix_now());
+            }
+            (Origin::Core, Err(refusal)) if refusal.ended => {
+                if let Some(owed) = self.rotation.owed.get_mut(chat) {
+                    owed.tried_in = None;
+                }
+            }
+            (Origin::Core, Err(_)) => {
+                self.rotation.owed.remove(chat);
+            }
+            (Origin::Person, Err(_)) => {}
+        }
+    }
+
+    /// A turn in `chat` showed, still running if `open`. One that ended a continuation tried in
+    /// this epoch without reaching a limit pays what was owed, and lets the others go (D-196).
+    fn turn_seen(&mut self, chat: String, open: bool) {
+        let Some(accounts) = &mut self.accounts else {
+            return;
+        };
+        accounts.prompted.remove(&chat);
+        if open {
+            return;
+        }
+        let epoch = self.rotation.epoch;
+        if (self.rotation.owed.get(&chat)).is_some_and(|o| o.tried_in == Some(epoch)) {
+            self.rotation.owed.remove(&chat);
+            accounts.passed = Some(epoch);
+        }
+    }
+
     fn save(&self) -> Result<(), Unsaved> {
         let kept = Kept {
             conversation: self.conversation.saved().clone(),
             read: self.read.clone(),
             history: self.history.clone(),
+            rotation: self.rotation.clone(),
         };
         self.store.save(&kept).map_err(|_| Unsaved)
     }
+}
+
+/// The chat of a turn the event shows, and whether the turn is still running.
+fn turn_of(emitted: &Emitted) -> Option<(String, bool)> {
+    let Body::Turn(_) = emitted.event.body() else {
+        return None;
+    };
+    let chat = emitted.chat.as_ref()?.0.clone();
+    let open = matches!(
+        emitted.event.header().state,
+        marmot_agent_events::State::Running | marmot_agent_events::State::Waiting
+    );
+    Some((chat, open))
 }
 
 /// Seconds since 1970, as a state file keeps when a send was first tried: unlike the core's clock,
@@ -2583,6 +2918,7 @@ mod tests {
         outputs: mpsc::UnboundedReceiver<Output>,
         prompts: mpsc::UnboundedSender<marmot_agent_driver::Prompt>,
         told: Told,
+        control_result: Result<(), Refusal>,
     }
 
     impl Driver for Hand {
@@ -2617,7 +2953,7 @@ mod tests {
         }
 
         async fn control(&mut self, _control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            unreachable!("no control")
+            self.control_result.clone()
         }
 
         async fn next_event(&mut self) -> Option<Output> {
@@ -2761,8 +3097,334 @@ mod tests {
             outputs: outputs_in,
             prompts: prompts_out,
             told: told.clone(),
+            control_result: Ok(()),
         };
         (driver, outputs, prompts, told)
+    }
+
+    #[tokio::test]
+    async fn a_move_owes_a_prompt_whose_turn_never_showed() {
+        let desk = Desked::start();
+        let (driver, _, _, _) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::new(state.path());
+        let mut core = Core::new(desk.side.clone(), driver, &desk.config, store)
+            .unwrap()
+            .with_accounts(vec!["first".into(), "second".into()], "first".into());
+        let now = unix_now();
+        core.rotation.limited("first", None, now);
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert("unshown".into(), now - TURN_SHOWS_SECS);
+
+        core.consider_accounts().await.unwrap();
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.rotation.current.as_deref(), Some("second"));
+        assert!(kept.rotation.owed.get("unshown").is_some_and(|o| o.moved));
+    }
+
+    #[tokio::test]
+    async fn account_selection_resumes_after_each_buffered_event() {
+        use marmot_agent_events::{
+            AgentEvent, Header, State,
+            body::{StartedBy, Task, Turn},
+        };
+
+        let desk = Desked::start();
+        let (driver, outputs, _, _) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            desk.side.clone(),
+            driver,
+            &desk.config,
+            Store::new(state.path()),
+        )
+        .unwrap()
+        .with_accounts(vec!["first".into(), "second".into()], "first".into());
+        let now = unix_now();
+        core.rotation.limited("first", None, now);
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert("finished".into(), now);
+        let header = Header {
+            harness: "hand".into(),
+            session: Some("s1".into()),
+            turn: Some("t1".into()),
+            subagent: None,
+            item: "t1".into(),
+            seq: 2,
+            state: State::Done,
+            title: "done".into(),
+            text: String::new(),
+        };
+        let activity = Header {
+            item: "task:setup".into(),
+            seq: 1,
+            state: State::Running,
+            ..header.clone()
+        };
+        let task = Body::Task(Task {
+            kind: "setup".into(),
+            description: None,
+            subject: None,
+        });
+        outputs
+            .send(Output::Event(Emitted {
+                event: AgentEvent::new(activity, task, None).unwrap(),
+                chat: Some("finished".into()),
+                prompts: Vec::new(),
+                settles: Vec::new(),
+            }))
+            .unwrap();
+        assert!(core.driver_ready().await);
+        core.consider_accounts().await.unwrap();
+        assert!(core.accounts.as_ref().unwrap().draining.is_none());
+        let (activity, _) = core.early.take().unwrap();
+        core.take(activity, true).await.unwrap();
+        assert!(core.accounts.as_ref().unwrap().draining.is_some());
+        assert!(!core.accounts.as_ref().unwrap().leaving);
+
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert("finished".into(), now - TURN_SHOWS_SECS);
+        let body = Body::Turn(Turn {
+            started_by: StartedBy::User,
+            duration_ms: None,
+            usage: None,
+        });
+        outputs
+            .send(Output::Event(Emitted {
+                event: AgentEvent::new(header, body, None).unwrap(),
+                chat: Some("finished".into()),
+                prompts: Vec::new(),
+                settles: Vec::new(),
+            }))
+            .unwrap();
+        assert!(core.driver_ready().await);
+        core.consider_accounts().await.unwrap();
+        assert!(!core.accounts.as_ref().unwrap().leaving);
+        let (completion, _) = core.early.take().unwrap();
+        core.take(completion, true).await.unwrap();
+        assert_eq!(core.rotation.current.as_deref(), Some("second"));
+        assert!(core.rotation.owed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_saves_a_buffered_limit_without_switching_accounts() {
+        let desk = Desked::start();
+        let (driver, outputs, _, _) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            desk.side.clone(),
+            driver,
+            &desk.config,
+            Store::new(state.path()),
+        )
+        .unwrap()
+        .with_accounts(vec!["first".into(), "second".into()], "first".into());
+        let until = unix_now() + 3600;
+        outputs
+            .send(Output::Account(AccountNote::Limited {
+                chat: None,
+                until: Some(until),
+            }))
+            .unwrap();
+        assert!(core.driver_ready().await);
+
+        // Let the stop win the first wait while the driver still has a buffered output.
+        core.first = WAITS - 1;
+        core.run_until((), std::future::ready(())).await.unwrap();
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.rotation.standing("first").limited_until, Some(until));
+        assert_eq!(kept.rotation.current.as_deref(), Some("first"));
+        assert!(!core.accounts.as_ref().unwrap().leaving);
+    }
+
+    #[tokio::test]
+    async fn a_committed_account_move_ends_old_driver_reads_with_an_upload_waiting() {
+        let desk = Desked::start();
+        let (driver, outputs, mut prompts, told) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            desk.side.clone(),
+            driver,
+            &desk.config,
+            Store::new(state.path()),
+        )
+        .unwrap()
+        .with_accounts(vec!["first".into(), "second".into()], "first".into());
+        desk.side.say("go");
+        core.catch_up().await.unwrap();
+        let chat = prompts.try_recv().unwrap().chat.id;
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert(chat.0.clone(), unix_now() - TURN_SHOWS_SECS);
+        core.send_file(SendFile {
+            id: "waiting".into(),
+            chat,
+            path: desk.folder.path().join("notes.txt"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(core.files.waiting.len(), 1);
+        outputs
+            .send(Output::Account(AccountNote::Limited {
+                chat: None,
+                until: None,
+            }))
+            .unwrap();
+        outputs
+            .send(Output::Account(AccountNote::LoggedOut))
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            core.run_until((), std::future::pending()),
+        )
+        .await
+        .expect("the account move ends the core")
+        .unwrap();
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.rotation.current.as_deref(), Some("second"));
+        assert!(matches!(
+            core.driver.outputs.try_recv(),
+            Ok(Output::Account(AccountNote::LoggedOut))
+        ));
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, "waiting");
+        assert!(told[0].1.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_finished_continuation_is_saved_with_its_owed_entry_retired() {
+        use marmot_agent_events::{
+            AgentEvent, Header, State,
+            body::{StartedBy, Turn},
+        };
+
+        let desk = Desked::start();
+        let (driver, _outputs, mut prompts, _) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let (store, failed) = Store::failing_when(state.path(), |kept| {
+            kept.conversation.last_numbers().get("s1") == Some(&2) && !kept.rotation.owed.is_empty()
+        });
+        let mut core = Core::new(desk.side.clone(), driver, &desk.config, store)
+            .unwrap()
+            .with_accounts(vec!["first".into()], "first".into());
+        desk.side.say("go");
+        core.catch_up().await.unwrap();
+        let chat = prompts.try_recv().unwrap().chat.id;
+        core.rotation.owed.insert(
+            chat.0.clone(),
+            Owed {
+                tried_in: Some(core.rotation.epoch),
+                moved: false,
+            },
+        );
+        for (seq, state) in [(1, State::Running), (2, State::Done)] {
+            let header = Header {
+                harness: "hand".into(),
+                session: Some("s1".into()),
+                turn: Some("t1".into()),
+                subagent: None,
+                item: "t1".into(),
+                seq,
+                state,
+                title: "continuation".into(),
+                text: String::new(),
+            };
+            let body = Body::Turn(Turn {
+                started_by: StartedBy::Agent,
+                duration_ms: None,
+                usage: None,
+            });
+            let output = Output::Event(Emitted {
+                event: AgentEvent::new(header, body, None).unwrap(),
+                chat: Some(chat.clone()),
+                prompts: Vec::new(),
+                settles: Vec::new(),
+            });
+            core.take(output, false).await.unwrap();
+        }
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.conversation.last_numbers().get("s1"), Some(&2));
+        assert!(kept.rotation.owed.is_empty());
+        assert!(!failed.load(SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_refused_new_session_leaves_the_stopped_turn_owed() {
+        use marmot_agent_driver::{Chat, Control, Person};
+
+        let desk = Desked::start();
+        let (mut driver, _, _, _) = hand();
+        driver.control_result = Err(Refusal::new(Reason::Busy));
+        let state = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            desk.side.clone(),
+            driver,
+            &desk.config,
+            Store::new(state.path()),
+        )
+        .unwrap()
+        .with_accounts(vec!["first".into()], "first".into());
+        core.rotation.owed.insert("chat".into(), Owed::default());
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert("chat".into(), unix_now());
+        let control = Control {
+            request: "new".into(),
+            by: Person {
+                id: "person".into(),
+                name: "Person".into(),
+            },
+            action: Action::NewSession {
+                chat: Chat {
+                    id: "chat".into(),
+                    group: false,
+                    name: None,
+                    folder: None,
+                },
+                session: Some("s1".into()),
+            },
+        };
+        core.carry_out_one(Act::Control(control.clone()))
+            .await
+            .unwrap();
+        assert!(core.rotation.owed.contains_key("chat"));
+        assert!(
+            core.accounts
+                .as_ref()
+                .unwrap()
+                .prompted
+                .contains_key("chat")
+        );
+        core.driver.control_result = Ok(());
+        core.carry_out_one(Act::Control(control)).await.unwrap();
+        assert!(!core.rotation.owed.contains_key("chat"));
+        assert!(
+            !core
+                .accounts
+                .as_ref()
+                .unwrap()
+                .prompted
+                .contains_key("chat")
+        );
     }
 
     impl Desked {

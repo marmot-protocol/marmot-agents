@@ -113,6 +113,51 @@ fn the_folders_a_chat_may_use_are_whole_paths() {
     );
 }
 
+// Codex may list the logins it works under, each by a plain name, once, and a whole path or one in
+// the home folder; any other harness refuses them (D-195).
+#[test]
+fn the_accounts_are_named_once_and_only_codex_takes_them() {
+    let text = |harness: &str, accounts: &str| {
+        format!("home = \"/unused\"\nrelays = []\nowner = \"{HEX}\"\n{harness}\n{accounts}")
+    };
+    let codex = "[codex]\ncwd = \"/unused\"";
+    let account =
+        |name: &str, home: &str| format!("[[accounts]]\nname = \"{name}\"\nhome = \"{home}\"\n");
+    let two = account("work", "~/.codex-work") + &account("spare_2", "/srv/codex");
+    let config = Config::parse(&text(codex, &two)).unwrap();
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let accounts: Vec<_> = (config.accounts.iter())
+        .map(|a| (a.name.as_str(), a.home.clone()))
+        .collect();
+    assert_eq!(
+        accounts,
+        [
+            ("work", home.join(".codex-work")),
+            ("spare_2", "/srv/codex".into())
+        ]
+    );
+    assert!(Config::parse(&text(codex, "")).unwrap().accounts.is_empty());
+    for wrong in [
+        account("work", "/a") + &account("work", "/b"),
+        account("", "/a"),
+        account("a b", "/a"),
+        account("a/b", "/a"),
+    ] {
+        assert!(
+            matches!(
+                Config::parse(&text(codex, &wrong)),
+                Err(ConfigError::Value("accounts.name"))
+            ),
+            "{wrong}"
+        );
+    }
+    assert!(matches!(
+        Config::parse(&text(codex, &account("work", "codex-work"))),
+        Err(ConfigError::Value("accounts.home"))
+    ));
+    assert!(Config::parse(&text("[connector]", &two)).is_err());
+}
+
 // An ACP agent is given the driver's file tool, which listens on the loopback address, unless its
 // settings switch it off (D-110).
 #[test]

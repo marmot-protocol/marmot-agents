@@ -139,6 +139,7 @@ fn prompt(chat_id: &str, message: &str, folder: Option<&str>, session: Option<&s
         reply_to: None,
         attachments: Vec::new(),
         session: session.map(Into::into),
+        origin: Default::default(),
     }
 }
 
@@ -182,7 +183,7 @@ async fn next_file(acp: &mut Acp) -> SendFile {
             .expect("the driver runs")
         {
             Output::SendFile(file) => return file,
-            Output::Event(_) => {}
+            Output::Event(_) | Output::Account(_) => {}
         }
     }
 }
@@ -203,7 +204,7 @@ async fn refused(acp: &mut Acp, server: Server, meta: Value) -> String {
         loop {
             match acp.next_event().await {
                 Some(Output::SendFile(_)) => return true,
-                Some(Output::Event(_)) => {}
+                Some(Output::Event(_) | Output::Account(_)) => {}
                 None => return false,
             }
         }

@@ -103,6 +103,8 @@ pub struct Prompt {
     /// started, until the driver has taken a prompt or a new session for the chat (D-065).
     /// Otherwise none, and the prompt goes to the chat's current session, or a new one.
     pub session: Option<SessionId>,
+    /// Where the prompt comes from: a person, or the core continuing a stopped turn (D-196).
+    pub origin: crate::Origin,
 }
 
 /// The message a prompt replies to. The text is quoted because some harnesses cannot look a
@@ -154,6 +156,7 @@ impl fmt::Debug for Prompt {
             .field("reply_to", &self.reply_to)
             .field("attachments", &self.attachments.len())
             .field("session", &self.session)
+            .field("origin", &self.origin)
             .finish_non_exhaustive()
     }
 }

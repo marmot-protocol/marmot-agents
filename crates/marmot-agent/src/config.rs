@@ -131,6 +131,22 @@ pub struct Config {
     /// may read after an upgrade is put back names nothing it would refuse (D-134).
     #[serde(skip)]
     pub welcome: Option<crate::welcome::Welcome>,
+    /// The harness's logins the agent may work under, in the order it turns to them (D-195).
+    /// With none, the harness works under its own login, as before. Only for Codex so far.
+    #[serde(default)]
+    pub accounts: Vec<AccountConfig>,
+}
+
+/// One login of the harness, which another home holds (D-195). The core never reads it: it
+/// only starts the harness with that home.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccountConfig {
+    /// The account's name in the agent's settings and state: letters, digits, `-` and `_`.
+    pub name: String,
+    /// The harness's home that holds the login, such as a Codex home. A `~` at the start stands
+    /// for the home folder.
+    pub home: PathBuf,
 }
 
 /// How an agent over ACP runs.
@@ -302,6 +318,23 @@ impl Config {
         }
         if config.codex.is_some() {
             config.setup()?;
+        }
+        if !config.accounts.is_empty() && config.codex.is_none() {
+            return Err(ConfigError::Value(
+                "accounts, which only codex takes for now",
+            ));
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut names = std::collections::HashSet::new();
+        for account in &mut config.accounts {
+            let fine = !account.name.is_empty()
+                && account.name.len() <= 64
+                && (account.name.chars()).all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+            if !fine || !names.insert(account.name.clone()) {
+                return Err(ConfigError::Value("accounts.name"));
+            }
+            account.home =
+                whole(&account.home, home.as_deref()).ok_or(ConfigError::Value("accounts.home"))?;
         }
         if let Some(folders) = &mut config.folders {
             let home = std::env::var_os("HOME").map(PathBuf::from);

@@ -77,8 +77,9 @@ type Id = (u64, u64);
 #[derive(Clone, Default)]
 pub struct Folders {
     allowed: Arc<Vec<Root>>,
-    /// The account home, when no file inside it may be sent.
-    home: Option<Id>,
+    /// The folders no file inside may be sent from: the account home, unless the owner allows
+    /// it, and the home of each login of the harness the agent works under (D-195).
+    homes: Vec<Id>,
 }
 
 /// Shows how many folders there are, and no path (D-071).
@@ -109,7 +110,7 @@ fn outside() -> Refusal {
 fn in_home() -> Refusal {
     refused(
         Reason::NotAllowed,
-        "The file is in the agent's own home, which holds its keys.",
+        "The file is in the agent's own home, or a login's of its harness, which hold its keys.",
     )
 }
 
@@ -149,23 +150,33 @@ impl Folders {
         if let (Some(home), Some(listed)) = (home, &config.files_from) {
             apart_from_home(listed, home)?;
         }
-        Ok(Self::new(&config.file_folders(), home))
+        // A harness's logins are never sent, whatever the owner allows of the home (D-195).
+        let logins: Vec<PathBuf> = config.accounts.iter().map(|a| a.home.clone()).collect();
+        Ok(Self::new(&config.file_folders(), home).guarding(&logins))
     }
 
     /// The folders, each opened now. One that does not exist, or cannot be opened, allows
     /// nothing. With `home`, no file inside it is sent, whichever folder leads to it.
     pub fn new(folders: &[PathBuf], home: Option<&Path>) -> Self {
         // A home that is not there holds nothing.
-        Self::open(folders, home.and_then(id_of_path))
+        Self::open(folders, home.and_then(id_of_path).into_iter().collect())
+    }
+
+    /// These folders, with no file inside any of `logins` sent either: the homes of the harness's
+    /// logins (D-195). One that is not there holds nothing.
+    pub fn guarding(mut self, logins: &[PathBuf]) -> Self {
+        self.homes
+            .extend(logins.iter().filter_map(|l| id_of_path(l)));
+        self
     }
 
     /// Other folders, each opened now, under the same rule for the account home as these: a
     /// chat's own folder (D-101) keeps files inside the home out as the settings' folders do.
     pub fn others(&self, folders: &[PathBuf]) -> Self {
-        Self::open(folders, self.home)
+        Self::open(folders, self.homes.clone())
     }
 
-    fn open(folders: &[PathBuf], home: Option<Id>) -> Self {
+    fn open(folders: &[PathBuf], homes: Vec<Id>) -> Self {
         let allowed = folders
             .iter()
             .filter_map(|folder| {
@@ -183,7 +194,7 @@ impl Folders {
             .collect();
         Self {
             allowed: Arc::new(allowed),
-            home,
+            homes,
         }
     }
 
@@ -206,7 +217,7 @@ impl Folders {
             let Some(rest) = root.names.iter().find_map(|n| path.strip_prefix(n).ok()) else {
                 continue;
             };
-            match root.open(rest, self.home) {
+            match root.open(rest, &self.homes) {
                 Ok(file) => return finish(file, path),
                 Err(refusal) => {
                     first.get_or_insert(refusal);
@@ -219,8 +230,8 @@ impl Folders {
 
 impl Root {
     /// Opens `rest`, a path inside this folder, one part at a time from the folder held open. With
-    /// `home`, a file with the home on its way is refused.
-    fn open(&self, rest: &Path, home: Option<Id>) -> Result<File, Refusal> {
+    /// `homes`, a file with one of them on its way is refused.
+    fn open(&self, rest: &Path, homes: &[Id]) -> Result<File, Refusal> {
         // The folders opened on the way, below this one; a `..` goes back to the one before.
         let mut opened: Vec<File> = Vec::new();
         let mut parts: VecDeque<OsString> = VecDeque::new();
@@ -248,9 +259,11 @@ impl Root {
                     // One whose identity the system does not give counts as the home. Whether the
                     // allowed folder itself lies in the home is asked again now, of the folder held
                     // open, since it may have been moved there after the start.
-                    if let Some(home) = home
-                        && (opened.iter().any(|d| id_of(d).is_none_or(|i| i == home))
-                            || lies_in(&self.dir, home))
+                    if !homes.is_empty()
+                        && (opened
+                            .iter()
+                            .any(|d| id_of(d).is_none_or(|i| homes.contains(&i)))
+                            || homes.iter().any(|home| lies_in(&self.dir, *home)))
                     {
                         return Err(in_home());
                     }
@@ -740,6 +753,22 @@ mod tests {
         // A path that passes through the home and leaves it ends outside it.
         let back = f.read(&home.join("../notes.txt")).unwrap();
         assert_eq!(back.bytes, b"work");
+    }
+
+    // The home of each of the harness's logins is kept out as the account home is, from the
+    // settings' folders and a chat's own (D-195).
+    #[test]
+    fn no_file_inside_a_harness_login_is_sent() {
+        let (work, login) = holding_the_home();
+        let w = work.path().to_path_buf();
+        let f = Folders::new(std::slice::from_ref(&w), None).guarding(std::slice::from_ref(&login));
+        let refusal = f.read(&login.join("keys.json")).unwrap_err();
+        assert_eq!(refusal.reason, Reason::NotAllowed);
+        assert_eq!(f.read(&w.join("notes.txt")).unwrap().bytes, b"work");
+        let chats = Folders::new(&[], None)
+            .guarding(std::slice::from_ref(&login))
+            .others(&[w]);
+        assert!(chats.read(&login.join("keys.json")).is_err());
     }
 
     // A chat's own folder (D-101) keeps the home's files out as the settings' folders do, and

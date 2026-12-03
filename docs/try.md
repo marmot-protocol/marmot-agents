@@ -94,6 +94,39 @@ never one from its own home,
 Blossom servers the group names, which the app that made the group chose. Sending one has not been tried by
 hand with this client; if the group names none, the chat shows the file refused as failed.
 
+## With several Codex accounts
+
+With more than one Codex subscription, log in to each in a Codex home of its own, and list them in the settings,
+after the `[codex]` section, in the order the agent turns to them:
+
+```sh
+CODEX_HOME=~/.codex-work codex login
+CODEX_HOME=~/.codex-spare codex login
+```
+
+```toml
+[[accounts]]
+name = "work"
+home = "~/.codex-work"
+
+[[accounts]]
+name = "spare"
+home = "~/.codex-spare"
+```
+
+The Codex home the agent runs with, `~/.codex` unless `CODEX_HOME` says otherwise, may be one of them. The agent
+works under one at a time. When one reaches its usage limit, the agent waits up to five minutes for the
+turns still running, moves to another usable account, and continues the stopped turn there. Accounts with at
+least 10% left in every quota window rank first. The weekly reset breaks ties, followed by the five-hour reset
+and the order in the settings. Between turns, at most once an hour, the agent can move to use a weekly quota
+that resets at least 12 hours sooner or leave a nearly used account for one with more quota, even if it resets
+later. A session goes on under any account because the sessions stay in the Codex home the agent runs with.
+The core never reads a login; Codex reads and refreshes each in its own home, in its `auth.json`, so a login kept
+in the system's keyring is not seen. When a login stops working, the
+agent's log says so: log in to it again and restart the agent
+([D-195](decisions.md#d-195-an-agent-can-work-under-several-accounts-of-its-harness),
+[D-196](decisions.md#d-196-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+
 ## With Claude Code
 
 The same steps work with Claude Code in place of Codex, through the socket. It also needs Node 24.

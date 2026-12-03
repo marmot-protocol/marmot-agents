@@ -355,6 +355,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
             conversation: talk.saved().clone(),
             read: kept.read,
             history: kept.history,
+            rotation: kept.rotation,
         })
         .unwrap();
 
@@ -1175,6 +1176,7 @@ async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
             conversation: talk.saved().clone(),
             read: kept.read,
             history: kept.history,
+            rotation: kept.rotation,
         })
         .unwrap();
 

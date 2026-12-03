@@ -14,16 +14,17 @@
 
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
-use marmot_agent::config::Config;
+use marmot_agent::config::{AccountConfig, Config};
 use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::run::{Core, Store, serve};
 use marmot_agent::socket::Endpoint;
 use marmot_agent_acp::Acp;
-use marmot_agent_codex::Codex;
+use marmot_agent_codex::{Codex, Launch, shadow_home, shadow_of};
 use marmot_agent_pi::Pi;
 use marmot_app::AccountSetupRequest;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -167,6 +168,9 @@ async fn run(config: &Config) -> Result<(), String> {
     };
     // A harness stopped while it starts is killed: each driver's child is killed when dropped.
     let ran = match (&config.codex, &config.acp, config.pi_setup()) {
+        (Some(codex), _, _) if !config.accounts.is_empty() => {
+            codex_accounts(marmot, config, &codex.program, live, &mut stop).await
+        }
         (Some(codex), _, _) => {
             let setup = config.setup().map_err(|e| e.to_string())?;
             match unless_stopped(&mut stop, Codex::start(&codex.program, setup)).await {
@@ -221,6 +225,167 @@ async fn run(config: &Config) -> Result<(), String> {
     };
     runtime.shutdown().await;
     ran
+}
+
+/// Runs Codex under one of the accounts the settings list at a time, and under the next when the
+/// core chooses it, as when the one before reached its usage limit (D-195). Each runs in a Codex
+/// home of its own under the agent's home, which links its login and shares the agent's Codex
+/// home's sessions and settings; the core never reads a login. One Codex ends before the next
+/// starts, so two never work on the same sessions.
+async fn codex_accounts(
+    marmot: Marmot,
+    config: &Config,
+    program: &str,
+    live: marmot::Subscribed<<Marmot as marmot::Side>::Events>,
+    stop: &mut std::pin::Pin<Box<impl std::future::Future<Output = ()>>>,
+) -> Result<(), String> {
+    check_account_homes(&config.accounts)?;
+    let names: Vec<String> = config.accounts.iter().map(|a| a.name.clone()).collect();
+    let base = codex_home().ok_or("the Codex home could not be found")?;
+    let shadows = config.home.join("codex-homes");
+    let store = Store::new(&config.home);
+    // A login that stopped working may have been logged in to again since the last start.
+    let mut kept = store.load()?;
+    for standing in kept.rotation.accounts.values_mut() {
+        standing.logged_out = false;
+    }
+    store
+        .save(&kept)
+        .map_err(|_| "the state file could not be written")?;
+    // Every account's Codex home is made before the first start, so one that cannot be is found
+    // now, not at the move to it.
+    for account in &config.accounts {
+        shadow_home(&shadow_of(&shadows, &account.name), &account.home, &base).map_err(|e| {
+            format!(
+                "a Codex home for the account {} could not be made: {e}",
+                account.name
+            )
+        })?;
+    }
+    let since = live.since;
+    let mut live = Some(live);
+    let mut started = false;
+    loop {
+        let kept = store.load()?;
+        let under = (kept.rotation.current(&names))
+            .ok_or("no account is listed")?
+            .to_string();
+        let account = (config.accounts.iter())
+            .find(|a| a.name == under)
+            .ok_or("no account is listed")?;
+        let shadow = shadow_of(&shadows, &under);
+        shadow_home(&shadow, &account.home, &base)
+            .map_err(|_| "a Codex home for the account could not be made")?;
+        let setup = config.setup().map_err(|e| e.to_string())?;
+        let launch = Launch::in_shadow(&shadow, &base);
+        let Some(driver) = unless_stopped(stop, Codex::start_as(program, setup, &launch)).await
+        else {
+            return Ok(());
+        };
+        let driver = driver.map_err(|_| "Codex could not be started")?;
+        // The sessions go on under this Codex, and so do their numbers (D-059).
+        let driver = driver.numbered_after(kept.conversation.last_numbers());
+        let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?
+            .with_accounts(names.clone(), under.clone());
+        if !started {
+            ready();
+            started = true;
+        }
+        // Each core after the first reads what it did not hear live from storage.
+        let live = live.take().unwrap_or_else(|| marmot::Subscribed {
+            events: marmot.runtime.subscribe(),
+            since,
+        });
+        let mut asked = false;
+        let (ran, driver) = {
+            let until = async {
+                (&mut *stop).await;
+                asked = true;
+            };
+            core.run_and_return(live, until).await
+        };
+        driver.finish(CODEX_ENDS_WITHIN).await;
+        ran?;
+        if asked {
+            return Ok(());
+        }
+        // The driver ended by itself, unless the core chose another account: then the service
+        // starts the agent again, as with one account.
+        let next = store.load()?;
+        if next.rotation.current(&names) == Some(under.as_str()) {
+            return Ok(());
+        }
+    }
+}
+
+/// Each configured account needs a distinct login home. Compare directory paths after resolving
+/// aliases, before preparing any shadows or changing rotation state.
+fn check_account_homes(accounts: &[AccountConfig]) -> Result<(), String> {
+    let mut homes = HashSet::new();
+    for account in accounts {
+        let home = account.home.canonicalize().map_err(|why| {
+            format!(
+                "the home for the account {} could not be opened: {why}",
+                account.name
+            )
+        })?;
+        if !home.is_dir() {
+            return Err(format!(
+                "the home for the account {} is not a directory",
+                account.name
+            ));
+        }
+        if !homes.insert(home) {
+            return Err(format!(
+                "the account {} shares a login home with another account",
+                account.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_home_aliases_cannot_be_used_as_distinct_logins() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("login");
+        let alias = root.path().join("alias");
+        std::fs::create_dir(&login).unwrap();
+        std::os::unix::fs::symlink(&login, &alias).unwrap();
+        let accounts = [
+            AccountConfig {
+                name: "first".into(),
+                home: login,
+            },
+            AccountConfig {
+                name: "second".into(),
+                home: alias,
+            },
+        ];
+        assert!(check_account_homes(&accounts[..1]).is_ok());
+        assert_eq!(
+            check_account_homes(&accounts).unwrap_err(),
+            "the account second shares a login home with another account"
+        );
+    }
+}
+
+/// How long Codex has to end once its input is closed, before it is killed.
+const CODEX_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The Codex home the service runs Codex with: `CODEX_HOME`, or `~/.codex`.
+/// A relative one is taken from the folder the agent was started in, as Codex takes it, so the
+/// shadow homes' links point to it from anywhere.
+fn codex_home() -> Option<PathBuf> {
+    let home = match std::env::var_os("CODEX_HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".codex"),
+    };
+    std::path::absolute(home).ok()
 }
 
 /// Tells the service manager, if there is one, that the store is open and the driver started

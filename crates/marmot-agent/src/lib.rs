@@ -15,6 +15,7 @@
 //! - [`import`]: taking over one of today's connector installs (D-089).
 //! - [`welcome`]: the message the agent sends its owner once (D-192).
 
+pub mod accounts;
 pub mod activity;
 pub mod carrier;
 pub mod chat_folder;

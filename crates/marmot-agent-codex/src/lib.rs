@@ -10,11 +10,13 @@
 //! `codex app-server`, gives each chat a translator, and implements the driver trait. It is tested
 //! against a stand-in for Codex, and against a real one when asked for.
 
+mod account;
 mod driver;
 mod messages;
 mod send;
 mod translate;
 
+pub use account::{Launch, shadow_home, shadow_of};
 pub use driver::Codex;
 pub use send::{
     ApprovalPolicy, SEND_FILE, Sandbox, Setup, collaboration_mode_list, initialize, initialized,

@@ -362,6 +362,7 @@ impl<D: Driver> FaultyDriver<D> {
                 }
                 return Some(Output::SendFile(file));
             }
+            Output::Account(note) => return Some(Output::Account(note)),
         };
         self.count += 1;
         let header = e.event.header().clone();

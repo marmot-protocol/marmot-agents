@@ -23,8 +23,11 @@
 //!
 //! This crate needs no async runtime. A driver chooses its own.
 
+mod account;
 mod capabilities;
 mod request;
+
+pub use account::{AccountNote, Origin, Quota, Window};
 
 pub use capabilities::{ApprovalCommand, Capabilities, FilesIn, MidTurn, Position, Sessions};
 use marmot_agent_events::AgentEvent;
@@ -99,6 +102,10 @@ pub enum Output {
     /// folder the settings allow, sends it as an encrypted attachment tagged with the chat's
     /// running turn, and tells the driver how it went through [`Driver::file_sent`].
     SendFile(SendFile),
+    /// News of the account the harness works under: a usage limit reached, how much is used, or
+    /// a login that stopped working (D-195). Nothing is shown for it; the core chooses accounts
+    /// by it.
+    Account(AccountNote),
 }
 
 impl Output {
@@ -106,7 +113,7 @@ impl Output {
     pub fn into_event(self) -> Option<Emitted> {
         match self {
             Self::Event(emitted) => Some(emitted),
-            Self::SendFile(_) => None,
+            Self::SendFile(_) | Self::Account(_) => None,
         }
     }
 }
@@ -367,6 +374,7 @@ mod tests {
             }),
             attachments: Vec::new(),
             session: Some("s-1".into()),
+            origin: Default::default(),
         };
         shows(
             &format!("{prompt:?}"),
