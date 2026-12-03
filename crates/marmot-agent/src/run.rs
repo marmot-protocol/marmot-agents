@@ -78,18 +78,18 @@ fn waiting_for_turn(prompted_at: u64, now: u64) -> bool {
     now.saturating_sub(prompted_at) < TURN_SHOWS_SECS
 }
 
-/// What the core tells the harness to continue a turn a usage limit stopped (D-194). The model
+/// What the core tells the harness to continue a turn a usage limit stopped (D-196). The model
 /// reads it; no person does.
 const CONTINUE_LIMITED: &str = "Your last turn stopped because the account reached its usage \
      limit. The limit is over now. Continue where you left off.";
 
 /// What the core tells the harness to continue a turn it ended to move to another account
-/// (D-194): a command running then may have been cut off.
+/// (D-196): a command running then may have been cut off.
 const CONTINUE_MOVED: &str = "Your last turn was stopped while the agent moved to another \
      account, so a command running then may have been cut off: check what it did before you rely \
      on it. Continue where you left off.";
 
-/// The accounts a core chooses between, and what it tracks of them while it runs (D-193).
+/// The accounts a core chooses between, and what it tracks of them while it runs (D-195).
 struct Accounts {
     /// Their names, in the settings' order.
     names: Vec<String>,
@@ -98,7 +98,7 @@ struct Accounts {
     /// When the move off an account that cannot be used began waiting for the turns running.
     draining: Option<u64>,
     /// The epoch in which a continuation's turn ended without reaching a limit: the other turns
-    /// owed are continued then (D-194).
+    /// owed are continued then (D-196).
     passed: Option<u64>,
     /// The chats a prompt was handed to whose turn has not shown yet, with when.
     prompted: HashMap<String, u64>,
@@ -285,7 +285,7 @@ pub struct Kept {
     /// group's first mark, so it holds after a restart too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history: BTreeMap<GroupKey, u64>,
-    /// What the core knows of the harness's accounts, and the turns it owes (D-193, D-194).
+    /// What the core knows of the harness's accounts, and the turns it owes (D-195, D-196).
     #[serde(default, skip_serializing_if = "Rotation::is_unused")]
     pub rotation: Rotation,
 }
@@ -521,7 +521,7 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// Whether the driver refused a prompt as one that has ended: nothing more is read for it,
     /// and what it still has is taken until it ends (D-139, D-180).
     gone: bool,
-    /// What the core knows of the harness's accounts: kept with the conversation (D-193).
+    /// What the core knows of the harness's accounts: kept with the conversation (D-195).
     rotation: Rotation,
     /// The accounts this core chooses between, when the settings list some.
     accounts: Option<Accounts>,
@@ -625,10 +625,10 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Chooses between the accounts named in `names`, in the settings' order, with the driver
-    /// working under `under`, one of them (D-193). The core ends once it chooses another; the
+    /// working under `under`, one of them (D-195). The core ends once it chooses another; the
     /// program running it starts the driver again under the one it chose, which
     /// [`Rotation::current`] gives from the state file. Each start begins a new epoch, in which each
-    /// turn owed may be continued once more (D-194).
+    /// turn owed may be continued once more (D-196).
     pub fn with_accounts(mut self, names: Vec<String>, under: String) -> Self {
         self.rotation.current = Some(under.clone());
         self.rotation.epoch += 1;
@@ -687,7 +687,7 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// [`Core::run`], handing the driver back once the core has ended, so the program can end
     /// the harness before it starts the next one: under another account, it works on the same
-    /// sessions (D-193).
+    /// sessions (D-195).
     pub async fn run_and_return(
         mut self,
         live: Subscribed<M::Events>,
@@ -764,7 +764,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         tokio::pin!(stop);
         let mut clock = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
-            // A committed account move ends this driver's turn in the loop (D-193).
+            // A committed account move ends this driver's turn in the loop (D-195).
             if self.accounts.as_ref().is_some_and(|a| a.leaving) {
                 break;
             }
@@ -1511,7 +1511,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 };
                 let request = control.request.clone();
                 let result = self.driver.control(control).await;
-                // Only an accepted new session drops the chat's stopped turn (D-194).
+                // Only an accepted new session drops the chat's stopped turn (D-196).
                 if result.is_ok()
                     && let Some(chat) = new_session
                 {
@@ -1796,8 +1796,8 @@ impl<D: Driver, M: Side> Core<D, M> {
         failed
     }
 
-    /// Takes in what the driver said of the account it works under (D-193). A turn a usage
-    /// limit stopped is owed: it is continued once the agent can work again (D-194).
+    /// Takes in what the driver said of the account it works under (D-195). A turn a usage
+    /// limit stopped is owed: it is continued once the agent can work again (D-196).
     fn account_noted(&mut self, note: AccountNote) {
         let Some(accounts) = &self.accounts else {
             return;
@@ -1827,7 +1827,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Chooses the account to work under now, and moves to it, or continues the turns owed
-    /// (D-193, D-194). A move off an account that cannot be used waits for the turns running to
+    /// (D-195, D-196). A move off an account that cannot be used waits for the turns running to
     /// end, for [`DRAIN_SECS`] at most: then they end, and are owed. The move is saved first, so
     /// the next start runs under the account chosen.
     async fn consider_accounts(&mut self) -> Result<(), Unsaved> {
@@ -1879,7 +1879,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Sends the continuation of each turn owed whose chat has no turn running, once in each
-    /// epoch, while the account can be used (D-194). The first goes alone: the rest follow once
+    /// epoch, while the account can be used (D-196). The first goes alone: the rest follow once
     /// its turn ends without reaching a limit, so an account that cannot work after all stops
     /// one turn, not all of them.
     async fn continue_owed(&mut self) -> Result<(), Unsaved> {
@@ -1935,7 +1935,7 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// What became of a prompt the driver was handed, for the accounts: a person's own prompt
     /// drops what the chat was owed, and a continuation the driver refused is not sent again,
-    /// unless the driver had ended (D-180, D-194).
+    /// unless the driver had ended (D-180, D-196).
     fn prompt_went(&mut self, prompt: &Prompt, result: &Result<(), Refusal>) {
         let chat = &prompt.chat.id.0;
         // Also with no accounts listed, so a list put back later owes it nothing.
@@ -1962,7 +1962,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// A turn in `chat` showed, still running if `open`. One that ended a continuation tried in
-    /// this epoch without reaching a limit pays what was owed, and lets the others go (D-194).
+    /// this epoch without reaching a limit pays what was owed, and lets the others go (D-196).
     fn turn_seen(&mut self, chat: String, open: bool) {
         let Some(accounts) = &mut self.accounts else {
             return;

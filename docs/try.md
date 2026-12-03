@@ -124,8 +124,8 @@ later. A session goes on under any account because the sessions stay in the Code
 The core never reads a login; Codex reads and refreshes each in its own home, in its `auth.json`, so a login kept
 in the system's keyring is not seen. When a login stops working, the
 agent's log says so: log in to it again and restart the agent
-([D-193](decisions.md#d-193-an-agent-can-work-under-several-accounts-of-its-harness),
-[D-194](decisions.md#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+([D-195](decisions.md#d-195-an-agent-can-work-under-several-accounts-of-its-harness),
+[D-196](decisions.md#d-196-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
 
 ## With Claude Code
 

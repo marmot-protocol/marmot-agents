@@ -228,7 +228,7 @@ async fn run(config: &Config) -> Result<(), String> {
 }
 
 /// Runs Codex under one of the accounts the settings list at a time, and under the next when the
-/// core chooses it, as when the one before reached its usage limit (D-193). Each runs in a Codex
+/// core chooses it, as when the one before reached its usage limit (D-195). Each runs in a Codex
 /// home of its own under the agent's home, which links its login and shares the agent's Codex
 /// home's sessions and settings; the core never reads a login. One Codex ends before the next
 /// starts, so two never work on the same sessions.

@@ -1,4 +1,4 @@
-//! The core across several accounts of its harness, end to end through MDK (D-193, D-194): a turn
+//! The core across several accounts of its harness, end to end through MDK (D-195, D-196): a turn
 //! a usage limit stopped moves the agent to the next account, and the core continues the turn
 //! there, once, with a prompt of its own.
 
@@ -123,7 +123,7 @@ fn names() -> Vec<String> {
 
 // A usage limit stops a turn: the core moves to the next account once the turn has ended, and
 // there sends the chat's session one continuation of its own, which the person did not write;
-// once that turn ends nothing more is owed (D-193, D-194).
+// once that turn ends nothing more is owed (D-195, D-196).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_a_limit_stopped_goes_on_under_the_next_account() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;

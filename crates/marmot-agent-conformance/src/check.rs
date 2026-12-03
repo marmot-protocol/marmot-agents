@@ -300,7 +300,7 @@ impl Checker {
             None => self.ended = true,
             Some(Output::SendFile(file)) => self.file(file),
             Some(Output::Event(emitted)) => self.event(emitted),
-            // What a harness says of its account shows nothing in a chat (D-193).
+            // What a harness says of its account shows nothing in a chat (D-195).
             Some(Output::Account(_)) => {}
         }
     }

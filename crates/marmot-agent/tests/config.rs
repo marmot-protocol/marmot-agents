@@ -114,7 +114,7 @@ fn the_folders_a_chat_may_use_are_whole_paths() {
 }
 
 // Codex may list the logins it works under, each by a plain name, once, and a whole path or one in
-// the home folder; any other harness refuses them (D-193).
+// the home folder; any other harness refuses them (D-195).
 #[test]
 fn the_accounts_are_named_once_and_only_codex_takes_them() {
     let text = |harness: &str, accounts: &str| {

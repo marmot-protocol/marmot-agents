@@ -131,13 +131,13 @@ pub struct Config {
     /// may read after an upgrade is put back names nothing it would refuse (D-134).
     #[serde(skip)]
     pub welcome: Option<crate::welcome::Welcome>,
-    /// The harness's logins the agent may work under, in the order it turns to them (D-193).
+    /// The harness's logins the agent may work under, in the order it turns to them (D-195).
     /// With none, the harness works under its own login, as before. Only for Codex so far.
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
 
-/// One login of the harness, which another home holds (D-193). The core never reads it: it
+/// One login of the harness, which another home holds (D-195). The core never reads it: it
 /// only starts the harness with that home.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

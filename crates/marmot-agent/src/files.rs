@@ -78,7 +78,7 @@ type Id = (u64, u64);
 pub struct Folders {
     allowed: Arc<Vec<Root>>,
     /// The folders no file inside may be sent from: the account home, unless the owner allows
-    /// it, and the home of each login of the harness the agent works under (D-193).
+    /// it, and the home of each login of the harness the agent works under (D-195).
     homes: Vec<Id>,
 }
 
@@ -150,7 +150,7 @@ impl Folders {
         if let (Some(home), Some(listed)) = (home, &config.files_from) {
             apart_from_home(listed, home)?;
         }
-        // A harness's logins are never sent, whatever the owner allows of the home (D-193).
+        // A harness's logins are never sent, whatever the owner allows of the home (D-195).
         let logins: Vec<PathBuf> = config.accounts.iter().map(|a| a.home.clone()).collect();
         Ok(Self::new(&config.file_folders(), home).guarding(&logins))
     }
@@ -163,7 +163,7 @@ impl Folders {
     }
 
     /// These folders, with no file inside any of `logins` sent either: the homes of the harness's
-    /// logins (D-193). One that is not there holds nothing.
+    /// logins (D-195). One that is not there holds nothing.
     pub fn guarding(mut self, logins: &[PathBuf]) -> Self {
         self.homes
             .extend(logins.iter().filter_map(|l| id_of_path(l)));
@@ -756,7 +756,7 @@ mod tests {
     }
 
     // The home of each of the harness's logins is kept out as the account home is, from the
-    // settings' folders and a chat's own (D-193).
+    // settings' folders and a chat's own (D-195).
     #[test]
     fn no_file_inside_a_harness_login_is_sent() {
         let (work, login) = holding_the_home();

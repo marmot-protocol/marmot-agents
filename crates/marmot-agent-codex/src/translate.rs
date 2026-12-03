@@ -343,7 +343,7 @@ impl Translator {
         self.turn_requests.get(turn).copied()
     }
 
-    /// Marks a `turn/start` just written for a core continuation as the agent's (D-194).
+    /// Marks a `turn/start` just written for a core continuation as the agent's (D-196).
     /// A `turn/steer` joins an existing turn without changing who started it.
     pub(crate) fn agent_starts(&mut self, id: i64) {
         if let Some((request, by, _)) = self.starts.last_mut()
