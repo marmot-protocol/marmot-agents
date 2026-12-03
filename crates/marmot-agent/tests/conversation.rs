@@ -1342,7 +1342,9 @@ fn a_control_whose_effect_never_shows_is_settled_in_the_end() {
     effect.settles = vec![seen.request.clone()];
     talk.emitted(effect);
 
+    assert!(!talk.is_overdue(1_119), "not yet");
     assert!(talk.overdue(1_119).is_empty(), "not yet");
+    assert!(talk.is_overdue(1_120));
     let mut settled = Vec::new();
     for _ in 0..2 {
         let (_, _, item) = the_item(&mut talk, |t| t.overdue(1_120));
@@ -1351,6 +1353,7 @@ fn a_control_whose_effect_never_shows_is_settled_in_the_end() {
     }
     settled.sort();
     assert_eq!(settled, vec![EventKey::from("r1"), EventKey::from("r2")]);
+    assert!(!talk.is_overdue(5_000), "each settled once");
     assert!(talk.overdue(5_000).is_empty(), "each settled once");
 }
 
@@ -1619,6 +1622,12 @@ fn an_item_that_opens_again_is_not_forgotten() {
     sent(
         &mut talk,
         &chat,
+        event("earlier", State::Done, turn()),
+        "e-earlier",
+    );
+    sent(
+        &mut talk,
+        &chat,
         event("task", State::Running, turn()),
         "e-task",
     );
@@ -1629,8 +1638,12 @@ fn an_item_that_opens_again_is_not_forgotten() {
     assert_eq!(again.version, 3);
     ack_all(&mut talk);
     // Open again, it is kept however many items finish after it: more than the core keeps, and
-    // more than it remembers the place of.
+    // more than it remembers the place of. Earlier finished items are still forgotten.
     finish_many(&mut talk, &chat, 5000);
+    assert!(
+        !kept_items(&talk).contains(&format!("{chat}/earlier")),
+        "reopening one item does not keep an earlier finished item"
+    );
     let (_, _, task) = the_item(&mut talk, |t| {
         t.emitted(emitted(&chat, event("task", State::Done, turn())))
     });
@@ -2488,6 +2501,104 @@ fn words_settle_what_fits_by_the_requests_events() {
     settled.dedup();
     assert_eq!(settled.len(), 60);
     assert!(failed_at_the_end(&mut talk).is_empty());
+}
+
+// Repeated settlement of the same request while words are still running is deduplicated, so it
+// does not consume tag budget and force other requests to spill over onto the turn.
+#[test]
+fn repeated_settles_on_held_words_do_not_consume_tag_budget() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    sent(
+        &mut talk,
+        &chat,
+        event("t1", State::Running, turn()),
+        "e-t1",
+    );
+    // 63 requests plus the `turn` tag is the exact 64-tag limit (`WORDS_TAGS_MAX`).
+    let requests: Vec<_> = (0..63)
+        .map(|n| interrupt_taken(&mut talk, &format!("r{n}")))
+        .collect();
+    let mut running = emitted(&chat, words(State::Running));
+    running.settles = vec![requests[0].clone()];
+    assert!(talk.emitted(running).is_empty());
+
+    let mut said = emitted(&chat, words(State::Done));
+    said.settles = requests;
+    let (_, settles) = the_words(&mut talk, |t| t.emitted(said));
+    assert_eq!(settles.len(), 63);
+}
+
+// The first chat message for an item still carries its settled requests directly even when
+// another item is waiting in the outbox.
+#[test]
+fn first_words_carry_settles_while_another_item_waits_in_outbox() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    // Queue the turn without marking it sent so another key sits in the outbox.
+    let turn_acts = talk.emitted(emitted(&chat, event("t1", State::Running, turn())));
+    assert_eq!(turn_acts.len(), 1);
+    let ask = request(direct(), "r1", OWNER, None, Asked::NewSession);
+    let Some(Act::Control(control)) = talk.asked(ask).into_iter().next() else {
+        panic!("no control")
+    };
+    assert!(talk.requested(&control.request, Ok(()), 0).is_empty());
+
+    let mut said = emitted(&chat, words(State::Done));
+    said.settles = vec![control.request];
+    let (_, settles) = the_words(&mut talk, |t| t.emitted(said));
+    assert_eq!(settles, vec![EventKey::from("r1")]);
+}
+
+// Refusing one message's queued words does not cancel a turn settlement emitted for a different
+// message whose own words were already sent.
+#[test]
+fn refusing_other_words_does_not_cancel_another_messages_turn_settlement() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let g = direct().group;
+    sent(
+        &mut talk,
+        &chat,
+        event("t1", State::Running, turn()),
+        "e-t1",
+    );
+    let (_, _) = the_words(&mut talk, |t| t.emitted(emitted(&chat, words(State::Done))));
+    talk.sent(&format!("{chat}/w1"), EventKey::from("e-w1"));
+
+    // Queue an unrelated message's words and leave them in the outbox.
+    let other_words = event("w2", State::Done, Body::Message(Message::default()));
+    assert_eq!(talk.emitted(emitted(&chat, other_words)).len(), 1);
+    let other_token = talk
+        .queued(&g)
+        .iter()
+        .find(
+            |(_, what)| matches!(what, Sending::Words { key, .. } if key == &format!("{chat}/w2")),
+        )
+        .map(|(token, _)| token.clone())
+        .expect("w2 words queued");
+
+    // Final unchanged `w1` settles `r1` through `t1`, with no queued `w1` words of its own.
+    let r1 = interrupt_taken(&mut talk, "r1");
+    let mut final_w1 = emitted(&chat, words(State::Done));
+    final_w1.settles = vec![r1];
+    let (_, _, turn_v2) = the_item(&mut talk, |t| t.emitted(final_w1));
+    assert_eq!(turn_v2.settles, vec![EventKey::from("r1")]);
+
+    // Refusing `w2` must leave `t1`'s settlement of `r1` untouched.
+    talk.refused(&other_token.send, false);
+    let turn_settles: Vec<EventKey> = talk
+        .queued(&g)
+        .iter()
+        .filter_map(|(_, what)| match what {
+            Sending::Item { key, item } if key == &format!("{chat}/t1") => {
+                Some(item.settles.clone())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(turn_settles, vec![EventKey::from("r1")]);
 }
 
 // Words that come again unchanged, and final, still settle what they name: the turn's next
@@ -4089,6 +4200,42 @@ fn a_subagents_work_goes_in_its_thread() {
     }
 }
 
+// A queued subagent item whose first event has not gone out yet keeps its subagent thread even
+// if a later version omits the subagent header.
+#[test]
+fn a_queued_subagent_item_keeps_its_thread_when_a_later_version_omits_subagent() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let g = direct().group;
+    sent(
+        &mut talk,
+        &chat,
+        event("task:s1", State::Running, subagent_task()),
+        &hex_id(1).0,
+    );
+    assert_eq!(
+        talk.emitted(emitted(
+            &chat,
+            of_subagent(event("cmd", State::Running, command()), "task:s1"),
+        ))
+        .len(),
+        1
+    );
+    assert_eq!(
+        talk.emitted(emitted(&chat, event("cmd", State::Done, command())))
+            .len(),
+        1
+    );
+    let Some((_, Sending::Item { item, .. })) = talk.next_send(&g) else {
+        panic!("expected queued command item")
+    };
+    assert_eq!(item.thread.as_ref().map(|t| &t.root), Some(&hex_id(1)));
+    assert_eq!(
+        item.thread.as_ref().and_then(|t| t.parent.as_ref()),
+        Some(&hex_id(1))
+    );
+}
+
 // An item keeps its thread across a restart: its next version, after the core starts again,
 // repeats the root's tags (D-133).
 #[test]
@@ -4826,6 +4973,36 @@ fn the_owners_chat_is_read_from_its_members_at_each_send() {
     let theirs = [PubKey::from(AGENT), PubKey::from(FRIEND)];
     again.members_now(&g, Some(&theirs));
     assert!(!queued_keys(&again, &g).contains(&format!("{chat}/r3")));
+}
+
+// When a held-back full-activity item settles a request and the chat has neither a turn nor a
+// session item to carry it, the core settles it with a `not_shown` warning notice titled "Done".
+#[test]
+fn a_held_back_item_without_a_turn_or_session_settles_with_a_not_shown_notice() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let g = direct().group;
+    let ask = request(direct(), "r1", OWNER, None, Asked::NewSession);
+    let Some(Act::Control(control)) = talk.asked(ask).into_iter().next() else {
+        panic!("no control")
+    };
+    assert!(talk.requested(&control.request, Ok(()), 0).is_empty());
+
+    let mut queued_cmd = emitted(&chat, event("cmd1", State::Done, command()));
+    queued_cmd.settles = vec![control.request];
+    assert_eq!(talk.emitted(queued_cmd).len(), 1);
+
+    // Someone joins before `cmd1` goes out, and there is no turn or session item to carry `r1`.
+    talk.members_now(&g, None);
+    let Some((_, Sending::Item { item, .. })) = talk.next_send(&g) else {
+        panic!("expected a not_shown notice")
+    };
+    assert_eq!(item.event.header().title, "Done");
+    assert!(matches!(
+        item.event.body(),
+        Body::Notice(n) if n.kind == NoticeKind::Warning && n.reason.as_deref() == Some("not_shown")
+    ));
+    assert_eq!(item.settles, vec![EventKey::from("r1")]);
 }
 
 // A send of the agent's full activity that MDK was handed before someone joined the owner's chat

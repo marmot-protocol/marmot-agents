@@ -1155,25 +1155,21 @@ impl Conversation {
                 .and_then(|m| self.messages.get(&m.0).cloned()),
             _ => None,
         };
-        let (first, first_token, version, thread) =
-            match self.saved.forgotten.iter().position(|f| f.key == key) {
-                Some(at) if !self.saved.items.contains_key(&key) => {
-                    let forgotten = self.saved.forgotten.remove(at).expect("found");
-                    let f = forgotten;
-                    (f.first, f.first_token, f.version, f.thread)
-                }
-                _ => (None, None, 0, None),
-            };
         // The subagent whose work it is, by its `task` item, from a driver whose harness tells
         // them apart (D-124).
         let subagent = (header.subagent.as_ref())
             .filter(|_| self.capabilities.subagents)
             .map(|task| format!("{chat}/{}", task.as_str()));
-        let record = self
-            .saved
-            .items
-            .entry(key.clone())
-            .or_insert_with(|| Record {
+        let record = self.saved.items.entry(key.clone()).or_insert_with(|| {
+            let (first, first_token, version, thread) =
+                match self.saved.forgotten.iter().position(|f| f.key == key) {
+                    Some(at) => {
+                        let f = self.saved.forgotten.remove(at).expect("found");
+                        (f.first, f.first_token, f.version, f.thread)
+                    }
+                    None => (None, None, 0, None),
+                };
+            Record {
                 group: group.clone(),
                 chat: chat.clone(),
                 first,
@@ -1187,7 +1183,8 @@ impl Conversation {
                 subagent: None,
                 thread,
                 main_chat: false,
-            });
+            }
+        });
         if record.first.is_none() && record.subagent.is_none() {
             record.subagent = subagent;
         }
