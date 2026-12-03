@@ -445,6 +445,8 @@ jobs:
       # The core's tests run the real Claude Code and Codex on the model double.
       - uses: ./.github/actions/harnesses
 
+      - uses: ./.github/actions/nextest
+
       - name: Install cargo-mutants
         # A tool CI runs, not a dependency of the code. To move to another release, change the
         # version and the checksum together: the checksum is the `digest` of this file on the
@@ -465,8 +467,12 @@ jobs:
 
       - name: The core's mutants, tonight's shard
         # cargo-mutants exits 2 when the tests missed a mutant, 3 when one timed out and 4 when the
-        # tests fail without one; each fails the job. The missed ones go to the issue: each is a
-        # file, a line and the change, nothing from a test's output.
+        # tests fail without one; each fails the job. Missed and timed-out mutants go to the issue:
+        # each is a file, a line and the change, nothing from a test's output; baseline or other
+        # non-zero exits are noted by exit code only.
+        # Runs through cargo-nextest's `mutants` profile (`.config/nextest.toml`) so a mutant stops
+        # on the first failing test and any single hanging test is terminated before hitting
+        # cargo-mutants's whole-suite timeout.
         # The simulator's hooks (`with_bugs`, the `bug_…` functions and their stubs without the
         # `sim-bugs` feature, `settles_only_from_items`) are left out: only the simulator puts a
         # bug back, so the core's tests cannot catch a change to them. Nor are the Kani proofs (the
@@ -486,17 +492,43 @@ jobs:
           echo "Shard ${shard} of 64." | tee -a "${GITHUB_STEP_SUMMARY}"
           status=0
           cargo mutants --package marmot-agent --all-features --in-place --no-shuffle \
+            --test-tool nextest --cargo-test-arg=--profile=mutants \
             --exclude-re '::(with_bugs|bug_[a-z_]+|settles_only_from_items)\b' --exclude-re '\bproofs::' \
             --shard "${shard}/64" --output target || status=$?
           missed=target/mutants.out/missed.txt
+          timed_out=target/mutants.out/timeout.txt
+          findings="${RUNNER_TEMP}/mutants-findings.txt"
+          : > "${findings}"
           if [ -s "${missed}" ]; then
             {
-              echo "findings<<END_OF_FINDINGS"
-              echo "Shard ${shard} of 64. Mutants the core's tests missed:"
+              echo "Mutants the core's tests missed:"
               sed 's/^/- /' "${missed}"
+            } >> "${findings}"
+          fi
+          if [ -s "${timed_out}" ]; then
+            if [ -s "${findings}" ]; then
+              echo "" >> "${findings}"
+            fi
+            {
+              echo "Mutants that timed out:"
+              sed 's/^/- /' "${timed_out}"
+            } >> "${findings}"
+          fi
+          if [ "${status}" -ne 0 ] && [ ! -s "${findings}" ]; then
+            if [ "${status}" -eq 4 ]; then
+              echo "Baseline tests failed without any mutation (cargo-mutants exited 4; see the job log)." >> "${findings}"
+            else
+              echo "cargo-mutants exited ${status} (see the job log)." >> "${findings}"
+            fi
+          fi
+          if [ -s "${findings}" ]; then
+            {
+              echo "findings<<END_OF_FINDINGS"
+              echo "Shard ${shard} of 64."
+              cat "${findings}"
               echo "END_OF_FINDINGS"
             } >> "${GITHUB_OUTPUT}"
-            sed 's/^/- /' "${missed}" >> "${GITHUB_STEP_SUMMARY}"
+            cat "${findings}" >> "${GITHUB_STEP_SUMMARY}"
           fi
           exit "${status}"
 
