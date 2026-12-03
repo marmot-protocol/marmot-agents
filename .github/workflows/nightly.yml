@@ -478,9 +478,9 @@ jobs:
         # `sim-bugs` feature, `settles_only_from_items`) are left out: only the simulator puts a
         # bug back, so the core's tests cannot catch a change to them. Nor are the Kani proofs (the
         # `proofs` modules, built only under `cfg(kani)`): the tests never build them, and the Kani
-        # job checks them. Hand-written `Debug::fmt` impls are also excluded: the privacy property
-        # tests already check they leak no secrets, and testing their formatting strings just for
-        # mutants adds low-signal churn. `--output target` writes target/mutants.out and leaves the
+        # job checks them. Hand-written `Debug::fmt` impls are also excluded: cargo-mutants only
+        # replaces their body with `Ok(Default::default())`, which prints nothing and produces
+        # low-signal churn (D-193). `--output target` writes target/mutants.out and leaves the
         # build beside it.
         # The shard is chosen from the day the run was created, not the day it runs: a run started
         # again the next day tests the same mutants, so the flaky job tracker (D-143) never
@@ -498,7 +498,7 @@ jobs:
             --test-tool nextest --cargo-test-arg=--profile=mutants \
             --exclude-re '::(with_bugs|bug_[a-z_]+|settles_only_from_items)\b' \
             --exclude-re '\bproofs::' \
-            --exclude-re '<impl .*std::fmt::Debug for .+>::fmt\b' \
+            --exclude-re '<impl .*\bDebug for .+>::fmt\b' \
             --shard "${shard}/64" --output target || status=$?
           missed=target/mutants.out/missed.txt
           timed_out=target/mutants.out/timeout.txt
@@ -610,8 +610,9 @@ jobs:
     steps:
       - name: Open or add to one issue per failed job
         # The issue holds the job's name, the run's link, the commit and the date, and what a job
-        # gives as its `findings` (the mutants missed, the cassettes due), nothing else from the
-        # logs: they stay behind the link, as CI printed them.
+        # gives as its `findings` (the timeouts, the cassettes due), nothing else from the logs:
+        # they stay behind the link, as CI printed them. Missed mutants go to a separate report-only
+        # tracking issue ("Nightly: Missed mutants", D-193).
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
