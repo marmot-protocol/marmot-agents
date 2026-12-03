@@ -1309,7 +1309,7 @@ Extended by
 [D-124](#d-124-what-keeps-subagents-reliable-closes-harnesses-that-do-not-tell-them-apart-and-late-joiners): when a
 harness stops, its session ends or the core restarts, every open `task` item is edited to `cancelled`.
 
-Amended by [D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped): the core continues a turn a
+Amended by [D-194](#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped): the core continues a turn a
 usage limit, or its move to another account, stopped.
 
 Decided 2026-11-21.
@@ -4554,7 +4554,7 @@ happens without the user seeing it first, and works with every setup.
 
 Decided 2026-12-03 by the project owner.
 
-## D-191 An agent can work under several accounts of its harness
+## D-193 An agent can work under several accounts of its harness
 
 **Decision.** The settings may list several logins of the agent's harness, each by a name and the folder that holds
 it:
@@ -4589,10 +4589,10 @@ no window and no word on whether the plan may be used changes nothing. The core 
   be used; a report of windows alone does not renew that word. Only the account the agent works under reports its use; use only grows until a window resets, so what
   another account last reported still holds, and it is ranked on that. A limit whose end Codex did not give is
   taken to last 30 minutes. A limit counts as over only once no window is used up either, and its end begins one
-  epoch ([D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+  epoch ([D-194](#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
 - The agent moves off an account that cannot be used to the best one that can, at once. Turns still running there,
   and prompts handed to Codex whose turn has not shown yet, have five minutes to end; then the core ends them and continues them under the next account
-  ([D-192](#d-192-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+  ([D-194](#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
 - Between turns, at most once an hour, the agent moves by its own choice when its account has used 90% of a
   window and another has not, or when another's weekly quota resets at least 12 hours sooner.
 - The best account is the one whose weekly window resets soonest, among those with at least a tenth of every
@@ -4619,10 +4619,10 @@ Decided 2026-12-01. The project owner asked for several subscriptions, with auto
 resets soonest used first; the builder chose the design ([#297](https://github.com/marmot-protocol/marmot-agents/issues/297),
 [#298](https://github.com/marmot-protocol/marmot-agents/issues/298)).
 
-## D-192 The core continues a turn a usage limit or a move stopped
+## D-194 The core continues a turn a usage limit or a move stopped
 
 **Decision.** A turn that a usage limit stopped, or that the core ended to move to another account
-([D-191](#d-191-an-agent-can-work-under-several-accounts-of-its-harness)), is owed a continuation. Once the agent
+([D-193](#d-193-an-agent-can-work-under-several-accounts-of-its-harness)), is owed a continuation. Once the agent
 can work again, the core sends the chat's session a prompt of its own: a fixed text telling the model its last
 turn stopped and to continue where it left off, and, after a move, that a command running then may have been cut
 off. The driver sends the text as it is, under no one's name, and the turn it starts is the agent's own. What is

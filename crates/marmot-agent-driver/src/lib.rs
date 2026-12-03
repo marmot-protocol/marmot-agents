@@ -103,7 +103,7 @@ pub enum Output {
     /// running turn, and tells the driver how it went through [`Driver::file_sent`].
     SendFile(SendFile),
     /// News of the account the harness works under: a usage limit reached, how much is used, or
-    /// a login that stopped working (D-191). Nothing is shown for it; the core chooses accounts
+    /// a login that stopped working (D-193). Nothing is shown for it; the core chooses accounts
     /// by it.
     Account(AccountNote),
 }

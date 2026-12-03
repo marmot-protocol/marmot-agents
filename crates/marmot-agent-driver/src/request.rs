@@ -103,7 +103,7 @@ pub struct Prompt {
     /// started, until the driver has taken a prompt or a new session for the chat (D-065).
     /// Otherwise none, and the prompt goes to the chat's current session, or a new one.
     pub session: Option<SessionId>,
-    /// Where the prompt comes from: a person, or the core continuing a stopped turn (D-192).
+    /// Where the prompt comes from: a person, or the core continuing a stopped turn (D-194).
     pub origin: crate::Origin,
 }
 

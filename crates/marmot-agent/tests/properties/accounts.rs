@@ -1,4 +1,4 @@
-//! The choice of account (D-191): over any accounts, any reports of their use and any time, the
+//! The choice of account (D-193): over any accounts, any reports of their use and any time, the
 //! agent never moves to an account it cannot use, always moves off one it cannot use when another
 //! can be used, moves by its own choice only between turns and at most once an hour, and with
 //! nothing reported takes the accounts in turn.

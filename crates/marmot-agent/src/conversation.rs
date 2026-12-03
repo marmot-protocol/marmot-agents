@@ -791,7 +791,7 @@ impl Conversation {
                 self.taken.insert(prompt.chat.id.0.clone());
                 Vec::new()
             }
-            // Nobody wrote the core's own continuation, so nobody is told (D-192).
+            // Nobody wrote the core's own continuation, so nobody is told (D-194).
             Err(_) if prompt.origin == Origin::Core => Vec::new(),
             Err(refusal) => {
                 let Some(group) = self.group_of(&prompt.chat.id.0) else {
@@ -2244,7 +2244,7 @@ impl Conversation {
     }
 
     /// A prompt from the core itself that continues `chat`'s session with `text`, as after a
-    /// usage limit stopped its turn (D-192): sent as it is, by no one, so the turn is the agent's
+    /// usage limit stopped its turn (D-194): sent as it is, by no one, so the turn is the agent's
     /// own. None for a chat the core no longer knows.
     pub fn continuation(&mut self, chat: &str, text: &str) -> Option<Prompt> {
         self.group_of(chat)?;

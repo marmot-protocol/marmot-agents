@@ -1,8 +1,8 @@
-//! Which of the harness's accounts the agent works under (D-191).
+//! Which of the harness's accounts the agent works under (D-193).
 //!
 //! An agent can list several logins of its harness. It works under one at a time. When that one
 //! reaches a usage limit, the agent moves to the next, and continues every turn the limit stopped
-//! (D-192). Between turns it may move to an account whose quota would otherwise reset unused.
+//! (D-194). Between turns it may move to an account whose quota would otherwise reset unused.
 //!
 //! The choice is a pure function of what the drivers reported, kept in [`Rotation`], and the
 //! time, so it is tested on its own:
@@ -54,7 +54,7 @@ pub struct Rotation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<String, Standing>,
     /// Goes up each time the account the agent works under becomes usable: by a move, or when
-    /// the limit it reached is over. A turn is continued at most once in each (D-192).
+    /// the limit it reached is over. A turn is continued at most once in each (D-194).
     #[serde(default)]
     pub epoch: u64,
     /// When the agent last moved by its own choice, in seconds since the Unix epoch.
@@ -107,7 +107,7 @@ pub struct Owed {
 
 impl Standing {
     /// Takes in what the harness reported of the account's use, read at `now`. A report with
-    /// nothing in it changes nothing (D-191).
+    /// nothing in it changes nothing (D-193).
     pub fn reported(&mut self, quota: &Quota, now: u64) {
         if quota.is_empty() {
             return;

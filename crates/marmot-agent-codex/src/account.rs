@@ -1,4 +1,4 @@
-//! Codex under one of several accounts (D-191): the home each account's Codex runs in, and what
+//! Codex under one of several accounts (D-193): the home each account's Codex runs in, and what
 //! Codex says of the account's limits.
 //!
 //! Each account keeps its own login in a Codex home of its own. Codex runs in a home made for
@@ -248,7 +248,7 @@ pub fn merged(known: Option<&Quota>, update: Quota) -> Quota {
     windows.sort_by_key(|w| w.minutes);
     Quota {
         windows,
-        // A word on whether the plan may be used holds only while recent (D-191): an update
+        // A word on whether the plan may be used holds only while recent (D-193): an update
         // that does not repeat it lets it lapse.
         usable: update.usable,
     }

@@ -286,7 +286,7 @@ pub struct Codex {
     unrouted: u64,
     /// The request reading the account's use, while it waits for its reply.
     quota_read: Option<i64>,
-    /// What the account's use was last said to be (D-191).
+    /// What the account's use was last said to be (D-193).
     quota: Option<Quota>,
 }
 
@@ -298,7 +298,7 @@ impl Codex {
     }
 
     /// [`Codex::start`], with the environment `launch` gives, such as one account's home, and
-    /// asks for that account's use (D-191).
+    /// asks for that account's use (D-193).
     pub async fn start_as(program: &str, setup: Setup, launch: &Launch) -> io::Result<Self> {
         let mut command = Command::new(program);
         for name in &launch.remove {
@@ -613,7 +613,7 @@ impl Codex {
     }
 
     /// Ends Codex and waits until it has exited, so the next Codex, as under another account,
-    /// never works on the sessions beside it (D-191). Codex is asked to end by closing its input,
+    /// never works on the sessions beside it (D-193). Codex is asked to end by closing its input,
     /// and killed if it has not ended `within` that.
     pub async fn finish(mut self, within: Duration) {
         self.writer = Box::new(tokio::io::sink());
@@ -1842,7 +1842,7 @@ impl Driver for Codex {
         let continuation = prompt.origin == Origin::Core;
         let purpose = |t: &Translator, _| {
             if continuation {
-                Purpose::Plain // The continuation names no person's message (D-192).
+                Purpose::Plain // The continuation names no person's message (D-194).
             } else {
                 Purpose::Prompt(message.clone(), t.turn().map(String::from))
             }

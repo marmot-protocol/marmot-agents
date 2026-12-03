@@ -1,6 +1,6 @@
 //! What a driver tells the core about the account its harness works under: its usage limits and
 //! how much of them is used. The core chooses the account; a driver only reports what its harness
-//! says. Nothing here holds a token: a harness keeps its own login (D-191).
+//! says. Nothing here holds a token: a harness keeps its own login (D-193).
 
 use crate::ChatId;
 
@@ -43,7 +43,7 @@ pub struct Window {
 
 impl Quota {
     /// Whether the quota says anything: a harness can report a window with no length or reset,
-    /// and such a report must not hide what was known (D-191).
+    /// and such a report must not hide what was known (D-193).
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty() && self.usable.is_none()
     }
@@ -63,7 +63,7 @@ pub enum Origin {
     /// A person's message.
     #[default]
     Person,
-    /// The core, continuing a turn that a usage limit or an account switch stopped (D-192). A
+    /// The core, continuing a turn that a usage limit or an account switch stopped (D-194). A
     /// driver sends its text as it is, with no sender's name, and shows the turn as the agent's.
     Core,
 }
