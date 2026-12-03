@@ -4515,3 +4515,20 @@ back, the old core sends it once more. That is rare and harmless, and accepted.
 
 Decided 2026-12-02. The project owner accepted the direction; the template's text and the limits are the
 builder's, for the owner to review in the pull request.
+
+## D-193 Nightly missed mutants are report-only and `Debug::fmt` is excluded
+
+**Decision.** Nightly mutation testing (`.github/workflows/nightly.yml`) treats missed mutants (`cargo-mutants`
+exit code 2 with non-empty `missed.txt`) as report-only: the job exits 0 so the nightly run stays green, and the
+report job opens or comments on a dedicated `Nightly: Missed mutants` issue (`nightly-mutants` label) with the
+shard and missed list. Timeouts (exit 3), baseline failures (exit 4), and any other error still fail the job and
+open `Nightly: Mutation testing failed` (`nightly-failure`). Hand-written `Debug::fmt` implementations are excluded
+from mutation (`--exclude-re '<impl .*\bDebug for .+>::fmt\b'`), while `Display::fmt` stays tested.
+
+**Why.** Walking 64 shards across a codebase that has not yet been swept once caused nightly CI to turn red almost
+every night on newly discovered test gaps, masking real nightly breakages (simulator bugs, fuzzer crashes, stale
+cassettes, timeouts, or broken baselines). Separating missed mutants into a report-only issue keeps a red nightly
+high-signal while still surfacing every missed mutant. For `Debug::fmt`, `cargo-mutants` only replaces the body
+with `Ok(Default::default())`, which prints nothing and creates busywork formatting tests.
+
+Decided 2026-12-03 by the project owner.

@@ -419,8 +419,8 @@ jobs:
     # The core's mutants, a 64th of them a night: on 2026-11-23 cargo-mutants 27.1.0 listed 1,649
     # (`cargo mutants --list -p marmot-agent`), about 26 a shard, and each needs the core's tests
     # built again and run, about three minutes. The shard is the day of the year modulo 64, so
-    # every shard runs about every two months. A mutant the tests miss or time out on, or a
-    # failing baseline, fails the job, and the issue lists what failed.
+    # every shard runs about every two months. Missed mutants are reported to a tracking issue
+    # without failing the job; timeouts and failing baselines fail the job and open a failure issue.
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
@@ -429,6 +429,7 @@ jobs:
       actions: read
     outputs:
       findings: ${{ steps.mutants.outputs.findings }}
+      missed: ${{ steps.mutants.outputs.missed }}
     env:
       # Each mutant changes one crate: an incremental build of it is faster. It changes no test.
       CARGO_INCREMENTAL: "1"
@@ -467,16 +468,20 @@ jobs:
 
       - name: The core's mutants, tonight's shard
         # cargo-mutants exits 2 when the tests missed a mutant, 3 when one timed out and 4 when the
-        # tests fail without one; each fails the job. Findings carry only file, line and change
-        # (or the exit code on a baseline failure), never test output (D-071).
+        # tests fail without one. Missed mutants (exit 2) are report-only so nightly stays green;
+        # timeouts (exit 3), baseline failures (exit 4) and other errors fail the job. Findings
+        # carry only file, line and change (or the exit code on a baseline failure), never test
+        # output (D-071).
         # Runs through cargo-nextest's `mutants` profile (`.config/nextest.toml`) so a mutant stops
         # immediately on the first failing test while cargo-mutants still owns timeout detection.
         # The simulator's hooks (`with_bugs`, the `bug_…` functions and their stubs without the
         # `sim-bugs` feature, `settles_only_from_items`) are left out: only the simulator puts a
         # bug back, so the core's tests cannot catch a change to them. Nor are the Kani proofs (the
         # `proofs` modules, built only under `cfg(kani)`): the tests never build them, and the Kani
-        # job checks them. `--output target` writes
-        # target/mutants.out and leaves the build beside it.
+        # job checks them. Hand-written `Debug::fmt` impls are also excluded: cargo-mutants only
+        # replaces their body with `Ok(Default::default())`, which prints nothing and produces
+        # low-signal churn (D-193). `--output target` writes target/mutants.out and leaves the
+        # build beside it.
         # The shard is chosen from the day the run was created, not the day it runs: a run started
         # again the next day tests the same mutants, so the flaky job tracker (D-143) never
         # takes a mutant missed in one shard and a pass of another for a flake.
@@ -491,25 +496,39 @@ jobs:
           status=0
           cargo mutants --package marmot-agent --all-features --in-place --no-shuffle \
             --test-tool nextest --cargo-test-arg=--profile=mutants \
-            --exclude-re '::(with_bugs|bug_[a-z_]+|settles_only_from_items)\b' --exclude-re '\bproofs::' \
+            --exclude-re '::(with_bugs|bug_[a-z_]+|settles_only_from_items)\b' \
+            --exclude-re '\bproofs::' \
+            --exclude-re '<impl .*\bDebug for .+>::fmt\b' \
             --shard "${shard}/64" --output target || status=$?
           missed=target/mutants.out/missed.txt
           timed_out=target/mutants.out/timeout.txt
-          findings="${RUNNER_TEMP}/mutants-findings.txt"
-          : > "${findings}"
+          exit_code="${status}"
+          if [ "${status}" -eq 2 ] && [ -s "${missed}" ]; then
+            exit_code=0
+          fi
           if [ -s "${missed}" ]; then
+            missed_out="${RUNNER_TEMP}/mutants-missed.txt"
             {
               echo "Mutants the core's tests missed:"
               sed 's/^/- /' "${missed}"
-            } >> "${findings}"
+            } > "${missed_out}"
+            {
+              echo "missed<<END_OF_MISSED"
+              echo "Shard ${shard} of 64."
+              cat "${missed_out}"
+              echo "END_OF_MISSED"
+            } >> "${GITHUB_OUTPUT}"
+            cat "${missed_out}" >> "${GITHUB_STEP_SUMMARY}"
           fi
+          findings="${RUNNER_TEMP}/mutants-findings.txt"
+          : > "${findings}"
           if [ -s "${timed_out}" ]; then
             {
               echo "Mutants that timed out:"
               sed 's/^/- /' "${timed_out}"
             } >> "${findings}"
           fi
-          if [ "${status}" -ne 0 ] && [ ! -s "${findings}" ]; then
+          if [ "${exit_code}" -ne 0 ] && [ ! -s "${findings}" ]; then
             if [ "${status}" -eq 4 ]; then
               echo "Baseline tests failed without any mutation (cargo-mutants exited 4; see the job log)." >> "${findings}"
             else
@@ -525,7 +544,7 @@ jobs:
             } >> "${GITHUB_OUTPUT}"
             cat "${findings}" >> "${GITHUB_STEP_SUMMARY}"
           fi
-          exit "${status}"
+          exit "${exit_code}"
 
       - name: Keep the results
         if: always()
@@ -591,8 +610,9 @@ jobs:
     steps:
       - name: Open or add to one issue per failed job
         # The issue holds the job's name, the run's link, the commit and the date, and what a job
-        # gives as its `findings` (the mutants missed, the cassettes due), nothing else from the
-        # logs: they stay behind the link, as CI printed them.
+        # gives as its `findings` (the timeouts, the cassettes due), nothing else from the logs:
+        # they stay behind the link, as CI printed them. Missed mutants go to a separate report-only
+        # tracking issue ("Nightly: Missed mutants", D-193).
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -615,6 +635,22 @@ jobs:
               *) echo "$1" ;;
             esac
           }
+          upsert_issue() {
+            local title="$1" issue_label="$2" color="$3" label_desc="$4" body="$5" footer="$6"
+            local number
+            number="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title \
+              --jq "map(select(.title == \"${title}\")) | first | .number // empty")"
+            if [ -n "${number}" ]; then
+              gh issue comment "${number}" --body "${body}"
+              echo "Added to #${number}: ${title}"
+            else
+              gh label create "${issue_label}" --force --color "${color}" --description "${label_desc}"
+              gh issue create --title "${title}" --label "${issue_label}" --body "${body}
+
+          ${footer}"
+              echo "Opened: ${title}"
+            fi
+          }
           day="$(date -u +%Y-%m-%d)"
           for job in $(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "${NEEDS}"); do
             title="Nightly: $(title_of "${job}") failed"
@@ -625,17 +661,23 @@ jobs:
 
           ${findings}"
             fi
-            number="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title \
-              --jq "map(select(.title == \"${title}\")) | first | .number // empty")"
-            if [ -n "${number}" ]; then
-              gh issue comment "${number}" --body "${body}"
-              echo "Added to #${number}: ${title}"
-            else
-              gh label create "${LABEL}" --force --color d93f0b \
-                --description "Automated issue opened when a nightly CI job fails"
-              gh issue create --title "${title}" --label "${LABEL}" --body "${body}
-
-          This issue is opened by .github/workflows/nightly.yml, which adds a comment each night the job fails again. Close it once the job passes."
-              echo "Opened: ${title}"
-            fi
+            upsert_issue \
+              "${title}" \
+              "${LABEL}" \
+              "d93f0b" \
+              "Automated issue opened when a nightly CI job fails" \
+              "${body}" \
+              "This issue is opened by .github/workflows/nightly.yml, which adds a comment each night the job fails again. Close it once the job passes."
           done
+          missed="$(jq -r '.mutants.outputs.missed // empty' <<< "${NEEDS}")"
+          if [ -n "${missed}" ]; then
+            upsert_issue \
+              "Nightly: Missed mutants" \
+              "nightly-mutants" \
+              "fbca04" \
+              "Automated issue reporting missed mutants from nightly CI" \
+              "Nightly mutation testing found missed mutants on ${day}, at commit ${SHA}: ${RUN_URL}
+
+          ${missed}" \
+              "This issue is opened by .github/workflows/nightly.yml, which adds a comment each night a shard finds missed mutants without failing the nightly run. Close it once the listed mutants are addressed."
+          fi
