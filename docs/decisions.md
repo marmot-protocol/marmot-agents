@@ -4490,6 +4490,9 @@ Decided 2026-12-02. The project owner asked for one prompt for every harness, ex
 agent; the guide's steps and the stricter `--owner` check are the builder's, for the owner to review in the pull
 request.
 
+Its rules on `sudo` and approval settings are replaced by
+[D-194](#d-194-the-setup-prompt-asks-for-admin-steps-and-setting-changes-in-the-plan-instead-of-forbidding-them).
+
 ## D-192 The agent welcomes its owner once, in their two-person chat
 
 **Decision.** On a first install, the installer writes `welcome.md` into the agent's folder, beside
@@ -4530,5 +4533,20 @@ every night on newly discovered test gaps, masking real nightly breakages (simul
 cassettes, timeouts, or broken baselines). Separating missed mutants into a report-only issue keeps a red nightly
 high-signal while still surfacing every missed mutant. For `Debug::fmt`, `cargo-mutants` only replaces the body
 with `Ok(Default::default())`, which prints nothing and creates busywork formatting tests.
+
+Decided 2026-12-03 by the project owner.
+
+## D-194 The setup prompt asks for admin steps and setting changes in the plan, instead of forbidding them
+
+**Decision.** The setup prompt and [`INSTALL.md`](../INSTALL.md) no longer tell the agent never to run `sudo` or
+gain admin rights another way, nor to keep its approval settings on. Instead the one plan the user approves names
+every step that needs admin rights, and why, and every change to the agent's own approval, sandbox or permission
+settings, and the agent runs them only as approved. The prompt no longer suggests curl for reading the guide. The
+rest of [D-191](#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it) stands.
+
+**Why.** Setups differ: on some computers the agent may run `sudo`, and some users run their agent with its
+approvals off. A rule the setup could not follow made the agent stop or argue with the user instead of
+installing. Putting those steps in the approved plan keeps what the rules protected, that nothing powerful
+happens without the user seeing it first, and works with every setup.
 
 Decided 2026-12-03 by the project owner.
