@@ -419,8 +419,8 @@ jobs:
     # The core's mutants, a 64th of them a night: on 2026-11-23 cargo-mutants 27.1.0 listed 1,649
     # (`cargo mutants --list -p marmot-agent`), about 26 a shard, and each needs the core's tests
     # built again and run, about three minutes. The shard is the day of the year modulo 64, so
-    # every shard runs about every two months. A mutant the tests miss fails the job, and the
-    # issue lists the mutants missed.
+    # every shard runs about every two months. A mutant the tests miss or time out on, or a
+    # failing baseline, fails the job, and the issue lists what failed.
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
@@ -467,12 +467,10 @@ jobs:
 
       - name: The core's mutants, tonight's shard
         # cargo-mutants exits 2 when the tests missed a mutant, 3 when one timed out and 4 when the
-        # tests fail without one; each fails the job. Missed and timed-out mutants go to the issue:
-        # each is a file, a line and the change, nothing from a test's output; baseline or other
-        # non-zero exits are noted by exit code only.
+        # tests fail without one; each fails the job. Findings carry only file, line and change
+        # (or the exit code on a baseline failure), never test output (D-071).
         # Runs through cargo-nextest's `mutants` profile (`.config/nextest.toml`) so a mutant stops
-        # on the first failing test and any single hanging test is terminated before hitting
-        # cargo-mutants's whole-suite timeout.
+        # immediately on the first failing test while cargo-mutants still owns timeout detection.
         # The simulator's hooks (`with_bugs`, the `bug_…` functions and their stubs without the
         # `sim-bugs` feature, `settles_only_from_items`) are left out: only the simulator puts a
         # bug back, so the core's tests cannot catch a change to them. Nor are the Kani proofs (the
@@ -506,9 +504,6 @@ jobs:
             } >> "${findings}"
           fi
           if [ -s "${timed_out}" ]; then
-            if [ -s "${findings}" ]; then
-              echo "" >> "${findings}"
-            fi
             {
               echo "Mutants that timed out:"
               sed 's/^/- /' "${timed_out}"

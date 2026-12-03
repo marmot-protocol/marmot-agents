@@ -3573,16 +3573,16 @@ mod tests {
                     let desk = OnDesk::start(driver);
                     for n in 0..before {
                         desk.side.say(&format!("hi {n}"));
-                        assert_eq!(recv_in_time(&mut seen).await, format!("hi {n}"));
+                        assert_eq!(seen.recv().await.unwrap(), format!("hi {n}"));
                     }
                     desk.side.say("/new");
-                    assert_eq!(recv_in_time(&mut seen).await, "/new");
+                    assert_eq!(seen.recv().await.unwrap(), "/new");
                     // The clock moves on only when told: the core always has more to read.
                     for _ in 0..130 {
                         tokio::time::advance(Duration::from_secs(1)).await;
                     }
                     desk.side.say("still there?");
-                    assert_eq!(recv_in_time(&mut seen).await, "still there?");
+                    assert_eq!(seen.recv().await.unwrap(), "still there?");
                     noisy.store(false, SeqCst);
                     let settled = || {
                         (desk.side.notices.lock().unwrap().iter())
@@ -3602,11 +3602,7 @@ mod tests {
                     noisy.store(true, SeqCst);
                     tokio::time::advance(Duration::from_secs(1)).await;
                     let _ = desk.stop.send(());
-                    tokio::time::timeout(Duration::from_secs(60), desk.running)
-                        .await
-                        .expect("the core ends in time")
-                        .unwrap()
-                        .unwrap();
+                    desk.running.await.unwrap().unwrap();
                 });
             }
             let _ = done.send(());
@@ -3668,15 +3664,19 @@ mod tests {
         }
 
         async fn next_event(&mut self) -> Option<Output> {
-            // Cap total events so a broken core that stops yielding between saves cannot spin
-            // indefinitely while the paused clock never reaches `ends`.
+            // Cap total events so a broken core that stops yielding between saves fails loudly
+            // instead of spinning indefinitely while the paused clock never reaches `ends`.
             const MAX_EVENTS: u64 = 1_000;
             let Some(chat) = self.chat.clone() else {
                 return std::future::pending().await;
             };
-            if Instant::now() >= self.ends || self.said >= MAX_EVENTS {
+            if Instant::now() >= self.ends {
                 return None;
             }
+            assert!(
+                self.said < MAX_EVENTS,
+                "the core took {MAX_EVENTS} events without letting the clock move"
+            );
             self.said += 1;
             Some(words(chat, self.said))
         }
