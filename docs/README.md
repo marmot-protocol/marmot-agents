@@ -88,6 +88,8 @@ Details and reasons are in [`design/drivers.md`](design/drivers.md).
 | --- | --- |
 | What is being built, and in what order? | [`plan.md`](plan.md) |
 | How do I try what is built? | [`try.md`](try.md) |
+| How does an agent install itself? | [`../INSTALL.md`](../INSTALL.md) |
+| How do I use an agent from White Noise? | [`using.md`](using.md) |
 | How does an install of today's connectors move over? | [`move.md`](move.md) |
 | What is true of the system now? | [`current-state.md`](current-state.md) |
 | What have we decided, and why? | [`decisions.md`](decisions.md) |

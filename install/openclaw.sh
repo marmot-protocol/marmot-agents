@@ -296,6 +296,11 @@ json_field() {
         });' "$1" 2>/dev/null || true
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    say "I run in your OpenClaw gateway, which keeps its own workspace and approval settings."
+}
+
 harness_summary() {
     say ""
     files_from_summary

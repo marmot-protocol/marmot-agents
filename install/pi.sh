@@ -70,4 +70,13 @@ harness_env() {
     say "MODEL_NAME=$MODEL"
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    if [ "$CONTAINER" = 1 ]; then
+        say "Pi asks nobody before a tool runs, and works in a throwaway container."
+    else
+        say "Pi asks nobody before a tool runs, and acts with your rights on this computer."
+    fi
+}
+
 main "$@"

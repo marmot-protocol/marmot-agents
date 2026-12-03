@@ -28,4 +28,9 @@ harness_settings() {
     say "cwd = $(toml_str "$CWD")"
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    say "OpenCode asks here when its own permission settings say to."
+}
+
 main "$@"

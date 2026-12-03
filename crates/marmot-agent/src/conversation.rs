@@ -568,6 +568,9 @@ const JOINED_TITLE: &str = "Session";
 /// Its text.
 const JOINED_TEXT: &str = "No session has started yet.";
 
+/// What the key of the welcome, the agent's words to its owner once (D-192), starts with.
+const WELCOME: &str = "welcome/";
+
 /// The conversation: every rule about people, sessions and items.
 pub struct Conversation {
     agent: PubKey,
@@ -1328,9 +1331,22 @@ impl Conversation {
 
     fn set_owners(&mut self, group: &GroupKey, owners: bool) {
         self.owners.insert(group.clone(), owners);
+        if !owners {
+            // The welcome goes only to the owner's two-person chat, whatever the settings send
+            // the agent's full activity to (D-192). One MDK was handed is asked after
+            // ([`Conversation::handed_otherwise`]).
+            (self.saved.outbox)
+                .retain(|q| !(q.group == *group && q.tried_at.is_none() && welcome(q)));
+        }
         if !self.sent_everything(group) {
             self.hold_back(group);
         }
+    }
+
+    /// Whether `queued` is the welcome, and its chat, as MDK last said, is not the owner's
+    /// two-person chat (D-192).
+    fn welcome_misplaced(&self, queued: &Queued) -> bool {
+        welcome(queued) && self.owners.get(&queued.group) != Some(&true)
     }
 
     /// Whether the group is sent the agent's full activity: the owner's two-person chat with it,
@@ -1398,6 +1414,7 @@ impl Conversation {
                 let unknown = q.bare.is_none();
                 q.tried_at.is_some()
                     && ((!everything && self.full_activity_only(q))
+                        || self.welcome_misplaced(q)
                         || (Self::native(q) && (unknown || self.bare(q) == everything)))
             })
     }
@@ -1411,6 +1428,11 @@ impl Conversation {
             return;
         };
         let group = self.saved.outbox[at].group.clone();
+        // The welcome, which goes nowhere but the owner's two-person chat, is dropped (D-192).
+        if self.welcome_misplaced(&self.saved.outbox[at]) {
+            self.saved.outbox.remove(at);
+            return;
+        }
         let everything = self.sent_everything(&group);
         if everything || !self.full_activity_only(&self.saved.outbox[at]) {
             self.saved.outbox[at].bare = Some(!everything);
@@ -2414,6 +2436,26 @@ impl Conversation {
         })
     }
 
+    /// Queues `text`, the welcome, in `group`, which the program found to be the owner's
+    /// two-person chat with the agent and said so ([`Conversation::members_now`]), after what is
+    /// queued there, its session item among it (D-192): the agent's ordinary words, of no turn,
+    /// as an older core would send them too (D-022, D-134). Nothing stands in for it if it is
+    /// dropped, and it is dropped unsent if the chat is not the owner's two-person chat when it is
+    /// tried.
+    pub fn welcome(&mut self, group: &GroupKey, text: &str) -> Vec<Act> {
+        let key = format!("{WELCOME}{}", self.make_id("core"));
+        let what = Sending::Words {
+            key,
+            text: text.to_string(),
+            turn: None,
+            remark: false,
+            edit: None,
+            settles: Vec::new(),
+            thread: None,
+        };
+        vec![self.queue_as(group, what, None, true)]
+    }
+
     /// The chat's session item now: the one the core noted, or, in a state from before it noted
     /// one, the item of the chat's session.
     fn current_session(&self, chat: &str) -> Option<String> {
@@ -2631,6 +2673,11 @@ fn folder_setting(folder: &std::path::Path) -> Setting {
         options: None,
         approve: true,
     }
+}
+
+/// Whether `queued` is the welcome (D-192).
+fn welcome(queued: &Queued) -> bool {
+    queued.what.key().starts_with(WELCOME)
 }
 
 /// Whether `record` is the session item the core sends a chat on joining, which names no session

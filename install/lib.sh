@@ -58,6 +58,7 @@ wss://relay.us.whitenoise.chat"
 #   harness_env        (optional) prints KEY=value lines for the service's environment
 #   harness_summary    (optional) prints what the person does next, after the summary
 #   harness_uninstall  (optional) removes what the install added outside the agent's folder
+#   harness_note       (optional) prints one line about the harness for the welcome (write_welcome)
 
 # ---------------------------------------------------------------------------------------------------
 # Output
@@ -143,8 +144,7 @@ xml_escape() {
 # ---------------------------------------------------------------------------------------------------
 # Keys
 
-# Whether a text looks like a public key, in hex or as an npub. An npub's checksum is checked by
-# `marmot-agent key`, which also turns it into hex, once the core is at hand (install_core).
+# Whether a text looks like a public key, in hex or as an npub; key_hex checks an npub's checksum.
 owner_shape() {
     local key
     key=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
@@ -155,6 +155,90 @@ owner_shape() {
             ;;
         *) [ ${#key} -eq 64 ] && [ -z "${key//[0-9a-f]/}" ] ;;
     esac
+}
+
+# A public key, in hex or as an npub, as lower-case hex; nothing, and failure, for anything else. An
+# npub's checksum is checked (BIP-173), so two keys are compared as keys, whichever way each is written.
+# An npub is all lower case or all upper case, as BIP-173 asks and `marmot-agent key` checks.
+key_hex() {
+    local key
+    case $1 in
+        [nN][pP][uU][bB]1*) [ "$1" = "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" ] ||
+            [ "$1" = "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" ] || return 1 ;;
+    esac
+    key=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    owner_shape "$key" || return 1
+    case $key in
+        npub1*) npub_hex "${key#npub1}" ;;
+        *) printf '%s\n' "$key" ;;
+    esac
+}
+
+# BIP-173's checksum of the five-bit values given, after the prefix "npub" (each letter's high bits, a
+# zero, its low bits).
+npub_polymod() {
+    local sum=1 top v g j
+    for v in 3 3 3 3 0 14 16 21 2 "$@"; do
+        top=$((sum >> 25))
+        sum=$((((sum & 0x1ffffff) << 5) ^ v))
+        j=0
+        for g in 996825010 642813549 513874426 1027748829 705979059; do
+            [ $(((top >> j) & 1)) -eq 0 ] || sum=$((sum ^ g))
+            j=$((j + 1))
+        done
+    done
+    printf '%s\n' "$sum"
+}
+
+NPUB_SET=qpzry9x8gf2tvdw0s3jn54khce6mua7l
+
+# The data part of an npub, which owner_shape has checked is 58 letters of bech32's set, as hex.
+npub_hex() {
+    local data=$1 values="" acc=0 bits=0 hex="" i rest
+    i=0
+    while [ $i -lt 58 ]; do
+        rest=${NPUB_SET%%"${data:i:1}"*}
+        values="$values ${#rest}"
+        i=$((i + 1))
+    done
+    # shellcheck disable=SC2086 # one value per word
+    [ "$(npub_polymod $values)" -eq 1 ] || return 1
+    # The 52 letters before the six of the checksum hold the key's 32 bytes, five bits a letter.
+    for i in $values; do
+        [ ${#hex} -lt 64 ] || break
+        acc=$(((acc << 5) | i))
+        bits=$((bits + 5))
+        if [ $bits -ge 8 ]; then
+            bits=$((bits - 8))
+            hex=$hex$(printf '%02x' $(((acc >> bits) & 255)))
+            acc=$((acc & ((1 << bits) - 1)))
+        fi
+    done
+    # The four bits left over are padding, which BIP-173 has be zero.
+    [ "$acc" -eq 0 ] || return 1
+    printf '%s\n' "$hex"
+}
+
+# A public key in hex (64 characters) as an npub, for White Noise, where a person starts a chat with one.
+hex_npub() {
+    local hex=$1 values="" acc=0 bits=0 i sum out=npub1 v
+    i=0
+    while [ $i -lt 64 ]; do
+        acc=$(((acc << 8) | 16#${hex:i:2}))
+        bits=$((bits + 8))
+        while [ $bits -ge 5 ]; do
+            bits=$((bits - 5))
+            values="$values $(((acc >> bits) & 31))"
+        done
+        acc=$((acc & ((1 << bits) - 1)))
+        i=$((i + 2))
+    done
+    values="$values $(((acc << (5 - bits)) & 31))"
+    # shellcheck disable=SC2086 # one value per word
+    sum=$(($(npub_polymod $values 0 0 0 0 0 0) ^ 1))
+    for i in 5 4 3 2 1 0; do values="$values $(((sum >> (5 * i)) & 31))"; done
+    for v in $values; do out=$out${NPUB_SET:v:1}; done
+    printf '%s\n' "$out"
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -1707,7 +1791,6 @@ install_core() {
     if [ "$DRY_RUN" -eq 1 ] && [ -n "$CONNECTOR_VERSION" ]; then
         say "would download marmot-agent-$CONNECTOR_TRACK.tar.gz ($CONNECTOR_VERSION) from $MA_RELEASES and check it against SHA256SUMS"
     fi
-    owner_hex "$binary"
     if [ "$DRY_RUN" -eq 1 ]; then
         say "would copy the support files of $HARNESS_TITLE to $MA_LIB"
         MA_STAGE=$MA_LIB
@@ -1766,17 +1849,6 @@ install_core() {
     if [ -n "$connector_tree" ]; then
         rm -rf "${MA_STAGE:?}/$HARNESS_SUPPORT"
         (cd "$connector_tree" && tar -cf - "$HARNESS_SUPPORT") | (cd "$MA_STAGE" && tar -xf -)
-    fi
-}
-
-# A new agent's owner, in hex: an npub is read by the core about to be installed, which checks it.
-owner_hex() {
-    case $OWNER in npub1* | NPUB1*) ;; *) return 0 ;; esac
-    [ ! -f "$MA_SETTINGS" ] || return 0
-    if [ -x "$1" ]; then
-        OWNER=$("$1" key "$OWNER" 2>/dev/null) || die "--owner must be a public key in hex (64 characters) or an npub"
-    else
-        say "would read the owner's npub with marmot-agent key"
     fi
 }
 
@@ -1841,6 +1913,72 @@ update_settings() {
             }
             print out rest
         }' "$MA_SETTINGS" | put "$MA_SETTINGS" 600
+}
+
+# The owner the agent's settings name, as written. Only a plain key in quotes before the first table is read,
+# and none after a multi-line string, which could hold a line that looks like it.
+settings_owner() {
+    awk '/^[[:space:]]*\[/ || /"""|\047\047\047/ { exit }
+        /^[[:space:]]*owner[[:space:]]*=/ { sub(/^[[:space:]]*owner[[:space:]]*=[[:space:]]*/, ""); print; exit }' "$MA_SETTINGS" |
+        sed -n -e 's/^"\([0-9A-Za-z]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' \
+            -e "s/^'\([0-9A-Za-z]*\)'[[:space:]]*\(#.*\)\{0,1\}\$/\1/p"
+}
+
+# An --owner given to an agent that has settings must be the owner they name, compared as keys (hex or
+# npub): the run stops otherwise, before anything is changed or the service (re)started, so a prompt or a
+# person that names one owner never installs or restarts an agent that obeys another.
+check_kept_owner() {
+    local given kept
+    [ -n "$OWNER_GIVEN" ] || return 0
+    given=$(key_hex "$OWNER") || die "--owner must be a public key in hex (64 characters) or an npub"
+    kept=$(key_hex "$(settings_owner)") ||
+        die "$MA_SETTINGS names no owner this script can read, to compare with --owner: nothing was changed. Check it there, then run this again"
+    [ "$given" = "$kept" ] ||
+        die "the agent \"$NAME\" belongs to another owner than --owner, as $MA_SETTINGS says: nothing was changed. For a new agent of this owner, give another --name"
+    say "the agent's owner in $MA_SETTINGS is the one given with --owner"
+}
+
+# The welcome the agent sends its owner once, in their two-person chat (D-192): the reviewed template
+# beside this script, with the harness's title and note put in as they are, written into the agent's
+# folder on a first install alone, before its settings, so a first install run again after it stopped
+# part way still has it. One there already, as one the person edited, is kept. The core reads it, and notes
+# beside it, in the file welcomed, that the owner was sent it.
+write_welcome() {
+    local template=$MA_HERE/welcome.md file=$MA_AGENT_DIR/welcome.md note=""
+    [ "$MA_FIRST" -eq 1 ] || return 0
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        say "keeping the welcome in $file"
+        return 0
+    fi
+    if [ ! -f "$template" ]; then
+        warn "there is no welcome.md beside this script: the agent sends its owner no welcome"
+        return 0
+    fi
+    if declare -F harness_note >/dev/null; then note=$(harness_note); fi
+    # Put in as they are: no character in them means anything to awk or the shell here.
+    TITLE=$HARNESS_TITLE NOTE=$note awk '
+        # With no note, its line goes, and the empty line after it.
+        $0 == "{{HARNESS_NOTE}}" && ENVIRON["NOTE"] == "" { gone = 1; next }
+        gone && $0 == "" { gone = 0; next }
+        {
+            gone = 0
+            line = $0
+            out = ""
+            # Each placeholder is found in the template, never in what was put in before it.
+            for (;;) {
+                t = index(line, "{{HARNESS_TITLE}}")
+                n = index(line, "{{HARNESS_NOTE}}")
+                if (t == 0 && n == 0) break
+                if (n == 0 || (t > 0 && t < n)) {
+                    out = out substr(line, 1, t - 1) ENVIRON["TITLE"]
+                    line = substr(line, t + 17)
+                } else {
+                    out = out substr(line, 1, n - 1) ENVIRON["NOTE"]
+                    line = substr(line, n + 16)
+                }
+            }
+            print out line
+        }' "$template" | put "$file" 600
 }
 
 # Whether `marmot-agent import` wrote the agent's settings, from today's connector of the harness that
@@ -2223,7 +2361,7 @@ takes() {
 # shellcheck disable=SC2034 # MODEL and MODEL_URL are read by the harness scripts
 parse_args() {
     DRY_RUN=0 ASSUME_YES=0 NO_SERVICE=0 NO_START=0 UNINSTALL=0 FROM_SOURCE=0
-    BINARY_FROM="" VERSION="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" RELAYS="" LOCAL_RELAY="" CWD=""
+    BINARY_FROM="" VERSION="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" OWNER_GIVEN="" RELAYS="" LOCAL_RELAY="" CWD=""
     MODEL_KEY="" MODEL="" MODEL_URL="" PERMISSION_MODE="" GOOSE_MODE="" SET_CWD=0 SET_KEY=""
     CONTAINER="" REPLACE_PLUGIN=0 CWD_WHAT=""
     while [ $# -gt 0 ]; do
@@ -2234,7 +2372,7 @@ parse_args() {
                 [ $# -ge 2 ] || die "$1 needs a value"
                 no_control "$1" "$2"
                 case $1 in
-                    --owner) OWNER=$2 ;;
+                    --owner) OWNER=$2 OWNER_GIVEN=1 ;;
                     --cwd) CWD=$2 ;;
                     --name) NAME=$2 ;;
                     --display-name) DISPLAY=$2 ;;
@@ -2396,7 +2534,7 @@ settle_values() {
     case $GOOSE_MODE in "" | approve | auto) ;; *) die "--goose-mode takes approve or auto" ;; esac
     case $MODEL_URL in "" | http://?* | https://?*) ;; *) die "--model-url must start with http:// or https://" ;; esac
     if [ -f "$MA_SETTINGS" ]; then
-        [ -z "$OWNER" ] || warn "the agent already has settings; --owner is ignored (edit $MA_SETTINGS)"
+        check_kept_owner
         # The settings that are kept say where the harness runs; a run again does not change that.
         if [ -n "$CONTAINER_GIVEN" ] && [ "$(saved_choice CONTAINER)" != 1 ]; then
             die "the agent \"$NAME\" runs the $HARNESS_TITLE on your PATH; to run it in a container, install another agent with --name, or remove $MA_AGENT_DIR to start again"
@@ -2432,8 +2570,8 @@ settle_values() {
         OWNER=$(ask "Your public key (hex or npub)" "")
     fi
     [ -n "$OWNER" ] || die "give your public key with --owner"
-    owner_shape "$OWNER" || die "--owner must be a public key in hex (64 characters) or an npub"
-    case $OWNER in npub1* | NPUB1*) ;; *) OWNER=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]') ;; esac
+    # In hex, an npub's checksum checked: a mistyped key stops the dry run, before anything is built.
+    OWNER=$(key_hex "$OWNER") || die "--owner must be a public key in hex (64 characters) or an npub"
     [ "$HARNESS_KIND" != plugin ] || return 0
     if [ -z "$CWD" ] && can_ask; then
         CWD=$(ask "The folder $HARNESS_TITLE works in" "$HOME/marmot-agent/$NAME")
@@ -2740,6 +2878,9 @@ main() {
         die "--replace-plugin is for an install moved over from today's connector: first run marmot-agent import <its home> --settings $MA_SETTINGS (docs/move.md), then this again"
     fi
 
+    # Whether this is the agent's first install: it has no settings yet (write_welcome).
+    MA_FIRST=0
+    [ -f "$MA_SETTINGS" ] || MA_FIRST=1
     settle_values
     # What choose_files_from finds, for a harness whose plugin states no folder for the agent's files.
     FILES_CHOSEN=0 FILES_KEPT=0 FILES_ALSO=0 FILES_ADD=0 FILES_FROM="" FILES_WHY=""
@@ -2776,6 +2917,7 @@ main() {
     else
         mkdir -p "$CWD"
     fi
+    write_welcome
     write_settings
     save_choices
     init_agent
@@ -2803,7 +2945,13 @@ summary() {
         say "The agent \"$NAME\" ($HARNESS_TITLE) is installed."
     fi
     if [ -s "$MA_AGENT_DIR/public-key" ]; then
-        say "Its public key, to invite it to a chat: $(cat "$MA_AGENT_DIR/public-key")"
+        local key
+        key=$(cat "$MA_AGENT_DIR/public-key")
+        say "Its public key, to invite it to a chat: $key"
+        # White Noise starts a chat with an npub; key_hex also takes a hand-written key in upper case.
+        if key=$(key_hex "$key"); then
+            say "The same key as an npub: $(hex_npub "$key")"
+        fi
     fi
     say "Its settings: $MA_SETTINGS"
     if [ "$NO_SERVICE" -eq 1 ]; then

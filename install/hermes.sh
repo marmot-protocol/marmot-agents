@@ -151,6 +151,11 @@ harness_connect() {
     fi
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    say "I run in your Hermes gateway, and Hermes may also send its tool steps as messages, in groups too."
+}
+
 harness_summary() {
     say ""
     files_from_summary

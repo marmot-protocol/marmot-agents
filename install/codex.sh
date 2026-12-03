@@ -29,4 +29,9 @@ harness_settings() {
     say "# approval_policy = \"on-request\"     # or \"untrusted\", \"on-failure\", \"never\""
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    say "Codex works in its folder, within its sandbox, and asks here when its approval settings say to."
+}
+
 main "$@"

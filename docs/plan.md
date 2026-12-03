@@ -127,6 +127,11 @@ Built so far, provisional until the owner accepts what others can see:
   same for Hermes and OpenClaw against the real gateways in containers, with today's plugin in them, through
   `install/hermes.sh` and `install/openclaw.sh` with `--replace-plugin`. It needs Docker and runs when asked; the
   gateways' model is a scripted one the test serves.
+- **An agent that installs itself.** [`INSTALL.md`](../INSTALL.md) is the guide an agent follows when its user
+  asks it, from a prompt the app gives, to connect itself to White Noise
+  ([D-191](decisions.md#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it)), and the agent
+  welcomes its owner once in their two-person chat
+  ([D-192](decisions.md#d-192-the-agent-welcomes-its-owner-once-in-their-two-person-chat)). Built.
 - **An agent sending a file.** A driver asks the core to send a file, and the core sends it from an allowed
   folder as an encrypted attachment tagged with its turn. Codex, Claude Code, Pi and the ACP agents (OpenCode,
   Goose and Cursor, through an MCP server the ACP driver serves on the loopback address,

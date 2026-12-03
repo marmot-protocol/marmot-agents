@@ -13,6 +13,7 @@
 //! - [`files`]: which files the agent may send, and reading them (D-090).
 //! - [`chat_folder`]: which folder a chat may move its harness to (D-101).
 //! - [`import`]: taking over one of today's connector installs (D-089).
+//! - [`welcome`]: the message the agent sends its owner once (D-192).
 
 pub mod activity;
 pub mod carrier;
@@ -28,6 +29,7 @@ pub mod ready;
 pub mod rights;
 pub mod run;
 pub mod socket;
+pub mod welcome;
 
 pub use activity::FullActivity;
 pub use conversation::{

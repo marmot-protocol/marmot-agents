@@ -46,6 +46,22 @@ AGENT_KEY = "cd" * 32
 # NIP-19's own example.
 NPUB = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
 NPUB_HEX = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def npub_with(data: list) -> str:
+    """An npub of the 52 five-bit values given, with its BIP-173 checksum, whatever they hold."""
+    def polymod(values):
+        chk = 1
+        for v in values:
+            top = chk >> 25
+            chk = (chk & 0x1ffffff) << 5 ^ v
+            for i, g in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+                chk ^= g if (top >> i) & 1 else 0
+        return chk
+    hrp = [ord(c) >> 5 for c in "npub"] + [0] + [ord(c) & 31 for c in "npub"]
+    sum_ = polymod(hrp + data + [0] * 6) ^ 1
+    return "npub1" + "".join(BECH32[v] for v in data + [(sum_ >> 5 * (5 - i)) & 31 for i in range(6)])
 SYSTEM_PATH = "/usr/bin:/bin"
 # A model endpoint and a model, which a harness in a container needs and has no default for (D-100).
 MODEL = ["--model-url", "https://models.example/v1", "--model", "some/model"]
@@ -543,8 +559,9 @@ class Machine:
         path.write_text(text)
         path.chmod(0o755)
 
-    def run(self, harness: str, *args: str, env=None, check=True, stop=None) -> subprocess.CompletedProcess:
-        """Runs an install script; with stop, a signal and a step (see STOPPED), stops it there."""
+    def run(self, harness: str, *args: str, env=None, check=True, stop=None, here=HERE) -> subprocess.CompletedProcess:
+        """Runs an install script, from this folder or another; with stop, a signal and a step (see
+        STOPPED), stops it there."""
         environment = {
             "HOME": str(self.home),
             "PATH": f"{self.bin}:{SYSTEM_PATH}",
@@ -552,12 +569,12 @@ class Machine:
             "LANG": "C",
         }
         environment.update(env or {})
-        script = ["bash", str(HERE / f"{harness}.sh")]
+        script = ["bash", str(here / f"{harness}.sh")]
         if stop is not None:
             signal, step = stop
             self.steps.write_text("0\n")
             environment.update({"STOP_SIGNAL": signal, "STOP_AT": str(step), "STOP_COUNT": str(self.steps)})
-            script = ["bash", "-c", STOPPED, str(HERE / f"{harness}.sh")]
+            script = ["bash", "-c", STOPPED, str(here / f"{harness}.sh")]
         result = subprocess.run(
             [*script, *args],
             env=environment,
@@ -1116,12 +1133,145 @@ class Install(unittest.TestCase):
     def test_bad_owner(self):
         m = Machine(self)
         bad = NPUB[:-1] + ("q" if NPUB[-1] != "q" else "p")
-        for owner in ("abc", bad, "zz" * 32):
-            with self.subTest(owner=owner):
-                result = m.run("codex", "--yes", "--owner", owner, "--binary", str(m.core), check=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("--owner must be a public key", result.stderr)
+        data = [BECH32.index(c) for c in NPUB[5:-6]]
+        padded = npub_with(data[:-1] + [data[-1] | 1])
+        mixed = "npub1" + NPUB[5:].upper()
+        for owner in ("abc", bad, "zz" * 32, padded, mixed):
+            for dry in ((), ("--dry-run",)):
+                with self.subTest(owner=owner, dry=dry):
+                    # A mistyped npub stops a first install's dry run too, before anything is built.
+                    result = m.run("codex", "--yes", "--owner", owner, "--binary", str(m.core), *dry,
+                                   check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--owner must be a public key", result.stderr)
+                    self.assertNotIn("would", result.stdout)
         self.assertEqual(m.files(), [])
+        self.assertEqual(m.calls(), [])
+        # An npub in capitals is the same key, kept in hex.
+        m.run("opencode", "--yes", "--owner", NPUB.upper(), "--binary", str(m.core), "--no-service",
+              "--cwd", str(m.home / "work"))
+        self.assertIn(f'owner = "{NPUB_HEX}"', (m.data / "agents/opencode/settings.toml").read_text())
+
+    def test_a_first_install_writes_the_welcome(self):
+        """D-192: the reviewed template, with the harness's title and note, in the agent's folder."""
+        m = Machine(self)
+        out = m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service")).stdout
+        # The agent's key as an npub too, which White Noise starts a chat with (BIP-173, checked by hand).
+        self.assertIn("The same key as an npub: npub1ehxumnwdehxumnwdehxumnwdehxumnwdehxumnwdehxumnwdehxskccvaq",
+                      out)
+        welcome = m.data / "agents/codex/welcome.md"
+        text = welcome.read_text()
+        self.assertEqual(mode(welcome), 0o600)
+        self.assertNotIn("{{", text)
+        self.assertTrue(text.startswith("**Hello! I'm your Codex agent.**"))
+        self.assertIn("\nCodex works in its folder", text)
+        self.assertIn("/docs/using.md", text)
+        self.assertLessEqual(len(text), 1000, "short enough to read in a chat")
+        # The template goes with the support files, so a run of the installed script finds it too.
+        self.assertEqual((m.data / "lib/install/welcome.md").read_text(), (HERE / "welcome.md").read_text())
+        self.assertNotIn(str(m.home), text, "no path of this computer")
+
+    def test_the_welcome_template_is_filled_as_it_is(self):
+        """What the title and the note hold is put in as written: nothing in them means anything to awk, sed
+        or the shell, and a placeholder in one is not filled in again."""
+        m = Machine(self)
+        root = m.dir / "checkout"
+        shutil.copytree(HERE, root / "install", ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+        shutil.copy(ROOT / "LICENSE", root / "LICENSE")
+        title = r"Co&dex \1 $(touch pwned) `id` {{HARNESS_NOTE}} %s \\"
+        note = r"Note & \0 $HOME ${PATH} {{HARNESS_TITLE}} \n | / ' \""
+        script = root / "install/codex.sh"
+        text = script.read_text()
+        text = text.replace("HARNESS_TITLE=Codex\n", f"HARNESS_TITLE={shlex.quote(title)}\n", 1)
+        text = text.replace("harness_note() {\n", f"harness_note() {{\n    printf '%s\\n' {shlex.quote(note)}\n    return 0\n", 1)
+        script.write_text(text)
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service"), here=root / "install")
+        welcome = (m.data / "agents/codex/welcome.md").read_text()
+        self.assertTrue(welcome.startswith(f"**Hello! I'm your {title} agent.**"), welcome)
+        self.assertIn(f"\n{note}\n", welcome)
+        self.assertFalse((m.dir / "pwned").exists() or (m.home / "pwned").exists())
+
+    def test_a_welcome_without_a_note_drops_its_line(self):
+        m = Machine(self)
+        root = m.dir / "checkout"
+        shutil.copytree(HERE, root / "install", ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+        shutil.copy(ROOT / "LICENSE", root / "LICENSE")
+        script = root / "install/codex.sh"
+        script.write_text(script.read_text().replace("harness_note() {", "unused_note() {", 1))
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service"), here=root / "install")
+        welcome = (m.data / "agents/codex/welcome.md").read_text()
+        template = (HERE / "welcome.md").read_text()
+        self.assertEqual(welcome, template.replace("{{HARNESS_TITLE}}", "Codex").replace("{{HARNESS_NOTE}}\n\n", ""))
+
+    def test_a_plugin_harness_writes_the_welcome(self):
+        m = Machine(self)
+        (m.home / ".hermes").mkdir()
+        (m.home / ".hermes/config.yaml").write_text("{}")
+        m.run("hermes", *m.args("hermes", "--binary", str(m.core)))
+        text = (m.data / "agents/hermes/welcome.md").read_text()
+        self.assertIn("I'm your Hermes agent.", text)
+        self.assertIn("Hermes may also send its tool steps as messages", text)
+
+    def test_a_run_again_keeps_the_welcome(self):
+        """The person's edit stays, and an agent installed before the welcome existed is not given one: it
+        has greeted its owner its own way already."""
+        m = Machine(self)
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service"))
+        welcome = m.data / "agents/codex/welcome.md"
+        welcome.write_text("my own welcome\n")
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service"))
+        self.assertEqual(welcome.read_text(), "my own welcome\n")
+        welcome.unlink()
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service"))
+        self.assertFalse(welcome.exists(), "only a first install writes it")
+
+    def test_a_dry_run_shows_the_welcome(self):
+        m = Machine(self)
+        out = m.run("codex", *m.args("codex", "--binary", str(m.core), "--dry-run")).stdout
+        self.assertIn(f"would write {m.data}/agents/codex/welcome.md (mode 600):", out)
+        self.assertIn("    | **Hello! I'm your Codex agent.**", out)
+        self.assertEqual(m.files(), [])
+
+    def test_another_owner_stops_a_run_again(self):
+        """--owner given to an agent that has settings must name the owner they hold, compared as keys,
+        or the run stops before it changes anything or starts the service again."""
+        m = Machine(self)
+        m.run("opencode", "--yes", "--owner", NPUB, "--binary", str(m.core), "--cwd", str(m.home / "work"))
+        agent = m.data / "agents/opencode"
+        settings = (agent / "settings.toml").read_text()
+        # The same key, as hex in either case or as the npub, is the same owner.
+        indented = settings.replace(f'owner = "{NPUB_HEX}"', f'  owner = "{NPUB_HEX}"')
+        self.assertNotEqual(indented, settings)
+        (agent / "settings.toml").write_text(indented)
+        for same in (NPUB_HEX, NPUB_HEX.upper(), NPUB, NPUB.upper()):
+            with self.subTest(owner=same):
+                m.log.write_text("")
+                out = m.run("opencode", "--yes", "--owner", same, "--binary", str(m.core)).stdout
+                self.assertIn("is the one given with --owner", out)
+                self.assertIn("systemctl --user restart marmot-agent-opencode.service", m.calls())
+        (agent / "settings.toml").write_text(settings)
+        before = m.files()
+        stamps = {p: p.stat().st_mtime_ns for p in agent.iterdir()}
+        data = [BECH32.index(c) for c in NPUB[5:-6]]
+        self.assertEqual(npub_with(data), NPUB)
+        padded = npub_with(data[:-1] + [data[-1] | 1])
+        mixed = "npub1" + NPUB[5:].upper()
+        for other in (OWNER, "npub1" + "q" * 58, padded, mixed, ""):
+            with self.subTest(owner=other):
+                m.log.write_text("")
+                result = m.run("opencode", "--yes", "--owner", other, "--binary", str(m.core), check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue("belongs to another owner than --owner" in result.stderr
+                                or "--owner must be a public key" in result.stderr, result.stderr)
+                self.assertEqual(m.calls(), [], "no service is stopped or started")
+                self.assertEqual(m.files(), before)
+                self.assertEqual({p: p.stat().st_mtime_ns for p in agent.iterdir()}, stamps)
+                self.assertEqual((agent / "settings.toml").read_text(), settings)
+        # Settings whose owner cannot be read stop it too, rather than pass unchecked.
+        (agent / "settings.toml").write_text(settings.replace(f'owner = "{NPUB_HEX}"', "owner = 42"))
+        result = m.run("opencode", "--yes", "--owner", NPUB, "--binary", str(m.core), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("names no owner this script can read", result.stderr)
 
     def test_owner_is_required_without_a_person(self):
         m = Machine(self)

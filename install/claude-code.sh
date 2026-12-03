@@ -57,4 +57,13 @@ harness_connector() {
     say "    --home $(sh_quote "$MA_HOME") --cwd $(sh_quote "$CWD") --permission-mode $(sh_quote "$PERMISSION_MODE")"
 }
 
+# One line about the harness for the welcome the agent sends its owner (write_welcome).
+harness_note() {
+    if [ "$PERMISSION_MODE" = default ]; then
+        say "Claude Code asks here before each action its permission mode does not allow."
+    else
+        say "Claude Code asks here only when the permission mode it was installed with says to."
+    fi
+}
+
 main "$@"
