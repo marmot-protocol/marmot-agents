@@ -138,16 +138,15 @@ impl Standing {
 
     /// Whether the agent can work under the account at `now`.
     pub fn usable_at(&self, now: u64) -> bool {
-        let fresh = now.saturating_sub(self.read_at) <= FRESH_SECS;
         !self.logged_out
             && self.limited_until.is_none_or(|until| until <= now)
             && !(self.windows_at(now).iter()).any(|w| w.used_percent >= 100.0)
-            && !(fresh && self.usable == Some(false))
+            && self.plan_blocked_until(now).is_none()
     }
 
     /// When the account can be used again, if it cannot now.
     pub fn usable_from(&self, now: u64) -> Option<u64> {
-        if self.usable_at(now) || self.logged_out {
+        if self.logged_out {
             return None;
         }
         let used_up = (self.windows_at(now).iter())
@@ -155,12 +154,22 @@ impl Standing {
             .map(|w| w.resets_at)
             .max();
         let limit = self.limited_until.filter(|u| *u > now);
-        let at = limit.into_iter().chain(used_up).max();
-        Some(at.unwrap_or(now + UNKNOWN_LIMIT_SECS).max(now + 60))
+        limit
+            .into_iter()
+            .chain(used_up)
+            .chain(self.plan_blocked_until(now))
+            .max()
+            .map(|at| at.max(now + 60))
+    }
+
+    fn plan_blocked_until(&self, now: u64) -> Option<u64> {
+        (self.usable == Some(false))
+            .then(|| self.read_at.saturating_add(FRESH_SECS + 1))
+            .filter(|until| *until > now)
     }
 
     /// How the account ranks, lowest first: nearly used up last, then the soonest weekly reset,
-    /// then the soonest five-hour reset, each to the hour.
+    /// then the soonest five-hour reset.
     fn rank(&self, now: u64) -> (bool, u64, u64) {
         let windows = self.windows_at(now);
         let nearly = windows
@@ -173,7 +182,7 @@ impl Standing {
         let reset = |ws: Vec<&SavedWindow>| ws.iter().map(|w| w.resets_at).min();
         let weekly = reset(long).unwrap_or(now + WEEK_SECS);
         let short = reset(short).unwrap_or(now + WEEK_SECS);
-        (nearly, weekly / 3600, short / 3600)
+        (nearly, weekly, short)
     }
 }
 
@@ -230,7 +239,10 @@ impl Rotation {
         let mut usable: Vec<&String> = (names.iter())
             .filter(|n| self.standing(n).usable_at(now))
             .collect();
-        usable.sort_by_key(|n| (self.standing(n).rank(now), after(n)));
+        usable.sort_by_key(|n| {
+            let (nearly, weekly, short) = self.standing(n).rank(now);
+            (nearly, weekly / 3600, short / 3600, after(n))
+        });
         let mine = self.standing(current);
         if !mine.usable_at(now) {
             return match usable.first() {
@@ -244,19 +256,18 @@ impl Rotation {
         if !idle || self.moved_at.is_some_and(|t| now < t + MOVE_GAP_SECS) {
             return Choice::Stay;
         }
-        let Some(best) = usable.first().filter(|b| **b != current) else {
-            return Choice::Stay;
-        };
-        let (theirs, ours) = (self.standing(best).rank(now), mine.rank(now));
-        let nearly_used = ours.0 && !theirs.0;
-        let sooner = !theirs.0 && (theirs.1 + SOONER_SECS / 3600) <= ours.1;
-        if nearly_used || sooner {
-            Choice::Move {
-                to: (*best).clone(),
+        let (mine_nearly, mine_weekly, _) = mine.rank(now);
+        // An earlier entry in the same ranked hour may miss the exact reset threshold.
+        let best = usable.into_iter().filter(|n| *n != current).find(|n| {
+            let (nearly, weekly, _) = self.standing(n).rank(now);
+            !nearly && (mine_nearly || mine_weekly.saturating_sub(weekly) >= SOONER_SECS)
+        });
+        match best {
+            Some(best) => Choice::Move {
+                to: best.clone(),
                 forced: false,
-            }
-        } else {
-            Choice::Stay
+            },
+            None => Choice::Stay,
         }
     }
 
@@ -392,6 +403,75 @@ mod tests {
         rotation.moved("a1", NOW, true);
         rotation.current = Some("a0".into());
         assert_eq!(rotation.choose(&names, NOW + HOUR - 1, true), Choice::Stay);
+    }
+
+    #[test]
+    fn a_voluntary_move_requires_twelve_full_hours_between_resets() {
+        let names = names(2);
+        let mine = NOW + 24 * HOUR;
+        let mut rotation = Rotation::default();
+        rotation
+            .accounts
+            .entry("a0".into())
+            .or_default()
+            .reported(&quota(&[(10080, 20.0, mine)]), NOW);
+        for (their_reset, decision) in [
+            (mine - SOONER_SECS + 1, Choice::Stay),
+            (
+                mine - SOONER_SECS,
+                Choice::Move {
+                    to: "a1".into(),
+                    forced: false,
+                },
+            ),
+        ] {
+            rotation
+                .accounts
+                .entry("a1".into())
+                .or_default()
+                .reported(&quota(&[(10080, 20.0, their_reset)]), NOW);
+            assert_eq!(rotation.choose(&names, NOW, true), decision);
+        }
+    }
+
+    #[test]
+    fn a_voluntary_move_can_skip_an_ineligible_account_in_the_same_ranked_hour() {
+        let names = names(3);
+        let mut rotation = Rotation::default();
+        for (name, reset) in [
+            ("a0", NOW + 24 * HOUR + 30 * 60),
+            ("a1", NOW + 12 * HOUR + 59 * 60),
+            ("a2", NOW + 12 * HOUR),
+        ] {
+            rotation
+                .accounts
+                .entry(name.into())
+                .or_default()
+                .reported(&quota(&[(10080, 20.0, reset)]), NOW);
+        }
+        assert_eq!(
+            rotation.choose(&names, NOW, true),
+            Choice::Move {
+                to: "a2".into(),
+                forced: false,
+            }
+        );
+    }
+
+    #[test]
+    fn the_wake_waits_for_a_fresh_plan_denial_to_expire() {
+        let mut standing = Standing {
+            usable: Some(false),
+            read_at: NOW,
+            limited_until: Some(NOW + 27 * 60),
+            ..Standing::default()
+        };
+        let observed_at = NOW + 25 * 60;
+        let stale_at = NOW + FRESH_SECS + 1;
+        assert_eq!(standing.usable_from(observed_at), Some(stale_at));
+        standing.limited_until = None;
+        assert_eq!(standing.usable_from(observed_at), Some(stale_at));
+        assert_eq!(standing.usable_from(stale_at), None);
     }
 
     #[test]

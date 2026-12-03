@@ -2235,10 +2235,14 @@ impl Conversation {
         newest(false).or_else(|| newest(true))
     }
 
-    /// The chats whose turn is running: a turn shown and not yet ended.
+    /// The chats with a running turn, including work delegated to a subagent.
     pub fn chats_running(&self) -> BTreeSet<String> {
         (self.saved.items.values())
-            .filter(|r| r.open() && matches!(r.last.body(), Body::Turn(_)))
+            .filter(|r| {
+                r.open()
+                    && (matches!(r.last.body(), Body::Turn(_))
+                        || matches!(r.last.body(), Body::Task(task) if task.kind == "subagent"))
+            })
             .map(|r| r.chat.clone())
             .collect()
     }

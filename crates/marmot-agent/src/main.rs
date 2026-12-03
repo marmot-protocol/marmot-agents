@@ -14,7 +14,7 @@
 
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
-use marmot_agent::config::Config;
+use marmot_agent::config::{AccountConfig, Config};
 use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::run::{Core, Store, serve};
@@ -23,6 +23,7 @@ use marmot_agent_acp::Acp;
 use marmot_agent_codex::{Codex, Launch, shadow_home, shadow_of};
 use marmot_agent_pi::Pi;
 use marmot_app::AccountSetupRequest;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -238,6 +239,7 @@ async fn codex_accounts(
     live: marmot::Subscribed<<Marmot as marmot::Side>::Events>,
     stop: &mut std::pin::Pin<Box<impl std::future::Future<Output = ()>>>,
 ) -> Result<(), String> {
+    check_account_homes(&config.accounts)?;
     let names: Vec<String> = config.accounts.iter().map(|a| a.name.clone()).collect();
     let base = codex_home().ok_or("the Codex home could not be found")?;
     let shadows = config.home.join("codex-homes");
@@ -313,6 +315,62 @@ async fn codex_accounts(
         if next.rotation.current(&names) == Some(under.as_str()) {
             return Ok(());
         }
+    }
+}
+
+/// Each configured account needs a distinct login home. Compare directory paths after resolving
+/// aliases, before preparing any shadows or changing rotation state.
+fn check_account_homes(accounts: &[AccountConfig]) -> Result<(), String> {
+    let mut homes = HashSet::new();
+    for account in accounts {
+        let home = account.home.canonicalize().map_err(|why| {
+            format!(
+                "the home for the account {} could not be opened: {why}",
+                account.name
+            )
+        })?;
+        if !home.is_dir() {
+            return Err(format!(
+                "the home for the account {} is not a directory",
+                account.name
+            ));
+        }
+        if !homes.insert(home) {
+            return Err(format!(
+                "the account {} shares a login home with another account",
+                account.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_home_aliases_cannot_be_used_as_distinct_logins() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("login");
+        let alias = root.path().join("alias");
+        std::fs::create_dir(&login).unwrap();
+        std::os::unix::fs::symlink(&login, &alias).unwrap();
+        let accounts = [
+            AccountConfig {
+                name: "first".into(),
+                home: login,
+            },
+            AccountConfig {
+                name: "second".into(),
+                home: alias,
+            },
+        ];
+        assert!(check_account_homes(&accounts[..1]).is_ok());
+        assert_eq!(
+            check_account_homes(&accounts).unwrap_err(),
+            "the account second shares a login home with another account"
+        );
     }
 }
 

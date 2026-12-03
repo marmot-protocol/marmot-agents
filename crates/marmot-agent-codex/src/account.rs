@@ -119,14 +119,36 @@ pub fn shadow_home(shadow: &Path, account: &Path, base: &Path) -> io::Result<()>
     }
     for file in LOGIN {
         let place = shadow.join(file);
-        if place.symlink_metadata().is_ok() && !is_link(&place) {
-            let secs = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
-                .map_or(0, |d| d.as_secs());
-            std::fs::rename(&place, shadow.join(format!("{file}.kept-{secs}")))?;
+        let target = account.join(file);
+        match std::fs::read_link(&place) {
+            Ok(to) if to == target => continue,
+            Ok(_) => std::fs::remove_file(&place)?,
+            Err(_) if place.symlink_metadata().is_ok_and(|m| m.is_file()) => {
+                let secs = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+                    .map_or(0, |d| d.as_secs());
+                keep_login(&place, &shadow.join(format!("{file}.kept-{secs}")))?;
+            }
+            Err(_) => {}
         }
-        link(&account.join(file), &place)?;
+        std::os::unix::fs::symlink(target, place)?;
     }
     Ok(())
+}
+
+/// Keeps the displaced login without overwriting an earlier backup, even when two backups have
+/// the same timestamp. Removing the old name leaves the contents under the new one.
+fn keep_login(place: &Path, backup: &Path) -> io::Result<()> {
+    for suffix in 0.. {
+        let mut candidate = backup.as_os_str().to_os_string();
+        if suffix != 0 {
+            candidate.push(format!("-{suffix}"));
+        }
+        match std::fs::hard_link(place, candidate) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result.and_then(|()| std::fs::remove_file(place)),
+        }
+    }
+    unreachable!()
 }
 
 fn is_link(path: &Path) -> bool {
@@ -385,6 +407,23 @@ mod tests {
             })
             .expect("kept aside");
         assert_eq!(std::fs::read_to_string(kept.path()).expect("read"), "login");
+    }
+
+    #[test]
+    fn two_login_backups_with_the_same_timestamp_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("auth.json");
+        let backup = dir.path().join("auth.json.kept-1");
+        for login in ["first", "second"] {
+            std::fs::write(&place, login).unwrap();
+            keep_login(&place, &backup).unwrap();
+            assert!(!place.exists());
+        }
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "first");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("auth.json.kept-1-1")).unwrap(),
+            "second"
+        );
     }
 
     #[test]

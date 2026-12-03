@@ -4575,8 +4575,8 @@ account. `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are taken ou
 key or token stands in for the login, and Codex is told to keep the login in its file, not in the system's
 keyring, whose entry would be the shadow home's own. A login file found in a shadow home is kept aside under
 another name, never deleted. The service's Codex home may hold one of the accounts' logins. Every shadow home is
-made when the agent starts, so an account whose home cannot have one, such as a shadow home, its own or another account's, stops the
-start and is named. One Codex ends before the next starts.
+made when the agent starts. A login home inside the shadow directory, or one shared by two configured accounts,
+stops the start and the error names the account. One Codex ends before the next starts.
 
 The driver reports what Codex says of the account: a usage limit Codex will not retry (`usageLimitExceeded`), a
 login that no longer works (`unauthorized`), the use of each window of the bucket Codex's own models count
@@ -4590,13 +4590,15 @@ no window and no word on whether the plan may be used changes nothing. The core 
   another account last reported still holds, and it is ranked on that. A limit whose end Codex did not give is
   taken to last 30 minutes. A limit counts as over only once no window is used up either, and its end begins one
   epoch ([D-194](#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
-- The agent moves off an account that cannot be used to the best one that can, at once. Turns still running there,
-  and prompts handed to Codex whose turn has not shown yet, have five minutes to end; then the core ends them and continues them under the next account
-  ([D-194](#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
-- Between turns, at most once an hour, the agent moves by its own choice when its account has used 90% of a
-  window and another has not, or when another's weekly quota resets at least 12 hours sooner.
-- The best account is the one whose weekly window resets soonest, among those with at least a tenth of every
-  window left; then the soonest five-hour reset; then the next after the current one in the settings' order. With
+- When the agent finds a usable account to replace one it cannot use, it starts the move. It gives running turns,
+  including subagents, and prompts whose turns have yet to show up to five minutes to finish. It then switches and
+  continues any work it interrupted ([D-194](#d-194-the-core-continues-a-turn-a-usage-limit-or-a-move-stopped)).
+- Between turns, at most once an hour, the agent can move to an account below 90% in every window. The
+  current account must have used at least 90% in a window, or the new account's weekly quota must reset
+  at least 12 hours sooner.
+- An account that has used at least 90% of a window ranks after accounts below 90% in every window, and is still
+  eligible for a forced move. Within each set, rank by the soonest weekly reset, then the soonest five-hour reset,
+  both to the hour, then the next after the current one in the settings' order. With
   nothing reported, that takes the accounts in turn. A window of a day or longer counts as the weekly one; an
   account that reported none ranks as if its weekly reset were a week away.
 - A login that stopped working is not chosen until the agent starts again: log in to it, then restart the agent.

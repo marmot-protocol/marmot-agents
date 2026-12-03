@@ -11,7 +11,7 @@ use marmot_agent_driver::{
     AccountNote, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MidTurn, Origin,
     Output, Prompt, Refusal, Sessions,
 };
-use marmot_agent_events::body::{Body, StartedBy, Turn};
+use marmot_agent_events::body::{Body, Session, StartedBy, Task, Turn};
 use marmot_agent_events::{AgentEvent, Header, State};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -51,7 +51,7 @@ impl Driver for Stub {
             resume: true,
             approvals: false,
             files_in: FilesIn::None,
-            subagents: false,
+            subagents: true,
             stop_subagent: false,
             approval_commands: Vec::new(),
         }
@@ -77,22 +77,33 @@ impl Driver for Stub {
 
 /// A turn in `chat`, in `state`, started by the person or by the agent.
 fn turn(chat: &ChatId, turn: &str, seq: u64, state: State, by: StartedBy) -> Output {
-    let header = Header {
-        harness: "stub".into(),
-        session: Some("s1".into()),
-        turn: Some(turn.into()),
-        subagent: None,
-        item: turn.into(),
-        seq,
-        state,
-        title: "turn".into(),
-        text: "turn".into(),
-    };
     let body = Body::Turn(Turn {
         started_by: by,
         duration_ms: None,
         usage: None,
     });
+    item(chat, turn, Some(turn), seq, state, body)
+}
+
+fn item(
+    chat: &ChatId,
+    item: &str,
+    turn: Option<&str>,
+    seq: u64,
+    state: State,
+    body: Body,
+) -> Output {
+    let header = Header {
+        harness: "stub".into(),
+        session: Some("s1".into()),
+        turn: turn.map(Into::into),
+        subagent: None,
+        item: item.into(),
+        seq,
+        state,
+        title: item.into(),
+        text: item.into(),
+    };
     Output::Event(Emitted {
         event: AgentEvent::new(header, body, None).unwrap(),
         chat: Some(chat.clone()),
@@ -149,8 +160,43 @@ async fn a_turn_a_limit_stopped_goes_on_under_the_next_account() {
     let prompt = within(30, || seen.lock().unwrap().first().cloned()).await;
     assert_eq!(prompt.origin, Origin::Person);
     let id = prompt.chat.id.clone();
+    let session = Session {
+        harness_version: "stub".into(),
+        settings: Vec::new(),
+        actions: Vec::new(),
+        commands: Vec::new(),
+        title: None,
+        rights: None,
+        label: None,
+        owner: None,
+    };
     outputs
-        .send(turn(&id, "t1", 1, State::Running, StartedBy::User))
+        .send(item(
+            &id,
+            "session:s1",
+            None,
+            1,
+            State::Running,
+            Body::Session(session),
+        ))
+        .unwrap();
+    outputs
+        .send(turn(&id, "t1", 2, State::Running, StartedBy::User))
+        .unwrap();
+    let worker = Task {
+        kind: "subagent".into(),
+        description: None,
+        subject: None,
+    };
+    outputs
+        .send(item(
+            &id,
+            "task:worker",
+            Some("t1"),
+            3,
+            State::Running,
+            Body::Task(worker.clone()),
+        ))
         .unwrap();
     let limited = AccountNote::Limited {
         chat: Some(id.clone()),
@@ -161,8 +207,49 @@ async fn a_turn_a_limit_stopped_goes_on_under_the_next_account() {
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert!(!first.is_finished(), "moved while a turn was running");
     outputs
-        .send(turn(&id, "t1", 2, State::Failed, StartedBy::User))
+        .send(turn(&id, "t1", 4, State::Failed, StartedBy::User))
         .unwrap();
+    chat.turn_at(&"t1".into(), State::Failed).await;
+    // The core must still process an update from the worker after the root turn fails.
+    outputs
+        .send(item(
+            &id,
+            "task:worker",
+            Some("t1"),
+            5,
+            State::Running,
+            Body::Task(Task {
+                description: Some("still working".into()),
+                ..worker.clone()
+            }),
+        ))
+        .unwrap();
+    within(30, || {
+        chat.items().into_iter().find(|(_, read)| {
+            matches!(read.item.event.body(), Body::Task(task)
+                if task.description.as_deref() == Some("still working"))
+                && read.item.event.header().state == State::Running
+        })
+    })
+    .await;
+    assert!(!first.is_finished(), "moved while the subagent was running");
+    outputs
+        .send(item(
+            &id,
+            "task:worker",
+            Some("t1"),
+            6,
+            State::Done,
+            Body::Task(worker),
+        ))
+        .unwrap();
+    within(30, || {
+        chat.items().into_iter().find(|(_, read)| {
+            read.item.event.header().item.as_str() == "task:worker"
+                && read.item.event.header().state == State::Done
+        })
+    })
+    .await;
 
     // The core ends itself, having chosen the second account and kept the turn owed.
     let ended = tokio::time::timeout(std::time::Duration::from_secs(30), first).await;
@@ -191,13 +278,17 @@ async fn a_turn_a_limit_stopped_goes_on_under_the_next_account() {
     let prompt = within(30, || seen.lock().unwrap().first().cloned()).await;
     assert_eq!(prompt.origin, Origin::Core);
     assert_eq!(prompt.chat.id, id);
+    assert_eq!(
+        prompt.session.as_ref().map(|session| session.as_str()),
+        Some("s1")
+    );
     assert!(prompt.text.contains("usage limit"), "{}", prompt.text);
     assert!(!prompt.chat.group);
     outputs
-        .send(turn(&id, "t2", 3, State::Running, StartedBy::Agent))
+        .send(turn(&id, "t2", 7, State::Running, StartedBy::Agent))
         .unwrap();
     outputs
-        .send(turn(&id, "t2", 4, State::Done, StartedBy::Agent))
+        .send(turn(&id, "t2", 8, State::Done, StartedBy::Agent))
         .unwrap();
     within(30, || kept(&world).rotation.owed.is_empty().then_some(())).await;
     assert_eq!(seen.lock().unwrap().len(), 1, "continued more than once");
