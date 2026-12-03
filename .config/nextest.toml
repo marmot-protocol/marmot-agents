@@ -10,3 +10,10 @@ fail-fast = false
 path = "junit.xml"
 store-success-output = false
 store-failure-output = false
+
+# Nightly mutation testing: stop immediately on the first caught mutant (terminating in-flight
+# tests instead of waiting for them). Timeout enforcement stays with cargo-mutants so a mutant
+# that genuinely hangs without any failing test is recorded in timeout.txt instead of turning
+# into a nextest failure that cargo-mutants would classify as caught.
+[profile.mutants]
+fail-fast = { max-fail = 1, terminate = "immediate" }

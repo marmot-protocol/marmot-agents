@@ -2136,7 +2136,10 @@ mod tests {
     async fn a_catch_up_stopped_for_the_driver_reads_on_from_its_mark() {
         let (read, told) = catch_up_with_a_burst(20, 50, |read| {
             Box::pin(async move {
-                while read.lock().unwrap().len() < 20 {
+                for _ in 0..10_000 {
+                    if read.lock().unwrap().len() >= 20 {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
@@ -2152,8 +2155,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_driver_that_keeps_output_ready_does_not_hold_up_the_catch_up() {
         let (read, told) = catch_up_with_a_burst(20, 1000, |read| {
+            let mut polls = 0u32;
             Box::pin(std::future::poll_fn(move |cx| {
-                if read.lock().unwrap().len() == 20 {
+                polls += 1;
+                if read.lock().unwrap().len() == 20 || polls >= 100_000 {
                     return Poll::Ready(());
                 }
                 cx.waker().wake_by_ref();
@@ -2841,6 +2846,14 @@ mod tests {
         }
     }
 
+    /// Waits for the next value on `rx` within 30 s, so a broken core fails instead of hanging.
+    async fn recv_in_time<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("driver saw the request in time")
+            .expect("driver channel stayed open")
+    }
+
     /// Waits up to five seconds for `found` to give something.
     async fn until<T>(mut found: impl FnMut() -> Option<T>) -> T {
         for _ in 0..500 {
@@ -2879,7 +2892,11 @@ mod tests {
         assert_eq!(sent, FILES_HELD, "every file held went");
         assert_eq!(desk.side.uploading(), (0, FILES_AT_ONCE));
         let _ = desk.stop.send(());
-        desk.running.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), desk.running)
+            .await
+            .expect("the core ends in time")
+            .unwrap()
+            .unwrap();
     }
 
     // Files the core holds when it stops, or when its driver ends as a lost connector does, end
@@ -3086,7 +3103,11 @@ mod tests {
         assert!(told[0].1.is_ok(), "its file was sent: {told:?}");
         assert_eq!(desk.side.offers(), 1);
         let _ = desk.stop.send(());
-        desk.running.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), desk.running)
+            .await
+            .expect("the core ends in time")
+            .unwrap()
+            .unwrap();
     }
 
     /// A connector on the socket, as the test plays it: it has given its hello.
@@ -3324,12 +3345,12 @@ mod tests {
             let desk = OnDesk::start(driver);
             for n in 0..before {
                 desk.side.say(&format!("hi {n}"));
-                assert_eq!(seen.recv().await.unwrap().0, "prompt");
+                assert_eq!(recv_in_time(&mut seen).await.0, "prompt");
             }
             desk.side.say("/new");
-            assert_eq!(seen.recv().await.unwrap().0, "control");
+            assert_eq!(recv_in_time(&mut seen).await.0, "control");
             desk.side.say("go");
-            let (kind, chat) = seen.recv().await.unwrap();
+            let (kind, chat) = recv_in_time(&mut seen).await;
             assert_eq!(kind, "slow");
             for n in 0..asked {
                 let file = SendFile {
@@ -3340,7 +3361,11 @@ mod tests {
                 outputs.send(Output::SendFile(file)).unwrap();
             }
             let _ = desk.stop.send(());
-            desk.running.await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(600), desk.running)
+                .await
+                .expect("the core ends in time")
+                .unwrap()
+                .unwrap();
             let handed = *handed.lock().unwrap();
             let told = told.lock().unwrap().clone();
             assert_eq!(
@@ -3405,7 +3430,7 @@ mod tests {
             let desk = OnDesk::start_with(driver, store, None);
             let reads = desk.side.reads_held();
             desk.side.say("hi 0");
-            let (kind, chat) = seen.recv().await.unwrap();
+            let (kind, chat) = recv_in_time(&mut seen).await;
             assert_eq!(kind, "prompt");
             let chat = chat.unwrap();
             let file = SendFile {
@@ -3425,12 +3450,12 @@ mod tests {
             assert_eq!(desk.side.reading().0, 1, "the file is being read");
             for n in 1..before {
                 desk.side.say(&format!("hi {n}"));
-                assert_eq!(seen.recv().await.unwrap().0, "prompt");
+                assert_eq!(recv_in_time(&mut seen).await.0, "prompt");
             }
             desk.side.say("/new");
-            assert_eq!(seen.recv().await.unwrap().0, "control");
+            assert_eq!(recv_in_time(&mut seen).await.0, "control");
             desk.side.say("go");
-            assert_eq!(seen.recv().await.unwrap().0, "slow");
+            assert_eq!(recv_in_time(&mut seen).await.0, "slow");
             // The net takes the second to look at once the core has read the first.
             outputs.send(words(chat.clone(), 2)).unwrap();
             outputs.send(words(chat, 1)).unwrap();
@@ -3445,7 +3470,10 @@ mod tests {
             }
             let (ended, reading) = (running.is_finished(), desk.side.reading().0);
             drop(reads);
-            let ran = (&mut running).await.unwrap();
+            let ran = tokio::time::timeout(Duration::from_secs(600), &mut running)
+                .await
+                .expect("the core ends in time")
+                .unwrap();
             assert!(
                 !ended || reading == 0,
                 "{before} before: a read went on after the core"
@@ -3636,12 +3664,19 @@ mod tests {
         }
 
         async fn next_event(&mut self) -> Option<Output> {
+            // Cap total events so a broken core that stops yielding between saves fails loudly
+            // instead of spinning indefinitely while the paused clock never reaches `ends`.
+            const MAX_EVENTS: u64 = 1_000;
             let Some(chat) = self.chat.clone() else {
                 return std::future::pending().await;
             };
             if Instant::now() >= self.ends {
                 return None;
             }
+            assert!(
+                self.said < MAX_EVENTS,
+                "the core took {MAX_EVENTS} events without letting the clock move"
+            );
             self.said += 1;
             Some(words(chat, self.said))
         }
@@ -3663,12 +3698,18 @@ mod tests {
         desk.side.say("/new");
         let side = desk.side.clone();
         let mut running = desk.running;
-        loop {
+        let mut ended = false;
+        for _ in 0..200 {
             tokio::select! {
-                ran = &mut running => break ran.unwrap().unwrap(),
+                ran = &mut running => {
+                    ran.unwrap().unwrap();
+                    ended = true;
+                    break;
+                }
                 () = tokio::time::advance(Duration::from_secs(2)) => {}
             }
         }
+        assert!(ended, "the core ended once the driver stopped");
         let notices = side.notices.lock().unwrap().clone();
         assert!(
             notices.iter().any(|n| n.starts_with("The agent took this")),
