@@ -1256,7 +1256,7 @@ class Install(unittest.TestCase):
         self.assertEqual(npub_with(data), NPUB)
         padded = npub_with(data[:-1] + [data[-1] | 1])
         mixed = "npub1" + NPUB[5:].upper()
-        for other in (OWNER, "npub1" + "q" * 58, padded, mixed):
+        for other in (OWNER, "npub1" + "q" * 58, padded, mixed, ""):
             with self.subTest(owner=other):
                 m.log.write_text("")
                 result = m.run("opencode", "--yes", "--owner", other, "--binary", str(m.core), check=False)

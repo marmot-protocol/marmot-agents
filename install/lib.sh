@@ -1929,7 +1929,7 @@ settings_owner() {
 # person that names one owner never installs or restarts an agent that obeys another.
 check_kept_owner() {
     local given kept
-    [ -n "$OWNER" ] || return 0
+    [ -n "$OWNER_GIVEN" ] || return 0
     given=$(key_hex "$OWNER") || die "--owner must be a public key in hex (64 characters) or an npub"
     kept=$(key_hex "$(settings_owner)") ||
         die "$MA_SETTINGS names no owner this script can read, to compare with --owner: nothing was changed. Check it there, then run this again"
@@ -2361,7 +2361,7 @@ takes() {
 # shellcheck disable=SC2034 # MODEL and MODEL_URL are read by the harness scripts
 parse_args() {
     DRY_RUN=0 ASSUME_YES=0 NO_SERVICE=0 NO_START=0 UNINSTALL=0 FROM_SOURCE=0
-    BINARY_FROM="" VERSION="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" RELAYS="" LOCAL_RELAY="" CWD=""
+    BINARY_FROM="" VERSION="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" OWNER_GIVEN="" RELAYS="" LOCAL_RELAY="" CWD=""
     MODEL_KEY="" MODEL="" MODEL_URL="" PERMISSION_MODE="" GOOSE_MODE="" SET_CWD=0 SET_KEY=""
     CONTAINER="" REPLACE_PLUGIN=0 CWD_WHAT=""
     while [ $# -gt 0 ]; do
@@ -2372,7 +2372,7 @@ parse_args() {
                 [ $# -ge 2 ] || die "$1 needs a value"
                 no_control "$1" "$2"
                 case $1 in
-                    --owner) OWNER=$2 ;;
+                    --owner) OWNER=$2 OWNER_GIVEN=1 ;;
                     --cwd) CWD=$2 ;;
                     --name) NAME=$2 ;;
                     --display-name) DISPLAY=$2 ;;
@@ -2948,11 +2948,10 @@ summary() {
         local key
         key=$(cat "$MA_AGENT_DIR/public-key")
         say "Its public key, to invite it to a chat: $key"
-        # White Noise starts a chat with an npub.
-        case $key in
-            *[!0-9a-f]*) ;;
-            ????????????????????????????????????????????????????????????????) say "The same key as an npub: $(hex_npub "$key")" ;;
-        esac
+        # White Noise starts a chat with an npub; key_hex also takes a hand-written key in upper case.
+        if key=$(key_hex "$key"); then
+            say "The same key as an npub: $(hex_npub "$key")"
+        fi
     fi
     say "Its settings: $MA_SETTINGS"
     if [ "$NO_SERVICE" -eq 1 ]; then

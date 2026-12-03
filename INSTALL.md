@@ -77,9 +77,10 @@ Tell the user, in their language, in five short points:
   them cannot read them, but they see delivery metadata, such as when messages pass and roughly how big they are.
 - The agent's model provider still sees what the agent sees, as it does now: their messages to it, the files it
   reads, and its replies.
-- Only they may give it work and approve what it does, until they change its settings. In a group, it answers
-  when mentioned, and the group sees its replies, turns, questions and errors; their two-person chat with it
-  sees everything it does.
+- Only they may give it work and approve what it does, until they change its settings. On an update, read the
+  `prompt` and `approve` lines of its `settings.toml` first: if they name anyone else, say who instead. In a
+  group, it answers when mentioned, and the group sees its replies, turns, questions and errors; their
+  two-person chat with it sees everything it does.
 - What their harness asks before it acts, and what else its row's notes in step 7 say; nothing of other
   harnesses. If your own approvals are already off, say so, and recommend turning them on before installing.
 - The agent does not send files from its own account folder, which holds its keys, unless its settings allow it
@@ -116,19 +117,19 @@ with absolute paths. CHECKOUT is the checkout's absolute path, such as `/home/US
 Never run a script by a relative path: the folder you are in may hold another of the same name.
 
 ```sh
-git clone --no-checkout https://github.com/marmot-protocol/marmot-agents.git CHECKOUT && git -C CHECKOUT checkout --detach SHA && test "$(git -C CHECKOUT rev-parse HEAD)" = SHA && bash CHECKOUT/tools/odin/install.sh "$HOME/.local/share/marmot-odin"
+git clone --no-checkout https://github.com/marmot-protocol/marmot-agents.git "CHECKOUT" && git -C "CHECKOUT" checkout --detach SHA && test "$(git -C "CHECKOUT" rev-parse HEAD)" = SHA && bash "CHECKOUT/tools/odin/install.sh" "$HOME/.local/share/marmot-odin"
 ```
 
 If it fails, stop. Then run the harness's script with `--dry-run` first. It changes nothing and
 shows every file and command:
 
 ```sh
-ODIN="$HOME/.local/share/marmot-odin/odin" bash CHECKOUT/install/HARNESS.sh --from-source --yes --owner NPUB --cwd FOLDER [the row's options] --dry-run
+ODIN="$HOME/.local/share/marmot-odin/odin" bash "CHECKOUT/install/HARNESS.sh" --from-source --yes --owner NPUB --cwd "FOLDER" [the row's options] --dry-run
 ```
 
-Leave out `--cwd` where step 5 says. If the dry run stops or shows anything the approved plan did not say,
-stop and tell the user. Otherwise run the same command without `--dry-run`. `--yes` makes the script ask
-nothing, as it would at a terminal: it stops if a value is missing.
+Keep the quotes around paths, which may hold spaces. Leave out `--cwd` where step 5 says. If the dry run stops
+or shows anything the approved plan did not say, stop and tell the user. Otherwise run the same command without
+`--dry-run`. `--yes` makes the script ask nothing, as it would at a terminal: it stops if a value is missing.
 
 ## 7. Each harness
 
