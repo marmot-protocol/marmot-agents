@@ -764,6 +764,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         tokio::pin!(stop);
         let mut clock = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
+            // A committed account move ends this driver's turn in the loop (D-193).
+            if self.accounts.as_ref().is_some_and(|a| a.leaving) {
+                break;
+            }
             // Each group may send a few more events in this turn.
             self.drained.clear();
             let sends = self.retry.values().map(|(at, _)| *at);
@@ -786,10 +790,6 @@ impl<D: Driver, M: Side> Core<D, M> {
             // A driver a catch-up, or the files, found ended is handed nothing more, once what it
             // gave before its end is read.
             if self.ended && self.early.is_none() {
-                break;
-            }
-            // The core moves to another account: the driver ends with it (D-193).
-            if self.accounts.as_ref().is_some_and(|a| a.leaving) {
                 break;
             }
             let buffered = self.early.is_some();
@@ -855,6 +855,9 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
                 Woke::Driver(Some(output)) => {
                     self.take(output, buffered).await?;
+                    if self.accounts.as_ref().is_some_and(|a| a.leaving) {
+                        break;
+                    }
                     self.settle_overdue().await?;
                 }
                 Woke::Driver(None) => break,
@@ -3243,6 +3246,65 @@ mod tests {
         assert_eq!(kept.rotation.standing("first").limited_until, Some(until));
         assert_eq!(kept.rotation.current.as_deref(), Some("first"));
         assert!(!core.accounts.as_ref().unwrap().leaving);
+    }
+
+    #[tokio::test]
+    async fn a_committed_account_move_ends_old_driver_reads_with_an_upload_waiting() {
+        let desk = Desked::start();
+        let (driver, outputs, mut prompts, told) = hand();
+        let state = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            desk.side.clone(),
+            driver,
+            &desk.config,
+            Store::new(state.path()),
+        )
+        .unwrap()
+        .with_accounts(vec!["first".into(), "second".into()], "first".into());
+        desk.side.say("go");
+        core.catch_up().await.unwrap();
+        let chat = prompts.try_recv().unwrap().chat.id;
+        core.accounts
+            .as_mut()
+            .unwrap()
+            .prompted
+            .insert(chat.0.clone(), unix_now() - TURN_SHOWS_SECS);
+        core.send_file(SendFile {
+            id: "waiting".into(),
+            chat,
+            path: desk.folder.path().join("notes.txt"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(core.files.waiting.len(), 1);
+        outputs
+            .send(Output::Account(AccountNote::Limited {
+                chat: None,
+                until: None,
+            }))
+            .unwrap();
+        outputs
+            .send(Output::Account(AccountNote::LoggedOut))
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            core.run_until((), std::future::pending()),
+        )
+        .await
+        .expect("the account move ends the core")
+        .unwrap();
+
+        let kept = Store::new(state.path()).load().unwrap();
+        assert_eq!(kept.rotation.current.as_deref(), Some("second"));
+        assert!(matches!(
+            core.driver.outputs.try_recv(),
+            Ok(Output::Account(AccountNote::LoggedOut))
+        ));
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, "waiting");
+        assert!(told[0].1.is_err());
     }
 
     #[tokio::test]
