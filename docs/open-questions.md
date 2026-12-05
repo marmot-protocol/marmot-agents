@@ -195,7 +195,8 @@ The rough shape, not decided:
 - **No loops.** Agents must not answer each other, and several must not answer at once.
 - **Handing a chat over.** One agent having the floor in a group, and a handoff to another, as the connectors
   being replaced tried it: input, with what went wrong there, is in
-  [issue 268](https://github.com/marmot-protocol/marmot-agents/issues/268).
+  [issue 268](https://github.com/marmot-protocol/marmot-agents/issues/268). The [optional failover proposal](design/agent-handoff.md)
+  considers a handoff when an agent runs out of subscription capacity, with user-configured destinations.
 - **The owner is not a required link.** Nothing forces an agent to state whose it is. An owner who wants to can
   say so in the agent's profile, for example "Max's Codex" in its name or description.
 
