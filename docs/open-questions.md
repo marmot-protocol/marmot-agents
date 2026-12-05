@@ -182,6 +182,10 @@ Still open:
 
 Raised in [issue 8](https://github.com/marmot-protocol/marmot-agents/issues/8).
 
+**Changing models when accounts are exhausted.** [#300](https://github.com/marmot-protocol/marmot-agents/issues/300)
+proposes an optional fallback tier. [The fallback model proposal](design/model-fallback.md) records what native
+Codex resume accepts and what would need a new session.
+
 ### Q-08 How do several agent identities run together?
 
 Decided: each harness install is its own Marmot identity, and so its own contact
