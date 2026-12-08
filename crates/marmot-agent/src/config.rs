@@ -7,6 +7,7 @@
 //! owner = "<the owner's public key, in hex or as an npub>"
 //! prompt = "owner"                     # or "everyone", or { people = ["<hex>", ...] }
 //! approve = "owner"                    # the same choices
+//! allow_chat_rights = true             # false: forbid per-chat prompt/approve overrides from the chat (D-200)
 //! invite = ["<hex>"]                   # besides the owner, who may add the agent to a group
 //! white_noise = true                   # false: only the relays above, for a local try
 //! allow_loopback_relays = false        # true: relays on this machine may be used
@@ -77,6 +78,10 @@ pub struct Config {
     /// Who may approve. The owner alone by default (D-010).
     #[serde(default)]
     pub approve: Who,
+    /// Whether the owner may override who may prompt and approve per chat from the chat (D-200).
+    /// On by default; set `false` to keep rights strictly in this file.
+    #[serde(default = "yes")]
+    pub allow_chat_rights: bool,
     /// Who, besides the owner, may add the agent to a group.
     #[serde(default)]
     pub invite: Vec<PubKey>,

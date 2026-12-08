@@ -6082,3 +6082,448 @@ fn liveness_status_item_coalesces_rolls_back_on_growth_and_is_never_forgotten() 
                 })
     ));
 }
+
+fn set_chat_right(
+    place: Where,
+    event: &str,
+    author: &str,
+    target: Option<&str>,
+    setting: &str,
+    value: &str,
+) -> HeardRequest {
+    HeardRequest {
+        chat: place,
+        event: EventKey::from(event),
+        author: PubKey::from(author),
+        author_name: String::new(),
+        target: target.map(EventKey::from),
+        asked: Ok(Asked::Set {
+            setting: setting.into(),
+            value: value.into(),
+        }),
+        age_secs: 0,
+    }
+}
+
+fn heard_in_group(chat: Where, event: &str, author: &str, text: &str) -> Heard {
+    let mut h = heard(chat, event, author, text);
+    h.mentions_agent = true;
+    h
+}
+
+fn chat_right_setting_shown(item: &Item, id: &str) -> Option<Setting> {
+    let Body::Session(session) = item.event.body() else {
+        return None;
+    };
+    session.settings.iter().find(|s| s.id == id).cloned()
+}
+
+// Contract (D-200): the owner can override `prompt` and `approve` per chat (`default`, `owner`,
+// `everyone`) via `kind 1202` `set` controls without touching the driver. The chat's session item
+// is edited immediately with `settles`, `session.rights` and setting values update, the next
+// message/request obeys the new rights, other chats are unaffected, and resetting to `default`
+// restores the config file's rights.
+#[test]
+fn owner_can_override_chat_rights_per_chat_and_reset_to_default() {
+    let mut talk = conversation(Saved::default());
+    let g1 = group();
+    let g2 = Where {
+        group: GroupKey::from("g-group-2"),
+        name: Some("Other".into()),
+        direct: false,
+        members: 3,
+    };
+    let members_all = keys(&[AGENT, OWNER, FRIEND, STRANGER]);
+
+    let (_, k1, first1) = the_item(&mut talk, |t| {
+        t.chat_members(&g1.group, members_all.clone())
+    });
+    talk.sent(&k1, EventKey::from("es1"));
+    let (_, k2, first2) = the_item(&mut talk, |t| {
+        t.chat_members(&g2.group, members_all.clone())
+    });
+    talk.sent(&k2, EventKey::from("es2"));
+
+    // Both group chats start with `prompt` and `approve` settings at `default` and `approve = true`.
+    for (item, label) in [(&first1, "g1"), (&first2, "g2")] {
+        let p = chat_right_setting_shown(item, "prompt").expect(label);
+        let a = chat_right_setting_shown(item, "approve").expect(label);
+        assert_eq!(p.value.as_deref(), Some("default"));
+        assert_eq!(a.value.as_deref(), Some("default"));
+        assert_eq!(
+            p.options.as_deref(),
+            Some(&["default".into(), "owner".into(), "everyone".into()][..])
+        );
+        assert!(p.approve && a.approve);
+    }
+
+    // Initially STRANGER cannot prompt in g1 or g2 (config has prompt = People([FRIEND])).
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.heard(heard_in_group(g1.clone(), "m0", STRANGER, "hi"))
+        })
+        .2,
+        "not_allowed"
+    ));
+
+    // Owner widens g1 prompt to `everyone`.
+    let (_, edit_key, edit) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g1.clone(),
+            "r-prompt-all",
+            OWNER,
+            Some("es1"),
+            "prompt",
+            "everyone",
+        ))
+    });
+    assert_eq!(edit_key, k1);
+    assert_eq!(edit.version, 2);
+    assert_eq!(edit.first, Some(EventKey::from("es1")));
+    assert_eq!(edit.settles, vec![EventKey::from("r-prompt-all")]);
+    assert_eq!(rights_shown(&edit), (None, Some(members(&[OWNER]))));
+    assert_eq!(
+        chat_right_setting_shown(&edit, "prompt")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("everyone")
+    );
+
+    // STRANGER can now prompt in g1 immediately, while g2 is unaffected.
+    let prompt = the_prompt(talk.heard(heard_in_group(g1.clone(), "m1", STRANGER, "hello g1")));
+    assert_eq!(prompt.text, "hello g1");
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.heard(heard_in_group(g2.clone(), "m2", STRANGER, "hello g2"))
+        })
+        .2,
+        "not_allowed"
+    ));
+
+    // Peer agent in g1 is STILL blocked by D-175 even when prompt = everyone.
+    talk.agent_seen(&g1.group, &PubKey::from("peer-agent"));
+    assert!(
+        talk.heard(heard_in_group(g1.clone(), "m3", "peer-agent", "loop"))
+            .is_empty()
+    );
+
+    // Owner narrows g1 prompt to `owner`: FRIEND loses prompt right for the next message.
+    let (_, _, narrowed) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g1.clone(),
+            "r-prompt-owner",
+            OWNER,
+            Some("es1"),
+            "prompt",
+            "owner",
+        ))
+    });
+    assert_eq!(narrowed.settles, vec![EventKey::from("r-prompt-owner")]);
+    assert_eq!(
+        rights_shown(&narrowed),
+        (Some(members(&[OWNER])), Some(members(&[OWNER])))
+    );
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.heard(heard_in_group(g1.clone(), "m4", FRIEND, "still allowed?"))
+        })
+        .2,
+        "not_allowed"
+    ));
+    // FRIEND still prompts in g2.
+    let _ = the_prompt(talk.heard(heard_in_group(g2.clone(), "m5", FRIEND, "in g2")));
+
+    // Owner resets g1 prompt back to `default`: config default (FRIEND) returns.
+    let (_, _, reset) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g1.clone(),
+            "r-prompt-default",
+            OWNER,
+            Some("es1"),
+            "prompt",
+            "default",
+        ))
+    });
+    assert_eq!(reset.settles, vec![EventKey::from("r-prompt-default")]);
+    assert_eq!(
+        rights_shown(&reset),
+        (Some(members(&[OWNER, FRIEND])), Some(members(&[OWNER])))
+    );
+    assert_eq!(
+        chat_right_setting_shown(&reset, "prompt")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("default")
+    );
+    let _ = the_prompt(talk.heard(heard_in_group(g1.clone(), "m6", FRIEND, "back again")));
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.heard(heard_in_group(g1.clone(), "m7", STRANGER, "nope"))
+        })
+        .2,
+        "not_allowed"
+    ));
+}
+
+// Contract (D-200, S6, D-175): ONLY the owner may change per-chat `prompt` or `approve` settings
+// — never a stranger, never a prompt-holder, never an approver (from config or from a per-chat
+// `approve = everyone` override), and never a peer agent (even one listed in config `approve`).
+// Unauthorized callers receive `not_allowed` without learning whether a target item exists.
+#[test]
+fn only_the_owner_may_change_chat_rights() {
+    let approver = "approver-key";
+    let peer_agent = "peer-agent-key";
+    let rights = Rights {
+        owner: PubKey::from(OWNER),
+        prompt: Who::People(vec![PubKey::from(FRIEND)]),
+        approve: Who::People(vec![PubKey::from(approver), PubKey::from(peer_agent)]),
+    };
+    let mut talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights,
+        capabilities(),
+        Saved::default(),
+    );
+    let g = group();
+    let (_, k, _) = the_item(&mut talk, |t| {
+        t.chat_members(
+            &g.group,
+            keys(&[AGENT, OWNER, FRIEND, STRANGER, approver, peer_agent]),
+        )
+    });
+    talk.sent(&k, EventKey::from("es1"));
+    talk.agent_seen(&g.group, &PubKey::from(peer_agent));
+
+    // Owner widens approve to everyone so even STRANGER holds approve.
+    let (_, _, edit) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "r-owner-approve",
+            OWNER,
+            Some("es1"),
+            "approve",
+            "everyone",
+        ))
+    });
+    assert_eq!(edit.settles, vec![EventKey::from("r-owner-approve")]);
+    assert_eq!(rights_shown(&edit), (Some(members(&[OWNER, FRIEND])), None));
+
+    // Confirm `approve = everyone` is enforced on a waiting approval (STRANGER can answer it),
+    // and narrowing to `approve = owner` refuses even a config-listed approver.
+    let prompt = the_prompt(talk.heard(heard_in_group(g.clone(), "m-ap", OWNER, "run")));
+    let ap_event = event("ap1", State::Waiting, approval());
+    let _ = sent(&mut talk, &prompt.chat.id.0, ap_event, "e-ap1");
+    let acts = talk.asked(request(
+        g.clone(),
+        "r-stranger-approve",
+        STRANGER,
+        Some("e-ap1"),
+        Asked::Choice {
+            choice: "allow".into(),
+        },
+    ));
+    assert!(matches!(acts.as_slice(), [Act::Answer(_)]), "{acts:?}");
+
+    let (_, _, narrowed) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "r-owner-approve-narrow",
+            OWNER,
+            Some("es1"),
+            "approve",
+            "owner",
+        ))
+    });
+    assert_eq!(
+        narrowed.settles,
+        vec![EventKey::from("r-owner-approve-narrow")]
+    );
+    let ap2_event = event("ap2", State::Waiting, approval());
+    let _ = sent(&mut talk, &prompt.chat.id.0, ap2_event, "e-ap2");
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.asked(request(
+                g.clone(),
+                "r-approver-denied",
+                approver,
+                Some("e-ap2"),
+                Asked::Choice {
+                    choice: "allow".into(),
+                },
+            ))
+        })
+        .2,
+        "not_allowed"
+    ));
+
+    // Widen back to everyone for the non-owner `set` check below so STRANGER also holds approve.
+    let _ = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "r-owner-approve-again",
+            OWNER,
+            Some("es1"),
+            "approve",
+            "everyone",
+        ))
+    });
+
+    // Every non-owner (including approvers and listed peer agents) is refused with `not_allowed`,
+    // even when targeting a nonexistent item (S6).
+    for (idx, who) in [STRANGER, FRIEND, approver, peer_agent].iter().enumerate() {
+        for setting in ["prompt", "approve"] {
+            let (_, _, item) = the_item(&mut talk, |t| {
+                t.asked(set_chat_right(
+                    g.clone(),
+                    &format!("r-unauth-{idx}-{setting}"),
+                    who,
+                    Some("no-such-item"),
+                    setting,
+                    "everyone",
+                ))
+            });
+            assert!(is_refused(&item, "not_allowed"), "{who} setting {setting}");
+        }
+    }
+}
+
+// Contract (D-200): per-chat overrides persist across restart in `Saved`, and disabling
+// `allow_chat_rights` hides the settings, refuses owner changes with `not_allowed`, and ignores
+// any previously saved overrides.
+#[test]
+fn chat_rights_persist_across_restart_and_respect_allow_chat_rights_flag() {
+    let mut talk = conversation(Saved::default());
+    let g = group();
+    let members_all = keys(&[AGENT, OWNER, FRIEND, STRANGER]);
+    let (_, k, _) = the_item(&mut talk, |t| t.chat_members(&g.group, members_all.clone()));
+    talk.sent(&k, EventKey::from("es1"));
+
+    let _ = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "r1",
+            OWNER,
+            Some("es1"),
+            "prompt",
+            "everyone",
+        ))
+    });
+    let saved_json = serde_json::to_string(talk.saved()).unwrap();
+    let saved: Saved = serde_json::from_str(&saved_json).unwrap();
+
+    // Restart with chat rights enabled: override survives, no spurious edit on chat_members.
+    let mut restarted = conversation(saved.clone());
+    assert!(
+        restarted
+            .chat_members(&g.group, members_all.clone())
+            .is_empty()
+    );
+    let _ = the_prompt(restarted.heard(heard_in_group(g.clone(), "m1", STRANGER, "still allowed")));
+
+    // Restart with allow_chat_rights = false: saved override is ignored, settings are removed on
+    // chat_members, and owner `set` is refused with `not_allowed`.
+    let mut locked = conversation(saved).with_chat_rights(false);
+    let (_, _, edit) = the_item(&mut locked, |t| {
+        t.chat_members(&g.group, members_all.clone())
+    });
+    assert!(chat_right_setting_shown(&edit, "prompt").is_none());
+    assert!(chat_right_setting_shown(&edit, "approve").is_none());
+    assert_eq!(
+        rights_shown(&edit),
+        (Some(members(&[OWNER, FRIEND])), Some(members(&[OWNER])))
+    );
+    assert!(is_refused(
+        &the_item(&mut locked, |t| {
+            t.heard(heard_in_group(g.clone(), "m2", STRANGER, "blocked now"))
+        })
+        .2,
+        "not_allowed"
+    ));
+    assert!(is_refused(
+        &the_item(&mut locked, |t| {
+            t.asked(set_chat_right(
+                g.clone(),
+                "r2",
+                OWNER,
+                Some("es1"),
+                "prompt",
+                "everyone",
+            ))
+        })
+        .2,
+        "not_allowed"
+    ));
+}
+
+// Contract (D-200): `prompt` and `approve` settings are hidden in the owner's two-person chat
+// and appear automatically if the chat grows into a group (and disappear if it shrinks back).
+// Invalid values are refused with `invalid`, and a `set` before any session item still settles.
+#[test]
+fn chat_rights_settings_hide_in_owners_direct_chat_and_reject_invalid_values() {
+    let mut talk = conversation(Saved::default());
+    let dm = direct();
+    let (_, k, item) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER]))
+    });
+    talk.sent(&k, EventKey::from("es-dm"));
+    assert!(chat_right_setting_shown(&item, "prompt").is_none());
+    assert!(chat_right_setting_shown(&item, "approve").is_none());
+
+    // Growing the chat adds the settings; shrinking removes them.
+    let (_, _, grown) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    assert!(chat_right_setting_shown(&grown, "prompt").is_some());
+    assert!(chat_right_setting_shown(&grown, "approve").is_some());
+
+    let (_, _, shrunk) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER]))
+    });
+    assert!(chat_right_setting_shown(&shrunk, "prompt").is_none());
+    assert!(chat_right_setting_shown(&shrunk, "approve").is_none());
+
+    // Invalid value is refused with `invalid`.
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.asked(set_chat_right(
+                dm.clone(),
+                "r-bad",
+                OWNER,
+                Some("es-dm"),
+                "prompt",
+                "anyone",
+            ))
+        })
+        .2,
+        "invalid"
+    ));
+
+    // Setting before any session item exists in a brand-new group still settles via joined item.
+    let fresh_group = Where {
+        group: GroupKey::from("g-brand-new"),
+        name: Some("Fresh".into()),
+        direct: false,
+        members: 3,
+    };
+    let (_, _, joined) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            fresh_group.clone(),
+            "r-early",
+            OWNER,
+            None,
+            "prompt",
+            "everyone",
+        ))
+    });
+    assert_eq!(joined.settles, vec![EventKey::from("r-early")]);
+    assert_eq!(
+        chat_right_setting_shown(&joined, "prompt")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("everyone")
+    );
+}

@@ -4701,3 +4701,43 @@ chat, survives crashes via the stale heartbeat, keeps the information private to
 cleanly without alerting), and stays orthogonal to session items (#44).
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review.
+
+## D-200 The owner can override who may prompt and approve per chat with `default`, `owner`, or `everyone`
+
+**Decision.** The core persists an optional per-chat override for `prompt` and `approve` in its saved state, each
+taking `default` (unset — fall back to the standing settings file), `owner` (the owner alone), or `everyone`
+(everyone in the chat, still excluding other agents per
+[D-175](decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)).
+The core exposes them as two core-owned settings on the `session` item (`id = "prompt"`, label `"Who may prompt"`,
+and `id = "approve"`, label `"Who may approve"`, with options `["default", "owner", "everyone"]` and
+`approve = true`), changed with the existing `kind 1202` `set` control — zero changes to drivers, the socket
+protocol, or the wire format.
+
+- **Owner-only enforcement.** Only `author == owner` may change `prompt` or `approve` — never a person who only
+  holds the `approve` right, and never another agent (even one listed in the settings file). Anyone else is refused
+  with `not_allowed` before inspecting any target item. Because the wire format has no owner-only flag on `Setting`,
+  the two settings carry `approve = true` as the closest existing signal; clients that still offer them to approvers
+  receive `not_allowed` from the core for anyone other than the owner.
+- **Peer agents.** Consistent with `prompt = "everyone"` / `approve = "everyone"` in `marmot-agent.toml`, an
+  override of `owner` or `everyone` replaces any `people` list for that chat, so another agent listed in the
+  settings file holds a right in that chat only while the chat's override is `default` (D-175).
+- **Immediate effect and settlement.** A valid change takes effect for the very next message or request in that
+  chat alone (leaving other chats untouched) and immediately edits the chat's current `session` item (updating both
+  `session.rights` and the setting values) with a `settles` tag for the `set` control (D-028, D-046).
+- **Group-chat visibility.** The two settings are omitted from the `session` item in the owner's two-person chat
+  with the agent (where no third party is present) and appear automatically if the chat grows into a group. A direct
+  `set` from the owner in a two-person chat is still accepted and settled.
+- **Config toggle.** Enabled by default (`allow_chat_rights = true`) because only the owner can change it and every
+  chat starts at `default`. An owner who wants rights fixed strictly in the configuration file may set
+  `allow_chat_rights = false`, which hides the settings, refuses in-chat changes with `not_allowed`, and ignores
+  any previously saved overrides while disabled (re-enabling restores them).
+- **Per-person pickers deferred.** Tier 1 covers coarse `default` / `owner` / `everyone` overrides only; per-person
+  member pickers in a chat remain out of scope for now ([Q-10](open-questions.md#q-10-how-are-permissions-changed-from-the-chat)).
+
+**Why.** Letting the owner widen or narrow a single group chat from their phone without editing `marmot-agent.toml`
+and restarting removes the main friction of sharing an agent with a group (#307). Reusing the existing `session`
+settings and `kind 1202` `set` control — just as `folder` does ([D-101](decisions.md#d-101-a-chat-can-move-a-coding-harness-to-another-folder)) —
+keeps drivers and the socket protocol untouched, and every client that renders session settings can control it
+immediately.
+
+Provisional, 2026-12-08, recommended by the builder for the project owner's review (Tier 1 scope confirmed by the project owner).

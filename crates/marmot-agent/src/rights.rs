@@ -1,9 +1,24 @@
-//! Who may prompt and who may approve (D-010, D-032, D-039, D-047).
+//! Who may prompt and who may approve (D-010, D-032, D-039, D-047, D-200).
 
 use crate::keys::PubKey;
 use marmot_agent_driver::{ApprovalCommand, Position};
 use marmot_agent_events::body;
 use serde::{Deserialize, Serialize};
+
+/// The id of the per-chat prompt right setting on a session item and in a `set` control (D-200).
+pub const CHAT_PROMPT: &str = "prompt";
+
+/// The id of the per-chat approve right setting on a session item and in a `set` control (D-200).
+pub const CHAT_APPROVE: &str = "approve";
+
+/// The setting value that clears a per-chat override and falls back to the configuration file.
+pub const CHAT_DEFAULT: &str = "default";
+
+/// The setting value for the owner alone.
+pub const CHAT_OWNER: &str = "owner";
+
+/// The setting value for everyone in the chat.
+pub const CHAT_EVERYONE: &str = "everyone";
 
 /// Who holds a right. The owner always does.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +31,80 @@ pub enum Who {
     People(Vec<PubKey>),
     /// Everyone in the chat.
     Everyone,
+}
+
+/// A coarse per-chat override for one right (D-200).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWho {
+    /// The owner alone.
+    Owner,
+    /// Everyone in the chat (excluding other agents, D-175).
+    Everyone,
+}
+
+impl ChatWho {
+    /// The setting value for an optional per-chat override (`None` falls back to the config file).
+    pub fn setting_value(who: Option<Self>) -> &'static str {
+        match who {
+            None => CHAT_DEFAULT,
+            Some(Self::Owner) => CHAT_OWNER,
+            Some(Self::Everyone) => CHAT_EVERYONE,
+        }
+    }
+
+    /// Parses a `set` control's value into an optional per-chat override.
+    pub fn parse_setting(value: &str) -> Option<Option<Self>> {
+        match value {
+            CHAT_DEFAULT => Some(None),
+            CHAT_OWNER => Some(Some(Self::Owner)),
+            CHAT_EVERYONE => Some(Some(Self::Everyone)),
+            _ => None,
+        }
+    }
+
+    fn into_who(self) -> Who {
+        match self {
+            Self::Owner => Who::Owner,
+            Self::Everyone => Who::Everyone,
+        }
+    }
+}
+
+/// Per-chat overrides for who may prompt and who may approve (D-200). `None` falls back to the
+/// standing configuration file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRights {
+    /// Override for who may prompt in this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<ChatWho>,
+    /// Override for who may approve in this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<ChatWho>,
+}
+
+impl ChatRights {
+    /// Whether both overrides are unset (the chat uses the standing configuration file).
+    pub fn is_empty(&self) -> bool {
+        self.prompt.is_none() && self.approve.is_none()
+    }
+
+    /// Sets the override for `right`.
+    pub fn set(&mut self, right: Right, who: Option<ChatWho>) {
+        match right {
+            Right::Prompt => self.prompt = who,
+            Right::Approve => self.approve = who,
+        }
+    }
+}
+
+/// Which right a core-owned per-chat rights setting id names, if any.
+pub fn chat_right_setting(setting: &str) -> Option<Right> {
+    match setting {
+        CHAT_PROMPT => Some(Right::Prompt),
+        CHAT_APPROVE => Some(Right::Approve),
+        _ => None,
+    }
 }
 
 /// The two rights the owner hands out (D-032).
@@ -39,6 +128,23 @@ pub enum Right {
 }
 
 impl Rights {
+    /// Effective rights for one chat, applying any per-chat overrides on top of the standing
+    /// configuration (D-200).
+    pub fn with_chat(&self, chat: Option<&ChatRights>) -> Self {
+        let Some(chat) = chat else {
+            return self.clone();
+        };
+        Self {
+            owner: self.owner.clone(),
+            prompt: chat
+                .prompt
+                .map_or_else(|| self.prompt.clone(), ChatWho::into_who),
+            approve: chat
+                .approve
+                .map_or_else(|| self.approve.clone(), ChatWho::into_who),
+        }
+    }
+
     /// Whether `person` holds `right`.
     pub fn allows(&self, person: &PubKey, right: Right) -> bool {
         if *person == self.owner {
@@ -250,6 +356,44 @@ mod proofs {
             Who::People(people) => people.contains(&other),
         };
         assert_eq!(rights.allows(&other, right), expected);
+    }
+
+    /// S6 + D-200: the owner always passes under any per-chat override, and `ChatWho::Owner`
+    /// denies every non-owner even when the standing config grants access.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn s6_chat_rights_override_preserves_owner_and_narrows_to_owner() {
+        let base = Rights {
+            owner: key(),
+            prompt: who(),
+            approve: who(),
+        };
+        let chat_who = || match kani::any::<u8>() % 3 {
+            0 => None,
+            1 => Some(ChatWho::Owner),
+            _ => Some(ChatWho::Everyone),
+        };
+        let chat = ChatRights {
+            prompt: chat_who(),
+            approve: chat_who(),
+        };
+        let effective = base.with_chat(Some(&chat));
+        let right = right();
+        assert!(effective.allows(&base.owner, right));
+        let other = key();
+        kani::assume(other != base.owner);
+        let over = match right {
+            Right::Prompt => chat.prompt,
+            Right::Approve => chat.approve,
+        };
+        if over == Some(ChatWho::Owner) {
+            assert!(!effective.allows(&other, right));
+            assert!(!effective.lists(&other, right));
+        }
+        if over == Some(ChatWho::Everyone) {
+            assert!(effective.allows(&other, right));
+            assert!(!effective.lists(&other, right));
+        }
     }
 
     // Typed commands (D-047) have no proof here: Kani on `needed_for` over every text of 4 bytes

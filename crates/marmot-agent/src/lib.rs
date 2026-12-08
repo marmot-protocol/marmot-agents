@@ -37,4 +37,4 @@ pub use conversation::{
     Token, Where,
 };
 pub use keys::{EventKey, GroupKey, PubKey};
-pub use rights::{Right, Rights, Who};
+pub use rights::{ChatRights, ChatWho, Right, Rights, Who};

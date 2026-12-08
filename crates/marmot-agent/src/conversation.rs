@@ -34,7 +34,10 @@ use crate::carrier::{self, Asked, Item, SETTLES_MAX, Thread, Unreadable};
 use crate::chat_folder::{FOLDER, FolderRule, LABEL};
 use crate::files::MAX_INBOUND_FILES_PER_MESSAGE;
 use crate::keys::{EventKey, GroupKey, PubKey};
-use crate::rights::{Right, Rights, needed_for};
+use crate::rights::{
+    CHAT_APPROVE, CHAT_DEFAULT, CHAT_EVERYONE, CHAT_OWNER, CHAT_PROMPT, ChatRights, ChatWho, Right,
+    Rights, chat_right_setting, needed_for,
+};
 use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, FilesIn, Given,
     MessageId, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
@@ -327,6 +330,9 @@ pub struct Saved {
     /// The members of each group that have sent a session item there: other agents (D-175).
     #[serde(default)]
     agents: BTreeMap<GroupKey, BTreeSet<PubKey>>,
+    /// Per-chat overrides for who may prompt and approve, by the core's chat id (D-200).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chat_rights: BTreeMap<String, ChatRights>,
 }
 
 impl Saved {
@@ -644,6 +650,8 @@ pub struct Conversation {
     owners: HashMap<GroupKey, bool>,
     /// The rule for a chat's folder, when the driver works in one a chat may move (D-101).
     folders: Option<FolderRule>,
+    /// Whether the owner may override who may prompt and approve per chat from the chat (D-200).
+    allow_chat_rights: bool,
     saved: Saved,
     /// Chats the driver has taken a prompt or a new session for since it started (D-065).
     taken: HashSet<String>,
@@ -686,6 +694,7 @@ impl Conversation {
             activity: FullActivity::default(),
             owners: HashMap::new(),
             folders: None,
+            allow_chat_rights: true,
             saved,
             taken: HashSet::new(),
             late: HashMap::new(),
@@ -701,6 +710,13 @@ impl Conversation {
     /// two-person chat with it (D-136).
     pub fn with_activity(mut self, activity: FullActivity) -> Self {
         self.activity = activity;
+        self
+    }
+
+    /// Sets whether the owner may override who may prompt and approve per chat from the chat
+    /// (D-200). On by default.
+    pub fn with_chat_rights(mut self, allow: bool) -> Self {
+        self.allow_chat_rights = allow;
         self
     }
 
@@ -938,6 +954,69 @@ impl Conversation {
                 return self.refuse_now(&heard, &chat, Refusal::new(reason));
             }
         };
+        if let Asked::Set { setting, value } = &asked
+            && let Some(chat_right) = chat_right_setting(setting)
+        {
+            // Only the owner may change per-chat rights — never a person who only holds
+            // `approve`, and never another agent (D-175, D-200). Checked before inspecting any
+            // target item (S6).
+            if heard.author != self.rights.owner {
+                let notice = self.notice(
+                    &heard.chat.group,
+                    &chat,
+                    "not_allowed",
+                    "Only the owner can change who may prompt or approve in a chat.".into(),
+                );
+                return vec![self.send_notice(&heard.chat.group, notice, None, vec![heard.event])];
+            }
+            if !self.allow_chat_rights {
+                return self.refuse_now(
+                    &heard,
+                    &chat,
+                    Refusal {
+                        reason: Reason::NotAllowed,
+                        detail: Some(
+                            "Changing chat rights from the chat is disabled in the agent's settings."
+                                .into(),
+                        ),
+                        unanswered: false,
+                        ended: false,
+                    },
+                );
+            }
+            let target_key = heard
+                .target
+                .as_ref()
+                .and_then(|t| self.item_by_first(&heard.chat.group, t));
+            if heard.target.is_some() && target_key.is_none() {
+                return self.refuse_now(&heard, &chat, Refusal::new(Reason::UnknownItem));
+            }
+            if let Some(key) = &target_key {
+                let is_current = self.current_session(&chat.id.0).as_ref() == Some(key);
+                if !self.saved.items[key].open() && !is_current {
+                    return self.refuse_now(&heard, &chat, Refusal::new(Reason::NothingToDo));
+                }
+            }
+            let Some(parsed) = ChatWho::parse_setting(value) else {
+                return self.refuse_now(
+                    &heard,
+                    &chat,
+                    Refusal {
+                        reason: Reason::Invalid,
+                        detail: Some("Choose default, owner, or everyone.".into()),
+                        unanswered: false,
+                        ended: false,
+                    },
+                );
+            };
+            return self.set_chat_right(
+                &heard.chat.group,
+                &chat.id.0,
+                chat_right,
+                parsed,
+                heard.event,
+            );
+        }
         let right = match &asked {
             Asked::Choice { .. } => Right::Approve,
             // A folder changes what the agent can touch (D-101).
@@ -2543,16 +2622,30 @@ impl Conversation {
         Emitted { event, ..emitted }
     }
 
-    /// Fills in what the core shows in a session item of `group`'s (D-175, D-176, D-196), keeping
-    /// the rights `last`, its version before, showed while the chat's members are not known.
+    /// Fills in what the core shows in a session item of `group`'s (D-175, D-176, D-196, D-200),
+    /// keeping the rights `last`, its version before, showed while the chat's members are not
+    /// known.
     fn fill(&self, session: &mut Session, group: &GroupKey, last: Option<&Record>) {
         let before = last.and_then(|r| match r.last.body() {
             Body::Session(s) => s.rights.clone(),
             _ => None,
         });
+        let effective = self.effective_rights(group);
         session.rights = (self.members.get(group))
-            .map(|members| self.rights.shown(members))
+            .map(|members| effective.shown(members))
             .or(before);
+        session
+            .settings
+            .retain(|s| chat_right_setting(&s.id).is_none());
+        if self.allow_chat_rights && !self.is_owners_direct(group) {
+            let chat_rights = self.chat_rights_for(group);
+            session
+                .settings
+                .push(chat_right_setting_item(Right::Prompt, chat_rights.prompt));
+            session
+                .settings
+                .push(chat_right_setting_item(Right::Approve, chat_rights.approve));
+        }
         session.label = self.info.label.clone();
         session.owner = (self.info.show_owner).then(|| self.rights.owner.as_str().to_string());
         session.capabilities = Some(SessionCapabilities {
@@ -2612,10 +2705,61 @@ impl Conversation {
         self.queue_versions(&key, &group, event, Vec::new(), None)
     }
 
+    /// Applies a per-chat rights override from the owner and immediately updates the chat's
+    /// session item to settle the `set` control (D-028, D-046, D-200).
+    fn set_chat_right(
+        &mut self,
+        group: &GroupKey,
+        chat: &str,
+        right: Right,
+        value: Option<ChatWho>,
+        request_event: EventKey,
+    ) -> Vec<Act> {
+        let mut entry = self
+            .saved
+            .chat_rights
+            .get(chat)
+            .copied()
+            .unwrap_or_default();
+        entry.set(right, value);
+        if entry.is_empty() {
+            self.saved.chat_rights.remove(chat);
+        } else {
+            self.saved.chat_rights.insert(chat.to_string(), entry);
+        }
+        let Some(key) = self.current_session(chat) else {
+            return self.join_settling(chat, vec![request_event]);
+        };
+        self.saved.current.insert(chat.to_string(), key.clone());
+        let record = &self.saved.items[&key];
+        let base = record.held_session.as_ref().unwrap_or(&record.last);
+        let Body::Session(was) = base.body() else {
+            return self.join_settling(chat, vec![request_event]);
+        };
+        let mut session = was.clone();
+        self.fill(&mut session, group, Some(record));
+        let event = AgentEvent::new(
+            base.header().clone(),
+            Body::Session(session),
+            base.native().cloned(),
+        )
+        .expect("a session item repeats no secret");
+        let group = record.group.clone();
+        let record = self.saved.items.get_mut(&key).expect("found");
+        record.held_session = None;
+        record.last = event.clone();
+        self.queue_versions(&key, &group, event, vec![request_event], None)
+    }
+
     /// The session item the core sends a chat it has none for: the harness and its version, the
     /// chat's folder and its rights, and no session (D-175). It is finished as it is sent, so
     /// nothing closes it when the driver stops; the first session's item takes its place.
     fn join(&mut self, chat: &str) -> Vec<Act> {
+        self.join_settling(chat, Vec::new())
+    }
+
+    /// Like [`Self::join`], settling `settles` on the item's first version when non-empty.
+    fn join_settling(&mut self, chat: &str, settles: Vec<EventKey>) -> Vec<Act> {
         let header = Header {
             harness: self.harness.clone(),
             session: None,
@@ -2633,13 +2777,24 @@ impl Conversation {
         });
         let event = AgentEvent::new(header, body, None).expect("a session item repeats no secret");
         let key = format!("{chat}/{}", event.header().item.as_str());
-        self.saved.current.insert(chat.to_string(), key);
-        self.emitted(Emitted {
+        self.saved.current.insert(chat.to_string(), key.clone());
+        let acts = self.emitted(Emitted {
             event,
             chat: Some(ChatId(chat.to_string())),
             prompts: Vec::new(),
             settles: Vec::new(),
-        })
+        });
+        if !settles.is_empty() {
+            for queued in self.saved.outbox.iter_mut().rev() {
+                if let Sending::Item { key: qk, item } = &mut queued.what
+                    && qk == &key
+                {
+                    item.settles = settles;
+                    break;
+                }
+            }
+        }
+        acts
     }
 
     /// Queues `text`, the welcome, in `group`, which the program found to be the owner's
@@ -2810,13 +2965,54 @@ impl Conversation {
         (self.saved.agents.get(group)).is_some_and(|agents| agents.contains(person))
     }
 
+    /// Effective rights for `group`, applying any saved per-chat override when enabled (D-200).
+    fn effective_rights(&self, group: &GroupKey) -> std::borrow::Cow<'_, Rights> {
+        if !self.allow_chat_rights {
+            return std::borrow::Cow::Borrowed(&self.rights);
+        }
+        let chat = self
+            .saved
+            .chats
+            .get(group)
+            .and_then(|id| self.saved.chat_rights.get(id));
+        match chat {
+            Some(over) if !over.is_empty() => {
+                std::borrow::Cow::Owned(self.rights.with_chat(Some(over)))
+            }
+            _ => std::borrow::Cow::Borrowed(&self.rights),
+        }
+    }
+
+    /// Saved per-chat overrides for `group`, or empty defaults when none are set.
+    fn chat_rights_for(&self, group: &GroupKey) -> ChatRights {
+        self.saved
+            .chats
+            .get(group)
+            .and_then(|id| self.saved.chat_rights.get(id))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Whether `group` is known to be the owner's two-person chat with this agent.
+    fn is_owners_direct(&self, group: &GroupKey) -> bool {
+        if let Some(members) = self.members.get(group) {
+            return activity::owners_chat(
+                &self.agent,
+                &self.rights.owner,
+                Some(members.as_slice()),
+            );
+        }
+        self.owners.get(group).copied().unwrap_or(false)
+    }
+
     /// Whether `person` holds `right` in `group`. Another agent holds one only when the owner
     /// listed it by key, whatever else the settings give (D-175).
     fn holds(&self, group: &GroupKey, person: &PubKey, right: Right) -> bool {
+        let rights = self.effective_rights(group);
         if self.is_agent(group, person) {
-            self.rights.lists(person, right)
+            rights.lists(person, right)
         } else {
-            self.rights.allows(person, right)
+            rights.allows(person, right)
         }
     }
 
@@ -3002,6 +3198,25 @@ fn folder_setting(folder: &std::path::Path) -> Setting {
         label: LABEL.into(),
         value: Some(folder.display().to_string()),
         options: None,
+        approve: true,
+    }
+}
+
+/// One of the core's per-chat rights settings (`prompt` or `approve`) on a session item (D-200).
+fn chat_right_setting_item(right: Right, value: Option<ChatWho>) -> Setting {
+    let (id, label) = match right {
+        Right::Prompt => (CHAT_PROMPT, "Who may prompt"),
+        Right::Approve => (CHAT_APPROVE, "Who may approve"),
+    };
+    Setting {
+        id: id.into(),
+        label: label.into(),
+        value: Some(ChatWho::setting_value(value).into()),
+        options: Some(vec![
+            CHAT_DEFAULT.into(),
+            CHAT_OWNER.into(),
+            CHAT_EVERYONE.into(),
+        ]),
         approve: true,
     }
 }
