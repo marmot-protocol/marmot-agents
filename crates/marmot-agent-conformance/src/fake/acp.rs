@@ -447,18 +447,22 @@ impl Protocol for Acp {
                 let result = match self.flavor {
                     Flavor::OpenCode => json!({"protocolVersion": 1,
                         "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}},
-                            "mcpCapabilities": {"http": true, "sse": false}},
+                            "mcpCapabilities": {"http": true, "sse": false},
+                            "promptCapabilities": {"embeddedContext": true, "image": true}},
                         "_meta": {"steering": {"supported": true}},
                         "agentInfo": {"name": "opencode", "version": "0.0.0-fake"}}),
                     Flavor::Goose => json!({"protocolVersion": 1,
                         "agentCapabilities": {"loadSession": true, "sessionCapabilities": {},
-                            "mcpCapabilities": {"http": true, "sse": false}},
+                            "mcpCapabilities": {"http": true, "sse": false},
+                            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true}},
                         "agentInfo": {"name": "goose", "version": "0.0.0-fake"}}),
                     Flavor::Cursor => json!({"protocolVersion": 1,
                         "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"list": {}},
-                            "mcpCapabilities": {"http": true, "sse": true}}}),
+                            "mcpCapabilities": {"http": true, "sse": true},
+                            "promptCapabilities": {"audio": false, "embeddedContext": false, "image": true}}}),
                     Flavor::Antigravity => json!({"protocolVersion": 1,
                         "agentCapabilities": {"loadSession": true,
+                            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
                             "sessionCapabilities": {"resume": {}, "load": {}, "list": {}, "close": {}}},
                         "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.18-fake"}}),
                 };
@@ -521,6 +525,10 @@ impl Protocol for Acp {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                let attachments = params["prompt"]
+                    .as_array()
+                    .map(|blocks| blocks.iter().filter(|b| b["type"] != "text").count())
+                    .unwrap_or(0);
                 // Heard even when refused: a copy turned away still reached the agent.
                 let refused = !matches!(self.sessions.get(&session), Some(None))
                     || self.own_runs.contains(&session);
@@ -528,6 +536,7 @@ impl Protocol for Acp {
                     session: session.clone(),
                     text: text.clone(),
                     refused,
+                    attachments,
                 });
                 if refused {
                     return Self::refuse(id, out); // no such session, or busy
@@ -542,10 +551,15 @@ impl Protocol for Acp {
                     return Self::reply(id, idle, out);
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+                let attachments = params["prompt"]
+                    .as_array()
+                    .map(|blocks| blocks.iter().filter(|b| b["type"] != "text").count())
+                    .unwrap_or(0);
                 heard.push(Heard::Prompt {
                     session: session.clone(),
                     text: text.to_string(),
                     refused: false,
+                    attachments,
                 });
                 Self::reply(id, json!({"outcome": "injected"}), out);
             }

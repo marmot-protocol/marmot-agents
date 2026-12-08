@@ -59,8 +59,17 @@ class Scripted implements QueryLike {
     void (async () => {
       for await (const m of prompt) {
         if (this.closed) return;
-        const text = m.message.content;
-        heard("prompt", { session, text, refused: false });
+        const content = m.message.content;
+        const text =
+          typeof content === "string"
+            ? content
+            : content
+                .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                .map((b) => b.text)
+                .join("\n");
+        const imageCount = Array.isArray(content) ? content.filter((b) => b.type === "image").length : 0;
+        const pathCount = text.split("\n").filter((line) => line.startsWith("[attached file: ")).length;
+        heard("prompt", { session, text, refused: false, attachments: imageCount + pathCount });
         frame("prompt");
         await this.turn(text);
       }

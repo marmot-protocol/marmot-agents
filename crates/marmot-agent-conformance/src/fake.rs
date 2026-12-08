@@ -97,6 +97,7 @@ pub enum Heard {
         session: String,
         text: String,
         refused: bool,
+        attachments: usize,
     },
     /// An answer to an approval (allowed or not) or a question (the text typed or chosen), in the
     /// session that asked.

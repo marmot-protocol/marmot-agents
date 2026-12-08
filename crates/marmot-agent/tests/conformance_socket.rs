@@ -323,6 +323,7 @@ fn heard_of(heard: &Value) -> Heard {
             session: string(&h["session"]).unwrap_or_default(),
             text: string(&h["text"]).unwrap_or_default(),
             refused: h["refused"] == true,
+            attachments: h["attachments"].as_u64().unwrap_or(0) as usize,
         };
     }
     if let Some(h) = heard.get("answer") {
@@ -463,7 +464,7 @@ macro_rules! run {
 // Chat isolation (S5), each request settled once (S1), what the next connection is handed (S1, S11,
 // S13) and a connection that drops after delivery and before the response (S4, S11), for each.
 conformance!(hermes, Connector::Hermes; one_turn, two_chats, answered_once, reconnect, dropped_after_delivery);
-conformance!(claude_code, Connector::ClaudeCode; one_turn, two_chats, answered_once, restart, reconnect, dropped_after_delivery, context);
+conformance!(claude_code, Connector::ClaudeCode; one_turn, two_chats, answered_once, restart, reconnect, dropped_after_delivery, context, inbound_attachments);
 conformance!(openclaw, Connector::OpenClaw; one_turn, two_chats, answered_once, reconnect);
 
 // OpenClaw's plugin sends the event that settles an answer before its response to it. When the

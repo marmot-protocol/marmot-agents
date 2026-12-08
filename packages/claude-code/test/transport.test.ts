@@ -251,7 +251,7 @@ test("the hello names the protocol, the token, Claude Code and its seven capabil
     sessions: "core",
     resume: true,
     approvals: true,
-    files_in: "none",
+    files_in: "any",
     approval_commands: [],
   });
   assert.deepEqual(params["capabilities"], CAPABILITIES);
@@ -694,4 +694,118 @@ test("a turn too large for the socket keeps its prompts and what it settles", as
   assert.ok((ended["text"] as string).includes("cut"));
   assert.ok(Math.max(...core.lines) <= LIMIT, "every line within the limit");
   await done();
+});
+
+test("inbound images become image blocks and other files become path references in the prompt", async () => {
+  const { core, queries, done } = await start();
+  const dir = mkdtempSync(join(tmpdir(), "marmot-claude-attach-"));
+  const pngPath = join(dir, "shot.png");
+  const pdfPath = join(dir, "report.pdf");
+  const svgPath = join(dir, "diagram.svg");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  writeFileSync(pngPath, pngBytes);
+  writeFileSync(pdfPath, "%PDF-1.4\n");
+  writeFileSync(svgPath, "<svg></svg>");
+  try {
+    // Mixed prompt: PNG image block + PDF and SVG path references.
+    const res1 = await core.request("prompt", {
+      message: "m-mix",
+      text: "check these",
+      chat: { id: "c1", group: false, name: null },
+      sender: { id: "p1", name: "Alice" },
+      attachments: [
+        { path: pngPath, name: "shot.png", media_type: "image/png" },
+        { path: pdfPath, name: "report.pdf", media_type: "application/pdf" },
+        { path: svgPath, name: "diagram.svg", media_type: "image/svg+xml" },
+      ],
+    });
+    assert.deepEqual(res1["result"], {});
+    const q = queries[0]!;
+    await until(() => q.received.length === 1, "mixed prompt delivered");
+    assert.deepEqual(q.received[0]!.message.content, [
+      {
+        type: "text",
+        text: `check these\n[attached file: report.pdf (application/pdf) at ${pdfPath}]\n[attached file: diagram.svg (image/svg+xml) at ${svgPath}]`,
+      },
+      {
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: "image/png",
+          data: pngBytes.toString("base64"),
+        },
+      },
+    ]);
+
+    // Image-only prompt with empty text omits empty text block.
+    const res2 = await core.request("prompt", {
+      message: "m-img",
+      text: "",
+      chat: { id: "c1", group: false, name: null },
+      sender: { id: "p1", name: "Alice" },
+      attachments: [{ path: pngPath, name: "shot.png", media_type: "image/png" }],
+    });
+    assert.deepEqual(res2["result"], {});
+    await until(() => q.received.length === 2, "image-only prompt delivered");
+    assert.deepEqual(q.received[1]!.message.content, [
+      {
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: "image/png",
+          data: pngBytes.toString("base64"),
+        },
+      },
+    ]);
+
+    // Non-image-only prompt stays a plain string with the path reference.
+    const res3 = await core.request("prompt", {
+      message: "m-pdf",
+      text: "read the spec",
+      chat: { id: "c1", group: false, name: null },
+      sender: { id: "p1", name: "Alice" },
+      attachments: [{ path: pdfPath, name: "report.pdf", media_type: "application/pdf" }],
+    });
+    assert.deepEqual(res3["result"], {});
+    await until(() => q.received.length === 3, "pdf-only prompt delivered");
+    assert.equal(
+      q.received[2]!.message.content,
+      `read the spec\n[attached file: report.pdf (application/pdf) at ${pdfPath}]`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await done();
+  }
+});
+
+test("invalid or unreadable attachments are refused before starting a query", async () => {
+  const { core, queries, warnings, done } = await start();
+  try {
+    const badPath = await core.request("prompt", {
+      message: "m-rel",
+      text: "look",
+      chat: { id: "c1", group: false, name: null },
+      sender: { id: "p1", name: "Alice" },
+      attachments: [{ path: "relative/shot.png", name: "shot.png", media_type: "image/png" }],
+    });
+    assert.equal(((badPath["error"] as Json)["data"] as Json)["reason"], "invalid");
+    assert.equal(queries.length, 0, "no query started on invalid attachment");
+
+    const missingPath = "/tmp/marmot-claude-definitely-missing-shot.png";
+    const missing = await core.request("prompt", {
+      message: "m-missing",
+      text: "look",
+      chat: { id: "c1", group: false, name: null },
+      sender: { id: "p1", name: "Alice" },
+      attachments: [{ path: missingPath, name: "shot.png", media_type: "image/png" }],
+    });
+    assert.equal(((missing["error"] as Json)["data"] as Json)["reason"], "failed");
+    assert.equal(queries.length, 0, "no query started on unreadable image attachment");
+    assert.ok(warnings.length > 0);
+    for (const w of warnings) {
+      assert.ok(!w.includes(missingPath), "warning must not log attachment path (D-071)");
+    }
+  } finally {
+    await done();
+  }
 });

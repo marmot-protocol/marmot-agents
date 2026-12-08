@@ -4612,8 +4612,9 @@ prompt, enforcing 64 MiB per-file and 64 MiB per-message caps immediately as eac
 per-file timeout, honouring `allow_loopback_relays` for loopback HTTP URLs, and rejecting tags whose declared `size`
 already exceeds the cap) and stage it in a private (`0o700` directory verified for ownership via `fchmod`, `0o600`
 files) per-account inbox under `$XDG_RUNTIME_DIR` (or the system temporary directory), strictly outside the account
-home and purged on startup after crashes. Containerized gateway launchers (`packages/openclaw/run.sh`,
-`python/hermes/run.sh`) bind-mount that per-account inbox read-only at the same path. Staged storage is bounded to
+home and purged on startup after crashes. Containerized launchers (`packages/openclaw/run.sh`, `python/hermes/run.sh`, and `tools/goose/goose-acp.sh`
+when `MARMOT_AGENT_HOME` is set by `install/goose.sh --container`) bind-mount that per-account inbox read-only at
+the same path. Staged storage is bounded to
 64 MiB per file, 64 MiB per message, and 256 MiB
 total across the inbox (oldest files evicted FIFO), and files are removed when a chat starts a new session or the
 core stops. Staged files reach drivers and socket connectors through the existing `Prompt.attachments` field
@@ -4622,20 +4623,27 @@ tell the sender; attachments that fail to download, exceed the size limit, or fa
 sender in the chat as a notice naming no local paths ([D-071](#d-071-what-may-be-logged)).
 Hermes and OpenClaw advertise `files_in = "any"`: Hermes passes the staged paths on `MessageEvent.media_urls` /
 `media_types`, and OpenClaw re-stages each file into its allowlisted inbound media store via `saveMediaBuffer` and
-passes `media` to `inbound.buildContext`. Codex already advertises `files_in = "images"` and receives inbound
-images through the same core seam. Accepted limits: MDK's `download_media` buffers up to its own ceiling before
-returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can remove a staged file that
-a slow queued harness has not read yet (recoverable by resending).
+passes `media` to `inbound.buildContext`. Codex advertises `files_in = "images"` and turns image attachments into
+`localImage` inputs. Claude Code advertises `files_in = "any"`: JPEG, PNG, GIF and WebP images within the
+Messages API's 5 MiB base64 cap go as inline base64 `image` blocks, and other files (or larger / non-inline
+images) are named by path in the prompt text so Claude Code can read them. The ACP driver advertises
+`files_in = "any"`, since ACP v1 requires every agent to accept `resource_link` prompt blocks: images within the
+same 5 MiB base64 cap go as inline base64 `image` blocks when `agentCapabilities.promptCapabilities.image` is
+true, and all other files (or larger images, or images when `image` is false) go as `resource_link` blocks
+(`file://` URI). Accepted limits: MDK's `download_media` buffers up
+to its own ceiling before returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can
+remove a staged file that a slow queued harness has not read yet (recoverable by resending).
 
 **Why.** Downloading only after admission (with authorization checked on the final text) prevents unauthorized
 senders from triggering network fetches, disk writes, or approval-command smuggling via skipped filenames. Running
 downloads in bounded background tasks keeps other chats, approvals, and Stop responsive during slow transfers.
 Staging in a per-account temporary directory outside the account home lets every harness and connector read
-attachments without exposing keys, purges crash leftovers on restart, and gives #293 the exact same harness-agnostic
-core and socket seam ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). Re-staging into OpenClaw's media
-store preserves parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
+attachments without exposing keys, purges crash leftovers on restart, and gives every coding driver and gateway
+plugin the exact same harness-agnostic core and socket seam
+([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). Re-staging into OpenClaw's media store preserves
+parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
 
-Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287).
+Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287, #293).
 
 ## D-198 The session item carries how full the context window is, and the core throttles mid-turn edits
 

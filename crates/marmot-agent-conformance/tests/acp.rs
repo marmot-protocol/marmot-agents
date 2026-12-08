@@ -133,7 +133,7 @@ marmot_agent_conformance::with_scenarios!(conformance!(OpenCode));
 // own, in Cursor's to-do list, and in how each keeps the driver's tool server and names the session
 // that calls it: they run the scenarios that reach those, and the answer to an agent that has gone. The rest go through the same code as OpenCode's.
 conformance!(Goose:
-    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, dies_mid_turn, restart, new_session, new_session_unnamed, folder, send_file];
+    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, dies_mid_turn, restart, new_session, new_session_unnamed, folder, send_file, inbound_attachments];
     left_out: [
         one_turn,
         dies_with_requests_pending,
@@ -149,7 +149,7 @@ conformance!(Goose:
 );
 
 conformance!(Cursor:
-    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, restart, send_file];
+    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, restart, send_file, inbound_attachments];
     left_out: [
         one_turn,
         dies_mid_turn,
@@ -173,7 +173,7 @@ conformance!(Cursor:
 // puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other`
 // and string JSON-RPC ids.
 conformance!(Antigravity:
-    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, restart, new_session, new_session_unnamed, folder, send_file];
+    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, restart, new_session, new_session_unnamed, folder, send_file, inbound_attachments];
     left_out: [
         one_turn,
         dies_mid_turn,
