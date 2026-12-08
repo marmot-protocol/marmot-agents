@@ -31,12 +31,12 @@ sha2 = "0.10"
 rustix = { version = "1", features = ["fs"] }
 # MDK, as a library (D-002). The revision moves together with the [patch] entries in the workspace
 # Cargo.toml and tools/odin/install.sh.
-marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
-marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
-cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
+marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
+marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
 # MDK's SQLite, which is SQLCipher, started on one thread before MDK opens a database
 # (`marmot::start_sqlite`). The version is MDK's, so it is the same library.
-rusqlite = { version = "0.40.1", default-features = false }
+rusqlite = { version = "0.41.0", default-features = false }
 
 [dev-dependencies]
 # Property tests (docs/design/verification.md, "6. Property tests"): tests/properties.
@@ -49,12 +49,12 @@ marmot-agent-events = { path = "../marmot-agent-events", features = ["schema"] }
 nostr-relay-builder = "0.44"
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
-storage-sqlite = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da", features = ["test-support"] }
+storage-sqlite = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0", features = ["test-support"] }
 tempfile = "3"
 # The import test runs today's connector, wn-agent, from MDK at the same revision, and speaks to
 # its socket.
-agent-connector = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
-agent-control = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
+agent-connector = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
+agent-control = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
 # The Claude Code scenario runs the driver as a program.
 tokio = { version = "1", features = ["process", "test-util"] }
 # The socket connectors run the driver conformance suite over the socket (tests/conformance_socket.rs).

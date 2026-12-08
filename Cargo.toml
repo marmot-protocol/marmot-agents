@@ -17,11 +17,11 @@ publish = false
 # Change them together with that revision.
 [patch.crates-io]
 hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
-# SQLCipher 4.17, which MDK pins: the crates.io release warns on every failed memory lock. The
-# patch is 0.38.1, so Cargo.lock keeps rusqlite at 0.40.1, as MDK's does: rusqlite 0.40.2 needs
-# libsqlite3-sys 0.38.2, and with it the patch goes unused. `cargo tree -i libsqlite3-sys` shows
-# which is built.
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+# libsqlite3-sys 0.39.1 on crates.io pins sqlcipher-src =419.0.6 (RUSTSEC-2026-0502 /
+# SQLite CVE-2026-119375). Pin the upstream 0.39.1 commit that bumps sqlcipher-src to
+# 420.0.0 (SQLCipher 4.20.0 / SQLite 3.54.1), matching MDK's rusqlite 0.41.0.
+# `cargo tree -i libsqlite3-sys` shows which is built.
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
 # Unoptimised SQLite dominates MDK's test time, so MDK builds it optimised even in tests.
 [profile.dev.package.libsqlite3-sys]

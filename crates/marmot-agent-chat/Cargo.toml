@@ -15,9 +15,9 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-th
 # A relay on this machine, so a try needs nothing else running.
 nostr-relay-builder = "0.44"
 # MDK, at the core's revision.
-marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
-marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
-cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "bea7b400b78f3ec6d1abb3894d1d8162bdf409da" }
+marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
+marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6f652b4e8eb13fc474ea02a9ce187694cd874af0" }
 
 [dev-dependencies]
 serde_json = "1"
