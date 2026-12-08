@@ -531,3 +531,21 @@ test("changed('model', ...) clears stale contextWindow until the new model repor
   assert.deepEqual(done.map((e) => e.type), ["session", "turn"]);
   assert.deepEqual(done[0]?.body["context"], { used: 15_000, size: 1_000_000 });
 });
+
+test("synthetic assistant messages do not overwrite real context usage", () => {
+  const translator = new Translator();
+  feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u1", model: "m-1m", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u2", parent_tool_use_id: null, message: { model: "m-1m", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 31_402, output_tokens: 0 } } } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u3", duration_ms: 1, usage: {}, modelUsage: { "m-1m": { contextWindow: 1_000_000 } } } },
+  );
+  // A synthetic reply (e.g. `/context`) carries zero usage and must not zero out context.
+  const synth = feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u4", model: "m-1m", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u5", parent_tool_use_id: null, message: { model: "<synthetic>", content: [{ type: "text", text: "Context usage: 3%" }], usage: { input_tokens: 0, output_tokens: 0 } } } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u6", duration_ms: 1, usage: {} } },
+  );
+  assert.deepEqual(synth.filter((e) => e.type === "session"), []);
+});

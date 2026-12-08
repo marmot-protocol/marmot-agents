@@ -801,8 +801,9 @@ export class Translator {
         this.noRule(`assistant block [${word(bt)}]`);
       }
     }
-    if (!truthy(parent)) {
-      const used = contextTokens(object(object(m["message"])["usage"]));
+    const msg = object(m["message"]);
+    if (!truthy(parent) && msg["model"] !== "<synthetic>") {
+      const used = contextTokens(object(msg["usage"]));
       if (used !== null) {
         this.contextUsed = used;
         if (this.contextSize !== null) this.announce("assistant", m);

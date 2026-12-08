@@ -2509,6 +2509,9 @@ impl Conversation {
             mid_turn: self.capabilities.mid_turn,
             files_in: self.capabilities.files_in,
         });
+        // D-197: `context.size` is strictly positive when set; drop malformed zero-size context
+        // from any connector so apps never divide by zero.
+        session.context = session.context.filter(|c| c.size > 0);
     }
 
     /// Who is in `group` now, as MDK lists its members, the agent among them. The chat's session

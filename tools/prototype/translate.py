@@ -1101,8 +1101,9 @@ class Claude(Translator):
                 self.emit(b.get("id"), "tool", "running", self.tool_title(kind, "running"), text, body, f"assistant [tool_use: {name}]", m)
             else:
                 self.unknown(f"assistant block [{bt}]")
-        if not parent:
-            used = _claude_context_tokens((m.get("message") or {}).get("usage"))
+        msg = m.get("message") or {}
+        if not parent and msg.get("model") != "<synthetic>":
+            used = _claude_context_tokens(msg.get("usage"))
             if used is not None:
                 self.context_used = used
                 if self.context_size is not None:
