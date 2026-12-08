@@ -220,6 +220,9 @@ pub enum Fault {
     LoseReply,
     /// MDK refuses the send with this error, before it takes it.
     Refuse(AppError),
+    /// MDK refuses a send for this item key (`<chat>/<item>`) with this error, before it takes it.
+    /// Sends for other items pass untouched.
+    RefuseKey(String, AppError),
     /// The send meets what MDK says of a try it took and dropped before it went out, as when its
     /// engine fails it. Nothing is handed to MDK; the core tries again under a new token.
     Reject,
@@ -270,17 +273,16 @@ impl Faults {
         self.next.lock().expect("never poisoned").is_empty()
     }
 
-    /// The oldest fault for a send, one that is none of the others.
-    fn next_send(&self) -> Option<Fault> {
-        self.next(|f| {
-            !matches!(
-                f,
-                Fault::PlaceFails
-                    | Fault::StoredFails
-                    | Fault::ProfileFails
-                    | Fault::ProfileMissing
-                    | Fault::NameFails
-            )
+    /// The oldest fault for a send of `key`, one that is none of the others.
+    fn next_send(&self, key: &str) -> Option<Fault> {
+        self.next(|f| match f {
+            Fault::PlaceFails
+            | Fault::StoredFails
+            | Fault::ProfileFails
+            | Fault::ProfileMissing
+            | Fault::NameFails => false,
+            Fault::RefuseKey(target, _) => target == key,
+            _ => true,
         })
     }
 
@@ -508,9 +510,11 @@ impl Marmot {
         token: &Token,
     ) -> Result<EventKey, SendFailed> {
         let id = group_id(group).ok_or(SendFailed::Refused { gone: false })?;
-        let fault = self.faults.next_send();
+        let fault = self.faults.next_send(what.key());
         match fault {
-            Some(Fault::Refuse(error)) => return Err(send_failed(&error)),
+            Some(Fault::Refuse(error) | Fault::RefuseKey(_, error)) => {
+                return Err(send_failed(&error));
+            }
             Some(Fault::Reject) => return Err(SendFailed::Rejected),
             Some(Fault::Held(long)) => self.faults.hold(&token.mdk, long, Duration::ZERO),
             Some(Fault::Owned { queued, owned }) => self.faults.hold(&token.mdk, queued, owned),
