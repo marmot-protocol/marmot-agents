@@ -27,6 +27,7 @@
 //! and is read again from its mark, a little later each time, while the other groups go on (S10,
 //! L3).
 
+use crate::carrier;
 use crate::chat_folder::FolderRule;
 use crate::config::Config;
 use crate::conversation::{Act, AgentInfo, Conversation, Saved, Sending};
@@ -1319,21 +1320,32 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// Where a group with no mark starts, saved with the mark: what arrived by the time the core
     /// subscribed is its history, marked read, and the group starts just before the first
     /// message that arrived after, so neither is its history read as prompts nor is anything new
-    /// skipped (L3). MDK gives that time in whole seconds, so a message that arrived in the second
-    /// the core subscribed is history too. Which messages are history is never told by where
-    /// MDK says the group ends, nor by which message is heard first: MDK stores a message some
-    /// time after it arrived, and announces a sync's messages only once it has stored them all.
-    /// `None` when MDK could not be read: the group waits to be read again.
+    /// skipped (L3). Any peer whose valid session item sits in that history is recorded as an
+    /// agent with the mark (D-175). MDK gives that time in whole seconds, so a message that
+    /// arrived in the second the core subscribed is history too. Which messages are history is
+    /// never told by where MDK says the group ends, nor by which message is heard first: MDK
+    /// stores a message some time after it arrived, and announces a sync's messages only once it
+    /// has stored them all. `None` when MDK could not be read: the group waits to be read again.
     fn start_of(&mut self, group: &GroupKey) -> Result<Option<i64>, Unsaved> {
         let since = self.since;
-        let (mut after, mut start) = (i64::MIN, None);
+        let (mut after, mut start, mut agents) = (i64::MIN, None, Vec::new());
         loop {
             let Ok(page) = self.marmot.stored(group, after, PAGE) else {
                 self.read_later(group);
                 return Ok(None);
             };
-            if let Some(first) = page.messages.iter().find(|m| m.received_at > since) {
-                start = first.order.map(|order| order - 1);
+            let split = page.messages.iter().position(|m| m.received_at > since);
+            let history = match split {
+                Some(pos) => &page.messages[..pos],
+                None => &page.messages,
+            };
+            for message in history {
+                if carrier::is_session_item(message.kind, &message.tags) {
+                    agents.push(message.sender.clone());
+                }
+            }
+            if let Some(pos) = split {
+                start = page.messages[pos].order.map(|order| order - 1);
                 break;
             }
             let Some(last) = page.last else { break };
@@ -1345,6 +1357,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         let start = start.unwrap_or(0);
         // Where it starts is kept, and what is its history, so its first new message is read
         // there after a crash, and its history is never read as prompts.
+        for member in agents {
+            self.conversation.agent_seen(group, &member);
+        }
         self.history.insert(group.clone(), since);
         self.read.insert(group.clone(), start);
         self.save()?;
@@ -1388,7 +1403,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// marked read, and neither is anything after it in its group: the group is read again from
     /// its mark later (S10, L3). In a group the core had no mark for, a message that arrived by
     /// the time the core subscribed is history, even one stored after a message that arrived
-    /// later: it is marked read and never handed on (L3).
+    /// later: it is marked read and never handed on (L3), except that a valid session item still
+    /// records its sender as an agent (D-175).
     async fn handle(&mut self, message: Message) -> Result<(), Unsaved> {
         let group = message.group.clone();
         let (Some(&read), Some(order)) = (self.read.get(&group), message.order) else {
@@ -1398,6 +1414,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             return Ok(());
         }
         if (self.history.get(&group)).is_some_and(|&since| message.received_at <= since) {
+            if carrier::is_session_item(message.kind, &message.tags) {
+                self.conversation.agent_seen(&group, &message.sender);
+            }
             self.read.insert(group, order);
             return self.save();
         }
@@ -3814,5 +3833,191 @@ mod tests {
             notices.iter().any(|n| n.starts_with("The agent took this")),
             "the net fired while the driver talked: {notices:?}"
         );
+    }
+
+    // Issue #290: opening an existing chat with no saved read mark must recognize peer agents from
+    // valid session items already in stored history (`start_of`) and from late-stored historical
+    // items (`handle`), while keeping historical chat messages out of the harness and still
+    // allowing a peer the owner explicitly listed by key (D-175).
+    #[tokio::test]
+    async fn stored_history_and_late_stored_session_items_mark_peer_agents() {
+        struct RecordPrompts {
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Driver for RecordPrompts {
+            fn harness(&self) -> marmot_agent_driver::Harness {
+                marmot_agent_driver::Harness {
+                    name: "record".into(),
+                    version: None,
+                }
+            }
+
+            fn capabilities(&self) -> marmot_agent_driver::Capabilities {
+                marmot_agent_driver::Capabilities {
+                    interrupt: false,
+                    mid_turn: marmot_agent_driver::MidTurn::Queue,
+                    sessions: marmot_agent_driver::Sessions::Core,
+                    resume: false,
+                    approvals: false,
+                    files_in: marmot_agent_driver::FilesIn::None,
+                    approval_commands: Vec::new(),
+                    subagents: false,
+                    stop_subagent: false,
+                }
+            }
+
+            async fn prompt(&mut self, prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
+                self.prompts.lock().unwrap().push(prompt.text);
+                Ok(())
+            }
+
+            async fn answer(
+                &mut self,
+                _answer: marmot_agent_driver::Answer,
+            ) -> Result<(), Refusal> {
+                unreachable!("no answer")
+            }
+
+            async fn control(
+                &mut self,
+                _control: marmot_agent_driver::Control,
+            ) -> Result<(), Refusal> {
+                unreachable!("no control")
+            }
+
+            async fn next_event(&mut self) -> Option<Output> {
+                std::future::pending().await
+            }
+        }
+
+        let agent = PubKey::from("cd".repeat(32).as_str());
+        let owner = PubKey::from("ab".repeat(32).as_str());
+        let peer_a = PubKey::from("11".repeat(32).as_str());
+        let peer_b = PubKey::from("22".repeat(32).as_str());
+        let human = PubKey::from("33".repeat(32).as_str());
+        let group = GroupKey::from("g");
+
+        let tag = |parts: [&str; 2]| vec![parts[0].to_string(), parts[1].to_string()];
+        let session_tags = |fields: &str| {
+            vec![
+                tag(["v", "1"]),
+                tag(["state", "done"]),
+                tag(["title", "Session"]),
+                tag(["harness", "codex"]),
+                tag(["item_id", "core-1"]),
+                tag(["seq", "1"]),
+                tag(["fields", fields]),
+            ]
+        };
+        let session_fields = r#"{"type":"session","body":{"harness_version":"1","rights":{"prompt":"everyone","approve":"everyone"}}}"#;
+        let tool_fields = r#"{"type":"tool","body":{"kind":"shell","name":"sh"}}"#;
+
+        let msg = |order: i64,
+                   received_at: u64,
+                   sender: &PubKey,
+                   kind: u64,
+                   content: &str,
+                   tags: Vec<Vec<String>>| Message {
+            group: group.clone(),
+            event: EventKey::from(format!("e{order}").as_str()),
+            sender: sender.clone(),
+            sender_name: None,
+            kind,
+            content: content.to_string(),
+            tags,
+            recorded_at: received_at,
+            received_at,
+            order: Some(order),
+        };
+
+        let mut edit_session_tags = session_tags(session_fields);
+        edit_session_tags.push(tag(["e", &"a".repeat(64)]));
+
+        let initial_stored = vec![
+            // Historical chat message: must never reach the harness.
+            msg(1, 50, &owner, 9, "old prompt", Vec::new()),
+            // Historical valid session item from peer_a, on the same page before the first new msg.
+            msg(
+                2,
+                60,
+                &peer_a,
+                crate::carrier::ITEM_KIND,
+                "",
+                session_tags(session_fields),
+            ),
+            // Historical non-session item from human: must NOT mark human as an agent.
+            msg(
+                3,
+                70,
+                &human,
+                crate::carrier::ITEM_KIND,
+                "",
+                session_tags(tool_fields),
+            ),
+            // First new message (> since=100): peer_a mentions the agent.
+            msg(4, 105, &peer_a, 9, "from peer a", Vec::new()),
+            // Late-stored historical session edit (<= since=100) from peer_b, stored after order 4.
+            msg(
+                5,
+                80,
+                &peer_b,
+                crate::carrier::EDIT_KIND,
+                "",
+                edit_session_tags,
+            ),
+            // New message from peer_b after its late-stored historical session item.
+            msg(6, 110, &peer_b, 9, "from peer b", Vec::new()),
+            // New message from human (not an agent).
+            msg(7, 115, &human, 9, "from human", Vec::new()),
+        ];
+
+        let run_case = |prompt_setting: &str, stored: Vec<Message>| {
+            let prompt_setting = prompt_setting.to_string();
+            let agent = agent.clone();
+            let owner = owner.clone();
+            let group = group.clone();
+            async move {
+                let state = tempfile::tempdir().unwrap();
+                let settings = format!(
+                    "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n\
+                     prompt = {prompt_setting}\n[connector]\n",
+                    owner.as_str(),
+                );
+                let config = Config::parse(&settings).unwrap();
+                let (_open, gate) = tokio::sync::watch::channel(false);
+                let side = Desk {
+                    agent,
+                    owner,
+                    stored: Arc::new(Mutex::new(stored)),
+                    stored_now: Arc::default(),
+                    gate,
+                    uploading: Arc::default(),
+                    offers: Arc::default(),
+                    notices: Arc::default(),
+                    reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
+                    reading: Arc::default(),
+                };
+                let prompts = Arc::new(Mutex::new(Vec::new()));
+                let driver = RecordPrompts {
+                    prompts: prompts.clone(),
+                };
+                let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
+                core.since = 100;
+                core.catch_up_group(group).await.unwrap();
+                prompts.lock().unwrap().clone()
+            }
+        };
+
+        // With `prompt = "everyone"`, peer_a and peer_b are recognized from history and ignored;
+        // the old historical chat message is ignored; human's new message reaches the harness.
+        let got = run_case("\"everyone\"", initial_stored.clone()).await;
+        assert_eq!(got, vec!["from human"]);
+
+        // When the owner explicitly lists peer_a by key, peer_a's new message still reaches the
+        // harness even though peer_a's session item was recognized from history.
+        let listed = format!("{{ people = [\"{}\"] }}", peer_a.as_str());
+        let got_listed = run_case(&listed, initial_stored).await;
+        assert_eq!(got_listed, vec!["from peer a"]);
     }
 }

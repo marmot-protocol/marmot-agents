@@ -2300,3 +2300,158 @@ async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown(
 
     world.runtime.shutdown().await;
 }
+
+// Issue #290 / D-175 through MDK: when the core opens an existing chat with no saved read mark
+// and `prompt = "everyone"`, a peer agent whose session item is already in local storage is
+// recognized during history scan, so its first new mention stays out of the harness while the
+// owner's reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
+    use marmot_agent::carrier::Item;
+    use marmot_agent::{Sending, Token};
+    use marmot_agent_events::body::Session;
+    use marmot_agent_events::{AgentEvent, Header};
+
+    let world = World::new("prompt = \"everyone\"\n[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let other = world.someone_else().await;
+
+    let named = (world.runtime)
+        .create_group(
+            &world.person,
+            "Team",
+            &[world.agent.clone(), other.clone()],
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("the group is made");
+    let hex = hex::encode(named.as_slice());
+    let group = GroupKey(hex.clone());
+
+    // Both accounts accept the group before the receiving core has ever started (empty state dir).
+    eventually(|| {
+        (world.marmot.invitations().iter())
+            .any(|(g, _)| *g == group)
+            .then_some(())
+    })
+    .await;
+    world.marmot.decide(&group, true).await.unwrap();
+
+    let theirs = marmot_agent::marmot::Marmot {
+        label: other.clone(),
+        agent: PubKey(other.clone()),
+        ..world.marmot.clone()
+    };
+    eventually(|| {
+        (theirs.invitations().iter())
+            .any(|(g, _)| *g == group)
+            .then_some(())
+    })
+    .await;
+    theirs.decide(&group, true).await.unwrap();
+
+    let header = Header {
+        harness: "codex".into(),
+        session: None,
+        turn: None,
+        subagent: None,
+        item: "core-1".into(),
+        seq: 1,
+        state: State::Done,
+        title: "Session".into(),
+        text: "No session has started yet.".into(),
+    };
+    let body = Body::Session(Session {
+        harness_version: "1".into(),
+        ..Session::default()
+    });
+    let item = Sending::Item {
+        key: "theirs".into(),
+        item: Box::new(Item {
+            event: AgentEvent::new(header, body, None).unwrap(),
+            version: 1,
+            first: None,
+            started_by: None,
+            settles: Vec::new(),
+            thread: None,
+        }),
+    };
+    let token = Token {
+        send: "theirs".into(),
+        mdk: "theirs".into(),
+        edits: None,
+        tried_at: None,
+    };
+    let mut sent = None;
+    for _ in 0..3000 {
+        match theirs.send(&group, &item, &token).await {
+            Err(marmot_agent::marmot::SendFailed::Pending(_)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+            done => {
+                sent = Some(done);
+                break;
+            }
+        }
+    }
+    sent.expect("MDK took the send").expect("it went out");
+
+    // Wait until the receiving account's storage holds the peer's session item before starting
+    // the core, so it is part of local history when the core opens the group for the first time.
+    eventually(|| {
+        let page = world.marmot.stored(&group, i64::MIN, 50).ok()?;
+        page.messages
+            .iter()
+            .any(|m| {
+                m.sender.as_str() == other
+                    && marmot_agent::carrier::is_session_item(m.kind, &m.tags)
+            })
+            .then_some(())
+    })
+    .await;
+
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let core = world.start(Listener {
+        prompts: prompts.clone(),
+    });
+    // Wait for the core to send its own session item to the existing chat, then advance past its
+    // subscription second so the new mentions arrive after `since`.
+    eventually(|| {
+        world
+            .sent_by_agent(&hex, marmot_agent::carrier::ITEM_KIND)
+            .first()
+            .cloned()
+    })
+    .await;
+    at_a_new_second().await;
+
+    let mention = |text: &str| {
+        (
+            text.to_string(),
+            vec![vec!["p".to_string(), world.agent.clone()]],
+        )
+    };
+    let (text, tags) = mention("you, do this");
+    (world.runtime)
+        .send_tagged_text(&other, &named, text, tags)
+        .await
+        .unwrap();
+    let (text, tags) = mention("and you, this");
+    (world.runtime)
+        .send_tagged_text(&world.person, &named, text, tags)
+        .await
+        .unwrap();
+
+    let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
+    assert_eq!(prompt.text, "and you, this");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        prompts.lock().unwrap().len(),
+        1,
+        "the peer agent's mention stays out of the harness"
+    );
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
