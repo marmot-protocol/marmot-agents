@@ -57,17 +57,20 @@ pub(crate) struct TokenUsageUpdated {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub(crate) struct TokenUsage {
     /// The whole thread so far.
     pub total: Option<Tokens>,
     /// The last model call.
     pub last: Option<Tokens>,
+    /// The model's context window capacity, in tokens (D-197).
+    pub model_context_window: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct Tokens {
+    pub total_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }

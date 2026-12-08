@@ -95,6 +95,27 @@ def clip_native(payload):
     return payload
 
 
+def _non_neg_int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _pos_int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def _claude_context_tokens(usage):
+    if not isinstance(usage, dict):
+        return None
+    total = 0
+    any_field = False
+    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
+        n = _non_neg_int(usage.get(key))
+        if n is not None:
+            total += n
+            any_field = True
+    return total if any_field else None
+
+
 def decision_choice(d):
     """What a decision Codex offers on an approval does, and what its button says: each kind Codex's
     schema (0.169.0) documents, or None. A network rule allows or denies by its own action, and lasts."""
@@ -219,7 +240,7 @@ class Translator:
                 owner=(ev["session"], ev["turn"]),
             )
 
-    def session_item(self, sid, settings, native_kind, native, actions=(), commands=(), version=None, title=None):
+    def session_item(self, sid, settings, native_kind, native, actions=(), commands=(), version=None, title=None, context=None):
         """A session started, or something about it changed. Sent only when the body differs from the
         last one sent, so a harness that repeats its settings on every turn produces no edits.
 
@@ -234,6 +255,8 @@ class Translator:
             body = {"harness_version": version, **body}
         if title is not None:
             body["title"] = title
+        if context is not None:
+            body["context"] = context
         key = json.dumps(body, sort_keys=True)
         if self.sessions.get(item) == key:
             return
@@ -344,6 +367,15 @@ class Codex(Translator):
                 if p.get("turnId") not in self.usage:
                     self.usage[p.get("turnId")] = [{k: (total.get(k) or 0) - (last.get(k) or 0) for k in ("inputTokens", "outputTokens")}, total]
                 self.usage[p.get("turnId")][1] = total
+                used = _non_neg_int(last.get("totalTokens"))
+                if used is None:
+                    inp, out_t = _non_neg_int(last.get("inputTokens")), _non_neg_int(last.get("outputTokens"))
+                    if inp is not None and out_t is not None:
+                        used = inp + out_t
+                size = _pos_int(tu.get("modelContextWindow"))
+                if used is not None and size is not None and self.session is not None:
+                    self.settings["context"] = {"used": used, "size": size}
+                    return self.thread_settings(method, {}, p)
             if method == "thread/started":  # the reply to the client's request picks the session
                 if self.for_another_thread((p.get("thread") or {}).get("id")):
                     return
@@ -733,7 +765,7 @@ class Codex(Translator):
             self.setting("approval_policy", "Approval policy", g("approval_policy"), approve=True),
             self.setting("sandbox", "Sandbox", g("sandbox"), approve=True),
         ], native_kind, native, actions=[{"id": "compact", "label": "Compact the conversation"}], version=g("version"),
-            title=g("title"))
+            title=g("title"), context=g("context"))
         if len(self.events) == before:
             self.skip(f"{native_kind}, nothing new for the session item")
 
@@ -855,6 +887,9 @@ class Claude(Translator):
         self.settings: dict = {}
         self.commands: list = []
         self.title = None  # the session's title, once Claude Code has given one (D-177)
+        self.context_used = None  # live context tokens (D-197)
+        self.context_size = None  # current model's context window (D-197)
+        self.context_windows: dict[str, int] = {}  # model id -> contextWindow
         self.models = None  # model names, once the client has asked for them
         self.version = None  # Claude Code's version, from its init message
         self.session_key = None  # the session the session item is for, once Claude Code has named it
@@ -885,6 +920,7 @@ class Claude(Translator):
                         if self.session_key:
                             self.end_session(self.session_key, "a new session was started")
                         self.session = self.session_key = self.version = self.title = None
+                        self.context_used = self.context_size = None
                         self.settings, self.commands = {}, []
                 elif method == "setPermissionMode":
                     self.control("set permission mode", "setPermissionMode()")
@@ -931,10 +967,11 @@ class Claude(Translator):
         before = len(self.events)
         if self.session_key is None:
             self.session_key = self.session
+        context = {"used": self.context_used, "size": self.context_size} if self.context_used is not None and self.context_size is not None else None
         self.session_item(self.session_key, [
             self.setting("model", "Model", g("model"), self.models),
             self.setting("permission_mode", "Permission mode", g("permission_mode"), approve=True),
-        ], native_kind, native, commands=self.commands, version=self.version, title=self.title)
+        ], native_kind, native, commands=self.commands, version=self.version, title=self.title, context=context)
         if len(self.events) == before:
             self.skip(f"{native_kind}, nothing new for the session item")
 
@@ -943,7 +980,11 @@ class Claude(Translator):
         permission mode and the names of the slash commands are stated."""
         self.session = m.get("session_id")
         self.version = m.get("claude_code_version") or self.version
-        self.settings.update({"model": m.get("model"), "permission_mode": m.get("permissionMode")})
+        prev_model = self.settings.get("model")
+        next_model = m.get("model")
+        if next_model != prev_model:
+            self.context_size = self.context_windows.get(next_model) if isinstance(next_model, str) else None
+        self.settings.update({"model": next_model, "permission_mode": m.get("permissionMode")})
         if not self.commands:  # the init message has names only; keep fuller entries the client asked for
             self.commands = [command(n) for n in m.get("slash_commands") or []]
         self.announce("system / init", m)
@@ -975,6 +1016,29 @@ class Claude(Translator):
                 "usage": {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")}}
         text = "" if ok else clip("; ".join(map(str, m.get("errors") or [])) or str(m.get("result") or ""))
         self.emit(f"turn:{self.turn}", "turn", state, title, text, body, f"result / {st}", m)
+        iterations = usage.get("iterations")
+        if isinstance(iterations, list) and iterations:
+            iter_used = _claude_context_tokens(iterations[-1])
+            if iter_used is not None:
+                self.context_used = iter_used
+        model_usage = m.get("modelUsage")
+        if isinstance(model_usage, dict):
+            for model, entry in model_usage.items():
+                if isinstance(entry, dict):
+                    w = _pos_int(entry.get("contextWindow"))
+                    if w is not None:
+                        self.context_windows[model] = w
+            cur_model = self.settings.get("model")
+            if isinstance(cur_model, str) and cur_model in self.context_windows:
+                self.context_size = self.context_windows[cur_model]
+            elif len(model_usage) == 1:
+                only = next(iter(model_usage.values()))
+                if isinstance(only, dict):
+                    w = _pos_int(only.get("contextWindow"))
+                    if w is not None:
+                        self.context_size = w
+        if self.context_used is not None and self.context_size is not None:
+            self.announce(f"result / {st}", m)
         self.todo_rev.clear()
         self.turn = None
 
@@ -1035,6 +1099,12 @@ class Claude(Translator):
                 self.emit(b.get("id"), "tool", "running", self.tool_title(kind, "running"), text, body, f"assistant [tool_use: {name}]", m)
             else:
                 self.unknown(f"assistant block [{bt}]")
+        if not parent:
+            used = _claude_context_tokens((m.get("message") or {}).get("usage"))
+            if used is not None:
+                self.context_used = used
+                if self.context_size is not None:
+                    self.announce("assistant", m)
 
     @staticmethod
     def tool_title(kind, state):
@@ -1168,12 +1238,21 @@ class Claude(Translator):
             return self.skip("system / status")
         if st == "compact_boundary":
             self.ensure_turn(m)
+            closed = False
             for item, ev in list(self.open.items()):
                 if ev["type"] == "notice" and ev["body"].get("kind") == "compaction":
                     self.emit(item, "notice", "done", "Conversation compacted", "", ev["body"], "system / compact_boundary", m)
-                    return
-            return self.emit(f"compaction:{m.get('uuid')}", "notice", "done", "Conversation compacted", "", {"kind": "compaction"},
-                             "system / compact_boundary", m)
+                    closed = True
+                    break
+            if not closed:
+                self.emit(f"compaction:{m.get('uuid')}", "notice", "done", "Conversation compacted", "", {"kind": "compaction"},
+                          "system / compact_boundary", m)
+            post = _non_neg_int((m.get("compact_metadata") or {}).get("post_tokens"))
+            if post is not None:
+                self.context_used = post
+                if self.context_size is not None:
+                    self.announce("system / compact_boundary", m)
+            return
         if st == "api_retry":
             self.ensure_turn(m)
             return self.emit(f"retry:{m.get('uuid')}", "notice", "done", "Retrying", "", {"kind": "retry"},
@@ -1258,6 +1337,7 @@ class Acp(Translator):
         self.config: list = []  # the session's configuration options, as the agent last stated them
         self.commands: list = []
         self.title = None  # the session's title, as the agent last stated it (D-177)
+        self.context = None  # how full the context window is, from `usage_update` (D-197)
         self.streamed: dict[str, dict] = {}  # message or thinking id -> its chunks so far
         self.last_tool: dict[str, dict] = {}  # tool call id -> the last event sent for it
         self.n = collections.Counter()  # how many items a turn has made with no id of the agent's
@@ -1450,8 +1530,16 @@ class Acp(Translator):
                 return self.skip(f"{native_kind}, for another session")
             self.title = u["title"] if isinstance(u["title"], str) else None
             return self.announce(native_kind, p)
-        if kind in ("usage_update", "session_info_update"):
-            # The context window, whose use a turn's reply states; and Goose's run, with no title.
+        if kind == "usage_update":
+            if p.get("sessionId") != self.session:
+                return self.skip(f"{native_kind}, for another session")
+            used, size = _non_neg_int(u.get("used")), _pos_int(u.get("size"))
+            if used is not None and size is not None:
+                self.context = {"used": used, "size": size}
+                return self.announce(native_kind, p)
+            return self.skip(native_kind)
+        if kind == "session_info_update":
+            # Goose's run, with no title.
             return self.skip(native_kind)
         self.unknown(native_kind)
 
@@ -1667,7 +1755,7 @@ class Acp(Translator):
             self.end_session(self.session, "another session was started")
             self.sessions.pop(f"session:{sid}", None)
             self.sessions.pop(f"session:{self.session}", None)
-            self.config, self.commands, self.title = [], [], None
+            self.config, self.commands, self.title, self.context = [], [], None, None
         self.session = sid
 
     def announce(self, native_kind, native):
@@ -1685,7 +1773,7 @@ class Acp(Translator):
                                          approve=o.get("category") == "mode"))
         before = len(self.events)
         self.session_item(self.session, settings, native_kind, native, commands=self.commands,
-                          version=self.version or "", title=self.title)
+                          version=self.version or "", title=self.title, context=self.context)
         if len(self.events) == before:
             self.skip(f"{native_kind}, nothing new for the session item")
 

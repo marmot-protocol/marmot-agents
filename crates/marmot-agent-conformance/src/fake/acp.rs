@@ -303,6 +303,13 @@ impl Acp {
         self.sessions.insert(session.to_string(), Some(turn));
         match script {
             Script::Reply => self.finish(session, Some("ok"), "end_turn", out),
+            Script::Context => {
+                out.say(update(
+                    session,
+                    json!({"sessionUpdate": "usage_update", "used": 12000, "size": 200000}),
+                ));
+                self.finish(session, Some("ok"), "end_turn", out);
+            }
             Script::Ask => {
                 if self.flavor == Flavor::Cursor {
                     let params = json!({"toolCallId": call, "merge": false,

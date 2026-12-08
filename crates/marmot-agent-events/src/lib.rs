@@ -434,6 +434,62 @@ mod tests {
         );
     }
 
+    // D-197: `context` on `body::Session` carries `{used, size}` in tokens when reported, is
+    // omitted when absent, and ignores unknown fields for forward compatibility.
+    #[test]
+    fn session_context_round_trips_and_is_optional() {
+        let context = body::Context {
+            used: 15_695,
+            size: 475_000,
+        };
+        let session = body::Session {
+            harness_version: "1".into(),
+            context: Some(context),
+            ..body::Session::default()
+        };
+        let written = json!({
+            "harness_version": "1",
+            "settings": [],
+            "actions": [],
+            "commands": [],
+            "context": {
+                "used": 15_695,
+                "size": 475_000,
+            },
+        });
+        assert_eq!(serde_json::to_value(&session).unwrap(), written);
+        assert!(serde_json::from_value::<body::Session>(written).unwrap() == session);
+
+        // An older item without `context` decodes as `None` and omits it when written.
+        let older = json!({"harness_version": "1"});
+        let read: body::Session = serde_json::from_value(older).unwrap();
+        assert_eq!(read.context, None);
+        assert!(
+            serde_json::to_value(&read)
+                .unwrap()
+                .get("context")
+                .is_none()
+        );
+
+        // Unknown fields inside `context` are ignored for forward compatibility.
+        let future = json!({
+            "harness_version": "1",
+            "context": {
+                "used": 6_039,
+                "size": 200_000,
+                "cached": 1_000,
+            },
+        });
+        let read: body::Session = serde_json::from_value(future).unwrap();
+        assert_eq!(
+            read.context,
+            Some(body::Context {
+                used: 6_039,
+                size: 200_000,
+            })
+        );
+    }
+
     // D-041: the answer to a secret question is never repeated in the item's answer. It cannot
     // be put there, and an item that carries one cannot be read.
     #[test]

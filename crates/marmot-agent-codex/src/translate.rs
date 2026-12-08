@@ -28,7 +28,7 @@ use crate::messages::{
 use crate::send::{self, Setup};
 use marmot_agent_driver::{Action as DriverAction, Prompt, Reason, Refusal};
 use marmot_agent_events::body::{
-    AnswerVia, Error, Notice, NoticeKind, Session, StartedBy, Task, Turn, Usage,
+    AnswerVia, Context, Error, Notice, NoticeKind, Session, StartedBy, Task, Turn, Usage,
 };
 use marmot_agent_events::{AgentEvent, Body, Header, Native, State};
 use serde::Deserialize;
@@ -91,6 +91,8 @@ struct Known {
     version: Option<String>,
     /// The thread's name, which is the session's title (D-177).
     title: Option<String>,
+    /// How full the context window is, from the latest `thread/tokenUsage/updated` (D-197).
+    context: Option<Context>,
 }
 
 /// A request the client sent: its method, and the session and turn it was sent in.
@@ -479,6 +481,7 @@ impl Translator {
                     let total = usage.total.unwrap_or_default();
                     let last = usage.last.unwrap_or_default();
                     let before = Tokens {
+                        total_tokens: None,
                         input_tokens: Some(less(&total.input_tokens, &last.input_tokens)),
                         output_tokens: Some(less(&total.output_tokens, &last.output_tokens)),
                     };
@@ -486,6 +489,19 @@ impl Translator {
                         .entry(p.turn_id)
                         .and_modify(|(_, latest)| *latest = total.clone())
                         .or_insert((before, total));
+                    let used = last.total_tokens.or_else(|| {
+                        match (last.input_tokens, last.output_tokens) {
+                            (Some(i), Some(o)) => Some(i.saturating_add(o)),
+                            _ => None,
+                        }
+                    });
+                    if let (Some(used), Some(size)) =
+                        (used, usage.model_context_window.filter(|&s| s > 0))
+                        && self.session.is_some()
+                    {
+                        self.known.context = Some(Context { used, size });
+                        self.thread_settings(&messages::Settings::default(), method, params, out);
+                    }
                 }
                 "thread/started" => {
                     let Some(p) = self.read::<ThreadStarted>(method, params) else {

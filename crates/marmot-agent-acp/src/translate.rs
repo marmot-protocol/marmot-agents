@@ -35,8 +35,8 @@ use agent_client_protocol_schema::v1::{
 use marmot_agent_driver::{Answer, Given, Reason, Refusal};
 use marmot_agent_events::body::{
     AnswerVia, Answered, Approval, ApprovalAnswer, Asked, Change, ChangeKind, Choice, Command,
-    Effect, Error, Message, Offered, Plan, PlanEntry, PlanEntryState, Question, Reasoning, Session,
-    Setting, StartedBy, Tool, ToolKind, Turn, Usage,
+    Context, Effect, Error, Message, Offered, Plan, PlanEntry, PlanEntryState, Question, Reasoning,
+    Session, Setting, StartedBy, Tool, ToolKind, Turn, Usage,
 };
 use marmot_agent_events::{AgentEvent, Body, Header, Native, State};
 use serde::Deserialize;
@@ -175,6 +175,8 @@ pub struct Translator {
     commands: Vec<Command>,
     /// The session's title, as the agent last stated it (D-177).
     title: Option<String>,
+    /// How full the context window is, as `usage_update` last reported it (D-197).
+    context: Option<Context>,
     /// Items each turn made with no id of the agent's.
     counted: HashMap<Option<String>, u64>,
     /// The id of the `session/prompt` that started the turn, by its key (`key`).
@@ -222,6 +224,7 @@ impl Translator {
             config: Vec::new(),
             commands: Vec::new(),
             title: None,
+            context: None,
             counted: HashMap::new(),
             turn_request: None,
             todos: Vec::new(),
@@ -770,8 +773,17 @@ impl Translator {
                     self.announce("session/update [session_info_update]", params, out);
                 }
             }
-            // The context window, whose use a turn's reply states.
-            SessionUpdate::UsageUpdate(_) => self.flush(out),
+            // How full the context window is (D-197).
+            SessionUpdate::UsageUpdate(usage) => {
+                self.flush(out);
+                if self.session.as_deref() == Some(note.session_id.0.as_ref()) && usage.size > 0 {
+                    self.context = Some(Context {
+                        used: usage.used,
+                        size: usage.size,
+                    });
+                    self.announce("session/update [usage_update]", params, out);
+                }
+            }
             other => {
                 self.flush(out);
                 let kind = serde_json::to_value(&other)
@@ -1527,6 +1539,7 @@ impl Translator {
             self.config.clear();
             self.commands.clear();
             self.title = None;
+            self.context = None;
         }
         self.session = Some(sid);
     }
@@ -1586,6 +1599,7 @@ impl Translator {
             actions: Vec::new(),
             commands: self.commands.clone(),
             title: self.title.clone(),
+            context: self.context,
             ..Session::default()
         };
         let item = format!("session:{sid}");

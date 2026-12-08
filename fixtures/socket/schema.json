@@ -2262,6 +2262,17 @@
             }
           ],
           "description": "What a person in the chat can do with this agent: whether a turn can be stopped, what\nhappens to a message sent during a turn, and which files it can read (D-196). The core\nfills it in from the driver's capabilities, not the driver."
+        },
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Context"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How full the agent's context window is, in tokens, when the harness reports both numbers\n(D-197). The driver fills it in; the core throttles mid-turn edits."
         }
       },
       "required": [
@@ -2429,6 +2440,29 @@
         "files_in"
       ],
       "description": "What a person in the chat can do with this agent, copied by the core from the driver's\ncapability flags (D-196).",
+      "unevaluatedProperties": false
+    },
+    "Context": {
+      "type": "object",
+      "properties": {
+        "used": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Tokens currently in the context window."
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Total capacity of the context window, in tokens."
+        }
+      },
+      "required": [
+        "used",
+        "size"
+      ],
+      "description": "How full an agent's context window is, in tokens (D-197).",
       "unevaluatedProperties": false
     },
     "Native": {

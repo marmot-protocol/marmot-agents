@@ -163,6 +163,10 @@ Built on 2026-11-21 while fixing the known gaps of [testing and verification](ve
   A `session` item's `fields` body carries an optional `capabilities` object with `interrupt` (boolean), `mid_turn`
   (`"fold"`, `"restart"` or `"queue"`) and `files_in` (`"none"`, `"images"` or `"any"`), filled in by the core from
   the driver's capabilities and sent to every chat. Older session items without `capabilities` decode as unknown.
+- **`context` on `session` items** (2026-12-08, [D-198](../decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits)).
+  A `session` item's `fields` body carries an optional `context` object with `used` and `size` (unsigned integer
+  token counts), filled in by the driver when its harness reports both numbers and throttled mid-turn by the core
+  to coarse 5-point steps plus a flush at turn end. Older session items without `context` decode as unknown.
 - **The core's close of an item whose closing version was dropped** (2026-11-22). When MDK refuses an item's
   closing version, or the core gives it up after its tries, and nothing later of the item is queued, the core
   sends the item's next version itself, so the chat does not show it open for good: the item's ids, its final

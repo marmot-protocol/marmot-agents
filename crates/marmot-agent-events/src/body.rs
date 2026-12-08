@@ -621,6 +621,20 @@ pub struct Session {
     /// fills it in from the driver's capabilities, not the driver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<SessionCapabilities>,
+    /// How full the agent's context window is, in tokens, when the harness reports both numbers
+    /// (D-197). The driver fills it in; the core throttles mid-turn edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
+}
+
+/// How full an agent's context window is, in tokens (D-197).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Context {
+    /// Tokens currently in the context window.
+    pub used: u64,
+    /// Total capacity of the context window, in tokens.
+    pub size: u64,
 }
 
 /// What a person in the chat can do with this agent, copied by the core from the driver's

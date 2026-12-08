@@ -84,6 +84,10 @@ impl Subject for OnFake {
     fn loose(&self) -> bool {
         self.recording.is_some()
     }
+
+    fn reports_context(&self) -> bool {
+        true
+    }
 }
 
 // The scenarios a flavour runs, one test each, with the crash sweep. A flavour that runs only some
@@ -140,6 +144,7 @@ conformance!(Goose:
         stops_reading,
         late_replies,
         settings,
+        context,
     ]
 );
 
@@ -159,6 +164,7 @@ conformance!(Cursor:
         new_session_unnamed,
         folder,
         settings,
+        context,
     ]
 );
 
@@ -179,6 +185,7 @@ conformance!(Antigravity:
         stops_reading,
         late_replies,
         settings,
+        context,
     ]
 );
 

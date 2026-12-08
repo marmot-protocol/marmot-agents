@@ -84,6 +84,12 @@ pub trait Subject: Send {
     fn reorders(&self) -> bool {
         true
     }
+
+    /// Whether this driver populates `session.context` when its harness reports context window
+    /// fill for [`Script::Context`](crate::fake::Script::Context) (D-197).
+    fn reports_context(&self) -> bool {
+        false
+    }
 }
 
 /// One run of a scenario: a driver, its fake harness, and the checker.

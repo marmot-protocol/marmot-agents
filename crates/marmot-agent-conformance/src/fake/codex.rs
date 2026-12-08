@@ -347,6 +347,18 @@ impl Codex {
         };
         match script {
             Script::Reply => self.finish(thread, words, "completed", out),
+            Script::Context => {
+                out.say(json!({"method": "thread/tokenUsage/updated", "params": {
+                    "threadId": thread,
+                    "turnId": turn,
+                    "tokenUsage": {
+                        "total": {"totalTokens": 12000, "inputTokens": 11900, "outputTokens": 100},
+                        "last": {"totalTokens": 12000, "inputTokens": 11900, "outputTokens": 100},
+                        "modelContextWindow": 200000,
+                    },
+                }}));
+                self.finish(thread, words, "completed", out);
+            }
             Script::File if !self.store.lock().unwrap().send_file.contains(thread) => {
                 self.finish(thread, "no send_file tool", "completed", out);
             }

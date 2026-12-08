@@ -347,6 +347,29 @@ function suggestionLabel(s: Json): string | null {
   return session ? `Allow ${what} for this session` : `Always allow ${what}${where}`;
 }
 
+function nonNegInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+function posInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
+}
+
+/** Live context tokens from a single Anthropic API call's `usage` object. */
+function contextTokens(usage: Json): number | null {
+  const fields = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"];
+  let total = 0;
+  let any = false;
+  for (const f of fields) {
+    const n = nonNegInt(usage[f]);
+    if (n !== null) {
+      total += n;
+      any = true;
+    }
+  }
+  return any ? total : null;
+}
+
 export class Translator {
   /** Messages with no rule, by kind. */
   readonly unknown = new Map<string, number>();
@@ -372,6 +395,12 @@ export class Translator {
   private commands: Json[] = [];
   /** The session's title, once Claude Code has given one (D-177). */
   private title: string | null = null;
+  /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
+  private contextUsed: number | null = null;
+  /** Current model's context window size, from `result.modelUsage` (D-197). */
+  private contextSize: number | null = null;
+  /** Known context window sizes per model id seen in `result.modelUsage`. */
+  private readonly contextWindows = new Map<string, number>();
   private models: unknown[] | null = null;
   private version: unknown = null;
   private sessionKey: string | null = null;
@@ -486,6 +515,7 @@ export class Translator {
           // Claude Code sends nothing to say the earlier session is over.
           if (this.sessionKey) this.endSession(this.sessionKey, "a new session was started");
           this.session = this.sessionKey = this.version = this.title = null;
+          this.contextUsed = this.contextSize = null;
           this.settings = {};
           this.commands = [];
         }
@@ -595,6 +625,9 @@ export class Translator {
     const item = `session:${this.sessionKey}`;
     const body: Json = { harness_version: this.version, settings, actions: [], commands: [...this.commands] };
     if (this.title !== null) body["title"] = this.title;
+    if (this.contextUsed !== null && this.contextSize !== null) {
+      body["context"] = { used: this.contextUsed, size: this.contextSize };
+    }
     const key = canonical(body);
     if (this.sessions.get(item) === key) return this.skip(`${nativeKind}, nothing new for the session item`);
     this.sessions.set(item, key);
@@ -626,7 +659,12 @@ export class Translator {
   private init(m: Json): void {
     this.session = idOrNull(m["session_id"]);
     this.version = or(m["claude_code_version"], this.version) ?? null;
-    this.settings["model"] = m["model"] ?? null;
+    const prevModel = this.settings["model"];
+    const nextModel = m["model"] ?? null;
+    if (nextModel !== prevModel) {
+      this.contextSize = typeof nextModel === "string" ? (this.contextWindows.get(nextModel) ?? null) : null;
+    }
+    this.settings["model"] = nextModel;
     this.settings["permission_mode"] = m["permissionMode"] ?? null;
     // The init message has names only; keep fuller entries the client asked for.
     if (this.commands.length === 0) this.commands = list(m["slash_commands"]).map((n) => command(n));
@@ -666,6 +704,29 @@ export class Translator {
     const errors = list(m["errors"]).map(word).join("; ");
     const text = ok ? "" : errors || word(or(m["result"], ""));
     this.emit(`turn:${this.turn}`, "turn", state, title, text, body, `result / ${word(st)}`, m);
+    const iterations = list(usage["iterations"]);
+    if (iterations.length > 0) {
+      const iterUsed = contextTokens(object(iterations[iterations.length - 1]));
+      if (iterUsed !== null) this.contextUsed = iterUsed;
+    }
+    const modelUsage = object(m["modelUsage"]);
+    for (const [model, entry] of Object.entries(modelUsage)) {
+      const window = posInt(object(entry)["contextWindow"]);
+      if (window !== null) this.contextWindows.set(model, window);
+    }
+    const currentModel = this.settings["model"];
+    if (typeof currentModel === "string" && this.contextWindows.has(currentModel)) {
+      this.contextSize = this.contextWindows.get(currentModel)!;
+    } else {
+      const entries = Object.values(modelUsage);
+      if (entries.length === 1) {
+        const window = posInt(object(entries[0])["contextWindow"]);
+        if (window !== null) this.contextSize = window;
+      }
+    }
+    if (this.contextUsed !== null && this.contextSize !== null) {
+      this.announce(`result / ${word(st)}`, m);
+    }
     this.todoRev.clear();
     this.turn = null;
   }
@@ -732,6 +793,13 @@ export class Translator {
         this.emit(id, "tool", "running", toolTitle(kind, "running"), text, body, `assistant [tool_use: ${word(name)}]`, m);
       } else {
         this.noRule(`assistant block [${word(bt)}]`);
+      }
+    }
+    if (!truthy(parent)) {
+      const used = contextTokens(object(object(m["message"])["usage"]));
+      if (used !== null) {
+        this.contextUsed = used;
+        if (this.contextSize !== null) this.announce("assistant", m);
       }
     }
   }
@@ -944,21 +1012,32 @@ export class Translator {
     }
     if (st === "compact_boundary") {
       this.ensureTurn(m);
+      let closed = false;
       for (const [item, e] of [...this.open]) {
         if (e.type === "notice" && e.body["kind"] === "compaction") {
-          return this.emit(item, "notice", "done", "Conversation compacted", "", e.body, "system / compact_boundary", m);
+          this.emit(item, "notice", "done", "Conversation compacted", "", e.body, "system / compact_boundary", m);
+          closed = true;
+          break;
         }
       }
-      return this.emit(
-        `compaction:${word(m["uuid"])}`,
-        "notice",
-        "done",
-        "Conversation compacted",
-        "",
-        { kind: "compaction" },
-        "system / compact_boundary",
-        m,
-      );
+      if (!closed) {
+        this.emit(
+          `compaction:${word(m["uuid"])}`,
+          "notice",
+          "done",
+          "Conversation compacted",
+          "",
+          { kind: "compaction" },
+          "system / compact_boundary",
+          m,
+        );
+      }
+      const post = nonNegInt(object(m["compact_metadata"])["post_tokens"]);
+      if (post !== null) {
+        this.contextUsed = post;
+        if (this.contextSize !== null) this.announce("system / compact_boundary", m);
+      }
+      return;
     }
     if (st === "api_retry") {
       this.ensureTurn(m);

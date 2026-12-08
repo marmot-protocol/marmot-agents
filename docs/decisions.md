@@ -4636,3 +4636,32 @@ core and socket seam ([D-004](#d-004-four-layers-with-drivers-behind-one-trait))
 store preserves parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287).
+
+## D-198 The session item carries how full the context window is, and the core throttles mid-turn edits
+
+**Decision.** The `session` item's own fields include an optional `context` object with two unsigned integer
+token counts:
+
+- `used`: tokens currently in the context window.
+- `size`: total capacity of the context window, in tokens (strictly positive when set).
+
+Each driver fills `context` when its harness reports both numbers and leaves it absent otherwise:
+
+- **Codex**: from `thread/tokenUsage/updated` (`last.totalTokens`, falling back to `last.inputTokens + last.outputTokens`, and `modelContextWindow`).
+- **ACP** (OpenCode, Goose, Cursor, Antigravity): from `session/update` with `sessionUpdate: "usage_update"` (`used` and `size`).
+- **Claude Code**: `used` from the latest main-thread `assistant` message's `message.usage` (sum of `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, and `output_tokens`), refined by the final entry of `result.usage.iterations` and `system / compact_boundary`'s `compact_metadata.post_tokens`; `size` from `result.modelUsage[model].contextWindow`.
+- **Pi, Hermes, OpenClaw**: omitted (their harness interfaces do not report both numbers).
+
+Because each session edit is an encrypted group message (Q-12), the core throttles mid-turn session edits whose
+only change from the last queued session item is `context`: while a main-chat turn is running, a `context`-only
+edit is held back unless `size` changed or `used / size` moved by at least 5 percentage points from the last
+queued value (or `context` was cleared). When the turn ends, any held session edit is flushed once so the chat
+always sees the final fill. The field is optional on the wire and unknown fields inside `context` are ignored.
+
+**Why.** Apps could not tell how close a conversation was to the model's context limit until compaction or
+forgetting happened, even though Codex, ACP harnesses and Claude Code all report it. Putting `{used, size}` on
+the `session` item lets apps show fill percentage and offer `/compact` ahead of time, while throttling in the
+core keeps a burst of mid-turn updates from flooding the encrypted group chat and applies uniformly to both
+built-in drivers and socket connectors (#303).
+
+Provisional, 2026-12-08, recommended by the builder for the project owner's review.
