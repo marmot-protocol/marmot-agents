@@ -786,13 +786,7 @@ impl Conversation {
             }
             match self.capabilities.files_in {
                 FilesIn::None => skipped.push((file, "this agent does not accept files")),
-                FilesIn::Images
-                    if !file
-                        .media_type
-                        .trim()
-                        .to_ascii_lowercase()
-                        .starts_with("image/") =>
-                {
+                FilesIn::Images if !file.media_type.starts_with("image/") => {
                     skipped.push((file, "this agent accepts images only"));
                 }
                 FilesIn::Images | FilesIn::Any => accepted.push(file),

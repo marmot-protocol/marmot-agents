@@ -4606,11 +4606,15 @@ carries Marmot `imeta` attachments, the core parses their metadata (normalizing 
 fetching anything, filters the attachments against the driver's `files_in` capability (`none`, `images`, or `any`)
 and a per-message cap of 16 files, appends any skipped-file notes to the prompt text, and runs all addressing and
 authorization checks on that final prompt text before admitting the prompt. Only after admission does the core
-download and decrypt each accepted attachment through MDK in a bounded background task (up to 4 chats concurrently,
-per-chat prompt order preserved, 60-second per-file timeout, honouring `allow_loopback_relays` for loopback HTTP
-URLs, and rejecting tags whose declared `size` already exceeds the cap) and stage it in a private (`0o700`
-directory, `0o600` files) per-account inbox under the system temporary directory, strictly outside the account home
-and purged on startup after crashes. Staged storage is bounded to 64 MiB per file, 64 MiB per message, and 256 MiB
+download and decrypt each accepted attachment through MDK in a bounded background task (up to 4 groups concurrently,
+pausing that group's read mark until delivery completes so a stop, crash, or disconnect never loses an admitted
+prompt, enforcing 64 MiB per-file and 64 MiB per-message caps immediately as each file completes, with a 60-second
+per-file timeout, honouring `allow_loopback_relays` for loopback HTTP URLs, and rejecting tags whose declared `size`
+already exceeds the cap) and stage it in a private (`0o700` directory verified for ownership via `fchmod`, `0o600`
+files) per-account inbox under `$XDG_RUNTIME_DIR` (or the system temporary directory), strictly outside the account
+home and purged on startup after crashes. Containerized gateway launchers (`packages/openclaw/run.sh`,
+`python/hermes/run.sh`) bind-mount that per-account inbox read-only at the same path. Staged storage is bounded to
+64 MiB per file, 64 MiB per message, and 256 MiB
 total across the inbox (oldest files evicted FIFO), and files are removed when a chat starts a new session or the
 core stops. Staged files reach drivers and socket connectors through the existing `Prompt.attachments` field
 (`path`, `name`, `media_type`). Attachments skipped by `files_in` are noted in the prompt text so the agent can

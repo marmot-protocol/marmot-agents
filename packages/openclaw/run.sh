@@ -60,6 +60,10 @@ until [ -S "$home/socket/marmot-agent.sock" ] && [ -s "$home/connector.token" ];
     [ $tries -lt 240 ] || { echo "error: no core socket in $home/socket" >&2; exit 2; }
     sleep 0.5; tries=$((tries + 1))
 done
+inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$home" | sha256sum | cut -c1-16)"
+case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
+mkdir -p "$inbox" && chmod 0700 "$inbox"
 
 docker image inspect "$image" >/dev/null 2>&1 || docker build -q -f "$here/container/Dockerfile" -t "$image" "$here" >/dev/null
 # A container that was killed is removed by Docker on its own; wait for that, for a few seconds. One that
@@ -73,6 +77,7 @@ run=(docker run --rm -i --log-driver=none \
     --user "$(id -u):$(id -g)" \
     --mount "type=bind,source=$home/socket,target=/marmot/socket" \
     --mount "type=bind,source=$home/connector.token,target=/marmot/connector.token,readonly" \
+    --mount "type=bind,source=$inbox,target=$inbox,readonly" \
     -v "$state:/state" \
     --mount "type=bind,source=$work,target=$work" \
     -w "$work" \
@@ -93,7 +98,7 @@ messages="$messages|an event could not be sent $kind|connected to the core|the c
 messages="$messages|the core could not be reached|a call for no chat this plugin knows $kind"
 messages="$messages|a run went on after it was cancelled|OpenClaw did not let a message in $kind"
 messages="$messages|OpenClaw's run of a message failed|OpenClaw refused a call $kind"
-messages="$messages|a file was not sent $kind|a file was not sent: the core cannot be asked|a file not on this machine was not sent"
+messages="$messages|a file was not sent $kind|a file was not sent: the core cannot be asked|a file not on this machine was not sent|an inbound attachment could not be staged for OpenClaw"
 plugin_line="^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+([+-][0-9:]+|Z) )?marmot-agent-openclaw: ($messages)\$"
 "${run[@]}" 2>&1 | { grep -E --line-buffered "$plugin_line" >&2 || true; }
 exit "${PIPESTATUS[0]}"

@@ -681,7 +681,7 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
                 }],
                 caption: Some("slow image".into()),
                 send: true,
-                blossom_server: Some(slow_blossom),
+                blossom_server: Some(slow_blossom.clone()),
                 message_tags: Vec::new(),
             },
         )
@@ -729,5 +729,66 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
     .await;
 
     core.stop().await;
+
+    // Stopping the core while a download is stalled leaves the group's read mark before that
+    // message so the next core delivers it once started (D-180, D-197).
+    let received_after = Arc::new(Mutex::new(Vec::new()));
+    let core2 = world.start(Receiver {
+        received: received_after.clone(),
+    });
+    world
+        .runtime
+        .upload_media(
+            &world.person,
+            &chat_a,
+            marmot_app::MediaUploadRequest {
+                attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+                    file_name: "after-restart.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: b"survives-stop".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some("survives stop".into()),
+                send: true,
+                blossom_server: Some(slow_blossom),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), get_started.notified())
+        .await
+        .expect("second download started");
+    core2.stop().await;
+    assert!(
+        received_after.lock().unwrap().is_empty(),
+        "stalled download was aborted on stop without delivering"
+    );
+
+    // Start core3 and release the Blossom server: the unread message is delivered cleanly.
+    let received_third = Arc::new(Mutex::new(Vec::new()));
+    let core3 = world.start(Receiver {
+        received: received_third.clone(),
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15), get_started.notified())
+        .await
+        .expect("restarted core retried download");
+    release.notify_waiters();
+    eventually(|| {
+        received_third
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| {
+                p.text == "survives stop"
+                    && p.files.len() == 1
+                    && p.files[0].bytes == b"survives-stop"
+            })
+            .then_some(())
+    })
+    .await;
+
+    core3.stop().await;
     world.runtime.shutdown().await;
 }

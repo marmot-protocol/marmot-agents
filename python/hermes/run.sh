@@ -50,6 +50,10 @@ until [ -S "$home/socket/marmot-agent.sock" ] && [ -s "$home/connector.token" ];
     [ $tries -lt 240 ] || { echo "error: no core socket in $home/socket" >&2; exit 2; }
     sleep 0.5; tries=$((tries + 1))
 done
+inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$home" | sha256sum | cut -c1-16)"
+case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
+mkdir -p "$inbox" && chmod 0700 "$inbox"
 
 docker image inspect "$image" >/dev/null 2>&1 \
     || docker build --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" \
@@ -62,6 +66,7 @@ docker image inspect "$image" >/dev/null 2>&1 \
 run=(docker run --rm --log-driver=none --name "$name"
     --mount "type=bind,source=$home/socket,target=/run/marmot-agent/socket"
     --mount "type=bind,source=$home/connector.token,target=/run/marmot-agent/connector.token,readonly"
+    --mount "type=bind,source=$inbox,target=$inbox,readonly"
     --mount "type=bind,source=$work,target=$work"
     -w "$work"
     -e MARMOT_WORK="$work"
