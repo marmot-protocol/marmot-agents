@@ -33,6 +33,14 @@ fn group() -> GroupKey {
     GroupKey(format!("6c{:062x}", 1))
 }
 
+fn invited_group(n: u8) -> GroupKey {
+    GroupKey(format!("6d{:062x}", n))
+}
+
+fn stranger() -> PubKey {
+    PubKey(format!("0f{:062x}", 1))
+}
+
 /// What the stand-in MDK stored, and how many of the next reads of it fail, after how many that
 /// do not.
 #[derive(Default)]
@@ -57,12 +65,23 @@ struct Names {
     tries: Vec<tokio::time::Instant>,
 }
 
+/// Pending invitations and decision outcomes for the stand-in MDK.
+#[derive(Default)]
+struct Invites {
+    pending: Vec<(GroupKey, Option<PubKey>)>,
+    accepted: Vec<GroupKey>,
+    declined: Vec<GroupKey>,
+    fail_decides: usize,
+    attempts: Vec<(GroupKey, bool, tokio::time::Instant)>,
+}
+
 /// A stand-in MDK with one accepted group, whose storage the test fills.
 #[derive(Clone)]
 struct Mdk {
     agent: PubKey,
     storage: Arc<Mutex<Storage>>,
     names: Arc<Mutex<Names>>,
+    invites: Arc<Mutex<Invites>>,
 }
 
 impl Mdk {
@@ -71,7 +90,40 @@ impl Mdk {
             agent: PubKey(format!("a9{:062x}", 1)),
             storage: Arc::default(),
             names: Arc::default(),
+            invites: Arc::default(),
         }
+    }
+
+    /// Adds a pending invitation for `group` from `welcomer`.
+    fn invite(&self, group: GroupKey, welcomer: Option<PubKey>) {
+        self.invites.lock().unwrap().pending.push((group, welcomer));
+    }
+
+    /// The next `n` calls to `decide` fail temporarily and leave the invite pending.
+    fn fail_decides(&self, n: usize) {
+        self.invites.lock().unwrap().fail_decides = n;
+    }
+
+    /// Groups whose invitations were accepted.
+    fn accepted_invites(&self) -> Vec<GroupKey> {
+        self.invites.lock().unwrap().accepted.clone()
+    }
+
+    /// Groups whose invitations were declined.
+    fn declined_invites(&self) -> Vec<GroupKey> {
+        self.invites.lock().unwrap().declined.clone()
+    }
+
+    /// Decision attempts for `group`, as `(accept, elapsed_since_start)`.
+    fn decide_tries(&self, group: &GroupKey, start: tokio::time::Instant) -> Vec<(bool, Duration)> {
+        self.invites
+            .lock()
+            .unwrap()
+            .attempts
+            .iter()
+            .filter(|(g, _, _)| g == group)
+            .map(|(_, accept, at)| (*accept, *at - start))
+            .collect()
     }
 
     /// The next tries at publishing the agent's name go as `tries` say; the rest work.
@@ -88,10 +140,15 @@ impl Mdk {
     /// Stores a message from the owner, next in storage order, that arrived in second `arrived`,
     /// and gives it as MDK announces it live: with no place in storage.
     fn store(&self, text: &str, arrived: u64) -> Message {
+        self.store_in(group(), text, arrived)
+    }
+
+    /// Stores a message from the owner in `target`, next in storage order.
+    fn store_in(&self, target: GroupKey, text: &str, arrived: u64) -> Message {
         let mut storage = self.storage.lock().unwrap();
         let order = storage.rows.len() as i64 + 1;
         let message = Message {
-            group: group(),
+            group: target,
             event: EventKey(format!("e{:063x}", order)),
             sender: owner(),
             sender_name: None,
@@ -178,28 +235,44 @@ impl Side for Mdk {
     }
 
     fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        Vec::new()
+        self.invites.lock().unwrap().pending.clone()
     }
 
-    async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
+    async fn decide(&self, group: &GroupKey, accept: bool) -> bool {
+        let mut invites = self.invites.lock().unwrap();
+        invites
+            .attempts
+            .push((group.clone(), accept, tokio::time::Instant::now()));
+        if invites.fail_decides > 0 {
+            invites.fail_decides -= 1;
+            return false;
+        }
+        invites.pending.retain(|(g, _)| g != group);
+        if accept {
+            invites.accepted.push(group.clone());
+        } else {
+            invites.declined.push(group.clone());
+        }
         true
     }
 
     fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-        Ok(vec![group()])
+        let mut groups = vec![group()];
+        groups.extend(self.invites.lock().unwrap().accepted.iter().cloned());
+        Ok(groups)
     }
 
     fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
         Ok(Some(vec![self.agent.clone(), owner()]))
     }
 
-    fn stored(&self, _group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
+    fn stored(&self, group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
         if self.read_fails() {
             return Err(NotNow);
         }
         let storage = self.storage.lock().unwrap();
         let messages: Vec<Message> = (storage.rows.iter())
-            .filter(|m| m.order.is_some_and(|o| o > after))
+            .filter(|m| &m.group == group && m.order.is_some_and(|o| o > after))
             .take(limit)
             .cloned()
             .collect();
@@ -348,6 +421,11 @@ impl Running {
     /// MDK announces `message` live.
     fn announce(&self, message: Message) {
         self.live.send(Live::Message(message)).unwrap();
+    }
+
+    /// MDK sends a live event.
+    fn send_live(&self, event: Live) {
+        self.live.send(event).unwrap();
     }
 
     fn prompts(&self) -> Vec<String> {
@@ -564,5 +642,88 @@ async fn a_name_that_cannot_be_published_is_tried_again_later_each_time() {
         .map(|t| t.as_secs())
         .collect();
     assert_eq!(tries, [0, 10, 30, 70]);
+    core.stop().await;
+}
+
+// #289: A pending invitation whose group notification was missed during lag is reconciled on
+// `Live::Lagged`, without waiting for another group event or a restart, and messages in the
+// joined group are caught up.
+#[tokio::test(start_paused = true)]
+async fn a_pending_invite_missed_during_lag_is_accepted_on_lag() {
+    let mdk = Mdk::new();
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    let invite = invited_group(1);
+    mdk.invite(invite.clone(), Some(owner()));
+    mdk.store_in(invite.clone(), "after lag", SINCE + 1);
+    core.send_live(Live::Lagged);
+    // Reconciled immediately by lag handling, without waiting for a 10 s tick.
+    core.briefly().await;
+    assert_eq!(mdk.accepted_invites(), [invite]);
+    assert_eq!(core.prompts(), ["after lag"]);
+    core.stop().await;
+}
+
+// #289: A pending invitation stored with no group notification at all is reconciled on the
+// periodic tick, without a second group event or a restart.
+#[tokio::test(start_paused = true)]
+async fn a_pending_invite_with_no_notice_is_accepted_on_tick() {
+    let mdk = Mdk::new();
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    let invite = invited_group(2);
+    mdk.invite(invite.clone(), Some(owner()));
+    mdk.store_in(invite.clone(), "after tick", SINCE + 1);
+    core.settle().await;
+    assert_eq!(mdk.accepted_invites(), [invite]);
+    assert_eq!(core.prompts(), ["after tick"]);
+    core.stop().await;
+}
+
+// #289: A temporary error when deciding a pending invitation is retried with exponential backoff
+// until it succeeds, without a second group event or a restart, and then stops retrying.
+#[tokio::test(start_paused = true)]
+async fn a_failed_invite_decision_is_retried_with_backoff() {
+    let mdk = Mdk::new();
+    let invite = invited_group(3);
+    mdk.invite(invite.clone(), Some(owner()));
+    mdk.store_in(invite.clone(), "after retry", SINCE + 1);
+    mdk.fail_decides(3);
+    let start = tokio::time::Instant::now();
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(mdk.accepted_invites(), std::slice::from_ref(&invite));
+    assert_eq!(core.prompts(), ["after retry"]);
+    let tries = mdk.decide_tries(&invite, start);
+    assert_eq!(tries.len(), 4, "3 failures + 1 success: {tries:?}");
+    let ms: Vec<u128> = tries.iter().map(|(_, d)| d.as_millis()).collect();
+    assert_eq!(ms, [0, 100, 300, 700]);
+    core.stop().await;
+}
+
+// #289: Disallowed invitations keep the inviter policy and retry declining with backoff on a
+// temporary failure without ever accepting or reading messages.
+#[tokio::test(start_paused = true)]
+async fn a_disallowed_invite_retries_decline_with_backoff() {
+    let mdk = Mdk::new();
+    let invite = invited_group(4);
+    mdk.invite(invite.clone(), Some(stranger()));
+    mdk.store_in(invite.clone(), "from stranger", SINCE + 1);
+    mdk.fail_decides(2);
+    let start = tokio::time::Instant::now();
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert!(mdk.accepted_invites().is_empty());
+    assert_eq!(mdk.declined_invites(), std::slice::from_ref(&invite));
+    assert!(core.prompts().is_empty());
+    let tries = mdk.decide_tries(&invite, start);
+    assert_eq!(
+        tries,
+        [
+            (false, Duration::from_millis(0)),
+            (false, Duration::from_millis(100)),
+            (false, Duration::from_millis(300)),
+        ]
+    );
     core.stop().await;
 }
