@@ -518,7 +518,7 @@ struct Placed {
 
 impl Sending {
     /// The core's name for the item.
-    fn key(&self) -> &str {
+    pub(crate) fn key(&self) -> &str {
         match self {
             Self::Item { key, .. } | Self::Words { key, .. } => key,
         }

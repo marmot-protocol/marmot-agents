@@ -702,7 +702,10 @@ async fn a_send_mdk_keeps_is_not_handed_to_it_again_after_someone_joins() {
     within(20, || tried(state()).then_some(())).await;
     someone_joins(&world, &chat).await;
     // Were the tool handed to MDK again, this would meet it, and it would be given up.
-    world.marmot.faults.push(Fault::Refuse(
+    // Scoped to the tool's key so the legitimate session edit from the 3rd-member join (D-200)
+    // passes through untouched.
+    world.marmot.faults.push(Fault::RefuseKey(
+        format!("{}/k", id.0),
         marmot_app::AppError::InvalidAppMessagePayload("handed again".into()),
     ));
 
@@ -962,7 +965,7 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
     let mut talk = conversation_of(&world, &kept, &group);
     talk.emitted(Emitted {
         event: a_tool(),
-        chat: Some(id),
+        chat: Some(id.clone()),
         prompts: Vec::new(),
         settles: Vec::new(),
     });
@@ -982,7 +985,10 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
     };
     save_conversation(&store, kept, &talk);
     // Were the tool handed to MDK again, this would meet it, and it would be given up.
-    world.marmot.faults.push(Fault::Refuse(
+    // Scoped to the tool's key so the legitimate session edit from the 3rd-member join (D-200)
+    // passes through untouched.
+    world.marmot.faults.push(Fault::RefuseKey(
+        format!("{}/k", id.0),
         marmot_app::AppError::InvalidAppMessagePayload("handed again".into()),
     ));
 
@@ -992,7 +998,10 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
         within(10, || {
             let state = json(&store.load().unwrap());
             let queue = state["conversation"]["outbox"].as_array().cloned()?;
-            (queue.len() == 1 && queue[0]["event"].as_str() == Some(went.as_str())).then_some(())
+            queue
+                .iter()
+                .any(|q| q["event"].as_str() == Some(went.as_str()))
+                .then_some(())
         })
         .await;
         world.marmot.faults.engine_takes(&token.mdk);
