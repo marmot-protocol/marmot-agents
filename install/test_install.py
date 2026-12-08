@@ -162,7 +162,7 @@ elif args[:1] == ["rmi"]:
         if image not in tags.values():
             images.remove(image)
 elif args[:1] == ["run"]:
-    takes_value = {"--name", "--label", "--cidfile", "--user", "--log-driver", "-v", "-w", "-e"}
+    takes_value = {"--name", "--label", "--cidfile", "--user", "--log-driver", "--mount", "-v", "-w", "-e"}
     no_value = {"--rm", "-i"}
     i = 1
     while i < len(args) and args[i].startswith("-"):
