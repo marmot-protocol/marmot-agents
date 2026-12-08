@@ -503,10 +503,17 @@ pub struct Bugs {
     pub mark_from_live: bool,
 }
 
-impl<D: Driver, M: Side> Core<D, M> {
-    /// A core for the agent on `marmot`, driving `driver`, with the settings in `config`, keeping
-    /// its state in `store`.
-    pub fn new(marmot: M, driver: D, config: &Config, store: Store) -> Result<Self, String> {
+/// Validated startup configuration and saved state for a [`Core`].
+pub struct Prepared {
+    folders: Folders,
+    kept: Kept,
+    store: Store,
+}
+
+impl Prepared {
+    /// Checks the settings and loads the saved state, failing on anything that would keep a
+    /// [`Core`] from starting.
+    pub fn load(config: &Config, store: Store) -> Result<Self, String> {
         // A listed folder is checked against the home, since an import or a hand may have put
         // one in the wrong place; whatever the folders, no file inside the home is sent unless
         // the owner allows it (D-099).
@@ -518,6 +525,28 @@ impl<D: Driver, M: Side> Core<D, M> {
         if kept.conversation.tried_before_kind_1201() {
             return Err(TRIED_BEFORE_KIND_1201.into());
         }
+        Ok(Self {
+            folders,
+            kept,
+            store,
+        })
+    }
+}
+
+impl<D: Driver, M: Side> Core<D, M> {
+    /// A core for the agent on `marmot`, driving `driver`, with the settings in `config`, keeping
+    /// its state in `store`.
+    pub fn new(marmot: M, driver: D, config: &Config, store: Store) -> Result<Self, String> {
+        let prepared = Prepared::load(config, store)?;
+        Ok(Self::from_prepared(marmot, driver, config, prepared))
+    }
+
+    fn from_prepared(marmot: M, driver: D, config: &Config, prepared: Prepared) -> Self {
+        let Prepared {
+            folders,
+            kept,
+            store,
+        } = prepared;
         let mut conversation = Conversation::new(
             marmot.agent().clone(),
             driver.harness().name,
@@ -544,7 +573,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         } else {
             folders
         };
-        Ok(Self {
+        Self {
             marmot,
             driver,
             conversation,
@@ -572,7 +601,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             gone: false,
             #[cfg(feature = "sim-bugs")]
             bugs: Bugs::default(),
-        })
+        }
     }
 
     /// Puts back the bugs in `bugs`, for the simulator.
@@ -1784,6 +1813,8 @@ async fn serve_on(
     reads: &Arc<tokio::sync::Semaphore>,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    // Reject bad config or saved state before accepting any connector.
+    Prepared::load(config, Store::new(store))?;
     let (stopping, stopped) = tokio::sync::watch::channel(false);
     let agent = config.name.clone().unwrap_or_else(|| "agent".into());
     tokio::pin!(stop);
@@ -1795,26 +1826,30 @@ async fn serve_on(
             },
             () = &mut stop => return Ok(()),
         };
+        // Load and validate state before acknowledging the connector's hello, so a connector
+        // never receives welcome (or signals readiness) when the core cannot start (#284).
+        // Deliberately ordered before `greet`: if state became unreadable between connectors,
+        // the core cannot serve any connector and should fail fast on the next accept.
+        let prepared = Prepared::load(config, Store::new(store))?;
+        // A session goes on across connectors, and so do its numbers.
+        let last = prepared.kept.conversation.last_numbers();
         let greeted = tokio::select! {
             greeted = SocketDriver::greet(stream, &token, &agent) => greeted,
             () = &mut stop => return Ok(()),
         };
         let driver = match greeted {
-            Ok(driver) => driver,
+            Ok(driver) => driver.numbered_after(last),
             Err(why) => {
                 eprintln!("marmot-agent: {why}");
                 continue;
             }
         };
-        // A session goes on across connectors, and so do its numbers.
-        let last = Store::new(store).load()?.conversation.last_numbers();
-        let driver = driver.numbered_after(last);
         // Each core reads what it did not hear live from storage, from the program's start.
         let live = Subscribed {
             events: marmot.runtime.subscribe(),
             since,
         };
-        let core = Core::new(marmot.clone(), driver, config, Store::new(store))?
+        let core = Core::from_prepared(marmot.clone(), driver, config, prepared)
             .sharing_reads(reads.clone());
         let mut until = stopped.clone();
         let running = core.run(live, async move {

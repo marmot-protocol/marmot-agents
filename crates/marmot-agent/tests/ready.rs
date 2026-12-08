@@ -143,3 +143,60 @@ async fn a_core_whose_harness_has_not_answered_is_not_ready() {
     assert!(!file.exists(), "and no file is made");
     stop(core).await;
 }
+
+/// A socket core with an unreadable state file fails startup before opening the socket or
+/// reporting readiness: the installer counts it as a failed start and keeps its rollback path
+/// (#284).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_core_with_invalid_state_exits_without_becoming_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = relay().await;
+    let home = dir.path().join("home");
+    let settings = dir.path().join("settings.toml");
+    std::fs::write(
+        &settings,
+        format!(
+            "home = {home:?}\nrelays = [{url:?}]\nowner = \"{}\"\nwhite_noise = false\n\
+             allow_loopback_relays = true\n\n[connector]\n",
+            "ab".repeat(32),
+            home = home.display().to_string(),
+            url = relay.url().await.to_string(),
+        ),
+    )
+    .unwrap();
+    let init = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+        .arg("init")
+        .arg(&settings)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "the agent's identity is made");
+    std::fs::write(home.join("marmot-agent-state.json"), b"{not valid json").unwrap();
+
+    let notify = dir.path().join("notify");
+    let socket = UnixDatagram::bind(&notify).unwrap();
+    let file = dir.path().join("core.ready");
+    let mut core = start(&settings, &notify, &file);
+
+    let status = tokio::time::timeout(Duration::from_secs(15), core.wait())
+        .await
+        .expect("the socket core exits instead of waiting for a connector")
+        .unwrap();
+    assert!(
+        !status.success(),
+        "the socket core fails on a damaged state file: {status}"
+    );
+    let mut said = [0; 64];
+    let heard = tokio::time::timeout(Duration::from_millis(200), socket.recv(&mut said)).await;
+    assert!(
+        heard.is_err(),
+        "nothing is said on NOTIFY_SOCKET when state is invalid"
+    );
+    assert!(
+        !file.exists(),
+        "no ready file is made when state is invalid"
+    );
+    assert!(
+        !home.join("socket").join("marmot-agent.sock").exists(),
+        "no connector socket is opened when state is invalid"
+    );
+}

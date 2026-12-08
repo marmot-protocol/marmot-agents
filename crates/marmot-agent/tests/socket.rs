@@ -446,3 +446,132 @@ async fn a_prompt_refused_by_a_connector_gone_after_the_core_looked_goes_to_the_
     assert!(notices.is_empty(), "nobody is told: {notices:?}");
     drop(deaf);
 }
+
+// `serve` validates the saved state before accepting or acknowledging a connector's hello (#284).
+// Both at startup and if the state file is damaged between connections, a connector never receives
+// `welcome` (and therefore never signals readiness), and `serve` returns an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
+    // Case 1: state file is already damaged when `serve` starts.
+    {
+        let world = World::new("name = \"Script\"\n[connector]\n").await;
+        world.runtime.start().await.unwrap();
+        std::fs::write(
+            world.state.path().join("marmot-agent-state.json"),
+            b"{not valid json",
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_home(home.path());
+        let (listener, token) = endpoint.listen().unwrap();
+        let (_stop, stopped) = oneshot::channel::<()>();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve(
+                world.marmot.clone(),
+                &world.config,
+                world.state.path(),
+                listener,
+                token,
+                now(),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+        )
+        .await
+        .expect("serve fails immediately instead of waiting for a connector");
+        assert!(
+            result.is_err(),
+            "serve rejects a damaged state file at startup"
+        );
+        world.runtime.shutdown().await;
+    }
+
+    // Case 2: state file becomes damaged after a first connector disconnects; the next connector
+    // must get EOF instead of a `welcome` response.
+    {
+        let world = World::new("name = \"Script\"\n[connector]\n").await;
+        world.runtime.start().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::in_home(home.path());
+        let (listener, token) = endpoint.listen().unwrap();
+        let (_stop, stopped) = oneshot::channel::<()>();
+        let (marmot, config) = (world.marmot.clone(), world.config.clone());
+        let store = world.state.path().to_path_buf();
+        let served_token = token.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                marmot,
+                &config,
+                &store,
+                listener,
+                served_token,
+                now(),
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+        });
+
+        // First connector connects and disconnects cleanly.
+        let (welcome, stream) = connect(&endpoint.socket, &token).await;
+        assert!(welcome.get("result").is_some(), "{welcome}");
+        drop(stream);
+        // Wait until the first connector's core has exited and `serve` is accepting again.
+        let (refused, _) = connect(&endpoint.socket, "not the token").await;
+        assert!(refused.get("error").is_some(), "{refused}");
+
+        // Damage the state file before the next connector connects.
+        std::fs::write(
+            world.state.path().join("marmot-agent-state.json"),
+            b"{not valid json",
+        )
+        .unwrap();
+
+        let stream = UnixStream::connect(&endpoint.socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        // `serve_on` may reject the damaged state and close the socket before our write completes;
+        // either a broken pipe / reset on write or EOF / reset on read proves no welcome was sent.
+        let mut payload = serde_json::to_vec(&hello(&token)).unwrap();
+        payload.push(b'\n');
+        match tokio::io::AsyncWriteExt::write_all(&mut write, &payload).await {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => panic!("unexpected write error: {error}"),
+        }
+        let mut line = String::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BufReader::new(read).read_line(&mut line),
+        )
+        .await
+        .expect("connector is not left hanging");
+        match read {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!(
+                "connector must not receive welcome on damaged state, got: {other:?}, {line:?}"
+            ),
+        }
+        assert!(
+            line.is_empty(),
+            "no welcome line is read on damaged state: {line:?}"
+        );
+
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("serve exits after rejecting damaged state")
+            .unwrap();
+        assert!(
+            served.is_err(),
+            "serve returns an error on damaged state between connectors"
+        );
+        world.runtime.shutdown().await;
+    }
+}
