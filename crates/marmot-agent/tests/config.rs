@@ -275,3 +275,20 @@ fn config_error_display_explains_the_failure_without_values() {
         "the setting `owner` has a value it does not take"
     );
 }
+
+// D-200: per-chat rights changes are on by default and can be turned off in the settings file.
+#[test]
+fn allow_chat_rights_defaults_to_true_and_can_be_disabled() {
+    let base =
+        format!("home = \"/tmp/agent\"\nrelays = [\"wss://relay.example\"]\nowner = \"{HEX}\"\n");
+    assert!(
+        Config::parse(&format!("{base}[connector]\n"))
+            .unwrap()
+            .allow_chat_rights
+    );
+    assert!(
+        !Config::parse(&format!("{base}allow_chat_rights = false\n[connector]\n"))
+            .unwrap()
+            .allow_chat_rights
+    );
+}

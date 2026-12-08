@@ -639,6 +639,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             kept.conversation,
         )
         .with_activity(config.full_activity.clone())
+        .with_chat_rights(config.allow_chat_rights)
         .with_info(AgentInfo {
             version: driver.harness().version,
             label: config.label.clone(),

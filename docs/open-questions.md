@@ -240,10 +240,14 @@ whether the agent's side keeps a matching record of its owner's devices.
 
 ### Q-10 How are permissions changed from the chat?
 
-D-010 wants this later. The mechanism is open. How a client learns who may prompt, so that it can show this
-before someone tries, is decided: the chat's session item says
-([D-176](decisions.md#d-176-the-session-item-says-who-in-the-chat-may-prompt-and-who-may-approve)). Not before the swap: until then permissions are set in the configuration file
-([D-073](decisions.md#d-073-standing-settings-live-in-a-configuration-file)).
+D-010 wants this later. How a client learns who may prompt, so that it can show this before someone tries, is
+decided: the chat's session item says
+([D-176](decisions.md#d-176-the-session-item-says-who-in-the-chat-may-prompt-and-who-may-approve)). Coarse per-chat
+overrides (`default`, `owner`, `everyone`) for `prompt` and `approve` are handled as core-owned settings on the
+`session` item, changeable only by the owner via `kind 1202` `set`
+([D-200](decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone),
+provisional). Still open: per-person member pickers within a single chat (adding or removing individual members
+without widening the whole chat to `everyone`).
 
 ### Q-25 Can something outside the chat and the harness start a turn?
 
