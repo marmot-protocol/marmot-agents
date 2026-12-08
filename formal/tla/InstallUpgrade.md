@@ -39,8 +39,8 @@ call `image_commit` and `change_begin` alike).
 | `Publish(s)`, `Core(s)` | `publish_support`: `upgrade_begin`, then `install` and `mv -f` of the new core |
 | `Keep(s)`, `Put(s)` | `upgrade_keep` for each part (the part there before moved into the record, or what a killed run put there removed), then `mv` of the staged part into `$MA_LIB` |
 | `Note(s)`, `Connect(s)`, `Replace(s)` | `change_begin`: since the second fix, the change's record listed in the upgrade's first (`change_note`, `$MA_UPGRADE/plugin-changes`); then a copy of the plugin and the record naming it, or the record a killed run left, which this run finishes; then `replace_dir` into the person's Hermes |
+| `Commit(s)`, `Tag(s)` | `image_commit`: since the fix, the image the tag names written into the record (`$MA_UPGRADE/image`) unless a killed run wrote it; then `docker tag` and `docker rmi` of the staging tag, before `start_services` ([D-195](../../docs/decisions.md#d-195-pis-and-gooses-container-image-tag-moves-before-the-service-starts-with-the-old-image-kept-in-the-upgrade-record)) |
 | `StartServices(s)` | `start_services`: where an install most often fails (`systemctl`) |
-| `Commit(s)`, `Tag(s)` | `image_commit`: since the fix, the image the tag names written into the record (`$MA_UPGRADE/image`) unless a killed run wrote it; then `docker tag` and `docker rmi` of the staging tag |
 | `End(s)`, `Retire(s)` | `upgrade_end`: since the fix, the plugin change's record moved into the upgrade's (`plugin-change`, with `plugin-change.path`); then `upgrade_retire`, one `mv` that ends both. The agent's Hermes is then meant to have the plugin this run put in (`want`, for U1) |
 | `ChangeEnd(s)` | `change_end` and the rest of `main`: the copies of our old plugin dropped (before the fix, the change's record removed here); the run ends |
 | `Fail(s)` | A command fails, or TERM, INT or HUP arrives: the trap runs `finish`, with those signals ignored |

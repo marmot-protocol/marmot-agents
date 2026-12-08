@@ -719,11 +719,11 @@ lock_fd() {
 # Container images
 #
 # Pi's and Goose's scripts in $MA_LIB run the image tagged NAME. An install builds the new image as
-# NAME:staging and tags it NAME only once the upgrade is done (main), so one that fails leaves NAME on the
-# image the scripts it puts back were made for, and takes NAME:staging away. The image NAME named before
-# is written into the upgrade's record before the tag moves, so that whatever puts the upgrade back puts
-# the tag back with the scripts: this run's exit trap, the next run after a kill, or another harness's
-# install (upgrade_put_back). The tag goes with the record, never apart from it: a run stopped once the
+# NAME:staging and tags it NAME before starting the service (main), so the startup check and the
+# running service use the image being installed. The image NAME named before is written into the
+# upgrade's record before the tag moves, so that whatever puts the upgrade back puts the tag back with
+# the scripts: this run's exit trap, the next run after a kill, or another harness's install
+# (upgrade_put_back). The tag goes with the record, never apart from it: a run stopped once the
 # upgrade is done leaves the new image with the new scripts.
 
 # Prints the id of the image the tag NAME (NAME:latest) names, or nothing once docker has said there is
@@ -2924,13 +2924,13 @@ main() {
     write_launchers
     if [ "$HARNESS_KIND" = plugin ]; then harness_connect; fi
     make_files_from
+    if declare -F harness_commit >/dev/null; then harness_commit; fi
     if [ "$NO_SERVICE" -eq 0 ]; then
         if [ "$OS" = Linux ]; then systemd_units; else launchd_agents; fi
         start_services
     fi
-    # An upgrade, with a container image of its harness's, and a change to the gateway's plugin, are
-    # done once the core is set up to start, and started unless --no-start or --no-service said not to.
-    if declare -F harness_commit >/dev/null; then harness_commit; fi
+    # An upgrade, and a change to the gateway's plugin, are done once the core is set up to start,
+    # and started unless --no-start or --no-service said not to.
     if [ "$MA_UPGRADING" -eq 1 ]; then upgrade_end; fi
     if [ "$MA_CHANGING" -eq 1 ]; then change_end; fi
     moved_done

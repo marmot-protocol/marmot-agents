@@ -35,8 +35,8 @@ harness_check() {
     check_version "$PI" "$PI_TESTED" "$PI_HOW"
 }
 
-# The image is built under a tag of its own, and given the one tools/pi/pi.sh runs once the install is
-# done ("Container images" in lib.sh).
+# The image is built under a tag of its own, and given the one tools/pi/pi.sh runs before the service
+# starts ("Container images" in lib.sh).
 harness_prepare() {
     [ "$CONTAINER" = 1 ] || return 0
     say "building Pi's container image"

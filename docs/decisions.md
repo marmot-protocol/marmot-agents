@@ -2645,7 +2645,8 @@ first install that fails takes away the core and files it put in place.
 
 Three things go with the core and are put back with it. Pi's and Goose's container image is built under a tag
 of its own, `marmot-agents-pi:staging` or `marmot-agents-goose:staging`, and given the tag their scripts run only
-once the upgrade is done; a failed run leaves the old tag on the old image and takes the staging tag away. The
+once the upgrade is done; a failed run leaves the old tag on the old image and takes the staging tag away *(when
+the tag moves is replaced by [D-195](#d-195-pis-and-gooses-container-image-tag-moves-before-the-service-starts-with-the-old-image-kept-in-the-upgrade-record))*. The
 Hermes and OpenClaw plugin an earlier install put into the person's gateway is copied before it is replaced, as
 the old connector's is ([D-116](#d-116-a-gateways-plugin-swap-is-put-back-on-failure-and-finished-by-a-re-run-after-a-kill)),
 and put back with the core; the copy is deleted once the update is done.
@@ -4550,3 +4551,24 @@ installing. Putting those steps in the approved plan keeps what the rules protec
 happens without the user seeing it first, and works with every setup.
 
 Decided 2026-12-03 by the project owner.
+
+## D-195 Pi's and Goose's container image tag moves before the service starts, with the old image kept in the upgrade record
+
+**Decision.** Pi's and Goose's container image is built as `marmot-agents-pi:staging` or
+`marmot-agents-goose:staging`, and given the live tag their scripts run (`marmot-agents-pi` or
+`marmot-agents-goose`) before the service starts, rather than after. Before moving the live tag, `image_commit`
+writes the previous image ID into `$MA_UPGRADE/image` (unless a killed run already wrote it), and that record
+stays until `upgrade_end` retires the upgrade after startup succeeds. If startup fails or the run is stopped,
+`upgrade_put_back` restores the live tag to the recorded previous image (or removes it on a failed first install).
+This replaces the sentence in
+[D-134](#d-134-an-upgrade-of-the-core-and-its-support-files-is-put-back-on-failure-and-finished-by-a-re-run-after-a-kill)
+stating that the image is given its live tag only once the upgrade is done.
+
+**Why.** Tagging the image after `start_services` caused upgrades to run startup checks against the previous
+image: Goose started and kept running its ACP container from the old image, Pi probed the old image's `--version`
+and only opened the new image on a later chat, and a fresh install triggered a duplicate `docker build` inside
+the launcher during startup. Because `image_commit` already records the previous image ID in `$MA_UPGRADE/image`
+and `upgrade_put_back` already restores it, moving `harness_commit` before `start_services` tests and runs the
+new image while preserving rollback on failure (#285).
+
+Provisional, 2026-12-08, recommended by the builder for the project owner's review.

@@ -39,8 +39,8 @@ harness_check() {
     check_version "$GOOSE" "$GOOSE_TESTED" "$GOOSE_HOW"
 }
 
-# The image is built under a tag of its own, and given the one tools/goose/goose-acp.sh runs once the
-# install is done ("Container images" in lib.sh).
+# The image is built under a tag of its own, and given the one tools/goose/goose-acp.sh runs before
+# the service starts ("Container images" in lib.sh).
 harness_prepare() {
     [ "$CONTAINER" = 1 ] || return 0
     say "building Goose's container image"
