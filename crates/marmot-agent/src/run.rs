@@ -3841,56 +3841,6 @@ mod tests {
     // allowing a peer the owner explicitly listed by key (D-175).
     #[tokio::test]
     async fn stored_history_and_late_stored_session_items_mark_peer_agents() {
-        struct RecordPrompts {
-            prompts: Arc<Mutex<Vec<String>>>,
-        }
-
-        impl Driver for RecordPrompts {
-            fn harness(&self) -> marmot_agent_driver::Harness {
-                marmot_agent_driver::Harness {
-                    name: "record".into(),
-                    version: None,
-                }
-            }
-
-            fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-                marmot_agent_driver::Capabilities {
-                    interrupt: false,
-                    mid_turn: marmot_agent_driver::MidTurn::Queue,
-                    sessions: marmot_agent_driver::Sessions::Core,
-                    resume: false,
-                    approvals: false,
-                    files_in: marmot_agent_driver::FilesIn::None,
-                    approval_commands: Vec::new(),
-                    subagents: false,
-                    stop_subagent: false,
-                }
-            }
-
-            async fn prompt(&mut self, prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
-                self.prompts.lock().unwrap().push(prompt.text);
-                Ok(())
-            }
-
-            async fn answer(
-                &mut self,
-                _answer: marmot_agent_driver::Answer,
-            ) -> Result<(), Refusal> {
-                unreachable!("no answer")
-            }
-
-            async fn control(
-                &mut self,
-                _control: marmot_agent_driver::Control,
-            ) -> Result<(), Refusal> {
-                unreachable!("no control")
-            }
-
-            async fn next_event(&mut self) -> Option<Output> {
-                std::future::pending().await
-            }
-        }
-
         let agent = PubKey::from("cd".repeat(32).as_str());
         let owner = PubKey::from("ab".repeat(32).as_str());
         let peer_a = PubKey::from("11".repeat(32).as_str());
@@ -3998,14 +3948,21 @@ mod tests {
                     reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
                     reading: Arc::default(),
                 };
-                let prompts = Arc::new(Mutex::new(Vec::new()));
-                let driver = RecordPrompts {
-                    prompts: prompts.clone(),
+                let (_tx_out, outputs) = mpsc::unbounded_channel();
+                let (prompts_tx, mut prompts_rx) = mpsc::unbounded_channel();
+                let driver = Hand {
+                    outputs,
+                    prompts: prompts_tx,
+                    told: Arc::default(),
                 };
                 let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
                 core.since = 100;
                 core.catch_up_group(group).await.unwrap();
-                prompts.lock().unwrap().clone()
+                let mut got = Vec::new();
+                while let Ok(prompt) = prompts_rx.try_recv() {
+                    got.push(prompt.text);
+                }
+                got
             }
         };
 

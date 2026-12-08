@@ -2438,6 +2438,17 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
         .send_tagged_text(&other, &named, text, tags)
         .await
         .unwrap();
+    // Wait until the peer's mention is stored before the owner sends theirs, so storage order
+    // guarantees the core processes the peer's mention before the owner's prompt reaches the
+    // harness.
+    eventually(|| {
+        let page = world.marmot.stored(&group, i64::MIN, 50).ok()?;
+        page.messages
+            .iter()
+            .any(|m| m.sender.as_str() == other && m.content == "you, do this")
+            .then_some(())
+    })
+    .await;
     let (text, tags) = mention("and you, this");
     (world.runtime)
         .send_tagged_text(&world.person, &named, text, tags)
@@ -2446,7 +2457,6 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
 
     let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
     assert_eq!(prompt.text, "and you, this");
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(
         prompts.lock().unwrap().len(),
         1,
