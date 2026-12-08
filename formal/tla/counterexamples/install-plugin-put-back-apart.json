@@ -20,7 +20,7 @@
     {"action": "Note", "slot": 1},
     {"action": "Connect", "slot": 1, "finishes": false},
     {"action": "Replace", "slot": 1},
-    {"action": "Kill", "slot": 1, "at": "start"},
+    {"action": "Kill", "slot": 1, "at": "commit"},
     {"action": "Start", "slot": 1, "harness": "codex"},
     {"action": "Lock", "slot": 1},
     {"action": "Begin", "slot": 1, "how": "puts back another's"},

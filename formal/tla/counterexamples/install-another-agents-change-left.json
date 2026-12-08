@@ -20,7 +20,7 @@
     {"action": "Note", "slot": 1},
     {"action": "Connect", "slot": 1, "finishes": false},
     {"action": "Replace", "slot": 1},
-    {"action": "Kill", "slot": 1, "at": "start"},
+    {"action": "Kill", "slot": 1, "at": "commit"},
     {"action": "Start", "slot": 1, "harness": "hermes", "agent": "b"},
     {"action": "Lock", "slot": 1},
     {"action": "Begin", "slot": 1, "how": "takes over"},
@@ -35,8 +35,8 @@
     {"action": "Note", "slot": 1},
     {"action": "Connect", "slot": 1, "finishes": false},
     {"action": "Replace", "slot": 1},
-    {"action": "StartServices", "slot": 1},
     {"action": "Commit", "slot": 1},
+    {"action": "StartServices", "slot": 1},
     {"action": "End", "slot": 1, "change": true},
     {"action": "Retire", "slot": 1},
     {"action": "Done", "slot": 1}

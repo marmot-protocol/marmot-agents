@@ -161,6 +161,26 @@ elif args[:1] == ["rmi"]:
         image = tags.pop(name(tag), None) or sys.exit(f"Error: No such image: {tag}")
         if image not in tags.values():
             images.remove(image)
+elif args[:1] == ["run"]:
+    takes_value = {"--name", "--label", "--cidfile", "--user", "--log-driver", "-v", "-w", "-e"}
+    no_value = {"--rm", "-i"}
+    i = 1
+    while i < len(args) and args[i].startswith("-"):
+        flag = args[i]
+        opt = flag.split("=", 1)[0]
+        if opt in takes_value:
+            i += 1 if "=" in flag else 2
+        elif flag in no_value:
+            i += 1
+        else:
+            sys.exit(f"Error: docker run stand-in does not recognise flag: {flag}")
+    ref = args[i] if i < len(args) else sys.exit("Error: docker run missing image")
+    resolved = tags.get(name(ref)) or sys.exit(f"Error: No such image: {ref}")
+    runs = Path(os.environ["FAKE_LOG"]).parent / "docker-runs"
+    with runs.open("a") as out:
+        out.write(f"{ref}\t{resolved}\n")
+    if os.environ.get("FAKE_DOCKER_RUN_FAIL") == resolved:
+        sys.exit(f"the docker stand-in fails run for {resolved}, as asked")
 store.write_text(json.dumps(tags))
 kept.write_text(json.dumps(images))
 '''
@@ -2519,6 +2539,94 @@ exec {rm} "$@"
                 after = json.loads(tags.read_text())
                 self.assertEqual(list(after), [f"marmot-agents-{harness}:latest"])
                 self.assertNotEqual(after, before)
+
+    def test_container_upgrade_starts_the_new_image_and_restores_the_old_tag_on_failure(self):
+        """Pi and Goose in a container: an upgrade starts the service on the image being installed,
+        keeping the rollback record until startup succeeds, and restores the old tag if startup fails (#285)."""
+        systemctl_run = r'''#!/usr/bin/env python3
+import os, subprocess, sys, tomllib
+from pathlib import Path
+
+args = sys.argv[1:]
+log = Path(os.environ["FAKE_LOG"])
+with log.open("a") as f:
+    f.write("systemctl " + " ".join(args) + "\n")
+if args[:2] == ["--user", "show"]:
+    print(os.environ.get("FAKE_ACTIVE", "inactive"))
+    sys.exit(0)
+if args[:2] == ["--user", "restart"]:
+    data = Path(os.environ["HOME"]) / ".local/share/marmot-agent"
+    record = data / "upgrade/image"
+    records = log.parent / "upgrade-image-at-start"
+    with records.open("a") as f:
+        f.write((record.read_text().strip() if record.is_file() else "MISSING") + "\n")
+    for unit in args[2:]:
+        if not unit.startswith("marmot-agent-") or not unit.endswith(".service"):
+            continue
+        name = unit[len("marmot-agent-"):-len(".service")]
+        agent = data / "agents" / name
+        cfg = tomllib.loads((agent / "settings.toml").read_text())
+        if "pi" in cfg:
+            sec = cfg["pi"]
+            cmd = [sec["program"], *sec.get("args", []), "--version"]
+        elif "acp" in cfg:
+            sec = cfg["acp"]
+            cmd = list(sec["command"])
+        else:
+            continue
+        env_out = subprocess.check_output(
+            ["sh", "-c", f'set -a; . "{agent / "service.env"}"; set +a; env -0'],
+            env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
+        )
+        env = dict(os.environ)
+        for item in env_out.decode().split("\0"):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                env[k] = v
+        ran = subprocess.run(cmd, cwd=sec["cwd"], env=env, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True)
+        if ran.returncode != 0:
+            sys.stderr.write(ran.stderr)
+            sys.exit(ran.returncode)
+'''
+        for harness in ("pi", "goose"):
+            with self.subTest(harness=harness):
+                m = Machine(self)
+                m.write(m.bin / "docker", FAKE_DOCKER)
+                m.write(m.bin / "systemctl", systemctl_run)
+                args = m.args(harness, "--binary", str(m.core), container=True)
+                tags = m.dir / "docker-tags"
+                runs = m.dir / "docker-runs"
+                records = m.dir / "upgrade-image-at-start"
+
+                # First install: builds image:1 and starts the service with it.
+                m.run(harness, *args)
+                old_id = json.loads(tags.read_text())[f"marmot-agents-{harness}:latest"]
+                self.assertEqual(old_id, "image:1")
+                self.assertEqual(runs.read_text().splitlines(), [f"marmot-agents-{harness}\t{old_id}"])
+
+                # Upgrade whose new image (image:2) fails at service start: must attempt image:2,
+                # hold the rollback record pointing to image:1 during start, and restore image:1.
+                runs.unlink()
+                records.unlink()
+                failed = m.run(harness, *args, env={"FAKE_DOCKER_RUN_FAIL": "image:2"}, check=False)
+                self.assertNotEqual(failed.returncode, 0, "broken new image must fail the upgrade")
+                self.assertEqual(runs.read_text().splitlines(), [f"marmot-agents-{harness}\timage:2"],
+                                 "service startup must use the new image being installed, not the previous image")
+                self.assertEqual(records.read_text().splitlines(), [f"marmot-agents-{harness}\t{old_id}"],
+                                 "rollback record must hold the previous image while the new service starts")
+                self.assertEqual(json.loads(tags.read_text()), {f"marmot-agents-{harness}:latest": old_id},
+                                 "failed startup must restore the previous live tag and leave no staging tag")
+
+                # Subsequent upgrade (image:3) succeeds: starts image:3, preserves rollback record during
+                # start, then leaves image:3 live and retires the upgrade record.
+                runs.unlink()
+                records.unlink()
+                m.run(harness, *args)
+                self.assertEqual(runs.read_text().splitlines(), [f"marmot-agents-{harness}\timage:3"])
+                self.assertEqual(records.read_text().splitlines(), [f"marmot-agents-{harness}\t{old_id}"])
+                self.assertEqual(json.loads(tags.read_text()), {f"marmot-agents-{harness}:latest": "image:3"})
+                self.assertFalse((m.data / "upgrade").exists())
 
     def test_a_failed_upgrade_puts_back_the_gateway_plugin(self):
         """Hermes and OpenClaw: an update of our plugin in the person's gateway that fails puts back the

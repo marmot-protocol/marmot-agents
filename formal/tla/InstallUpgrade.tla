@@ -277,7 +277,7 @@ Note(s) ==
        THEN /\ rec' = IF Unlisted THEN rec ELSE [rec EXCEPT !.listed = @ \cup {r.ag}]
             /\ run' = [run EXCEPT ![s].pc = "record"]
             /\ step' = [a |-> "Note", slot |-> s]
-       ELSE /\ run' = [run EXCEPT ![s].pc = "start"]
+       ELSE /\ run' = [run EXCEPT ![s].pc = "commit"]
             /\ step' = [a |-> "Connect", slot |-> s, finishes |-> FALSE]
             /\ UNCHANGED rec
     /\ UNCHANGED <<core, lib, image, staging, plugin, want, chg, lock, kills, fails, firstLeft>>
@@ -296,26 +296,19 @@ Connect(s) ==
 Replace(s) ==
     /\ run[s].pc = "replace"
     /\ plugin' = [plugin EXCEPT ![run[s].ag] = New]
-    /\ Go(s, "start", "Replace")
+    /\ Go(s, "commit", "Replace")
     /\ UNCHANGED <<want, core, lib, image, staging, rec, chg, lock, kills, fails, firstLeft>>
-
-\* `start_services`: the agent set up and started. Nothing shared changes; it is where an install
-\* most often fails (systemctl).
-StartServices(s) ==
-    /\ run[s].pc = "start"
-    /\ Go(s, "commit", "StartServices")
-    /\ UNCHANGED <<core, lib, image, staging, plugin, want, rec, chg, lock, kills, fails, firstLeft>>
 
 \* `image_commit`: with the fix, the image the tag names is written into the record first, unless
 \* a run before this one wrote it; then the tag moves to the staged image, and the staging tag
-\* goes.
+\* goes, before the service starts so the startup check and service use the new image (D-195).
 Commit(s) ==
     LET r == run[s] IN
     /\ r.pc = "commit"
     /\ IF HasImage(r.h)
        THEN /\ rec' = IF ~OldImage /\ rec.image = Unset THEN [rec EXCEPT !.image = image] ELSE rec
             /\ run' = [run EXCEPT ![s].pc = "tag"]
-       ELSE /\ run' = [run EXCEPT ![s].pc = "end"]
+       ELSE /\ run' = [run EXCEPT ![s].pc = "start"]
             /\ UNCHANGED rec
     /\ step' = [a |-> "Commit", slot |-> s]
     /\ UNCHANGED <<core, lib, image, staging, plugin, want, chg, lock, kills, fails, firstLeft>>
@@ -325,9 +318,16 @@ Tag(s) ==
     /\ r.pc = "tag"
     /\ image' = staging
     /\ staging' = None
-    /\ run' = [run EXCEPT ![s].pc = "end", ![s].tagged = TRUE, ![s].before = image]
+    /\ run' = [run EXCEPT ![s].pc = "start", ![s].tagged = TRUE, ![s].before = image]
     /\ step' = [a |-> "Tag", slot |-> s]
     /\ UNCHANGED <<core, lib, plugin, want, rec, chg, lock, kills, fails, firstLeft>>
+
+\* `start_services`: the agent set up and started. Nothing shared changes; it is where an install
+\* most often fails (systemctl).
+StartServices(s) ==
+    /\ run[s].pc = "start"
+    /\ Go(s, "end", "StartServices")
+    /\ UNCHANGED <<core, lib, image, staging, plugin, want, rec, chg, lock, kills, fails, firstLeft>>
 
 \* `upgrade_end`. With the fix, a plugin change is moved into the record first, so the one
 \* rename that ends the upgrade ends the change too.
