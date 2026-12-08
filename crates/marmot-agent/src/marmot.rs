@@ -16,7 +16,6 @@ use cgka_traits::GroupId;
 use marmot_account::{AccountHome, AccountSummary};
 use marmot_agent_driver::Refusal;
 use marmot_agent_events::TurnId;
-use marmot_agent_events::body::Body;
 use marmot_app::{
     AppError, AppMessageQuery, AppMessageRecord, LocalSendStatus, MarmotApp, MarmotAppConfig,
     MarmotAppEvent, MarmotAppRuntime, MediaUploadAttachmentRequest, MediaUploadRequest,
@@ -878,9 +877,7 @@ fn files_of(tags: &[Vec<String>], source_epoch: Option<u64>) -> Vec<(String, Str
 /// Whether `message` is the first event, or an edit, of a session item (D-175). Who sent it is the
 /// reader's to check.
 fn is_session_item(message: &Message) -> bool {
-    matches!(message.kind, ITEM_KIND | EDIT_KIND)
-        && carrier::read_item(message.kind, &message.content, &message.tags)
-            .is_some_and(|read| matches!(read.item.event.body(), Body::Session(_)))
+    carrier::is_session_item(message.kind, &message.tags)
 }
 
 /// The group's id, as MDK takes it.
@@ -1386,5 +1383,80 @@ mod tests {
             SendFailed::Refused { gone: false },
             "any other payload MDK will not take is refused"
         );
+    }
+
+    // #271. A newer agent's session item (or an edit of one) may carry an enumerated value inside
+    // its body that this core does not know (such as a new `rights` value). Recognising another
+    // agent (D-175) checks the item's envelope and `fields.type == "session"` without parsing the
+    // body into `Session`, while still rejecting non-session items, chat edits and malformed tags.
+    #[test]
+    fn a_session_item_with_an_unknown_enum_value_still_marks_an_agent() {
+        let tag = |name: &str, value: &str| vec![name.to_owned(), value.to_owned()];
+        let message = |kind: u64, tags: Vec<Vec<String>>| Message {
+            group: GroupKey::from("group"),
+            event: EventKey::from("event"),
+            sender: PubKey::from("other"),
+            sender_name: None,
+            kind,
+            content: "No session has started yet.".into(),
+            tags,
+            recorded_at: 0,
+            received_at: 0,
+            order: None,
+        };
+        let session_tags = |fields: &str| {
+            vec![
+                tag("v", "1"),
+                tag("state", "done"),
+                tag("title", "Session"),
+                tag("harness", "codex"),
+                tag("item_id", "core-1"),
+                tag("seq", "1"),
+                tag("fields", fields),
+            ]
+        };
+        let target = "a".repeat(64);
+        let unknown_rights = r#"{"type":"session","body":{"harness_version":"2","rights":{"prompt":"admins","approve":"everyone"}}}"#;
+
+        // First version and edit of a session item with an unknown enumerated value in its body.
+        assert!(is_session_item(&message(
+            ITEM_KIND,
+            session_tags(unknown_rights)
+        )));
+        let mut edit = session_tags(unknown_rights);
+        edit.push(tag("e", &target));
+        assert!(is_session_item(&message(EDIT_KIND, edit)));
+
+        // Non-session item (even with an unknown enum), chat edit, and other kinds are not session items.
+        let unknown_tool = r#"{"type":"tool","body":{"kind":"shell","name":"sh"}}"#;
+        assert!(!is_session_item(&message(
+            ITEM_KIND,
+            session_tags(unknown_tool)
+        )));
+        assert!(!is_session_item(&message(
+            EDIT_KIND,
+            vec![tag("e", &target)]
+        )));
+        assert!(!is_session_item(&message(
+            CHAT,
+            session_tags(unknown_rights)
+        )));
+
+        // Malformed envelopes are rejected: edit without target, edit with non-hex target, edit
+        // with two targets, and first event with a bare `e` tag.
+        assert!(!is_session_item(&message(
+            EDIT_KIND,
+            session_tags(unknown_rights)
+        )));
+        let mut bad_target = session_tags(unknown_rights);
+        bad_target.push(tag("e", "not-a-64-hex-event-id"));
+        assert!(!is_session_item(&message(EDIT_KIND, bad_target)));
+        let mut two_targets = session_tags(unknown_rights);
+        two_targets.push(tag("e", &target));
+        two_targets.push(tag("e", &"b".repeat(64)));
+        assert!(!is_session_item(&message(EDIT_KIND, two_targets)));
+        let mut bare_e = session_tags(unknown_rights);
+        bare_e.push(tag("e", &target));
+        assert!(!is_session_item(&message(ITEM_KIND, bare_e)));
     }
 }

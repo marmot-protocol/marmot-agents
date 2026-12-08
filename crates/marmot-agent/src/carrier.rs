@@ -760,6 +760,26 @@ pub fn edit_target(tags: &[Vec<String>]) -> Option<&str> {
     targets.next().is_none().then_some(target)
 }
 
+/// Whether an event of `kind` and `tags` is a readable session item, or an edit of one (D-175).
+///
+/// Checks the item's envelope with MDK's own reader and inspects only `fields.type`, without
+/// parsing `fields.body` into [`marmot_agent_events::body::Session`], so a newer agent whose
+/// session body carries an enumerated value this core does not know is still recognised as an
+/// agent. Who sent an edit is the reader's to check.
+pub fn is_session_item(kind: u64, tags: &[Vec<String>]) -> bool {
+    let item = match kind {
+        ITEM_KIND => cgka_traits::agent_events::validate_agent_item_tags(tags).ok(),
+        EDIT_KIND => match single(tags, "e") {
+            Ok(Some(target)) if is_event_id(target) => {
+                cgka_traits::agent_events::validate_agent_item_edit_tags(&but_target(tags)).ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    item.is_some_and(|item| item.item_type == "session")
+}
+
 /// Reads an item back from an event: its first version, of kind [`ITEM_KIND`], or a later one,
 /// an edit of kind [`EDIT_KIND`] whose one `e` tag names the first. `None` when it is neither, as
 /// an edit of the agent's words is not. Who sent an edit is the reader's to check: only the
