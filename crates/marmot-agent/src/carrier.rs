@@ -1139,6 +1139,57 @@ mod tests {
         let turn = TurnId("t".repeat(WORDS_TAG_BYTES_MAX - "turn".len() - settles_bytes));
         assert_eq!(words_settles_fit(Some(&turn), false, &requests), 1);
     }
+
+    // #271. A newer agent's session item (or an edit of one) may carry an enumerated value inside
+    // its body that this core does not know (such as a future `rights` value). Recognising another
+    // agent (D-175) checks the item's envelope and `fields.type == "session"` without parsing the
+    // body into `Session`, while still rejecting non-session items, chat edits and malformed tags.
+    #[test]
+    fn a_session_item_with_an_unknown_enum_value_still_marks_an_agent() {
+        let session_tags = |fields: &str| {
+            vec![
+                tag(["v", "1"]),
+                tag(["state", "done"]),
+                tag(["title", "Session"]),
+                tag(["harness", "codex"]),
+                tag(["item_id", "core-1"]),
+                tag(["seq", "1"]),
+                tag(["fields", fields]),
+            ]
+        };
+        let target = "a".repeat(64);
+        let unknown_rights = r#"{"type":"session","body":{"harness_version":"2","rights":{"prompt":"x-future-holder","approve":"everyone"}}}"#;
+        let first_tags = session_tags(unknown_rights);
+
+        // Confirm the sample value actually fails typed deserialization so this test cannot go stale.
+        assert!(read_item(ITEM_KIND, "", &first_tags).is_none());
+
+        // First version and edit of a session item with an unknown enumerated value in its body.
+        assert!(is_session_item(ITEM_KIND, &first_tags));
+        let mut edit = first_tags.clone();
+        edit.push(tag(["e", &target]));
+        assert!(is_session_item(EDIT_KIND, &edit));
+
+        // Non-session item (even with an unknown enum), chat edit, and other kinds are not session items.
+        let unknown_tool = r#"{"type":"tool","body":{"kind":"shell","name":"sh"}}"#;
+        assert!(!is_session_item(ITEM_KIND, &session_tags(unknown_tool)));
+        assert!(!is_session_item(EDIT_KIND, &[tag(["e", &target])]));
+        assert!(!is_session_item(9, &first_tags));
+
+        // Malformed envelopes are rejected: edit without target, edit with non-hex target, edit
+        // with two targets, and first event with a bare `e` tag.
+        assert!(!is_session_item(EDIT_KIND, &first_tags));
+        let mut bad_target = first_tags.clone();
+        bad_target.push(tag(["e", "not-a-64-hex-event-id"]));
+        assert!(!is_session_item(EDIT_KIND, &bad_target));
+        let mut two_targets = first_tags.clone();
+        two_targets.push(tag(["e", &target]));
+        two_targets.push(tag(["e", &"b".repeat(64)]));
+        assert!(!is_session_item(EDIT_KIND, &two_targets));
+        let mut bare_e = first_tags;
+        bare_e.push(tag(["e", &target]));
+        assert!(!is_session_item(ITEM_KIND, &bare_e));
+    }
 }
 
 /// Bounded proofs (`docs/design/verification.md`, "5. Bounded proofs with Kani").
