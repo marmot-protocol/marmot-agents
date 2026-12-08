@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Translator, type AgentEvent, type Line } from "../src/translate.ts";
+import { assertValid } from "./protocol.ts";
 
 const QUESTIONS = [
   {
@@ -283,4 +284,204 @@ test("a resumed session's first turn has its own id", () => {
       msg: { type: "system", subtype: "init", session_id: "s1", uuid, claude_code_version: "9.9.9" },
     }).find((event) => event.type === "turn")?.item;
   assert.notEqual(first("u-before"), first("u-after"));
+});
+
+const todoInit = (uuid = "u1"): Line => ({
+  dir: "in",
+  via: "message",
+  msg: { type: "system", subtype: "init", session_id: "s1", uuid, claude_code_version: "9.9.9", slash_commands: [] },
+});
+
+const todoCall = (id: string, input: unknown, parent: string | null = null): Line => ({
+  dir: "in",
+  via: "message",
+  msg: {
+    type: "assistant",
+    session_id: "s1",
+    uuid: `msg-${id}`,
+    parent_tool_use_id: parent,
+    message: { role: "assistant", content: [{ type: "tool_use", id, name: "TodoWrite", input }] },
+  },
+});
+
+const todoResult = (id: string): Line => ({
+  dir: "in",
+  via: "message",
+  msg: {
+    type: "user",
+    session_id: "s1",
+    uuid: `res-${id}`,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "Todos updated" }] },
+  },
+});
+
+const turnSuccess = (uuid = "r1"): Line => ({
+  dir: "in",
+  via: "message",
+  msg: { type: "result", subtype: "success", session_id: "s1", uuid, is_error: false, duration_ms: 10 },
+});
+
+test("TodoWrite updates one plan item for the turn, preserves native payload, and emits no tool items", () => {
+  const translator = new Translator();
+  const first = todoCall("toolu_1", {
+    todos: [
+      { content: "Read greet.py", status: "in_progress", activeForm: "Reading greet.py" },
+      { content: "Read test_greet.py", status: "pending", activeForm: "Reading test_greet.py" },
+    ],
+  });
+  const second = todoCall("toolu_2", {
+    todos: [
+      { content: "Read greet.py", status: "completed", activeForm: "Reading greet.py" },
+      { content: "Read test_greet.py", status: "completed", activeForm: "Reading test_greet.py" },
+    ],
+  });
+  const events = feed(translator, todoInit("u1"), first, todoResult("toolu_1"), second, todoResult("toolu_2"), turnSuccess());
+  assert.deepEqual(events.filter((e) => e.type === "tool"), []);
+  const plans = events.filter((e) => e.type === "plan");
+  assert.equal(plans.length, 2);
+  assert.equal(plans[0]?.item, "todo:s1:u1");
+  assert.equal(plans[1]?.item, "todo:s1:u1");
+  assert.equal(plans[0]?.state, "running");
+  assert.equal(plans[0]?.title, "Plan");
+  assert.equal(plans[0]?.text, "[ ] Read greet.py\n[ ] Read test_greet.py");
+  assert.deepEqual(plans[0]?.body, {
+    entries: [
+      { text: "Read greet.py", state: "running" },
+      { text: "Read test_greet.py", state: "pending" },
+    ],
+  });
+  assert.equal(plans[0]?.native?.kind, "assistant [tool_use: TodoWrite]");
+  assert.equal(plans[0]?.native?.payload, first.msg);
+  assert.equal(plans[1]?.state, "done");
+  assert.equal(plans[1]?.text, "[x] Read greet.py\n[x] Read test_greet.py");
+  assert.deepEqual(plans[1]?.body, {
+    entries: [
+      { text: "Read greet.py", state: "done" },
+      { text: "Read test_greet.py", state: "done" },
+    ],
+  });
+  assert.equal(plans[1]?.native?.payload, second.msg);
+  for (const plan of plans) {
+    const { harness: _h, seq: _s, ...rest } = plan;
+    assertValid("EventParams", JSON.parse(JSON.stringify({ ...rest, chat: "c-1" })), `TodoWrite ${plan.item}`);
+  }
+});
+
+test("an incomplete TodoWrite plan cancels when the turn ends, and a new turn gets its own id", () => {
+  const translator = new Translator();
+  const events = feed(
+    translator,
+    todoInit("u1"),
+    todoCall("toolu_1", { todos: [{ content: "Step 1", status: "in_progress", activeForm: "Doing step 1" }] }),
+    todoResult("toolu_1"),
+    turnSuccess("r1"),
+    todoInit("u2"),
+    todoCall("toolu_2", { todos: [{ content: "Step 2", status: "pending", activeForm: "Doing step 2" }] }),
+  );
+  const plans = events.filter((e) => e.type === "plan");
+  assert.deepEqual(
+    plans.map((p) => [p.item, p.state]),
+    [
+      ["todo:s1:u1", "running"],
+      ["todo:s1:u1", "cancelled"],
+      ["todo:s1:u2", "running"],
+    ],
+  );
+});
+
+test("ExitPlanMode and TodoWrite in the same turn have distinct plan item ids", () => {
+  const translator = new Translator();
+  const events = feed(
+    translator,
+    todoInit("u1"),
+    {
+      dir: "in",
+      via: "callback",
+      msg: {
+        kind: "can_use_tool",
+        toolName: "ExitPlanMode",
+        input: { plan: "1. Edit greet.py" },
+        options: { toolUseID: "toolu_plan", requestId: "r1" },
+      },
+    },
+    todoCall("toolu_todo", { todos: [{ content: "Edit greet.py", status: "in_progress", activeForm: "Editing greet.py" }] }),
+  );
+  const plans = events.filter((e) => e.type === "plan");
+  assert.deepEqual(
+    plans.map((p) => p.item),
+    ["plan:toolu_plan", "todo:s1:u1"],
+  );
+});
+
+test("a subagent's TodoWrite does not overwrite the parent turn's to-do plan", () => {
+  const translator = new Translator();
+  const events = feed(
+    translator,
+    todoInit("u1"),
+    todoCall("toolu_1", { todos: [{ content: "Main step", status: "in_progress", activeForm: "Working" }] }),
+    todoCall("toolu_2", { todos: [{ content: "Sub step", status: "pending", activeForm: "Working" }] }, "toolu_sub"),
+  );
+  const plans = events.filter((e) => e.type === "plan");
+  assert.deepEqual(
+    plans.map((p) => p.item),
+    ["todo:s1:u1", "todo:s1:u1:toolu_sub"],
+  );
+});
+
+test("an empty TodoWrite list emits a running plan with no entries", () => {
+  const translator = new Translator();
+  const events = feed(translator, todoInit("u1"), todoCall("toolu_1", { todos: [] }), todoResult("toolu_1"));
+  assert.deepEqual(events.filter((e) => e.type === "tool"), []);
+  const plans = events.filter((e) => e.type === "plan");
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0]?.state, "running");
+  assert.equal(plans[0]?.text, "");
+  assert.deepEqual(plans[0]?.body, {});
+  const { harness: _h, seq: _s, ...rest } = plans[0]!;
+  assertValid("EventParams", JSON.parse(JSON.stringify({ ...rest, chat: "c-1" })), "empty TodoWrite");
+});
+
+test("unreadable TodoWrite inputs fall back to ordinary tool items", () => {
+  const badInputs: unknown[] = [
+    {},
+    { todos: "not a list" },
+    { todos: ["not an object"] },
+    { todos: [{ status: "pending" }] },
+    { todos: [{ content: 42, status: "pending" }] },
+    { todos: [{ content: "Step", status: "blocked" }] },
+    { todos: [{ content: "Step", status: [] }] },
+    { todos: [{ content: "Step", status: {} }] },
+  ];
+  for (const [i, input] of badInputs.entries()) {
+    const translator = new Translator();
+    const id = `toolu_bad_${i}`;
+    const events = feed(translator, todoInit("u1"), todoCall(id, input), todoResult(id));
+    assert.deepEqual(events.filter((e) => e.type === "plan"), [], `bad input #${i} should not emit a plan`);
+    const tools = events.filter((e) => e.type === "tool");
+    assert.deepEqual(
+      tools.map((t) => [t.item, t.state, t.body["kind"], t.body["name"]]),
+      [
+        [id, "running", "other", "TodoWrite"],
+        [id, "done", "other", "TodoWrite"],
+      ],
+    );
+  }
+});
+
+test("a new TodoWrite list after one finished in the same turn gets a fresh item id", () => {
+  const translator = new Translator();
+  const events = feed(
+    translator,
+    todoInit("u1"),
+    todoCall("toolu_1", { todos: [{ content: "First", status: "completed", activeForm: "Done" }] }),
+    todoCall("toolu_2", { todos: [{ content: "Second", status: "in_progress", activeForm: "Working" }] }),
+  );
+  const plans = events.filter((e) => e.type === "plan");
+  assert.deepEqual(
+    plans.map((p) => [p.item, p.state]),
+    [
+      ["todo:s1:u1", "done"],
+      ["todo:s1:u1:1", "running"],
+    ],
+  );
 });

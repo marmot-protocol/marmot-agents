@@ -399,6 +399,111 @@ class ClaudeResumedTurns(unittest.TestCase):
         self.assertNotEqual(self.first_turn("u-before"), self.first_turn("u-after"))
 
 
+class ClaudeTodoPlan(unittest.TestCase):
+    """Claude Code's `TodoWrite` tool updates one `plan` item for the turn and emits no `tool` items;
+    unreadable inputs still fall back to an ordinary `tool`."""
+
+    @staticmethod
+    def init(uuid="u1"):
+        return {"dir": "in", "via": "message", "msg": {
+            "type": "system", "subtype": "init", "session_id": "s1", "uuid": uuid,
+            "claude_code_version": "9.9.9", "slash_commands": []}}
+
+    @staticmethod
+    def todo_call(tid, inp, parent=None):
+        return {"dir": "in", "via": "message", "msg": {
+            "type": "assistant", "session_id": "s1", "uuid": f"msg-{tid}", "parent_tool_use_id": parent,
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": "TodoWrite", "input": inp}]}}}
+
+    @staticmethod
+    def todo_result(tid):
+        return {"dir": "in", "via": "message", "msg": {
+            "type": "user", "session_id": "s1", "uuid": f"res-{tid}",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "Todos updated"}]}}}
+
+    @staticmethod
+    def turn_done(uuid="r1"):
+        return {"dir": "in", "via": "message", "msg": {
+            "type": "result", "subtype": "success", "session_id": "s1", "uuid": uuid, "is_error": False, "duration_ms": 10}}
+
+    def test_todowrite_updates_one_plan_item_without_tool_items(self):
+        claude = translate.Claude()
+        first = self.todo_call("toolu_1", {"todos": [
+            {"content": "Read greet.py", "status": "in_progress", "activeForm": "Reading greet.py"},
+            {"content": "Read test_greet.py", "status": "pending", "activeForm": "Reading test_greet.py"},
+        ]})
+        second = self.todo_call("toolu_2", {"todos": [
+            {"content": "Read greet.py", "status": "completed", "activeForm": "Reading greet.py"},
+            {"content": "Read test_greet.py", "status": "completed", "activeForm": "Reading test_greet.py"},
+        ]})
+        for rec in (self.init("u1"), first, self.todo_result("toolu_1"), second, self.todo_result("toolu_2"), self.turn_done()):
+            claude.feed(rec)
+        events = [translate.crate_shape(e) for e in claude.events]
+        self.assertEqual([e for e in events if e["type"] == "tool"], [])
+        plans = [e for e in events if e["type"] == "plan"]
+        self.assertEqual(len(plans), 2)
+        self.assertEqual([p["item"] for p in plans], ["todo:s1:u1", "todo:s1:u1"])
+        self.assertEqual(plans[0]["state"], "running")
+        self.assertEqual(plans[0]["text"], "[ ] Read greet.py\n[ ] Read test_greet.py")
+        self.assertEqual(plans[0]["body"], {"entries": [
+            {"text": "Read greet.py", "state": "running"},
+            {"text": "Read test_greet.py", "state": "pending"},
+        ]})
+        self.assertEqual(plans[0]["native"]["kind"], "assistant [tool_use: TodoWrite]")
+        self.assertEqual(plans[0]["native"]["payload"], first["msg"])
+        self.assertEqual(plans[1]["state"], "done")
+        self.assertEqual(plans[1]["text"], "[x] Read greet.py\n[x] Read test_greet.py")
+        self.assertEqual(plans[1]["body"], {"entries": [
+            {"text": "Read greet.py", "state": "done"},
+            {"text": "Read test_greet.py", "state": "done"},
+        ]})
+
+    def test_exit_plan_mode_and_subagent_todos_have_distinct_ids(self):
+        claude = translate.Claude()
+        for rec in (
+            self.init("u1"),
+            {"dir": "in", "via": "callback", "msg": {
+                "kind": "can_use_tool", "toolName": "ExitPlanMode", "input": {"plan": "1. Edit greet.py"},
+                "options": {"toolUseID": "toolu_plan", "requestId": "r1"}}},
+            self.todo_call("toolu_1", {"todos": [{"content": "Main", "status": "in_progress"}]}),
+            self.todo_call("toolu_2", {"todos": [{"content": "Sub", "status": "pending"}]}, parent="toolu_sub"),
+        ):
+            claude.feed(rec)
+        self.assertEqual([e["item"] for e in claude.events if e["type"] == "plan"],
+                         ["plan:toolu_plan", "todo:s1:u1", "todo:s1:u1:toolu_sub"])
+
+    def test_unreadable_todowrite_falls_back_to_tool(self):
+        for i, inp in enumerate([
+            {},
+            {"todos": "bad"},
+            {"todos": ["bad"]},
+            {"todos": [{"status": "pending"}]},
+            {"todos": [{"content": 42, "status": "pending"}]},
+            {"todos": [{"content": "Step", "status": "blocked"}]},
+            {"todos": [{"content": "Step", "status": []}]},
+            {"todos": [{"content": "Step", "status": {}}]},
+        ]):
+            claude = translate.Claude()
+            tid = f"toolu_bad_{i}"
+            for rec in (self.init("u1"), self.todo_call(tid, inp), self.todo_result(tid)):
+                claude.feed(rec)
+            self.assertEqual([e for e in claude.events if e["type"] == "plan"], [])
+            tools = [e for e in claude.events if e["type"] == "tool"]
+            self.assertEqual([(t["item"], t["state"], t["body"]["kind"], t["body"]["name"]) for t in tools],
+                             [(tid, "running", "other", "TodoWrite"), (tid, "done", "other", "TodoWrite")])
+
+    def test_new_todowrite_after_done_in_same_turn_gets_fresh_id(self):
+        claude = translate.Claude()
+        for rec in (
+            self.init("u1"),
+            self.todo_call("toolu_1", {"todos": [{"content": "First", "status": "completed"}]}),
+            self.todo_call("toolu_2", {"todos": [{"content": "Second", "status": "in_progress"}]}),
+        ):
+            claude.feed(rec)
+        self.assertEqual([(e["item"], e["state"]) for e in claude.events if e["type"] == "plan"],
+                         [("todo:s1:u1", "done"), ("todo:s1:u1:1", "running")])
+
+
 class AcpChunksWithoutIds(unittest.TestCase):
     """ACP lets an agent stream a message with no `messageId`. Its chunks still make one item, and a
     message after its thinking is an item of its own. The shapes are those of

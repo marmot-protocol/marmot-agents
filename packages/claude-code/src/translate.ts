@@ -229,6 +229,27 @@ const TOOL_KINDS = new Map<unknown, string>([
 /** Tool calls that are really a question or a plan. Each becomes one item, when its request arrives. */
 const NOT_TOOLS = new Set<unknown>(["AskUserQuestion", "ExitPlanMode"]);
 
+const TODO_STATES = new Map<unknown, string>([
+  ["pending", "pending"],
+  ["in_progress", "running"],
+  ["completed", "done"],
+]);
+
+/** Reads a `TodoWrite` input into `plan` entries, or returns null when the shape is unknown. */
+function todoEntries(input: Json): Json[] | null {
+  const todos = input["todos"];
+  if (!Array.isArray(todos)) return null;
+  const entries: Json[] = [];
+  for (const item of todos) {
+    if (!isObject(item)) return null;
+    const text = item["content"];
+    const state = TODO_STATES.get(item["status"]);
+    if (typeof text !== "string" || state === undefined) return null;
+    entries.push({ text, state });
+  }
+  return entries;
+}
+
 const NOT_SENT_SYSTEM = new Set<unknown>([
   "thinking_tokens",
   "background_tasks_changed",
@@ -341,6 +362,8 @@ export class Translator {
   private prompted = false;
   private turnN = 0;
   private readonly tools = new Map<string, Json>();
+  /** Completed to-do plan counts per base key in the current turn, so a closed item id is never reused. */
+  private readonly todoRev = new Map<string, number>();
   /** Tool name -> open approval item, for answers with no request id. */
   private readonly approvals = new Map<unknown, string>();
   /** The callback's request id -> open approval item. */
@@ -421,6 +444,7 @@ export class Translator {
         turn.turn,
       ]);
     }
+    this.todoRev.clear();
     this.turn = null;
   }
 
@@ -642,6 +666,7 @@ export class Translator {
     const errors = list(m["errors"]).map(word).join("; ");
     const text = ok ? "" : errors || word(or(m["result"], ""));
     this.emit(`turn:${this.turn}`, "turn", state, title, text, body, `result / ${word(st)}`, m);
+    this.todoRev.clear();
     this.turn = null;
   }
 
@@ -681,6 +706,20 @@ export class Translator {
           this.tools.set(id, { kind: "internal", name });
           this.skip(`tool call that is really a question or a plan (${word(name)})`);
           continue;
+        }
+        if (name === "TodoWrite") {
+          const entries = todoEntries(inp);
+          if (entries !== null) {
+            this.tools.set(id, { kind: "internal", name });
+            const done = entries.length > 0 && entries.every((e) => e["state"] === "done");
+            const text = entries.map((e) => `[${e["state"] === "done" ? "x" : " "}] ${word(e["text"])}`).join("\n");
+            const base = truthy(parent) ? `todo:${word(this.turn)}:${word(parent)}` : `todo:${word(this.turn)}`;
+            const rev = this.todoRev.get(base) ?? 0;
+            const item = rev === 0 ? base : `${base}:${rev}`;
+            this.emit(item, "plan", done ? "done" : "running", "Plan", text, { entries }, "assistant [tool_use: TodoWrite]", m);
+            if (done) this.todoRev.set(base, rev + 1);
+            continue;
+          }
         }
         const kind = word(name).startsWith("mcp__") ? "mcp" : (TOOL_KINDS.get(name) ?? "other");
         const body: Json = { kind, name: name ?? null };
