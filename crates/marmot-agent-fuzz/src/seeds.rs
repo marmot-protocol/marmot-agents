@@ -259,6 +259,7 @@ fn saved() -> Vec<u8> {
         reply_to: None,
         mentions_agent: false,
         attachments: Vec::new(),
+        incoming_files: Vec::new(),
     });
     let chat = acts.into_iter().find_map(|a| match a {
         marmot_agent::Act::Prompt(p) => Some(p.chat.id),

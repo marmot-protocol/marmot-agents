@@ -339,6 +339,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
         reply_to: None,
         mentions_agent: false,
         attachments: Vec::new(),
+        incoming_files: Vec::new(),
     });
     let id = seen.lock().unwrap().chat.clone().unwrap();
     let emitted = |state| Emitted {
@@ -1897,6 +1898,7 @@ async fn a_chats_backlog_does_not_hold_up_another() {
             reply_to: None,
             mentions_agent: true,
             attachments: Vec::new(),
+            incoming_files: Vec::new(),
         })
         .into_iter()
         .next()

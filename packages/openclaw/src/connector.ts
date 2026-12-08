@@ -31,6 +31,29 @@ import { Refusal, type Capabilities } from "./socket.ts";
 
 type Json = Record<string, unknown>;
 
+/** An inbound attachment passed from the core over the local socket. */
+export interface InboundAttachment {
+  path: string;
+  name: string;
+  mediaType: string;
+}
+
+/** An inbound attachment staged in OpenClaw's media store, as `inbound.buildContext` expects it. */
+export interface InboundMediaFacts {
+  path: string;
+  contentType: string;
+  kind: "image" | "video" | "audio" | "document";
+  messageId: string;
+}
+
+function inboundMediaKind(mediaType: string): InboundMediaFacts["kind"] {
+  const type = mediaType.trim().toLowerCase();
+  if (type.startsWith("image/")) return "image";
+  if (type.startsWith("video/")) return "video";
+  if (type.startsWith("audio/")) return "audio";
+  return "document";
+}
+
 /** What the plugin calls in OpenClaw. `src/index.ts` gives the real one. */
 export interface Port {
   /** Which agent and which session a chat belongs to. */
@@ -39,6 +62,8 @@ export interface Port {
   ingress(params: Json): Promise<Json>;
   /** The message as OpenClaw will see it. */
   context(params: Json, ingress: Json): Promise<unknown>;
+  /** Stages an inbound attachment into OpenClaw's allowlisted media store. */
+  stageMedia(attachment: InboundAttachment): Promise<{ path: string; contentType?: string }>;
   /** Runs the message. It resolves when the turn it starts ends. */
   run(turn: RunInput): Promise<unknown>;
   /** Answers an approval, as a press does. */
@@ -385,7 +410,19 @@ export class Connector {
     const said = text(params["text"]);
     const c = object(params["chat"]);
     const chatId = text(c["id"]);
-    if (message === "" || said === "" || chatId === "") throw new Refusal("invalid");
+    const rawAttachments = Array.isArray(params["attachments"]) ? params["attachments"] : [];
+    const attachments: InboundAttachment[] = [];
+    for (const raw of rawAttachments) {
+      const a = object(raw);
+      const path = text(a["path"]).trim();
+      if (path === "") throw new Refusal("invalid");
+      attachments.push({
+        path,
+        name: text(a["name"]) || "attachment",
+        mediaType: text(a["media_type"]) || "application/octet-stream",
+      });
+    }
+    if (message === "" || chatId === "" || (said === "" && attachments.length === 0)) throw new Refusal("invalid");
     const chat = this.chat(chatId);
     chat.name = text(c["name"]) || chat.name;
     const sender = object(params["sender"]);
@@ -399,6 +436,7 @@ export class Connector {
         text: said,
         sender: { id: text(sender["id"]), name: text(sender["name"]) },
         replyTo: params["reply_to"] === undefined || params["reply_to"] === null ? null : object(params["reply_to"]),
+        attachments,
         prompt: true,
         vouch: approves ? text(sender["id"]) : null,
       });
@@ -420,6 +458,7 @@ export class Connector {
       text: string;
       sender: { id: string; name: string };
       replyTo: Json | null;
+      attachments?: InboundAttachment[];
       /** A person's message, which a turn responds to; not a control typed by the plugin. */
       prompt: boolean;
       vouch: string | null;
@@ -473,6 +512,22 @@ export class Connector {
       this.warn(`OpenClaw did not let a message in (${text(verdict["reasonCode"]) || "no reason"})`);
       throw new Refusal("failed", "OpenClaw did not take the message.");
     }
+    const media: InboundMediaFacts[] = [];
+    for (const attachment of m.attachments ?? []) {
+      try {
+        const staged = await port.stageMedia(attachment);
+        const contentType = staged.contentType || attachment.mediaType;
+        media.push({
+          path: staged.path,
+          contentType,
+          kind: inboundMediaKind(contentType),
+          messageId: m.messageId,
+        });
+      } catch {
+        this.warn("an inbound attachment could not be staged for OpenClaw");
+        throw new Refusal("failed", "The attachment could not be staged for OpenClaw.");
+      }
+    }
     const contextParams: Json = {
       channel,
       accountId,
@@ -485,6 +540,7 @@ export class Connector {
       route: { agentId: route["agentId"], accountId: route["accountId"], routeSessionKey: route["sessionKey"] },
       reply: { to: chat.id, ...(m.replyTo !== null ? { replyToId: text(m.replyTo["message"]) } : {}) },
       message: { rawBody: m.text, bodyForAgent: m.text },
+      ...(media.length > 0 ? { media } : {}),
       access: {
         commands: { authorized: object(ingress["commandAccess"])["authorized"] === true },
         mentions: { canDetectMention: true, wasMentioned: true, requireMention: false },
@@ -1019,7 +1075,7 @@ export const CAPABILITIES: Capabilities = {
   resume: true,
   // The plugin claims OpenClaw's approval capability, and the owner switches forwarding on.
   approvals: true,
-  files_in: "none",
+  files_in: "any",
   // Typed commands that answer an approval or widen what the agent may do without asking
   // (`docs/design/answers-and-controls.md`). OpenClaw honours a directive anywhere in a message, so each
   // of these counts anywhere, except the commands only an owner may use and those that start a message.

@@ -54,11 +54,13 @@ class FakeHermes:
         self.refuses = {}  # a person Hermes does not let answer a confirmation -> its words
         self.pause = None  # what a confirmed command waits on before it finishes, if anything
         self.look_fails = None  # an error reading which confirmation waits raises
+        self.attachments = []  # attachments passed with each injected prompt
 
-    async def inject(self, chat, sender, message_id, text, reply_to):
+    async def inject(self, chat, sender, message_id, text, reply_to, attachments=None):
         if self.fails is not None:
             raise self.fails
         self.typed.append((chat["id"], sender["id"], message_id, text))
+        self.attachments.append(attachments)
         if self.answer is not None:
             self.answer(text, message_id)
 
@@ -1411,9 +1413,9 @@ class Connected(unittest.IsolatedAsyncioTestCase):
             gate = asyncio.Event()
             inject = self.hermes.inject
 
-            async def slow(*args, gate=gate, inject=inject):
+            async def slow(*args, gate=gate, inject=inject, **kwargs):
                 await gate.wait()
-                await inject(*args)
+                await inject(*args, **kwargs)
             with mock.patch.object(self.hermes, "inject", slow), mock.patch.object(loop, "time", lambda: clock[0]):
                 first = asyncio.ensure_future(self.connector.serve("control", {
                     "request": f"r-{n}a", "by": ALICE, "action": action}))

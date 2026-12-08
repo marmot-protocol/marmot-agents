@@ -2216,6 +2216,7 @@ async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown(
         recorded_at: 1,
         received_at: 1,
         order: Some(1),
+        source_epoch: None,
     };
 
     let direct_in = world

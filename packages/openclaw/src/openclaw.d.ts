@@ -48,3 +48,13 @@ declare module "openclaw/plugin-sdk/agent-runtime" {
   export function resolveAgentWorkspaceDir(cfg: unknown, agentId: string): string;
   export function resolveDefaultAgentId(cfg: unknown): string;
 }
+
+declare module "openclaw/plugin-sdk/media-store" {
+  export function saveMediaBuffer(
+    buffer: Buffer,
+    contentType?: string,
+    subdir?: string,
+    maxBytes?: number,
+    originalFilename?: string,
+  ): Promise<{ path: string; contentType?: string }>;
+}

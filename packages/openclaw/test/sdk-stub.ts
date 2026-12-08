@@ -19,3 +19,13 @@ export const resolveCommandArgChoices = absent;
 export const buildModelsProviderData = absent;
 export const resolveAgentWorkspaceDir = (_cfg: unknown, agentId: string): string => `/workspaces/${agentId}`;
 export const resolveDefaultAgentId = (): string => "main";
+export const saveMediaBuffer = async (
+  _buffer: Buffer,
+  contentType?: string,
+  _subdir?: string,
+  _maxBytes?: number,
+  originalFilename?: string,
+): Promise<{ path: string; contentType?: string }> => ({
+  path: `/state/.openclaw/media/inbound/${originalFilename || "attachment"}`,
+  contentType,
+});

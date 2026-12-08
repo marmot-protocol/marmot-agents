@@ -82,6 +82,10 @@ class FakeOpenClaw implements Port {
     if (wait !== null) await wait;
     return { Body: params["message"] };
   }
+  stageMedia: Port["stageMedia"] = async (att) => ({
+    path: `/state/.openclaw/media/inbound/${att.name}`,
+    contentType: att.mediaType,
+  });
   async run(input: RunInput): Promise<unknown> {
     const run = new FakeRun(input);
     this.runs.push(run);
@@ -896,4 +900,49 @@ test("the plugin reads nothing from the core's requests that the core does not s
     assert.ok(reads.size > 0, `${name}: nothing was read`);
     assert.deepEqual(unknownReads(def, reads), [], `${name}: read, and never sent by the core`);
   }
+});
+
+test("inbound attachments are staged into OpenClaw's media store and passed in context.media", async () => {
+  assert.equal(CAPABILITIES.files_in, "any");
+  const { openclaw, connector } = setUp();
+  const staged: Json[] = [];
+  openclaw.stageMedia = async (att) => {
+    staged.push({ ...att });
+    return { path: `/state/.openclaw/media/inbound/${att.name}`, contentType: att.mediaType };
+  };
+
+  // Captioned image + PDF
+  await connector.serve("prompt", {
+    ...prompt("m-img", "Look at these"),
+    attachments: [
+      { path: "/tmp/inbox/000001-shot.png", name: "shot.png", media_type: "image/png" },
+      { path: "/tmp/inbox/000002-spec.pdf", name: "spec.pdf", media_type: "application/pdf" },
+    ],
+  });
+  // Uncaptioned audio attachment (empty text is allowed when attachments are present)
+  await connector.serve("prompt", {
+    ...prompt("m-aud", ""),
+    attachments: [{ path: "/tmp/inbox/000003-note.ogg", name: "note.ogg", media_type: "audio/ogg" }],
+  });
+
+  assert.equal(staged.length, 3);
+  assert.deepEqual(openclaw.contexts[0]!["media"], [
+    { path: "/state/.openclaw/media/inbound/shot.png", contentType: "image/png", kind: "image", messageId: "m-img" },
+    { path: "/state/.openclaw/media/inbound/spec.pdf", contentType: "application/pdf", kind: "document", messageId: "m-img" },
+  ]);
+  assert.deepEqual(openclaw.contexts[1]!["media"], [
+    { path: "/state/.openclaw/media/inbound/note.ogg", contentType: "audio/ogg", kind: "audio", messageId: "m-aud" },
+  ]);
+
+  // Staging failure refuses the prompt clearly so the core notifies the sender.
+  openclaw.stageMedia = async () => {
+    throw new Error("disk full");
+  };
+  await assert.rejects(
+    connector.serve("prompt", {
+      ...prompt("m-fail", "Broken"),
+      attachments: [{ path: "/tmp/inbox/bad.png", name: "bad.png", media_type: "image/png" }],
+    }),
+    (e: unknown) => e instanceof Refusal && e.reason === "failed",
+  );
 });

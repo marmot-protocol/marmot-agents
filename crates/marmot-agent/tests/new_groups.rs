@@ -158,6 +158,7 @@ impl Mdk {
             recorded_at: arrived,
             received_at: arrived,
             order: Some(order),
+            source_epoch: None,
         };
         storage.rows.push(message.clone());
         Message {
@@ -231,6 +232,7 @@ impl Side for Mdk {
             reply_to: None,
             mentions_agent: false,
             attachments: Vec::new(),
+            incoming_files: Vec::new(),
         })))
     }
 

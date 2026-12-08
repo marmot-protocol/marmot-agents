@@ -421,7 +421,7 @@ class Connector:
         raise Refusal("not_supported")
 
     async def type(self, chat: dict, sender: dict, text: str, message_id: str | None = None,
-                   reply_to: dict | None = None) -> str:
+                   reply_to: dict | None = None, attachments: list[dict] | None = None) -> str:
         """Hands Hermes a message, as typed by `sender` in `chat`, and records it first."""
         if message_id is None:
             self.typed_n += 1
@@ -434,7 +434,7 @@ class Connector:
         if reply_to:
             line["reply_to"] = reply_to.get("message")
         self.record({"dir": "out", "via": "inbound", "msg": line}, chat_id)
-        await self.hermes.inject(chat, sender, message_id, text, reply_to)
+        await self.hermes.inject(chat, sender, message_id, text, reply_to, attachments=attachments)
         return message_id
 
     async def prompt(self, params: dict) -> None:
@@ -443,10 +443,13 @@ class Connector:
         sender = obj(params.get("sender"))
         if not message or not text_of(chat.get("id")) or not text_of(sender.get("id")):
             raise Refusal("invalid")
+        raw_attachments = params.get("attachments")
+        attachments = [obj(a) for a in raw_attachments] if isinstance(raw_attachments, list) and raw_attachments else None
         # Hermes keeps its own sessions (`sessions: own`): a session the core names is not used.
         self.prompted.add(message)
         reply = params.get("reply_to")
-        await self.type(chat, sender, text_of(params.get("text")), message, obj(reply) if reply else None)
+        await self.type(chat, sender, text_of(params.get("text")), message, obj(reply) if reply else None,
+                        attachments=attachments)
 
     def find(self, item: str) -> Chat | None:
         return next((c for c in self.chats.values() if item in c.translator.last), None)

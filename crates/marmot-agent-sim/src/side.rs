@@ -68,6 +68,7 @@ impl SimSide {
                 recorded_at: r.recorded_at,
                 received_at: World::secs_at(r.ms),
                 order: Some(r.order),
+                source_epoch: None,
             })
             .collect();
         Page {
@@ -152,6 +153,7 @@ impl Side for SimSide {
             reply_to: None,
             mentions_agent: false,
             attachments: Vec::new(),
+            incoming_files: Vec::new(),
         })))
     }
 

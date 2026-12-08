@@ -20,15 +20,15 @@
 //! the chat can read, and names no path.
 
 use crate::config::Config;
-use marmot_agent_driver::{Reason, Refusal};
+use marmot_agent_driver::{Attachment, ChatId, Reason, Refusal};
 use rustix::fs::{Mode, OFlags};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -439,6 +439,290 @@ fn media_type(name: &str) -> &'static str {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         _ => "application/octet-stream",
+    }
+}
+
+// ------------------------------------------------------------------------ inbound attachments
+
+/// The largest inbound attachment the core will stage: 64 MiB, matching [`MAX_FILE`].
+pub const MAX_INBOUND_FILE: usize = MAX_FILE as usize;
+
+/// The largest total bytes of inbound attachments staged for one message: 64 MiB.
+pub const MAX_INBOUND_MESSAGE: usize = MAX_FILE as usize;
+
+/// The most attachments staged for one message.
+pub const MAX_INBOUND_FILES_PER_MESSAGE: usize = 16;
+
+/// The most bytes kept across the core's inbound inbox at once: 256 MiB. Older staged files are
+/// evicted before a new one is written.
+pub const MAX_INBOUND_STORAGE: u64 = 256 * 1024 * 1024;
+
+/// Why an inbound attachment could not be staged on disk. Prints no path or name (D-071).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageError {
+    /// The file exceeds the per-file or total inbox size limit.
+    TooLarge,
+    /// The inbox directory lies inside the agent's account home, which holds its keys.
+    InHome,
+    /// Creating the inbox or writing the file failed.
+    Io,
+}
+
+struct StagedFile {
+    chat: ChatId,
+    path: PathBuf,
+    size: u64,
+}
+
+/// Bounded temporary storage for decrypted inbound attachments, kept outside the account home and
+/// removed when a chat starts a new session or the core stops.
+pub struct Inbox {
+    root: PathBuf,
+    /// The account home, when known, so the inbox never stages files inside it.
+    home: Option<Id>,
+    /// The account home's owner uid, when known, so an attacker-owned directory is refused.
+    home_uid: Option<u32>,
+    max_file: usize,
+    max_storage: u64,
+    dir: Option<File>,
+    staged: VecDeque<StagedFile>,
+    total_bytes: u64,
+    seq: u64,
+}
+
+/// Shows only the count and total size of staged files, never a path or name (D-071).
+impl std::fmt::Debug for Inbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inbox")
+            .field("files", &self.staged.len())
+            .field("bytes", &self.total_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inbox {
+    /// A per-account inbox under `$XDG_RUNTIME_DIR` (when set and absolute) or the system
+    /// temporary directory, kept apart from `home`. When `home` is given, the folder name is
+    /// derived from it so a restart after a crash purges any decrypted files left behind by the
+    /// previous run, and container launchers can bind-mount it read-only at the same path.
+    pub fn for_home(home: Option<&Path>) -> Self {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir);
+        let name = match home {
+            Some(path) => {
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let digest = <sha2::Sha256 as sha2::Digest>::digest(
+                    canonical.as_os_str().as_encoded_bytes(),
+                );
+                format!("marmot-agent-inbox-{}", hex::encode(&digest[..8]))
+            }
+            None => {
+                let mut salt = [0u8; 8];
+                let _ = getrandom::fill(&mut salt);
+                format!(
+                    "marmot-agent-inbox-{}-{}",
+                    std::process::id(),
+                    hex::encode(salt)
+                )
+            }
+        };
+        let inbox = Self::with_limits(base.join(name), home, MAX_INBOUND_FILE, MAX_INBOUND_STORAGE);
+        inbox.purge_stale();
+        inbox
+    }
+
+    /// An inbox rooted at `root` with explicit byte limits.
+    pub fn with_limits(
+        root: PathBuf,
+        home: Option<&Path>,
+        max_file: usize,
+        max_storage: u64,
+    ) -> Self {
+        let home_meta = home.and_then(|p| std::fs::metadata(p).ok());
+        Self {
+            root,
+            home: home_meta.as_ref().map(|m| (m.dev(), m.ino())),
+            home_uid: home_meta.as_ref().map(MetadataExt::uid),
+            max_file,
+            max_storage,
+            dir: None,
+            staged: VecDeque::new(),
+            total_bytes: 0,
+            seq: 0,
+        }
+    }
+
+    /// Verifies that an opened inbox directory fd is owned by us, has private `0o700`
+    /// permissions, and does not lie inside `self.home`. Fails closed on any mismatch.
+    fn verify_private_dir(&self, dir: &File) -> Result<(), StageError> {
+        if let Some(home) = self.home
+            && lies_in(dir, home)
+        {
+            return Err(StageError::InHome);
+        }
+        // `fchmod` on the open fd fails with EPERM if another user pre-created the directory.
+        rustix::fs::fchmod(dir.as_fd(), Mode::from_raw_mode(0o700)).map_err(|_| StageError::Io)?;
+        let meta = dir.metadata().map_err(|_| StageError::Io)?;
+        if !meta.is_dir() || (meta.mode() & 0o777) != 0o700 {
+            return Err(StageError::Io);
+        }
+        if let Some(uid) = self.home_uid
+            && meta.uid() != uid
+        {
+            return Err(StageError::Io);
+        }
+        Ok(())
+    }
+
+    /// Removes any leftover files from a previous crashed run in `self.root`, only after
+    /// verifying ownership, `0o700` permissions, and that it lies outside `self.home`.
+    fn purge_stale(&self) {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(fd) = rustix::fs::open(&self.root, flags, Mode::empty()) else {
+            return;
+        };
+        let dir = File::from(fd);
+        if self.verify_private_dir(&dir).is_err() {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Writes `bytes` into the inbox for `chat`, evicting the oldest staged files first if needed
+    /// to stay within `max_storage`.
+    pub fn stage(
+        &mut self,
+        chat: &ChatId,
+        name: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<Attachment, StageError> {
+        let size = bytes.len() as u64;
+        if bytes.len() > self.max_file || size > self.max_storage {
+            return Err(StageError::TooLarge);
+        }
+        self.ensure_dir()?;
+        while self.total_bytes.saturating_add(size) > self.max_storage {
+            let Some(old) = self.staged.pop_front() else {
+                break;
+            };
+            let _ = std::fs::remove_file(&old.path);
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
+        }
+        let dir = self.dir.as_ref().ok_or(StageError::Io)?;
+        self.seq += 1;
+        let file_name = format!("{:06}-{}", self.seq, safe_file_name(name));
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mode = Mode::from_raw_mode(0o600);
+        let fd =
+            rustix::fs::openat(dir.as_fd(), &file_name, flags, mode).map_err(|_| StageError::Io)?;
+        let mut file = File::from(fd);
+        let full_path = self.root.join(&file_name);
+        if file.write_all(bytes).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&full_path);
+            return Err(StageError::Io);
+        }
+        self.staged.push_back(StagedFile {
+            chat: chat.clone(),
+            path: full_path.clone(),
+            size,
+        });
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        Ok(Attachment {
+            path: full_path,
+            name: name.to_string(),
+            media_type: media_type.to_string(),
+        })
+    }
+
+    /// Removes every staged file belonging to `chat`.
+    pub fn clear_chat(&mut self, chat: &ChatId) {
+        let mut kept = VecDeque::with_capacity(self.staged.len());
+        while let Some(item) = self.staged.pop_front() {
+            if &item.chat == chat {
+                let _ = std::fs::remove_file(&item.path);
+                self.total_bytes = self.total_bytes.saturating_sub(item.size);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.staged = kept;
+    }
+
+    fn ensure_dir(&mut self) -> Result<(), StageError> {
+        if self.dir.is_some() {
+            return Ok(());
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        let created = match builder.create(&self.root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(_) => return Err(StageError::Io),
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match rustix::fs::open(&self.root, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(_) => {
+                if created {
+                    let _ = std::fs::remove_dir(&self.root);
+                }
+                return Err(StageError::Io);
+            }
+        };
+        let dir = File::from(fd);
+        if let Err(err) = self.verify_private_dir(&dir) {
+            drop(dir);
+            if created {
+                let _ = std::fs::remove_dir(&self.root);
+            }
+            return Err(err);
+        }
+        self.dir = Some(dir);
+        Ok(())
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        for item in self.staged.drain(..) {
+            let _ = std::fs::remove_file(&item.path);
+        }
+        // Keep a per-account inbox directory intact across core reconnects and restarts so
+        // read-only container bind-mounts (`packages/openclaw/run.sh`, `python/hermes/run.sh`)
+        // never point at a deleted inode; `purge_stale` cleans any leftovers on startup.
+        if self.dir.take().is_some() && self.home.is_none() {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// A safe single path component derived from an untrusted attachment filename.
+fn safe_file_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut out = String::new();
+    for ch in base.chars() {
+        if ch == '\0' || ch.is_control() || ch == '/' || ch == '\\' {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > 120 {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        out
     }
 }
 
@@ -865,5 +1149,134 @@ mod tests {
             !detail.contains("secret") && !detail.contains('/'),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn inbox_stages_with_private_permissions_sanitizes_names_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("inbox");
+        let staged_path;
+        {
+            let mut inbox = Inbox::with_limits(root.clone(), None, 1024, 2048);
+            let att = inbox
+                .stage(
+                    &ChatId::from("c-1"),
+                    "../../evil/shot.png",
+                    "image/png",
+                    b"PNGDATA",
+                )
+                .unwrap();
+            assert_eq!(att.name, "../../evil/shot.png");
+            assert_eq!(att.media_type, "image/png");
+            assert_eq!(att.path.parent(), Some(root.as_path()));
+            assert!(
+                att.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("-shot.png")
+            );
+            assert_eq!(std::fs::read(&att.path).unwrap(), b"PNGDATA");
+            assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&att.path).unwrap().mode() & 0o777, 0o600);
+            staged_path = att.path;
+        }
+        assert!(!staged_path.exists());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn inbox_enforces_size_cap_evicts_oldest_and_clears_per_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inbox = Inbox::with_limits(dir.path().join("inbox"), None, 10, 15);
+        assert_eq!(
+            inbox.stage(
+                &ChatId::from("c-1"),
+                "big.bin",
+                "application/octet-stream",
+                &[0u8; 11]
+            ),
+            Err(StageError::TooLarge)
+        );
+        let a = inbox
+            .stage(&ChatId::from("c-1"), "a.txt", "text/plain", b"12345678")
+            .unwrap();
+        let b = inbox
+            .stage(&ChatId::from("c-2"), "b.txt", "text/plain", b"1234567")
+            .unwrap();
+        assert!(a.path.exists());
+        assert!(b.path.exists());
+        // Adding 6 more bytes exceeds 15, so oldest (`a`) is evicted.
+        let c = inbox
+            .stage(&ChatId::from("c-2"), "c.txt", "text/plain", b"123456")
+            .unwrap();
+        assert!(!a.path.exists());
+        assert!(b.path.exists());
+        assert!(c.path.exists());
+        // Clearing chat c-2 removes b and c.
+        inbox.clear_chat(&ChatId::from("c-2"));
+        assert!(!b.path.exists());
+        assert!(!c.path.exists());
+    }
+
+    #[test]
+    fn inbox_refuses_to_stage_inside_account_home() {
+        let home = tempfile::tempdir().unwrap();
+        let mut inbox =
+            Inbox::with_limits(home.path().join("inbox"), Some(home.path()), 1024, 2048);
+        assert_eq!(
+            inbox.stage(&ChatId::from("c-1"), "a.png", "image/png", b"x"),
+            Err(StageError::InHome)
+        );
+        assert!(!home.path().join("inbox").exists());
+    }
+
+    #[test]
+    fn inbox_for_home_purges_stale_files_from_previous_run() {
+        let home = tempfile::tempdir().unwrap();
+        let mut first = Inbox::for_home(Some(home.path()));
+        let att = first
+            .stage(&ChatId::from("c-1"), "leftover.png", "image/png", b"old")
+            .unwrap();
+        let stale_path = att.path.clone();
+        // Simulate a crash by forgetting `first` without running Drop.
+        std::mem::forget(first);
+        assert!(stale_path.exists());
+
+        let second = Inbox::for_home(Some(home.path()));
+        assert!(!stale_path.exists(), "startup must purge stale inbox files");
+        let root = stale_path.parent().unwrap().to_path_buf();
+        let ino_before = std::fs::metadata(&root).unwrap().ino();
+        drop(second);
+        assert!(
+            root.exists(),
+            "per-account inbox directory stays for container mounts"
+        );
+        assert_eq!(std::fs::metadata(&root).unwrap().ino(), ino_before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inbox_refuses_preexisting_symlink_and_tightens_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("inbox-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut inbox = Inbox::with_limits(link, None, 1024, 2048);
+        assert_eq!(
+            inbox.stage(&ChatId::from("c-1"), "a.png", "image/png", b"x"),
+            Err(StageError::Io)
+        );
+
+        let loose = dir.path().join("inbox-loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        let mut owned = Inbox::with_limits(loose.clone(), None, 1024, 2048);
+        owned
+            .stage(&ChatId::from("c-1"), "b.png", "image/png", b"y")
+            .unwrap();
+        assert_eq!(std::fs::metadata(&loose).unwrap().mode() & 0o777, 0o700);
     }
 }

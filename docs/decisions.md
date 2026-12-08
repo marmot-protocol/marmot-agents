@@ -1493,6 +1493,8 @@ Decided 2026-11-21. The project owner accepted the recommendation from M2.
 
 ## D-083 The core passes no files to a harness yet
 
+*Replaced by [D-197](#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted) for inbound files.*
+
 **Decision.** Until files are designed (Q-23, since settled as [D-090](#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)),
 the core passes no attachments to a harness, whatever the driver's `files_in` says. The Claude Code driver
 reports `files_in` as `none`. The Codex driver reports `images`, which is what Codex accepts; it receives none
@@ -4596,3 +4598,41 @@ so a client can show Stop only where it works, explain what a mid-turn message w
 not be read. Without them on the session item, those flags stopped at the core and never reached apps (#294).
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review.
+
+## D-197 Inbound attachments are downloaded and staged outside the account home only after a prompt is admitted
+
+**Decision.** This replaces [D-083](#d-083-the-core-passes-no-files-to-a-harness-yet). When an incoming chat message
+carries Marmot `imeta` attachments, the core parses their metadata (normalizing `media_type` to lowercase) without
+fetching anything, filters the attachments against the driver's `files_in` capability (`none`, `images`, or `any`)
+and a per-message cap of 16 files, appends any skipped-file notes to the prompt text, and runs all addressing and
+authorization checks on that final prompt text before admitting the prompt. Only after admission does the core
+download and decrypt each accepted attachment through MDK in a bounded background task (up to 4 groups concurrently,
+pausing that group's read mark until delivery completes so a stop, crash, or disconnect never loses an admitted
+prompt, enforcing 64 MiB per-file and 64 MiB per-message caps immediately as each file completes, with a 60-second
+per-file timeout, honouring `allow_loopback_relays` for loopback HTTP URLs, and rejecting tags whose declared `size`
+already exceeds the cap) and stage it in a private (`0o700` directory verified for ownership via `fchmod`, `0o600`
+files) per-account inbox under `$XDG_RUNTIME_DIR` (or the system temporary directory), strictly outside the account
+home and purged on startup after crashes. Containerized gateway launchers (`packages/openclaw/run.sh`,
+`python/hermes/run.sh`) bind-mount that per-account inbox read-only at the same path. Staged storage is bounded to
+64 MiB per file, 64 MiB per message, and 256 MiB
+total across the inbox (oldest files evicted FIFO), and files are removed when a chat starts a new session or the
+core stops. Staged files reach drivers and socket connectors through the existing `Prompt.attachments` field
+(`path`, `name`, `media_type`). Attachments skipped by `files_in` are noted in the prompt text so the agent can
+tell the sender; attachments that fail to download, exceed the size limit, or fail to stage are reported to the
+sender in the chat as a notice naming no local paths ([D-071](#d-071-what-may-be-logged)).
+Hermes and OpenClaw advertise `files_in = "any"`: Hermes passes the staged paths on `MessageEvent.media_urls` /
+`media_types`, and OpenClaw re-stages each file into its allowlisted inbound media store via `saveMediaBuffer` and
+passes `media` to `inbound.buildContext`. Codex already advertises `files_in = "images"` and receives inbound
+images through the same core seam. Accepted limits: MDK's `download_media` buffers up to its own ceiling before
+returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can remove a staged file that
+a slow queued harness has not read yet (recoverable by resending).
+
+**Why.** Downloading only after admission (with authorization checked on the final text) prevents unauthorized
+senders from triggering network fetches, disk writes, or approval-command smuggling via skipped filenames. Running
+downloads in bounded background tasks keeps other chats, approvals, and Stop responsive during slow transfers.
+Staging in a per-account temporary directory outside the account home lets every harness and connector read
+attachments without exposing keys, purges crash leftovers on restart, and gives #293 the exact same harness-agnostic
+core and socket seam ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). Re-staging into OpenClaw's media
+store preserves parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
+
+Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287).
