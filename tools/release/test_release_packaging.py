@@ -24,6 +24,39 @@ import write_manifest as wm  # noqa: E402
 from test_plan_release import commit_file, git, make_git_repo  # noqa: E402
 
 
+class CorePackagingTests(unittest.TestCase):
+    def test_package_core_includes_socket_protocol_schema(self) -> None:
+        target = "x86_64-unknown-linux-gnu"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "marmot-agent"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            out = tmp_path / "dist"
+            proc = subprocess.run(
+                ["bash", str(RELEASE_DIR / "package.sh"), str(fake_bin), target, str(out)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            archive = out / f"marmot-agent-{target}.tar.gz"
+            self.assertEqual(proc.stdout.strip(), str(archive))
+            self.assertTrue(archive.is_file())
+            schema_member = f"marmot-agent-{target}/fixtures/socket/schema.json"
+            with tarfile.open(archive, "r:gz") as tf:
+                names = set(tf.getnames())
+                self.assertIn(f"marmot-agent-{target}/bin/marmot-agent", names)
+                self.assertIn(schema_member, names)
+                extracted = tf.extractfile(schema_member)
+                self.assertIsNotNone(extracted)
+                assert extracted is not None
+                self.assertEqual(
+                    extracted.read(),
+                    (REPO_ROOT / "fixtures/socket/schema.json").read_bytes(),
+                )
+
+
 class ConnectorPackagingTests(unittest.TestCase):
     def test_package_connector_builds_expected_archives_for_each_track(self) -> None:
         expected_members = {
