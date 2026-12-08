@@ -2,7 +2,7 @@
 //! keys the settings name them by.
 
 use marmot_agent::keys::public_key_hex;
-use marmot_agent::rights::{Right, needed_for};
+use marmot_agent::rights::{ChatRights, ChatWho, Right, needed_for};
 use marmot_agent::{PubKey, Rights, Who};
 use marmot_agent_driver::{ApprovalCommand, Position};
 use proptest::prelude::*;
@@ -21,6 +21,18 @@ fn who() -> impl Strategy<Value = Who> {
 
 fn right() -> impl Strategy<Value = Right> {
     prop_oneof![Just(Right::Prompt), Just(Right::Approve)]
+}
+
+fn chat_who() -> impl Strategy<Value = Option<ChatWho>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(ChatWho::Owner)),
+        Just(Some(ChatWho::Everyone)),
+    ]
+}
+
+fn chat_rights() -> impl Strategy<Value = ChatRights> {
+    (chat_who(), chat_who()).prop_map(|(prompt, approve)| ChatRights { prompt, approve })
 }
 
 /// Text around a command: words, spaces, new lines, punctuation, letters of other scripts.
@@ -84,6 +96,54 @@ proptest! {
                 Who::People(people) => people.contains(&other),
             };
             prop_assert_eq!(rights.allows(&other, right), given);
+        }
+    }
+
+    /// S6 + D-200: per-chat overrides always keep the owner's rights, narrow to owner-only on
+    /// `ChatWho::Owner`, widen to everyone on `ChatWho::Everyone`, and fall back to the standing
+    /// configuration when unset.
+    #[test]
+    fn s6_chat_rights_override_preserves_owner_and_narrows_to_owner(
+        owner in key(),
+        other in key(),
+        prompt in who(),
+        approve in who(),
+        chat in chat_rights(),
+        right in right(),
+    ) {
+        let base = Rights { owner: owner.clone(), prompt, approve };
+        prop_assert_eq!(&base.with_chat(None), &base);
+        let effective = base.with_chat(Some(&chat));
+        prop_assert!(effective.allows(&owner, right));
+        let mut candidates = vec![other];
+        if let Who::People(people) = &base.prompt {
+            candidates.extend(people.iter().cloned());
+        }
+        if let Who::People(people) = &base.approve {
+            candidates.extend(people.iter().cloned());
+        }
+        let over = match right {
+            Right::Prompt => chat.prompt,
+            Right::Approve => chat.approve,
+        };
+        for person in candidates {
+            if person == owner {
+                continue;
+            }
+            match over {
+                None => {
+                    prop_assert_eq!(effective.allows(&person, right), base.allows(&person, right));
+                    prop_assert_eq!(effective.lists(&person, right), base.lists(&person, right));
+                }
+                Some(ChatWho::Owner) => {
+                    prop_assert!(!effective.allows(&person, right));
+                    prop_assert!(!effective.lists(&person, right));
+                }
+                Some(ChatWho::Everyone) => {
+                    prop_assert!(effective.allows(&person, right));
+                    prop_assert!(!effective.lists(&person, right));
+                }
+            }
         }
     }
 
