@@ -17,7 +17,7 @@ use marmot_agent::PubKey;
 use marmot_agent::config::Config;
 use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
-use marmot_agent::run::{Core, Store, serve};
+use marmot_agent::run::{Core, Prepared, Store, serve};
 use marmot_agent::socket::Endpoint;
 use marmot_agent_acp::Acp;
 use marmot_agent_codex::Codex;
@@ -210,6 +210,9 @@ async fn run(config: &Config) -> Result<(), String> {
         (None, None, None) => {
             let since = live.since;
             drop(live);
+            // Validate config and saved state before opening the socket or reporting readiness,
+            // matching the built-in drivers (#284).
+            Prepared::load(config, Store::new(&config.home))?;
             let endpoint = Endpoint::in_home(&config.home);
             let (listener, token) = endpoint
                 .listen()
