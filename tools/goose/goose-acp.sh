@@ -17,6 +17,8 @@
 #   GOOSE_MODE       auto or approve; unset, Goose's own default, auto, which asks nothing.
 #                    RECORD_ASK=1 means approve
 #   GOOSE_IMAGE      default marmot-agents-goose, built from this folder when missing
+#   MARMOT_AGENT_HOME  when set (by install/goose.sh --container), mounts the core's per-account
+#                      inbound attachment inbox read-only at the same path inside the container
 set -eu
 [ $# -ge 1 ] || { sed -n '2,20p' "$0"; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -52,18 +54,49 @@ mode=${GOOSE_MODE:-}
 case $mode in "" | auto | approve) ;; *) echo "error: GOOSE_MODE takes auto or approve" >&2; exit 2 ;; esac
 
 mkdir -p "$home"
+inbox=""
+if [ -n "${MARMOT_AGENT_HOME:-}" ]; then
+    agent_home=$(realpath -m "$MARMOT_AGENT_HOME")
+    inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+    inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$agent_home" | sha256sum | cut -c1-16)"
+    case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
+    if [ -L "$inbox" ]; then
+        echo "error: the inbound attachment inbox must not be a symlink" >&2; exit 2
+    fi
+    if [ ! -e "$inbox" ]; then
+        mkdir -m 0700 "$inbox"
+    fi
+    if [ -L "$inbox" ] || [ ! -d "$inbox" ] || [ ! -O "$inbox" ]; then
+        echo "error: the inbound attachment inbox must be an owned directory" >&2; exit 2
+    fi
+    inbox_real=$(realpath "$inbox")
+    if inside "$inbox_real" "$agent_home" || inside "$agent_home" "$inbox_real"; then
+        echo "error: the inbound attachment inbox must stay outside the agent's home" >&2; exit 2
+    fi
+    if [ -n "${MARMOT_AGENT_DATA:-}" ]; then
+        if inside "$inbox_real" "$data" || inside "$data" "$inbox_real"; then
+            echo "error: the inbound attachment inbox must stay outside MARMOT_AGENT_DATA" >&2; exit 2
+        fi
+    fi
+    chmod 0700 "$inbox"
+fi
 docker image inspect "$image" >/dev/null 2>&1 || docker build -q -t "$image" "$here" >&2
 # One container per Goose home. One left from a client that was killed, which Docker keeps running,
 # is removed first, so two never share a home.
 name="goose-acp-$(printf '%s' "$home" | sha256sum | cut -c1-12)"
 docker rm -f "$name" >/dev/null 2>&1 || true
-exec docker run -i --rm --name "$name" --log-driver=none \
+set -- docker run -i --rm --name "$name" --log-driver=none \
     --user "$(id -u):$(id -g)" \
     -v "$work:$work" -w "$work" \
     -v "$home:/goose-home" -e HOME=/goose-home \
     -v "$key:/run/secrets/model_key:ro" \
-    -e MODEL_HOST="$host" \
-    -e MODEL_BASE_PATH="${path:+$path/}chat/completions" \
-    -e MODEL_NAME="$MODEL_NAME" \
-    ${mode:+-e GOOSE_MODE=$mode} \
-    "$image"
+    -e "MODEL_HOST=$host" \
+    -e "MODEL_BASE_PATH=${path:+$path/}chat/completions" \
+    -e "MODEL_NAME=$MODEL_NAME"
+if [ -n "$mode" ]; then
+    set -- "$@" -e "GOOSE_MODE=$mode"
+fi
+if [ -n "$inbox" ]; then
+    set -- "$@" --mount "type=bind,source=$inbox,target=$inbox,readonly"
+fi
+exec "$@" "$image"

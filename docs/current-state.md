@@ -298,9 +298,9 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   limit ([D-099](decisions.md#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them), [D-103](decisions.md#d-103-a-bind-mount-into-the-agents-home-is-an-accepted-limit-of-d-099)).
 - Inbound Marmot attachments are downloaded in bounded background tasks and staged in a per-account temporary
   inbox outside the account home only after a prompt is admitted, filtered by the driver's `files_in` capability,
-  and cleaned up on startup, new session, or shutdown; Hermes, OpenClaw and Claude Code advertise `files_in = "any"`,
-  Codex advertises `files_in = "images"`, and ACP follows the agent's `promptCapabilities` (`image` and
-  `embeddedContext`) ([D-197](decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
+  and cleaned up on startup, new session, or shutdown; Hermes, OpenClaw, Claude Code and ACP advertise
+  `files_in = "any"` (ACP sends images inline when `promptCapabilities.image` is true and other files as baseline
+  `resource_link` blocks), and Codex advertises `files_in = "images"` ([D-197](decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
 
 ## Folders
 

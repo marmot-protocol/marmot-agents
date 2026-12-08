@@ -79,6 +79,7 @@ harness_env() {
     [ "$CONTAINER" = 1 ] || return 0
     say "MODEL_BASE_URL=$MODEL_URL"
     say "MODEL_NAME=$MODEL"
+    say "MARMOT_AGENT_HOME=$MA_HOME"
 }
 
 # One line about the harness for the welcome the agent sends its owner (write_welcome).

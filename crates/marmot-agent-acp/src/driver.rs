@@ -117,9 +117,8 @@ pub struct Acp {
     /// What the agent said it can do: take up a session again, with or without replaying it.
     load: bool,
     resume: bool,
-    /// Prompt content block capabilities from `agentCapabilities.promptCapabilities`.
+    /// Whether `agentCapabilities.promptCapabilities.image` is true (inline `image` blocks).
     prompt_image: bool,
-    prompt_embedded_context: bool,
     /// The folder a new session works in.
     cwd: String,
     next_id: i64,
@@ -245,7 +244,6 @@ impl Acp {
             load: false,
             resume: false,
             prompt_image: false,
-            prompt_embedded_context: false,
             cwd: cwd.to_string(),
             next_id: millis * 1000,
             greeting: Vec::new(),
@@ -321,9 +319,8 @@ impl Acp {
         acp.version = result["agentInfo"]["version"].as_str().map(String::from);
         acp.load = result["agentCapabilities"]["loadSession"].as_bool() == Some(true);
         acp.resume = result["agentCapabilities"]["sessionCapabilities"]["resume"].is_object();
-        let prompt_caps = &result["agentCapabilities"]["promptCapabilities"];
-        acp.prompt_image = prompt_caps["image"].as_bool() == Some(true);
-        acp.prompt_embedded_context = prompt_caps["embeddedContext"].as_bool() == Some(true);
+        acp.prompt_image =
+            result["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true);
         acp.steers = result["_meta"]["steering"]["supported"].as_bool() == Some(true);
         let name = result["agentInfo"]["name"].as_str().unwrap_or_default();
         let is_antigravity = name.eq_ignore_ascii_case("Antigravity ACP Server");
@@ -1165,13 +1162,9 @@ impl Driver for Acp {
             sessions: Sessions::Core,
             resume: self.resume || self.load,
             approvals: true,
-            files_in: if self.prompt_embedded_context {
-                FilesIn::Any
-            } else if self.prompt_image {
-                FilesIn::Images
-            } else {
-                FilesIn::None
-            },
+            // ACP v1 requires every agent to support `resource_link` in prompts; images also go
+            // inline as `image` blocks when `promptCapabilities.image` is true.
+            files_in: FilesIn::Any,
             subagents: false,
             stop_subagent: false,
             approval_commands: Vec::new(),
@@ -1186,8 +1179,7 @@ impl Driver for Acp {
         if self.gone {
             return Err(Refusal::ended());
         }
-        let blocks =
-            prompt_blocks(&prompt, self.prompt_image, self.prompt_embedded_context).await?;
+        let blocks = prompt_blocks(&prompt, self.prompt_image).await?;
         let chat = prompt.chat.id.clone();
         // The core names a session only to take it up again (D-065).
         let wanted = prompt.session.as_ref().map(|s| s.as_str().to_string());
@@ -1340,14 +1332,17 @@ impl Driver for Acp {
     }
 }
 
-/// Turns a prompt and its staged attachments into ACP content blocks according to the agent's
-/// `promptCapabilities`: images go as inline base64 `image` blocks when `prompt_image` is true,
-/// and other files (or images when `prompt_image` is false) go as `resource_link` blocks when
-/// `prompt_embedded_context` is true.
+/// Raw byte cap so an inline base64 `image` block stays within 5 MiB on the ACP stdio line.
+/// Larger images fall back to a `resource_link`.
+const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024 * 3 / 4;
+
+/// Turns a prompt and its staged attachments into ACP content blocks: images within
+/// [`MAX_INLINE_IMAGE_BYTES`] go as inline base64 `image` blocks when `prompt_image` is true, and
+/// all other files (or oversized images, or images when `prompt_image` is false) go as baseline
+/// `resource_link` blocks (`file://` URI).
 async fn prompt_blocks(
     prompt: &Prompt,
     prompt_image: bool,
-    prompt_embedded_context: bool,
 ) -> Result<Vec<acp::ContentBlock>, Refusal> {
     let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text(prompt)))];
     for attachment in &prompt.attachments {
@@ -1366,7 +1361,24 @@ async fn prompt_blocks(
         } else {
             media_type
         };
-        let uri = file_uri(&attachment.path)?;
+        let uri = file_uri(&attachment.path);
+        if media_type.starts_with("image/") && prompt_image {
+            let meta = tokio::fs::metadata(&attachment.path)
+                .await
+                .map_err(|_| Refusal::new(Reason::Failed))?;
+            if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_INLINE_IMAGE_BYTES as u64 {
+                let bytes = tokio::fs::read(&attachment.path)
+                    .await
+                    .map_err(|_| Refusal::new(Reason::Failed))?;
+                if !bytes.is_empty() && bytes.len() <= MAX_INLINE_IMAGE_BYTES {
+                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    blocks.push(acp::ContentBlock::Image(
+                        acp::ImageContent::new(data, media_type).uri(uri),
+                    ));
+                    continue;
+                }
+            }
+        }
         let name = if attachment.name.is_empty() {
             attachment
                 .path
@@ -1377,31 +1389,16 @@ async fn prompt_blocks(
         } else {
             attachment.name.clone()
         };
-        if media_type.starts_with("image/") && prompt_image {
-            let bytes = tokio::fs::read(&attachment.path)
-                .await
-                .map_err(|_| Refusal::new(Reason::Failed))?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            blocks.push(acp::ContentBlock::Image(
-                acp::ImageContent::new(data, media_type).uri(uri),
-            ));
-        } else if prompt_embedded_context {
-            blocks.push(acp::ContentBlock::ResourceLink(
-                acp::ResourceLink::new(name, uri).mime_type(media_type),
-            ));
-        } else {
-            return Err(Refusal::new(Reason::NotSupported));
-        }
+        blocks.push(acp::ContentBlock::ResourceLink(
+            acp::ResourceLink::new(name, uri).mime_type(media_type),
+        ));
     }
     Ok(blocks)
 }
 
 /// Encodes an absolute filesystem path as a `file://` URI, percent-encoding non-unreserved bytes.
-fn file_uri(path: &Path) -> Result<String, Refusal> {
+fn file_uri(path: &Path) -> String {
     use std::fmt::Write as _;
-    if !path.is_absolute() {
-        return Err(Refusal::new(Reason::Invalid));
-    }
     let bytes = path.as_os_str().as_encoded_bytes();
     let mut uri = String::with_capacity("file://".len() + bytes.len());
     uri.push_str("file://");
@@ -1412,7 +1409,7 @@ fn file_uri(path: &Path) -> Result<String, Refusal> {
             let _ = write!(uri, "%{b:02X}");
         }
     }
-    Ok(uri)
+    uri
 }
 
 /// Now, on the runtime's clock, as [`Driver::arrived`] gives it.

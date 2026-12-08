@@ -277,6 +277,7 @@ impl Protocol for Pi {
                     session: self.session.clone(),
                     text: text.clone(),
                     refused: false,
+                    attachments: 0,
                 });
                 if let Some(run) = &mut self.run {
                     run.steered.push(text);

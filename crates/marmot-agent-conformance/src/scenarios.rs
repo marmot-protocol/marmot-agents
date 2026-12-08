@@ -535,6 +535,7 @@ pub async fn restart<S: Subject>(subject: S) -> Result<(), Violation> {
             session,
             text,
             refused: false,
+            ..
         } if text.contains(&format!(" {} ", more.0)) => Some(session.clone()),
         _ => None,
     });
@@ -619,6 +620,7 @@ pub async fn new_session<S: Subject>(subject: S) -> Result<(), Violation> {
             session,
             text,
             refused: false,
+            ..
         } if text.contains(&format!(" {} ", next.0)) => Some(session.clone()),
         _ => None,
     });
@@ -704,6 +706,7 @@ fn prompted_in(heard: &[Heard], message: &MessageId) -> Option<String> {
             session,
             text,
             refused: false,
+            ..
         } if text.contains(&format!(" {} ", message.0)) => Some(session.clone()),
         _ => None,
     })
@@ -1214,6 +1217,16 @@ pub async fn inbound_attachments<S: Subject>(subject: S) -> Result<(), Violation
                 )?;
                 run.until("L2", "image turn's end", ended_turn_of(&m))
                     .await?;
+                let delivered = run.subject.fake().heard().into_iter().any(|h| {
+                    matches!(h, Heard::Prompt { text, attachments, refused: false, .. }
+                        if text.contains(m.as_str()) && attachments == 1)
+                });
+                if !delivered {
+                    return Err(broke(
+                        "files_in",
+                        "harness did not receive the image attachment",
+                    ));
+                }
             }
             FilesIn::Any => {
                 let m = taken(
@@ -1223,6 +1236,16 @@ pub async fn inbound_attachments<S: Subject>(subject: S) -> Result<(), Violation
                 )?;
                 run.until("L2", "mixed attachments turn's end", ended_turn_of(&m))
                     .await?;
+                let delivered = run.subject.fake().heard().into_iter().any(|h| {
+                    matches!(h, Heard::Prompt { text, attachments, refused: false, .. }
+                        if text.contains(m.as_str()) && attachments == 2)
+                });
+                if !delivered {
+                    return Err(broke(
+                        "files_in",
+                        "harness did not receive both inbound attachments",
+                    ));
+                }
             }
         }
         run.drain(Duration::from_millis(100)).await;

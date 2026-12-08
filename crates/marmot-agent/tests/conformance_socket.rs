@@ -323,6 +323,7 @@ fn heard_of(heard: &Value) -> Heard {
             session: string(&h["session"]).unwrap_or_default(),
             text: string(&h["text"]).unwrap_or_default(),
             refused: h["refused"] == true,
+            attachments: h["attachments"].as_u64().unwrap_or(0) as usize,
         };
     }
     if let Some(h) = heard.get("answer") {

@@ -505,12 +505,17 @@ impl Protocol for Codex {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                let attachments = params["input"]
+                    .as_array()
+                    .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
+                    .unwrap_or(0);
                 // Heard even when refused: a copy turned away still reached the harness.
                 let refused = !matches!(self.threads.get(&thread), Some(None));
                 heard.push(Heard::Prompt {
                     session: thread.clone(),
                     text: text.clone(),
                     refused,
+                    attachments,
                 });
                 if refused {
                     return Self::refuse(id, out); // no such thread here, or a turn running
@@ -522,6 +527,10 @@ impl Protocol for Codex {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                let attachments = params["input"]
+                    .as_array()
+                    .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
+                    .unwrap_or(0);
                 let running = match self.threads.get_mut(&thread) {
                     Some(Some(turn)) if params["expectedTurnId"] == turn.id.as_str() => Some(turn),
                     _ => None,
@@ -530,6 +539,7 @@ impl Protocol for Codex {
                     session: thread,
                     text: text.clone(),
                     refused: running.is_none(),
+                    attachments,
                 });
                 let Some(turn) = running else {
                     return Self::refuse(id, out); // no turn running, or another one

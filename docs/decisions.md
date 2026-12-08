@@ -4612,8 +4612,9 @@ prompt, enforcing 64 MiB per-file and 64 MiB per-message caps immediately as eac
 per-file timeout, honouring `allow_loopback_relays` for loopback HTTP URLs, and rejecting tags whose declared `size`
 already exceeds the cap) and stage it in a private (`0o700` directory verified for ownership via `fchmod`, `0o600`
 files) per-account inbox under `$XDG_RUNTIME_DIR` (or the system temporary directory), strictly outside the account
-home and purged on startup after crashes. Containerized gateway launchers (`packages/openclaw/run.sh`,
-`python/hermes/run.sh`) bind-mount that per-account inbox read-only at the same path. Staged storage is bounded to
+home and purged on startup after crashes. Containerized launchers (`packages/openclaw/run.sh`, `python/hermes/run.sh`, and `tools/goose/goose-acp.sh`
+when `MARMOT_AGENT_HOME` is set by `install/goose.sh --container`) bind-mount that per-account inbox read-only at
+the same path. Staged storage is bounded to
 64 MiB per file, 64 MiB per message, and 256 MiB
 total across the inbox (oldest files evicted FIFO), and files are removed when a chat starts a new session or the
 core stops. Staged files reach drivers and socket connectors through the existing `Prompt.attachments` field
@@ -4625,12 +4626,11 @@ Hermes and OpenClaw advertise `files_in = "any"`: Hermes passes the staged paths
 passes `media` to `inbound.buildContext`. Codex advertises `files_in = "images"` and turns image attachments into
 `localImage` inputs. Claude Code advertises `files_in = "any"`: JPEG, PNG, GIF and WebP images within the
 Messages API's 5 MiB base64 cap go as inline base64 `image` blocks, and other files (or larger / non-inline
-images) are named by path in the prompt text so Claude Code can read them. The ACP driver follows the agent's
-`agentCapabilities.promptCapabilities`: `files_in = "any"` when `embeddedContext` is true, `files_in = "images"`
-when only `image` is true, and `files_in = "none"` otherwise; images go as inline base64 `image` blocks when
-`image` is true, and other files (or images when `image` is false) go as `resource_link` blocks (`file://` URI)
-when `embeddedContext` is true. Containerized Goose (`tools/goose/goose-acp.sh`) receives images inline over ACP
-stdio; non-image resource links require host filesystem access. Accepted limits: MDK's `download_media` buffers up
+images) are named by path in the prompt text so Claude Code can read them. The ACP driver advertises
+`files_in = "any"`, since ACP v1 requires every agent to accept `resource_link` prompt blocks: images within the
+same 5 MiB base64 cap go as inline base64 `image` blocks when `agentCapabilities.promptCapabilities.image` is
+true, and all other files (or larger images, or images when `image` is false) go as `resource_link` blocks
+(`file://` URI). Accepted limits: MDK's `download_media` buffers up
 to its own ceiling before returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can
 remove a staged file that a slow queued harness has not read yet (recoverable by resending).
 

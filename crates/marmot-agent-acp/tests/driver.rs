@@ -989,27 +989,10 @@ async fn prompt_capabilities_map_to_files_in_and_content_blocks() {
         media_type: "application/pdf".into(),
     };
 
-    // 1. Neither image nor embeddedContext -> FilesIn::None; refuses any attachment.
-    let (mut none_acp, _stand) =
+    // 1. image: false, embeddedContext: false -> FilesIn::Any (resource_link is ACP v1 baseline).
+    let (mut link_only_acp, mut stand) =
         connected_with_prompt_caps(json!({"image": false, "embeddedContext": false})).await;
-    assert_eq!(none_acp.capabilities().files_in, FilesIn::None);
-    let mut p = prompt("look");
-    p.attachments = vec![img_att.clone()];
-    assert_eq!(
-        none_acp.prompt(p).await.unwrap_err().reason,
-        Reason::NotSupported
-    );
-
-    // 2. image: true, embeddedContext: false (Cursor) -> FilesIn::Images; sends image, refuses PDF.
-    let (mut img_acp, mut stand) =
-        connected_with_prompt_caps(json!({"image": true, "embeddedContext": false})).await;
-    assert_eq!(img_acp.capabilities().files_in, FilesIn::Images);
-    let mut pdf_prompt = prompt("read");
-    pdf_prompt.attachments = vec![pdf_att.clone()];
-    assert_eq!(
-        img_acp.prompt(pdf_prompt).await.unwrap_err().reason,
-        Reason::NotSupported
-    );
+    assert_eq!(link_only_acp.capabilities().files_in, FilesIn::Any);
     let agent = tokio::spawn(async move {
         let new = stand.next().await;
         assert_eq!(new["method"], "session/new");
@@ -1017,31 +1000,35 @@ async fn prompt_capabilities_map_to_files_in_and_content_blocks() {
         let asked = stand.next().await;
         assert_eq!(asked["method"], "session/prompt");
         let blocks = asked["params"]["prompt"].as_array().unwrap();
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0], json!({"type": "text", "text": "look"}));
-        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["type"], "resource_link");
+        assert_eq!(blocks[1]["name"], "my shot.png");
         assert_eq!(blocks[1]["mimeType"], "image/png");
-        assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
         assert!(
             blocks[1]["uri"]
                 .as_str()
                 .unwrap()
                 .ends_with("/my%20shot.png")
         );
+        assert_eq!(blocks[2]["type"], "resource_link");
+        assert_eq!(blocks[2]["name"], "spec.pdf");
+        assert_eq!(blocks[2]["mimeType"], "application/pdf");
         stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
         stand
     });
     let mut p = prompt("look");
-    p.attachments = vec![img_att.clone()];
-    img_acp.prompt(p).await.unwrap();
+    p.attachments = vec![img_att.clone(), pdf_att.clone()];
+    link_only_acp.prompt(p).await.unwrap();
     agent.await.unwrap();
 
-    // 3. image: true, embeddedContext: true (Antigravity/OpenCode/Goose) -> FilesIn::Any.
-    let (mut any_acp, mut stand) =
-        connected_with_prompt_caps(json!({"image": true, "embeddedContext": true})).await;
-    assert_eq!(any_acp.capabilities().files_in, FilesIn::Any);
+    // 2. image: true, embeddedContext: false (Cursor) -> FilesIn::Any; PNG inline, PDF resource_link.
+    let (mut img_acp, mut stand) =
+        connected_with_prompt_caps(json!({"image": true, "embeddedContext": false})).await;
+    assert_eq!(img_acp.capabilities().files_in, FilesIn::Any);
     let agent = tokio::spawn(async move {
         let new = stand.next().await;
+        assert_eq!(new["method"], "session/new");
         stand.reply(&new, json!({"sessionId": "s1"})).await;
         let asked = stand.next().await;
         assert_eq!(asked["method"], "session/prompt");
@@ -1051,6 +1038,12 @@ async fn prompt_capabilities_map_to_files_in_and_content_blocks() {
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
+        assert!(
+            blocks[1]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/my%20shot.png")
+        );
         assert_eq!(blocks[2]["type"], "resource_link");
         assert_eq!(blocks[2]["name"], "spec.pdf");
         assert_eq!(blocks[2]["mimeType"], "application/pdf");
@@ -1061,28 +1054,33 @@ async fn prompt_capabilities_map_to_files_in_and_content_blocks() {
     });
     let mut p = prompt("check both");
     p.attachments = vec![img_att.clone(), pdf_att.clone()];
-    any_acp.prompt(p).await.unwrap();
+    img_acp.prompt(p).await.unwrap();
     agent.await.unwrap();
 
-    // 4. image: false, embeddedContext: true -> FilesIn::Any; images fall back to resource_link.
-    let (mut ctx_acp, mut stand) =
-        connected_with_prompt_caps(json!({"image": false, "embeddedContext": true})).await;
-    assert_eq!(ctx_acp.capabilities().files_in, FilesIn::Any);
+    // 3. Mid-turn steering (`_session/steering`) also carries attachment blocks.
+    let (mut steer_acp, mut stand) = connected_steering().await;
     let agent = tokio::spawn(async move {
         let new = stand.next().await;
         stand.reply(&new, json!({"sessionId": "s1"})).await;
-        let asked = stand.next().await;
-        let blocks = asked["params"]["prompt"].as_array().unwrap();
+        let first = stand.next().await;
+        assert_eq!(first["method"], "session/prompt");
+        let steer = stand.next().await;
+        assert_eq!(steer["method"], "_session/steering");
+        let blocks = steer["params"]["prompt"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1]["type"], "resource_link");
-        assert_eq!(blocks[1]["name"], "my shot.png");
-        assert_eq!(blocks[1]["mimeType"], "image/png");
-        stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
+        assert_eq!(blocks[1]["name"], "spec.pdf");
+        stand.reply(&steer, json!({"outcome": "injected"})).await;
+        stand.reply(&first, json!({"stopReason": "end_turn"})).await;
         stand
     });
-    let mut p = prompt("look");
-    p.attachments = vec![img_att];
-    ctx_acp.prompt(p).await.unwrap();
+    steer_acp
+        .prompt(prompt_in("c-1", "m-1", None))
+        .await
+        .unwrap();
+    let mut steered = prompt_in("c-1", "m-2", None);
+    steered.attachments = vec![pdf_att];
+    steer_acp.prompt(steered).await.unwrap();
     agent.await.unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1109,7 +1107,5 @@ async fn invalid_or_unreadable_acp_attachments_are_refused_before_session_start(
     }];
     let err = acp.prompt(missing).await.unwrap_err();
     assert_eq!(err.reason, Reason::Failed);
-    if let Some(detail) = &err.detail {
-        assert!(!detail.contains(missing_path));
-    }
+    assert!(err.detail.is_none());
 }

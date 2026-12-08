@@ -67,7 +67,9 @@ class Scripted implements QueryLike {
                 .filter((b): b is { type: "text"; text: string } => b.type === "text")
                 .map((b) => b.text)
                 .join("\n");
-        heard("prompt", { session, text, refused: false });
+        const imageCount = Array.isArray(content) ? content.filter((b) => b.type === "image").length : 0;
+        const pathCount = text.split("\n").filter((line) => line.startsWith("[attached file: ")).length;
+        heard("prompt", { session, text, refused: false, attachments: imageCount + pathCount });
         frame("prompt");
         await this.turn(text);
       }
