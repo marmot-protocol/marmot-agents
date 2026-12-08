@@ -381,10 +381,9 @@ impl Marmot {
         let Some(id) = group_id(group) else {
             return Ok(None);
         };
-        let groups = self.app.groups(&self.label).map_err(|_| NotNow)?;
-        let Some(record) = groups
-            .into_iter()
-            .find(|g| g.group_id_hex == group.as_str())
+        let Some(record) = (self.app)
+            .group(&self.label, group.as_str())
+            .map_err(|_| NotNow)?
         else {
             return Ok(None);
         };

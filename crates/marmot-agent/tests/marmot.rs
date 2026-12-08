@@ -2134,3 +2134,169 @@ async fn a_joined_group_is_sent_its_rights_and_another_agent_is_not_prompted_by(
     );
     world.runtime.shutdown().await;
 }
+
+// #288. Looking up the receiving group in `Marmot::incoming` preserves direct/group classification
+// and current MLS member count for accepted groups while ignoring pending, archived, unknown, and
+// invalid group IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+
+    let wait_invite = |group: &GroupKey| {
+        let group = group.clone();
+        let marmot = world.marmot.clone();
+        async move {
+            eventually(|| {
+                (marmot.invitations().iter())
+                    .any(|(g, _)| *g == group)
+                    .then_some(())
+            })
+            .await;
+        }
+    };
+
+    let direct_id = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    let direct = GroupKey(hex::encode(direct_id.as_slice()));
+    wait_invite(&direct).await;
+    world.marmot.decide(&direct, true).await.unwrap();
+
+    let named_id = world
+        .runtime
+        .create_group(
+            &world.person,
+            "Team",
+            std::slice::from_ref(&world.agent),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("named group is created");
+    let named = GroupKey(hex::encode(named_id.as_slice()));
+    wait_invite(&named).await;
+    world.marmot.decide(&named, true).await.unwrap();
+
+    let pending_id = world
+        .runtime
+        .create_group(
+            &world.person,
+            "Waiting",
+            std::slice::from_ref(&world.agent),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("pending group is created");
+    let pending = GroupKey(hex::encode(pending_id.as_slice()));
+    wait_invite(&pending).await;
+    assert!(
+        world
+            .marmot
+            .app
+            .group(&world.marmot.label, pending.as_str())
+            .unwrap()
+            .expect("pending group record exists")
+            .pending_confirmation
+    );
+
+    let chat_message = |group: &GroupKey, id: &str| marmot_agent::marmot::Message {
+        group: group.clone(),
+        event: marmot_agent::EventKey(id.into()),
+        sender: PubKey(world.person.clone()),
+        sender_name: Some("Person".into()),
+        kind: 9,
+        content: "hello".into(),
+        tags: Vec::new(),
+        recorded_at: 1,
+        received_at: 1,
+        order: Some(1),
+    };
+
+    let direct_in = world
+        .marmot
+        .incoming(chat_message(&direct, "e-direct"))
+        .await
+        .unwrap();
+    let Some(marmot_agent::marmot::Incoming::Heard(direct_heard)) = direct_in else {
+        panic!("accepted direct chat should produce Incoming::Heard");
+    };
+    assert_eq!(direct_heard.chat.group, direct);
+    assert!(direct_heard.chat.direct);
+    assert_eq!(direct_heard.chat.members, 2);
+
+    let named_in = world
+        .marmot
+        .incoming(chat_message(&named, "e-named"))
+        .await
+        .unwrap();
+    let Some(marmot_agent::marmot::Incoming::Heard(named_heard)) = named_in else {
+        panic!("accepted named group should produce Incoming::Heard");
+    };
+    assert_eq!(named_heard.chat.group, named);
+    assert!(!named_heard.chat.direct);
+    assert_eq!(named_heard.chat.members, 2);
+
+    assert!(
+        world
+            .marmot
+            .incoming(chat_message(&pending, "e-pending"))
+            .await
+            .unwrap()
+            .is_none(),
+        "pending group must be ignored"
+    );
+
+    world
+        .runtime
+        .set_group_archived(&world.marmot.label, named.as_str(), true)
+        .await
+        .unwrap();
+    assert!(
+        world
+            .marmot
+            .app
+            .group(&world.marmot.label, named.as_str())
+            .unwrap()
+            .expect("archived group record exists")
+            .archived
+    );
+    assert!(
+        world
+            .marmot
+            .incoming(chat_message(&named, "e-archived"))
+            .await
+            .unwrap()
+            .is_none(),
+        "archived group must be ignored"
+    );
+
+    let unknown = GroupKey("ab".repeat(32));
+    assert!(
+        world
+            .marmot
+            .incoming(chat_message(&unknown, "e-unknown"))
+            .await
+            .unwrap()
+            .is_none(),
+        "unknown group must be ignored"
+    );
+
+    let invalid = GroupKey("not-hex".into());
+    assert!(
+        world
+            .marmot
+            .incoming(chat_message(&invalid, "e-invalid"))
+            .await
+            .unwrap()
+            .is_none(),
+        "invalid group hex must be ignored"
+    );
+
+    world.runtime.shutdown().await;
+}
