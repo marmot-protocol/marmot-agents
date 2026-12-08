@@ -392,6 +392,12 @@ kept. Not recorded: no session in `fixtures/` sent a file. What the plugin does 
   `resolveAgentWorkspaceDir(cfg, agentId)` from `openclaw/plugin-sdk/agent-runtime` gives it. Generated media
   and staged inbound attachments are in OpenClaw's media store, `<state folder>/media` (`getMediaDir` in its
   bundled code).
+- **Inbound media.** Read on 2026-12-08 in MDK's previous OpenClaw channel (`integrations/openclaw/marmot/src/dispatch.ts`
+  at commit `bea7b400`, not yet re-verified against a live OpenClaw run): each inbound file is re-staged into
+  OpenClaw's allowlisted inbound media store via `saveMediaBuffer(buffer, contentType, "inbound", undefined, originalFilename)`
+  from `openclaw/plugin-sdk/media-store` (so OpenClaw's media tools accept the path under `assertLocalMediaAllowed`),
+  and passed to `inbound.buildContext` in `media: [{ path, contentType, kind, messageId }]`, where `kind` is
+  `"image"`, `"video"`, `"audio"`, or `"document"`.
 - **Which agent a channel's chats go to.** Its bindings decide (`docs/concepts/multi-agent.md`): a binding
   with no `accountId` names the `default` account, `*` every account, and one with a `peer` or another field
   only some chats. With no binding, the one agent takes them, or else the system agent

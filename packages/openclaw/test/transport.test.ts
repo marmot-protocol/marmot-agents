@@ -82,7 +82,10 @@ class FakeOpenClaw implements Port {
     if (wait !== null) await wait;
     return { Body: params["message"] };
   }
-  stageMedia?: Port["stageMedia"];
+  stageMedia: Port["stageMedia"] = async (att) => ({
+    path: `/state/.openclaw/media/inbound/${att.name}`,
+    contentType: att.mediaType,
+  });
   async run(input: RunInput): Promise<unknown> {
     const run = new FakeRun(input);
     this.runs.push(run);

@@ -279,6 +279,10 @@ it is in [a gateway's files](../design/drivers.md#a-gateways-files).
 - **Where its files are.** Generated images, speech and screenshots go to `$HERMES_HOME/cache/…`, beside the
   files people sent in on any platform (inferred from the cache folders Hermes trusts and their names). Its commands run in `terminal.cwd`; the default, `.`, means the home of
   the account Hermes runs as, for a gateway with the local terminal backend.
+- **Inbound media.** Read on 2026-12-08 in MDK's previous Hermes adapter (`integrations/hermes/marmot/adapter.py`
+  at commit `bea7b400`, not yet re-verified against a live Hermes run): inbound files are attached to a
+  `MessageEvent` with `message_type=MessageType.TEXT` by setting `event.media_urls` (list of local file paths)
+  and `event.media_types` (parallel list of MIME types).
 
 ## Controls and sessions
 

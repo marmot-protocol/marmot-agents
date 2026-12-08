@@ -4602,26 +4602,33 @@ Provisional, 2026-12-08, recommended by the builder for the project owner's revi
 ## D-197 Inbound attachments are downloaded and staged outside the account home only after a prompt is admitted
 
 **Decision.** This replaces [D-083](#d-083-the-core-passes-no-files-to-a-harness-yet). When an incoming chat message
-carries Marmot `imeta` attachments, the core parses their metadata without fetching anything, runs all addressing
-and authorization checks first, and filters the attachments against the driver's `files_in` capability (`none`,
-`images`, or `any`) and a per-message cap of 16 files. Only after the prompt is admitted does the core download
-and decrypt each accepted attachment through MDK (honouring `allow_loopback_relays` for loopback HTTP URLs) and
-stage it in a private (`0o700` directory, `0o600` files) per-run inbox under the system temporary directory,
-strictly outside the account home. Staged storage is bounded to 64 MiB per file, 64 MiB per message, and 256 MiB
+carries Marmot `imeta` attachments, the core parses their metadata (normalizing `media_type` to lowercase) without
+fetching anything, filters the attachments against the driver's `files_in` capability (`none`, `images`, or `any`)
+and a per-message cap of 16 files, appends any skipped-file notes to the prompt text, and runs all addressing and
+authorization checks on that final prompt text before admitting the prompt. Only after admission does the core
+download and decrypt each accepted attachment through MDK in a bounded background task (up to 4 chats concurrently,
+per-chat prompt order preserved, 60-second per-file timeout, honouring `allow_loopback_relays` for loopback HTTP
+URLs, and rejecting tags whose declared `size` already exceeds the cap) and stage it in a private (`0o700`
+directory, `0o600` files) per-account inbox under the system temporary directory, strictly outside the account home
+and purged on startup after crashes. Staged storage is bounded to 64 MiB per file, 64 MiB per message, and 256 MiB
 total across the inbox (oldest files evicted FIFO), and files are removed when a chat starts a new session or the
 core stops. Staged files reach drivers and socket connectors through the existing `Prompt.attachments` field
-(`path`, `name`, `media_type`). Attachments skipped by `files_in` are noted in the prompt text so the agent can tell the sender; attachments that
-fail to download, exceed the size limit, or fail to stage are reported to the sender in the chat as a notice naming
-no local paths ([D-071](#d-071-what-may-be-logged)).
+(`path`, `name`, `media_type`). Attachments skipped by `files_in` are noted in the prompt text so the agent can
+tell the sender; attachments that fail to download, exceed the size limit, or fail to stage are reported to the
+sender in the chat as a notice naming no local paths ([D-071](#d-071-what-may-be-logged)).
 Hermes and OpenClaw advertise `files_in = "any"`: Hermes passes the staged paths on `MessageEvent.media_urls` /
 `media_types`, and OpenClaw re-stages each file into its allowlisted inbound media store via `saveMediaBuffer` and
-passes `media` to `inbound.buildContext`.
+passes `media` to `inbound.buildContext`. Codex already advertises `files_in = "images"` and receives inbound
+images through the same core seam. Accepted limits: MDK's `download_media` buffers up to its own ceiling before
+returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can remove a staged file that
+a slow queued harness has not read yet (recoverable by resending).
 
-**Why.** Downloading only after admission prevents unauthorized or unaddressed senders from triggering network
-fetches or disk writes. Staging in a bounded temporary directory outside the account home lets every harness and
-connector read attachments without exposing the agent's keys, and gives the upcoming coding-harness work (#293)
-the exact same harness-agnostic core and socket seam ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)).
-Re-staging into OpenClaw's media store preserves parity with the previous integration so OpenClaw's media tools
-accept the path under their allowlist.
+**Why.** Downloading only after admission (with authorization checked on the final text) prevents unauthorized
+senders from triggering network fetches, disk writes, or approval-command smuggling via skipped filenames. Running
+downloads in bounded background tasks keeps other chats, approvals, and Stop responsive during slow transfers.
+Staging in a per-account temporary directory outside the account home lets every harness and connector read
+attachments without exposing keys, purges crash leftovers on restart, and gives #293 the exact same harness-agnostic
+core and socket seam ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). Re-staging into OpenClaw's media
+store preserves parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287).

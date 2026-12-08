@@ -499,21 +499,36 @@ impl std::fmt::Debug for Inbox {
 }
 
 impl Inbox {
-    /// A per-run inbox under the system temporary directory, kept apart from `home`.
+    /// A per-account inbox under the system temporary directory, kept apart from `home`.
+    /// When `home` is given, the folder name is derived from it so a restart after a crash purges
+    /// any decrypted files left behind by the previous run.
     pub fn for_home(home: Option<&Path>) -> Self {
-        let mut salt = [0u8; 8];
-        let _ = getrandom::fill(&mut salt);
-        let name = format!(
-            "marmot-agent-inbox-{}-{}",
-            std::process::id(),
-            hex::encode(salt)
-        );
-        Self::with_limits(
+        let name = match home {
+            Some(path) => {
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let digest = <sha2::Sha256 as sha2::Digest>::digest(
+                    canonical.as_os_str().as_encoded_bytes(),
+                );
+                format!("marmot-agent-inbox-{}", hex::encode(&digest[..8]))
+            }
+            None => {
+                let mut salt = [0u8; 8];
+                let _ = getrandom::fill(&mut salt);
+                format!(
+                    "marmot-agent-inbox-{}-{}",
+                    std::process::id(),
+                    hex::encode(salt)
+                )
+            }
+        };
+        let inbox = Self::with_limits(
             std::env::temp_dir().join(name),
             home,
             MAX_INBOUND_FILE,
             MAX_INBOUND_STORAGE,
-        )
+        );
+        inbox.purge_stale();
+        inbox
     }
 
     /// An inbox rooted at `root` with explicit byte limits.
@@ -532,6 +547,26 @@ impl Inbox {
             staged: VecDeque::new(),
             total_bytes: 0,
             seq: 0,
+        }
+    }
+
+    /// Removes any leftover files from a previous crashed run in `self.root`, if it already
+    /// exists as an ordinary directory outside `self.home`.
+    fn purge_stale(&self) {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(fd) = rustix::fs::open(&self.root, flags, Mode::empty()) else {
+            return;
+        };
+        let dir = File::from(fd);
+        if let Some(home) = self.home
+            && lies_in(&dir, home)
+        {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
@@ -604,12 +639,18 @@ impl Inbox {
         }
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-        builder.create(&self.root).map_err(|_| StageError::Io)?;
+        let created = match builder.create(&self.root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(_) => return Err(StageError::Io),
+        };
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = match rustix::fs::open(&self.root, flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(_) => {
-                let _ = std::fs::remove_dir(&self.root);
+                if created {
+                    let _ = std::fs::remove_dir(&self.root);
+                }
                 return Err(StageError::Io);
             }
         };
@@ -618,7 +659,9 @@ impl Inbox {
             && lies_in(&dir, home)
         {
             drop(dir);
-            let _ = std::fs::remove_dir(&self.root);
+            if created {
+                let _ = std::fs::remove_dir(&self.root);
+            }
             return Err(StageError::InHome);
         }
         let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
@@ -1162,5 +1205,22 @@ mod tests {
             Err(StageError::InHome)
         );
         assert!(!home.path().join("inbox").exists());
+    }
+
+    #[test]
+    fn inbox_for_home_purges_stale_files_from_previous_run() {
+        let home = tempfile::tempdir().unwrap();
+        let mut first = Inbox::for_home(Some(home.path()));
+        let att = first
+            .stage(&ChatId::from("c-1"), "leftover.png", "image/png", b"old")
+            .unwrap();
+        let stale_path = att.path.clone();
+        // Simulate a crash by forgetting `first` without running Drop.
+        std::mem::forget(first);
+        assert!(stale_path.exists());
+
+        let second = Inbox::for_home(Some(home.path()));
+        assert!(!stale_path.exists(), "startup must purge stale inbox files");
+        drop(second);
     }
 }

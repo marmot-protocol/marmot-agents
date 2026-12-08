@@ -30,8 +30,8 @@
 use crate::carrier;
 use crate::chat_folder::FolderRule;
 use crate::config::Config;
-use crate::conversation::{Act, AgentInfo, Conversation, Saved, Sending};
-use crate::files::{Folders, Inbox, MAX_INBOUND_FILE, MAX_INBOUND_MESSAGE, StageError};
+use crate::conversation::{Act, AgentInfo, Conversation, IncomingFile, Saved, Sending};
+use crate::files::{Folders, Inbox, MAX_INBOUND_MESSAGE, StageError};
 use crate::keys::{EventKey, GroupKey};
 use crate::marmot::{
     FileFailed, Incoming, Live, Marmot, MediaDownloadFailed, Message, NotNow, Outcome, SendFailed,
@@ -39,7 +39,7 @@ use crate::marmot::{
 };
 use crate::socket::SocketDriver;
 use crate::welcome::Welcome;
-use marmot_agent_driver::{Action, Driver, Output, Reason, Refusal, SendFile};
+use marmot_agent_driver::{Action, ChatId, Driver, Output, Prompt, Reason, Refusal, SendFile};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -64,6 +64,12 @@ const FILES_AT_ONCE: usize = 2;
 /// How many files the agent sends the core holds at once, those uploading included: one more is
 /// refused as busy (D-145).
 const FILES_HELD: usize = 16;
+
+/// How many chats download inbound attachments concurrently.
+const DOWNLOADS_AT_ONCE: usize = 4;
+
+/// How long one inbound attachment download may take before timing out.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a stop waits, in all, for MDK to take into its engine the sends it has queued.
 const STOP_WAIT: Duration = Duration::from_secs(60);
@@ -234,6 +240,63 @@ impl Files {
 
 /// How an upload's task ended.
 type Ended = Result<(tokio::task::Id, Result<(), Refusal>), tokio::task::JoinError>;
+
+/// The outcome of downloading one admitted prompt's inbound attachments in the background.
+struct DownloadedPrompt {
+    prompt: Prompt,
+    group: GroupKey,
+    event: EventKey,
+    files: Vec<(IncomingFile, Result<Vec<u8>, MediaDownloadFailed>)>,
+}
+
+/// How an inbound download task ended.
+type DownloadEnded = Result<(tokio::task::Id, DownloadedPrompt), tokio::task::JoinError>;
+
+/// An admitted prompt waiting behind an in-flight download for the same chat so per-chat message
+/// order is preserved without stalling other chats, approvals or controls.
+enum QueuedPrompt {
+    Plain(Prompt),
+    WithFiles {
+        prompt: Prompt,
+        group: GroupKey,
+        event: EventKey,
+        files: Vec<IncomingFile>,
+    },
+}
+
+/// Bounded background inbound attachment downloads owned by the core (D-145, D-197).
+#[derive(Default)]
+struct Downloads {
+    running: tokio::task::JoinSet<DownloadedPrompt>,
+    active_chats: HashMap<tokio::task::Id, ChatId>,
+    busy_chats: HashSet<ChatId>,
+    queued: HashMap<ChatId, VecDeque<QueuedPrompt>>,
+    waiting_chats: VecDeque<ChatId>,
+}
+
+impl Downloads {
+    fn is_chat_busy(&self, chat: &ChatId) -> bool {
+        self.busy_chats.contains(chat) || self.queued.get(chat).is_some_and(|q| !q.is_empty())
+    }
+
+    fn enqueue(&mut self, chat: ChatId, item: QueuedPrompt) {
+        let queue = self.queued.entry(chat.clone()).or_default();
+        let was_empty = queue.is_empty();
+        queue.push_back(item);
+        if was_empty && !self.busy_chats.contains(&chat) {
+            self.waiting_chats.push_back(chat);
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.running.abort_all();
+        while self.running.join_next().await.is_some() {}
+        self.active_chats.clear();
+        self.busy_chats.clear();
+        self.queued.clear();
+        self.waiting_chats.clear();
+    }
+}
 
 /// What the core keeps across a restart.
 #[derive(Default, Serialize, Deserialize)]
@@ -409,6 +472,8 @@ enum Woke {
     Driver(Option<Output>),
     /// A file's upload ended.
     Uploaded(Ended),
+    /// An inbound attachment download batch ended.
+    Downloaded(DownloadEnded),
     /// A live event from the Marmot side.
     Marmot(Live),
     /// The core is asked to stop.
@@ -416,7 +481,7 @@ enum Woke {
 }
 
 /// How many things the core's loop waits for: the variants of [`Woke`].
-const WAITS: usize = 6;
+const WAITS: usize = 7;
 
 /// The core: MDK, a driver, and the conversation. It reaches MDK through [`Side`], which
 /// [`Marmot`] is, so a simulator can stand in for MDK.
@@ -431,6 +496,8 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     folders: Folders,
     /// Bounded temporary storage for decrypted inbound attachments, outside the account home.
     inbox: Inbox,
+    /// In-flight and per-chat queued inbound attachment downloads.
+    downloads: Downloads,
     /// The files the agent asked to send that are uploading or waiting to (D-145).
     files: Files,
     /// The core's clock, which never jumps, for how long a control has waited (D-087). Tokio's,
@@ -589,6 +656,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             store,
             folders,
             inbox: Inbox::for_home(Some(&config.home)),
+            downloads: Downloads::default(),
             files: Files::default(),
             config: config.clone(),
             started: Instant::now(),
@@ -668,6 +736,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if let Err(unsaved) = self.run_loop(events, stop).await {
             // The core stops where it was, but its files end first: no upload or read it started
             // goes on after it, whether or not what they did can be saved (D-145).
+            self.downloads.stop().await;
             self.files.stop().await;
             return Err(unsaved);
         }
@@ -677,9 +746,11 @@ impl<D: Driver, M: Side> Core<D, M> {
         if let Some((output, _)) = self.early.take()
             && let Err(unsaved) = self.take(output).await
         {
+            self.downloads.stop().await;
             self.files.stop().await;
             return Err(unsaved);
         }
+        self.downloads.stop().await;
         self.end_files().await?;
         // Everything the stop closes is queued and saved at once, before any of it is sent: a
         // crash in between sends what is left when the core starts again, and closes nothing
@@ -742,6 +813,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.first = (first + 1) % WAITS;
             // The files waiting go once the driver waits for more.
             self.start_uploads().await;
+            self.start_downloads();
             // A driver a catch-up, or the files, found ended is handed nothing more, once what it
             // gave before its end is read.
             if self.ended && self.early.is_none() {
@@ -759,6 +831,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     }
                 });
                 let uploads = &mut self.files.uploading;
+                let downloads = &mut self.downloads.running;
                 let mut live = pin!(self.marmot.next(&mut events));
                 let mut stop = stop.as_mut();
                 // A wait that used up tokio's budget for the task leaves the waits after it none
@@ -776,7 +849,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                                 Poll::Ready(Some(done)) => Poll::Ready(Woke::Uploaded(done)),
                                 _ => Poll::Pending,
                             },
-                            4 => live.as_mut().poll(cx).map(Woke::Marmot),
+                            4 => match downloads.poll_join_next_with_id(cx) {
+                                Poll::Ready(Some(done)) => Poll::Ready(Woke::Downloaded(done)),
+                                _ => Poll::Pending,
+                            },
+                            5 => live.as_mut().poll(cx).map(Woke::Marmot),
                             _ => stop.as_mut().poll(cx).map(|()| Woke::Stop),
                         };
                         if woke.is_ready() {
@@ -819,6 +896,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                         self.file_done(done).await?;
                     }
                 }
+                Woke::Downloaded(ended) => self.download_done(ended).await?,
                 Woke::Marmot(Live::Message(message)) => self.live(message).await?,
                 Woke::Marmot(Live::Groups) => self.consider_invitations().await?,
                 Woke::Marmot(Live::Other) => {}
@@ -1481,6 +1559,11 @@ impl<D: Driver, M: Side> Core<D, M> {
     async fn carry_out_one(&mut self, act: Act) -> Result<Vec<Act>, Unsaved> {
         Ok(match act {
             Act::Prompt(prompt) => {
+                if self.downloads.is_chat_busy(&prompt.chat.id) {
+                    self.downloads
+                        .enqueue(prompt.chat.id.clone(), QueuedPrompt::Plain(prompt));
+                    return Ok(Vec::new());
+                }
                 let result = self.driver.prompt(prompt.clone()).await;
                 // A driver that had ended was never given it, and nobody is told (D-180).
                 if result.as_ref().is_err_and(|r| r.ended) {
@@ -1490,88 +1573,22 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.prompted(&prompt, result)
             }
             Act::PromptWithFiles {
-                mut prompt,
+                prompt,
                 group,
                 event,
                 files,
             } => {
-                let mut total_bytes: usize = 0;
-                let mut failure: Option<&'static str> = None;
-                for file in files {
-                    match self
-                        .marmot
-                        .download_media(&group, &file, self.config.allow_loopback_relays)
-                        .await
-                    {
-                        Ok(bytes) => {
-                            if bytes.len() > MAX_INBOUND_FILE
-                                || total_bytes.saturating_add(bytes.len()) > MAX_INBOUND_MESSAGE
-                            {
-                                failure.get_or_insert(
-                                    "An attachment was too large to pass to the agent (64 MiB limit).",
-                                );
-                                continue;
-                            }
-                            match self.inbox.stage(
-                                &prompt.chat.id,
-                                &file.name,
-                                &file.media_type,
-                                &bytes,
-                            ) {
-                                Ok(attachment) => {
-                                    total_bytes = total_bytes.saturating_add(bytes.len());
-                                    prompt.attachments.push(attachment);
-                                }
-                                Err(StageError::TooLarge) => {
-                                    failure.get_or_insert(
-                                        "An attachment was too large to pass to the agent (64 MiB limit).",
-                                    );
-                                }
-                                Err(StageError::InHome | StageError::Io) => {
-                                    failure.get_or_insert(
-                                        "An attachment could not be staged for the agent.",
-                                    );
-                                }
-                            }
-                        }
-                        Err(MediaDownloadFailed::Invalid) => {
-                            failure.get_or_insert(
-                                "An attachment could not be read and was not passed to the agent.",
-                            );
-                        }
-                        Err(MediaDownloadFailed::Failed) => {
-                            failure.get_or_insert(
-                                "An attachment could not be downloaded and was not passed to the agent.",
-                            );
-                        }
-                    }
-                }
-                if prompt.attachments.is_empty() && prompt.text.trim().is_empty() {
-                    let detail =
-                        failure.unwrap_or("The attachment could not be delivered to the agent.");
-                    return Ok(vec![self.conversation.attachment_notice(
-                        &group,
-                        &prompt.chat,
-                        Some(event),
-                        detail,
-                    )]);
-                }
-                let result = self.driver.prompt(prompt.clone()).await;
-                if result.as_ref().is_err_and(|r| r.ended) {
-                    self.gone = true;
-                    return Ok(Vec::new());
-                }
-                let mut acts = Vec::new();
-                if let Some(detail) = failure {
-                    acts.push(self.conversation.attachment_notice(
-                        &group,
-                        &prompt.chat,
-                        Some(event),
-                        detail,
-                    ));
-                }
-                acts.extend(self.conversation.prompted(&prompt, result));
-                acts
+                self.downloads.enqueue(
+                    prompt.chat.id.clone(),
+                    QueuedPrompt::WithFiles {
+                        prompt,
+                        group,
+                        event,
+                        files,
+                    },
+                );
+                self.start_downloads();
+                Vec::new()
             }
             Act::Answer(answer) => {
                 let request = answer.request.clone();
@@ -1591,6 +1608,205 @@ impl<D: Driver, M: Side> Core<D, M> {
                 Vec::new()
             }
         })
+    }
+
+    /// Starts background inbound attachment downloads for waiting chats, up to
+    /// [`DOWNLOADS_AT_ONCE`] concurrently and at most one per chat to preserve per-chat order.
+    fn start_downloads(&mut self) {
+        while self.downloads.running.len() < DOWNLOADS_AT_ONCE {
+            let Some(chat) = self.downloads.waiting_chats.pop_front() else {
+                break;
+            };
+            if self.downloads.busy_chats.contains(&chat) {
+                continue;
+            }
+            let Some(queue) = self.downloads.queued.get_mut(&chat) else {
+                continue;
+            };
+            let Some(next) = queue.pop_front() else {
+                self.downloads.queued.remove(&chat);
+                continue;
+            };
+            match next {
+                QueuedPrompt::WithFiles {
+                    prompt,
+                    group,
+                    event,
+                    files,
+                } => {
+                    let marmot = self.marmot.clone();
+                    let allow_loopback = self.config.allow_loopback_relays;
+                    let handle = self.downloads.running.spawn(async move {
+                        let mut downloaded = Vec::with_capacity(files.len());
+                        for file in files {
+                            let res = match tokio::time::timeout(
+                                DOWNLOAD_TIMEOUT,
+                                marmot.download_media(&group, &file, allow_loopback),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(MediaDownloadFailed::Failed),
+                            };
+                            downloaded.push((file, res));
+                        }
+                        DownloadedPrompt {
+                            prompt,
+                            group,
+                            event,
+                            files: downloaded,
+                        }
+                    });
+                    self.downloads
+                        .active_chats
+                        .insert(handle.id(), chat.clone());
+                    self.downloads.busy_chats.insert(chat);
+                }
+                QueuedPrompt::Plain(prompt) => {
+                    // Plain prompts are drained immediately when a chat finishes downloading;
+                    // put it back at the front if one ever lands here.
+                    queue.push_front(QueuedPrompt::Plain(prompt));
+                }
+            }
+        }
+    }
+
+    /// Stages the attachments downloaded for one prompt, delivers it (or notifies the sender on
+    /// failure), and drains any plain prompts queued behind it for the same chat.
+    async fn download_done(&mut self, ended: DownloadEnded) -> Result<(), Unsaved> {
+        let Ok((task_id, downloaded)) = ended else {
+            if let Err(err) = ended
+                && let Some(chat) = self.downloads.active_chats.remove(&err.id())
+            {
+                self.downloads.busy_chats.remove(&chat);
+                if self
+                    .downloads
+                    .queued
+                    .get(&chat)
+                    .is_some_and(|q| !q.is_empty())
+                {
+                    self.downloads.waiting_chats.push_back(chat);
+                    self.start_downloads();
+                }
+            }
+            return Ok(());
+        };
+        let chat = self
+            .downloads
+            .active_chats
+            .remove(&task_id)
+            .unwrap_or_else(|| downloaded.prompt.chat.id.clone());
+        self.downloads.busy_chats.remove(&chat);
+
+        let DownloadedPrompt {
+            mut prompt,
+            group,
+            event,
+            files,
+        } = downloaded;
+        let mut total_bytes: usize = 0;
+        let mut failure: Option<&'static str> = None;
+        for (file, result) in files {
+            match result {
+                Ok(bytes) => {
+                    if total_bytes.saturating_add(bytes.len()) > MAX_INBOUND_MESSAGE {
+                        failure.get_or_insert(
+                            "An attachment was too large to pass to the agent (64 MiB limit).",
+                        );
+                        continue;
+                    }
+                    match self
+                        .inbox
+                        .stage(&prompt.chat.id, &file.name, &file.media_type, &bytes)
+                    {
+                        Ok(attachment) => {
+                            total_bytes = total_bytes.saturating_add(bytes.len());
+                            prompt.attachments.push(attachment);
+                        }
+                        Err(StageError::TooLarge) => {
+                            failure.get_or_insert(
+                                "An attachment was too large to pass to the agent (64 MiB limit).",
+                            );
+                        }
+                        Err(StageError::InHome | StageError::Io) => {
+                            failure
+                                .get_or_insert("An attachment could not be staged for the agent.");
+                        }
+                    }
+                }
+                Err(MediaDownloadFailed::TooLarge) => {
+                    failure.get_or_insert(
+                        "An attachment was too large to pass to the agent (64 MiB limit).",
+                    );
+                }
+                Err(MediaDownloadFailed::Invalid) => {
+                    failure.get_or_insert(
+                        "An attachment could not be read and was not passed to the agent.",
+                    );
+                }
+                Err(MediaDownloadFailed::Failed) => {
+                    failure.get_or_insert(
+                        "An attachment could not be downloaded and was not passed to the agent.",
+                    );
+                }
+            }
+        }
+
+        if prompt.attachments.is_empty() && prompt.text.trim().is_empty() {
+            let detail = failure.unwrap_or("The attachment could not be delivered to the agent.");
+            let notice =
+                self.conversation
+                    .attachment_notice(&group, &prompt.chat, Some(event), detail);
+            self.carry_out(vec![notice]).await?;
+        } else {
+            let result = self.driver.prompt(prompt.clone()).await;
+            if result.as_ref().is_err_and(|r| r.ended) {
+                self.gone = true;
+                return Ok(());
+            }
+            let mut acts = Vec::new();
+            if let Some(detail) = failure {
+                acts.push(self.conversation.attachment_notice(
+                    &group,
+                    &prompt.chat,
+                    Some(event),
+                    detail,
+                ));
+            }
+            acts.extend(self.conversation.prompted(&prompt, result));
+            self.carry_out(acts).await?;
+        }
+
+        // Drain any plain prompts queued behind this download for the same chat.
+        while let Some(front) = self.downloads.queued.get_mut(&chat).and_then(|q| {
+            if matches!(q.front(), Some(QueuedPrompt::Plain(_))) {
+                q.pop_front()
+            } else {
+                None
+            }
+        }) {
+            if let QueuedPrompt::Plain(next_prompt) = front {
+                let result = self.driver.prompt(next_prompt.clone()).await;
+                if result.as_ref().is_err_and(|r| r.ended) {
+                    self.gone = true;
+                    return Ok(());
+                }
+                let acts = self.conversation.prompted(&next_prompt, result);
+                self.carry_out(acts).await?;
+            }
+        }
+        if self
+            .downloads
+            .queued
+            .get(&chat)
+            .is_some_and(|q| !q.is_empty())
+        {
+            self.downloads.waiting_chats.push_back(chat);
+        } else {
+            self.downloads.queued.remove(&chat);
+        }
+        self.start_downloads();
+        Ok(())
     }
 
     /// Sends what is queued for every group whose turn to try has come.

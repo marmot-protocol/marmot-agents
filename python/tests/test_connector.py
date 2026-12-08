@@ -1413,9 +1413,9 @@ class Connected(unittest.IsolatedAsyncioTestCase):
             gate = asyncio.Event()
             inject = self.hermes.inject
 
-            async def slow(*args, gate=gate, inject=inject):
+            async def slow(*args, gate=gate, inject=inject, **kwargs):
                 await gate.wait()
-                await inject(*args)
+                await inject(*args, **kwargs)
             with mock.patch.object(self.hermes, "inject", slow), mock.patch.object(loop, "time", lambda: clock[0]):
                 first = asyncio.ensure_future(self.connector.serve("control", {
                     "request": f"r-{n}a", "by": ALICE, "action": action}))

@@ -42,7 +42,7 @@ export interface InboundAttachment {
 export interface InboundMediaFacts {
   path: string;
   contentType: string;
-  kind: "image" | "video" | "audio" | "document" | "unknown";
+  kind: "image" | "video" | "audio" | "document";
   messageId: string;
 }
 
@@ -51,7 +51,6 @@ function inboundMediaKind(mediaType: string): InboundMediaFacts["kind"] {
   if (type.startsWith("image/")) return "image";
   if (type.startsWith("video/")) return "video";
   if (type.startsWith("audio/")) return "audio";
-  if (type.length === 0) return "unknown";
   return "document";
 }
 
@@ -64,7 +63,7 @@ export interface Port {
   /** The message as OpenClaw will see it. */
   context(params: Json, ingress: Json): Promise<unknown>;
   /** Stages an inbound attachment into OpenClaw's allowlisted media store. */
-  stageMedia?(attachment: InboundAttachment): Promise<{ path: string; contentType?: string }>;
+  stageMedia(attachment: InboundAttachment): Promise<{ path: string; contentType?: string }>;
   /** Runs the message. It resolves when the turn it starts ends. */
   run(turn: RunInput): Promise<unknown>;
   /** Answers an approval, as a press does. */
@@ -516,9 +515,7 @@ export class Connector {
     const media: InboundMediaFacts[] = [];
     for (const attachment of m.attachments ?? []) {
       try {
-        const staged = port.stageMedia
-          ? await port.stageMedia(attachment)
-          : { path: attachment.path, contentType: attachment.mediaType };
+        const staged = await port.stageMedia(attachment);
         const contentType = staged.contentType || attachment.mediaType;
         media.push({
           path: staged.path,

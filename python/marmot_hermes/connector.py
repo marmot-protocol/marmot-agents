@@ -434,10 +434,7 @@ class Connector:
         if reply_to:
             line["reply_to"] = reply_to.get("message")
         self.record({"dir": "out", "via": "inbound", "msg": line}, chat_id)
-        if attachments:
-            await self.hermes.inject(chat, sender, message_id, text, reply_to, attachments=attachments)
-        else:
-            await self.hermes.inject(chat, sender, message_id, text, reply_to)
+        await self.hermes.inject(chat, sender, message_id, text, reply_to, attachments=attachments)
         return message_id
 
     async def prompt(self, params: dict) -> None:

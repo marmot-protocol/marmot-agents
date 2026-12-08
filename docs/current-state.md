@@ -284,9 +284,10 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   `mcpCapabilities` is omitted, unless explicitly disabled) ([D-108](decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built), [D-110](decisions.md#d-110-an-acp-agent-gets-the-file-tool-from-a-loopback-mcp-server-on-by-default), [D-170](decisions.md#d-170-google-antigravity-cli-is-driven-through-acp)).
 - Files inside the agent's own home are refused unless the owner allows them; a bind mount is an accepted
   limit ([D-099](decisions.md#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them), [D-103](decisions.md#d-103-a-bind-mount-into-the-agents-home-is-an-accepted-limit-of-d-099)).
-- Inbound Marmot attachments are downloaded and staged in a bounded temporary inbox outside the account home
-  only after a prompt is admitted, filtered by the driver's `files_in` capability, and cleaned up on new
-  session or shutdown; Hermes and OpenClaw advertise `files_in = "any"` ([D-197](decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
+- Inbound Marmot attachments are downloaded in bounded background tasks and staged in a per-account temporary
+  inbox outside the account home only after a prompt is admitted, filtered by the driver's `files_in` capability,
+  and cleaned up on startup, new session, or shutdown; Hermes and OpenClaw advertise `files_in = "any"`, and
+  Codex receives images (`files_in = "images"`) ([D-197](decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
 
 ## Folders
 

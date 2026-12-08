@@ -548,3 +548,186 @@ async fn inbound_captioned_image_reaches_driver_and_failed_attachment_notifies_s
     );
     world.runtime.shutdown().await;
 }
+
+// A slow inbound attachment download runs in the background so another chat's prompt still
+// reaches the driver immediately without waiting for the stalled download (#287).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_inbound_download_does_not_stall_other_chats() {
+    let world = World::new("[connector]\n").await;
+    world.runtime.start().await.unwrap();
+
+    // Stand-in Blossom server that accepts PUT immediately and holds GET until released.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let get_started = Arc::new(tokio::sync::Notify::new());
+    let slow_blossom = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve_base = base.clone();
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let release = release.clone();
+        let get_started = get_started.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let serve_base = serve_base.clone();
+                let blobs = blobs.clone();
+                let release = release.clone();
+                let get_started = get_started.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..end]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while req.len() < end + len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let body = req[end..end + len].to_vec();
+                    let mut words = head.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let (status, ctype, reply) = match method {
+                        "PUT" => {
+                            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+                            let desc = serde_json::json!({
+                                "url": format!("{serve_base}/{hash}.bin"),
+                                "sha256": hash,
+                                "size": body.len(),
+                                "type": "application/octet-stream",
+                                "uploaded": 1,
+                            });
+                            blobs.lock().unwrap().insert(hash, body);
+                            (201, "application/json", desc.to_string().into_bytes())
+                        }
+                        "GET" => {
+                            get_started.notify_one();
+                            release.notified().await;
+                            let hash = path.trim_start_matches('/').split('.').next().unwrap_or("");
+                            match blobs.lock().unwrap().get(hash) {
+                                Some(b) => (200, "application/octet-stream", b.clone()),
+                                None => (404, "text/plain", b"not found".to_vec()),
+                            }
+                        }
+                        _ => (404, "text/plain", b"not found".to_vec()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&reply).await;
+                });
+            }
+        });
+        base
+    };
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let core = world.start(Receiver {
+        received: received.clone(),
+    });
+    let chat_a = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    world.joined(&chat_a).await;
+    let chat_b = world
+        .runtime
+        .create_group(
+            &world.person,
+            "Second",
+            std::slice::from_ref(&world.agent),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    world.joined(&chat_b).await;
+
+    // Start a stalled download in chat_a.
+    world
+        .runtime
+        .upload_media(
+            &world.person,
+            &chat_a,
+            marmot_app::MediaUploadRequest {
+                attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+                    file_name: "slow.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: b"slow-bytes".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some("slow image".into()),
+                send: true,
+                blossom_server: Some(slow_blossom),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), get_started.notified())
+        .await
+        .expect("download started");
+
+    // While chat_a's download is stalled, a mentioned prompt in chat_b still arrives immediately.
+    let agent_npub = marmot_app::npub_for_account_id(&world.agent).unwrap();
+    world
+        .runtime
+        .submit_tagged_text(
+            &world.person,
+            &chat_b,
+            format!("@{agent_npub} urgent ping"),
+            vec![vec!["p".into(), world.agent.clone()]],
+            "urgent-ping".into(),
+        )
+        .await
+        .unwrap();
+    eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.text == "urgent ping")
+            .then_some(())
+    })
+    .await;
+
+    // Now release chat_a's download and verify it arrives with its bytes intact.
+    release.notify_waiters();
+    eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| {
+                p.text == "slow image" && p.files.len() == 1 && p.files[0].bytes == b"slow-bytes"
+            })
+            .then_some(())
+    })
+    .await;
+
+    core.stop().await;
+    world.runtime.shutdown().await;
+}

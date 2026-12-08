@@ -891,7 +891,7 @@ fn incoming_files_of(tags: &[Vec<String>], source_epoch: Option<u64>) -> Vec<Inc
         .map(|tag| {
             let (name, media_type) =
                 match marmot_app::media_attachment_from_imeta_tag(tag, source_epoch, true) {
-                    Ok(file) => (file.file_name, file.media_type),
+                    Ok(file) => (file.file_name, file.media_type.trim().to_ascii_lowercase()),
                     Err(_) => (
                         "attachment".to_string(),
                         "application/octet-stream".to_string(),
@@ -1132,6 +1132,8 @@ pub enum FileFailed {
 pub enum MediaDownloadFailed {
     /// The `imeta` tag was malformed or used a disallowed URL.
     Invalid,
+    /// The `imeta` tag declared a file size above the core's inbound cap.
+    TooLarge,
     /// Downloading or decrypting the attachment failed.
     Failed,
 }
@@ -1377,6 +1379,15 @@ impl Side for Marmot {
         file: &IncomingFile,
         allow_loopback: bool,
     ) -> Result<Vec<u8>, MediaDownloadFailed> {
+        // Reject files whose `imeta` tag already declares a size over our cap before fetching.
+        let declared_size = file.imeta.iter().skip(1).find_map(|field| {
+            field
+                .strip_prefix("size ")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        });
+        if declared_size.is_some_and(|n| n > crate::files::MAX_FILE.saturating_add(64 * 1024)) {
+            return Err(MediaDownloadFailed::TooLarge);
+        }
         let Some(id) = group_id(group) else {
             return Err(MediaDownloadFailed::Invalid);
         };

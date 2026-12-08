@@ -777,21 +777,6 @@ impl Conversation {
             return Vec::new();
         }
         let chat = self.chat(&heard.chat);
-        let right = needed_for(&heard.text, &self.capabilities.approval_commands);
-        if !self.holds(&heard.chat.group, &heard.author, right) {
-            // Another agent is told nothing: a notice could start the two answering each other
-            // without end (D-175).
-            if self.is_agent(&heard.chat.group, &heard.author) {
-                return Vec::new();
-            }
-            let notice = self.notice(&heard.chat.group, &chat, "not_allowed", not_allowed(right));
-            return vec![self.send_notice(
-                &heard.chat.group,
-                notice,
-                Some(heard.event),
-                Vec::new(),
-            )];
-        }
         let mut accepted = Vec::new();
         let mut skipped = Vec::new();
         for file in heard.incoming_files {
@@ -821,6 +806,24 @@ impl Conversation {
             let name = excerpt_field(&file.name, 200);
             let kind = excerpt_field(&file.media_type, 200);
             text.push_str(&format!("[attachment not passed: {name} ({kind}); {why}]"));
+        }
+        // Check authorization on the final prompt text (including any appended skipped-file
+        // notes) so untrusted attachment metadata can never smuggle a `Position::Anywhere`
+        // approval directive past `needed_for` (D-032, D-047).
+        let right = needed_for(&text, &self.capabilities.approval_commands);
+        if !self.holds(&heard.chat.group, &heard.author, right) {
+            // Another agent is told nothing: a notice could start the two answering each other
+            // without end (D-175).
+            if self.is_agent(&heard.chat.group, &heard.author) {
+                return Vec::new();
+            }
+            let notice = self.notice(&heard.chat.group, &chat, "not_allowed", not_allowed(right));
+            return vec![self.send_notice(
+                &heard.chat.group,
+                notice,
+                Some(heard.event),
+                Vec::new(),
+            )];
         }
         let message = self.make_id("m");
         self.messages.insert(message.clone(), heard.event.clone());
