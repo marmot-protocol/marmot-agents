@@ -825,6 +825,7 @@ inside() {
 support_paths() {
     cat <<'EOF'
 LICENSE
+fixtures/socket/schema.json
 install
 packages/claude-code/package.json
 packages/claude-code/package-lock.json
@@ -1539,6 +1540,17 @@ json_file_field() {
     ' "$1"
 }
 
+# Reads the socket protocol declared inside a core tree (a checkout or unpacked core archive),
+# or from an adjacent latest.json manifest when present.
+core_protocol_in() {
+    local dir=$1
+    if [ -f "$dir/fixtures/socket/schema.json" ]; then
+        json_file_field "$dir/fixtures/socket/schema.json" title
+    elif [ -f "$dir/latest.json" ]; then
+        json_file_field "$dir/latest.json" socket_protocol
+    fi
+}
+
 # Reads the connector version bundled inside a core tree, if present.
 bundled_connector_version() {
     local tree=$1
@@ -1661,7 +1673,7 @@ fetch_tarball() {
 }
 
 # Downloads the core release for this machine, checks it against SHA256SUMS, and unpacks it into
-# a folder; prints the unpacked tree. Also saves latest.json when present for socket protocol checks.
+# a folder; prints the unpacked tree.
 # The checksum catches a broken download, not a replaced one (Q-28).
 fetch_release() {
     local work=$1 target asset base
@@ -1669,7 +1681,6 @@ fetch_release() {
     asset="marmot-agent-$target.tar.gz"
     if [ -n "$VERSION" ]; then base="$MA_RELEASES/download/$VERSION"; else base="$MA_RELEASES/latest/download"; fi
     fetch_tarball "$base" "$asset" "marmot-agent-$target" "$work/core" 0
-    download "$base/latest.json" "$work/core-latest.json" 2>/dev/null || rm -f "$work/core-latest.json"
     [ -x "$work/core/unpacked/marmot-agent-$target/bin/marmot-agent" ] || die "the archive holds no bin/marmot-agent"
     printf '%s' "$work/core/unpacked/marmot-agent-$target"
 }
@@ -1798,20 +1809,13 @@ install_core() {
     fi
     if [ -n "$CONNECTOR_VERSION" ] || { [ "$downloaded_core" -eq 1 ] && [ -n "${CONNECTOR_TRACK:-}" ]; }; then
         [ -n "${MA_WORK:-}" ] || MA_WORK=$(mktemp -d)
-        if [ "$downloaded_core" -eq 1 ]; then
-            [ ! -f "$MA_WORK/core-latest.json" ] || core_protocol=$(json_file_field "$MA_WORK/core-latest.json" socket_protocol)
-        elif [ -n "$BINARY_FROM" ]; then
+        if [ -n "$BINARY_FROM" ]; then
             local bin_dir
             bin_dir=$(dirname "$BINARY_FROM")
-            if [ -f "$bin_dir/latest.json" ]; then
-                core_protocol=$(json_file_field "$bin_dir/latest.json" socket_protocol)
-            elif [ -f "$bin_dir/../latest.json" ]; then
-                core_protocol=$(json_file_field "$bin_dir/../latest.json" socket_protocol)
-            fi
-        elif [ "$FROM_SOURCE" -eq 1 ]; then
-            [ ! -f "$MA_ROOT/fixtures/socket/schema.json" ] || core_protocol=$(json_file_field "$MA_ROOT/fixtures/socket/schema.json" title)
-        elif [ -f "$MA_ROOT/latest.json" ]; then
-            core_protocol=$(json_file_field "$MA_ROOT/latest.json" socket_protocol)
+            core_protocol=$(core_protocol_in "$bin_dir")
+            [ -n "$core_protocol" ] || core_protocol=$(core_protocol_in "$bin_dir/..")
+        else
+            core_protocol=$(core_protocol_in "$tree")
         fi
         connector_tree=$(resolve_connector_tree "$MA_WORK" "$core_protocol" "$downloaded_core" "$(bundled_connector_version "$tree")")
     fi

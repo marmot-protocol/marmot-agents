@@ -4081,7 +4081,7 @@ class PutBack(unittest.TestCase):
 class Download(unittest.TestCase):
     """The default: a release download, checked against its SHA256SUMS."""
 
-    def release(self, m: Machine, tamper=False, protocol=None) -> str:
+    def release(self, m: Machine, tamper=False, strip_schema=False) -> str:
         target = subprocess.run(
             ["bash", "-c", f'. "{HERE}/lib.sh"; OS=$(uname -s); MA_MACHINE=$(uname -m); release_target'],
             capture_output=True, text=True, check=True,
@@ -4093,17 +4093,20 @@ class Download(unittest.TestCase):
             check=True, capture_output=True,
         )
         asset = folder / f"marmot-agent-{target}.tar.gz"
+        if strip_schema:
+            repack = m.dir / "repack-core"
+            shutil.rmtree(repack, ignore_errors=True)
+            repack.mkdir(parents=True)
+            subprocess.run(["tar", "-xzf", str(asset), "-C", str(repack)], check=True)
+            schema = repack / f"marmot-agent-{target}/fixtures/socket/schema.json"
+            if schema.exists():
+                schema.unlink()
+            subprocess.run(["tar", "-czf", str(asset), "-C", str(repack), f"marmot-agent-{target}"], check=True)
+            shutil.rmtree(repack)
         digest = hashlib.sha256(asset.read_bytes()).hexdigest()
         if tamper:
             digest = ("0" if digest[0] != "0" else "1") + digest[1:]
         (folder / "SHA256SUMS").write_text(f"{digest}  {asset.name}\n")
-        if protocol is not None:
-            (folder / "latest.json").write_text(json.dumps({
-                "track": "marmot-agent",
-                "tag": "v1.2.3",
-                "version": "1.2.3",
-                "socket_protocol": protocol,
-            }) + "\n")
         return f"file://{m.dir}/releases"
 
     def connector_release(
@@ -4197,7 +4200,7 @@ class Download(unittest.TestCase):
         ):
             with self.subTest(track=track):
                 m = Machine(self)
-                url = self.release(m, protocol="marmot.agent-control.v3")
+                url = self.release(m)
                 tag = f"{track}-v0.1.1"
                 self.connector_release(m, track, tag, "0.1.1", protocol="marmot.agent-control.v3")
                 m.run(
@@ -4210,7 +4213,7 @@ class Download(unittest.TestCase):
 
     def test_connector_version_checksum_mismatch_leaves_install_untouched(self):
         m = Machine(self)
-        url = self.release(m, protocol="marmot.agent-control.v3")
+        url = self.release(m)
         self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", tamper=True)
         result = m.run(
             "claude-code",
@@ -4230,7 +4233,7 @@ class Download(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 m = Machine(self)
-                url = self.release(m, protocol="marmot.agent-control.v3")
+                url = self.release(m)
                 self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", **kwargs)
                 result = m.run(
                     "claude-code",
@@ -4245,7 +4248,7 @@ class Download(unittest.TestCase):
 
     def test_connector_autodiscovery_picks_newest_compatible_newer_than_bundled(self):
         m = Machine(self)
-        url = self.release(m, protocol="marmot.agent-control.v3")
+        url = self.release(m)
         self.connector_release(m, "claude-code", "claude-code-v0.2.0", "0.2.0", protocol="marmot.agent-control.v4")
         self.connector_release(m, "claude-code", "claude-code-v0.1.3", "0.1.3", protocol="marmot.agent-control.v3", prerelease=True)
         self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
@@ -4273,7 +4276,7 @@ class Download(unittest.TestCase):
 
     def test_connector_autodiscovery_keeps_bundled_when_no_newer_standalone(self):
         m = Machine(self)
-        url = self.release(m, protocol="marmot.agent-control.v3")
+        url = self.release(m)
         api = m.dir / "releases.json"
         # Neither tag has a tarball on disk: proving auto-discovery skips equal/older standalone releases
         # instead of downloading or downgrading the bundled 0.1.0 connector.
@@ -4292,7 +4295,7 @@ class Download(unittest.TestCase):
     def test_missing_core_manifest_fails_closed(self):
         # Auto-discovery keeps bundled connector when the core release has no latest.json.
         m = Machine(self)
-        url = self.release(m, protocol=None)
+        url = self.release(m, strip_schema=True)
         self.connector_release(m, "claude-code", "claude-code-v0.2.0", "0.2.0", protocol="marmot.agent-control.v4")
         api = m.dir / "releases.json"
         api.write_text(json.dumps([{"tag_name": "claude-code-v0.2.0"}]))
@@ -4306,7 +4309,7 @@ class Download(unittest.TestCase):
 
         # Explicit --connector-version is refused when the core release declares no socket_protocol.
         m2 = Machine(self)
-        url2 = self.release(m2, protocol=None)
+        url2 = self.release(m2, strip_schema=True)
         self.connector_release(m2, "claude-code", "claude-code-v0.2.0", "0.2.0", protocol="marmot.agent-control.v4")
         res = m2.run(
             "claude-code",
@@ -4322,7 +4325,7 @@ class Download(unittest.TestCase):
     def test_binary_connector_version_uses_binary_manifest_not_checkout(self):
         # A v4 binary run from this v3 checkout must reject a v3 connector and accept a v4 connector.
         m = Machine(self)
-        url = self.release(m, protocol="marmot.agent-control.v3")
+        url = self.release(m)
         self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
         self.connector_release(m, "claude-code", "claude-code-v0.2.0", "0.2.0", protocol="marmot.agent-control.v4")
         v4_dir = m.dir / "v4-release"
@@ -4351,7 +4354,7 @@ class Download(unittest.TestCase):
 
         # A bare --binary with no adjacent latest.json refuses --connector-version instead of reading the checkout.
         m2 = Machine(self)
-        url2 = self.release(m2, protocol="marmot.agent-control.v3")
+        url2 = self.release(m2)
         self.connector_release(m2, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
         bare = m2.run(
             "claude-code",
@@ -4365,7 +4368,7 @@ class Download(unittest.TestCase):
 
     def test_connector_autodiscovery_follows_pagination(self):
         m = Machine(self)
-        url = self.release(m, protocol="marmot.agent-control.v3")
+        url = self.release(m)
         self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
         self.connector_release(m, "claude-code", "claude-code-v0.1.2", "0.1.2", protocol="marmot.agent-control.v3")
         page1 = m.dir / "page1.json"
@@ -4413,7 +4416,7 @@ exec "{real_curl}" "$@"
     def test_connector_autodiscovery_falls_back_on_download_error_but_fails_on_bad_checksum(self):
         # Missing tarball in discovery warns and falls back to bundled 0.1.0.
         m = Machine(self)
-        url = self.release(m, protocol="marmot.agent-control.v3")
+        url = self.release(m)
         self.connector_release(m, "claude-code", "claude-code-v0.1.2", "0.1.2", omit_tarball=True)
         api = m.dir / "releases.json"
         api.write_text(json.dumps([{"tag_name": "claude-code-v0.1.2"}]))
@@ -4428,7 +4431,7 @@ exec "{real_curl}" "$@"
 
         # Tampered checksum in discovery still aborts hard.
         m2 = Machine(self)
-        url2 = self.release(m2, protocol="marmot.agent-control.v3")
+        url2 = self.release(m2)
         self.connector_release(m2, "claude-code", "claude-code-v0.1.2", "0.1.2", tamper=True)
         api2 = m2.dir / "releases.json"
         api2.write_text(json.dumps([{"tag_name": "claude-code-v0.1.2"}]))
@@ -4459,6 +4462,120 @@ exec "{real_curl}" "$@"
         dry = m.run("claude-code", *m.args("claude-code", "--dry-run", "--connector-version", "claude-code-v0.1.1"))
         self.assertIn("would download marmot-agent-claude-code.tar.gz (claude-code-v0.1.1)", dry.stdout)
         self.assertEqual(m.files(), [])
+
+    def test_unpacked_core_archive_verifies_connector_version(self):
+        # Running an installer from an unpacked core archive verifies --connector-version against
+        # the protocol declaration inside the archive, without needing a separate latest.json.
+        target = subprocess.run(
+            ["bash", "-c", f'. "{HERE}/lib.sh"; OS=$(uname -s); MA_MACHINE=$(uname -m); release_target'],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        m = Machine(self)
+        dist = m.dir / "dist"
+        subprocess.run(
+            [str(ROOT / "tools/release/package.sh"), str(m.core), target, str(dist)],
+            check=True, capture_output=True,
+        )
+        unpack = m.dir / "unpacked"
+        unpack.mkdir()
+        subprocess.run(
+            ["tar", "-xzf", str(dist / f"marmot-agent-{target}.tar.gz"), "-C", str(unpack)],
+            check=True,
+        )
+        unpacked_root = unpack / f"marmot-agent-{target}"
+        unpacked_install = unpacked_root / "install"
+
+        self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
+        self.connector_release(m, "claude-code", "claude-code-v0.2.0", "0.2.0", protocol="marmot.agent-control.v4")
+        releases_url = f"file://{m.dir}/releases"
+
+        # Incompatible connector pin is refused before touching the install.
+        bad = m.run(
+            "claude-code",
+            *m.args("claude-code", "--connector-version", "claude-code-v0.2.0", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": releases_url},
+            here=unpacked_install,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("speaks marmot.agent-control.v4, but marmot-agent speaks marmot.agent-control.v3", bad.stderr)
+        self.assertFalse((m.data / "lib").exists())
+
+        # Compatible connector pin succeeds from the unpacked archive.
+        m.run(
+            "claude-code",
+            *m.args("claude-code", "--connector-version", "claude-code-v0.1.1", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": releases_url},
+            here=unpacked_install,
+        )
+        installed_pkg = json.loads((m.data / "lib/packages/claude-code/package.json").read_text())
+        self.assertEqual(installed_pkg["version"], "0.1.1")
+
+        # Stripping protocol metadata from the unpacked archive still fails closed.
+        m2 = Machine(self)
+        self.connector_release(m2, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
+        schema = unpacked_root / "fixtures/socket/schema.json"
+        if schema.exists():
+            schema.unlink()
+        missing = m2.run(
+            "claude-code",
+            *m2.args("claude-code", "--connector-version", "claude-code-v0.1.1", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": f"file://{m2.dir}/releases"},
+            here=unpacked_install,
+            check=False,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("marmot-agent declares no socket_protocol", missing.stderr)
+        self.assertFalse((m2.data / "lib").exists())
+
+    def test_default_download_rollover_verifies_against_downloaded_archive(self):
+        # If /releases/latest/download rolls over to a newer protocol after the archive and
+        # SHA256SUMS are fetched, compatibility checks still use the downloaded archive's protocol.
+        target = subprocess.run(
+            ["bash", "-c", f'. "{HERE}/lib.sh"; OS=$(uname -s); MA_MACHINE=$(uname -m); release_target'],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        m = Machine(self)
+        latest_dir = m.dir / "releases/latest/download"
+        latest_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [str(ROOT / "tools/release/package.sh"), str(m.core), target, str(latest_dir)],
+            check=True, capture_output=True,
+        )
+        asset = latest_dir / f"marmot-agent-{target}.tar.gz"
+        digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+        (latest_dir / "SHA256SUMS").write_text(f"{digest}  {asset.name}\n")
+        # Simulate latest.json belonging to the next release (v4) after rollover.
+        (latest_dir / "latest.json").write_text(json.dumps({
+            "track": "marmot-agent",
+            "tag": "v2.0.0",
+            "version": "2.0.0",
+            "socket_protocol": "marmot.agent-control.v4",
+        }) + "\n")
+
+        self.connector_release(m, "claude-code", "claude-code-v0.1.1", "0.1.1", protocol="marmot.agent-control.v3")
+        self.connector_release(m, "claude-code", "claude-code-v0.2.0", "0.2.0", protocol="marmot.agent-control.v4")
+        releases_url = f"file://{m.dir}/releases"
+
+        # v4 connector must be refused because the downloaded archive speaks v3, even though latest.json says v4.
+        bad = m.run(
+            "claude-code",
+            *m.args("claude-code", "--connector-version", "claude-code-v0.2.0", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": releases_url},
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("speaks marmot.agent-control.v4, but marmot-agent speaks marmot.agent-control.v3", bad.stderr)
+        self.assertFalse((m.data / "lib").exists())
+
+        # v3 connector succeeds against the downloaded v3 archive despite the rolled-over v4 latest.json.
+        m.run(
+            "claude-code",
+            *m.args("claude-code", "--connector-version", "claude-code-v0.1.1", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": releases_url},
+        )
+        installed_pkg = json.loads((m.data / "lib/packages/claude-code/package.json").read_text())
+        self.assertEqual(installed_pkg["version"], "0.1.1")
 
 
 def verify_units(test: unittest.TestCase, units: list) -> None:
