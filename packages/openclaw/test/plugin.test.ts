@@ -129,3 +129,10 @@ test("media OpenClaw sends through the channel goes as its caption, then its fil
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("conformance-sdk exports every plugin SDK symbol that sdk-stub exports", async () => {
+  const stub = await import("./sdk-stub.ts");
+  const conformance = await import("./conformance-sdk.ts");
+  const missing = Object.keys(stub).filter((name) => !(name in conformance));
+  assert.deepEqual(missing, [], "test/conformance-sdk.ts must export every openclaw/plugin-sdk symbol");
+});
