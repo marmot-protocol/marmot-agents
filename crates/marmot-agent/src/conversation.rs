@@ -844,16 +844,23 @@ impl Conversation {
         if !self.holds(&heard.chat.group, &heard.author, right) {
             return self.not_allowed(&heard, &chat, right);
         }
-        let target = heard
+        let target_key = heard
             .target
             .as_ref()
             .and_then(|t| self.item_by_first(&heard.chat.group, t));
-        if heard.target.is_some() && target.is_none() {
+        if heard.target.is_some() && target_key.is_none() {
             return self.refuse_now(&heard, &chat, Refusal::new(Reason::UnknownItem));
         }
         let answering = matches!(asked, Asked::Choice { .. } | Asked::Questions { .. });
-        let answers = target.clone().filter(|_| answering);
-        let target = target.map(|key| self.saved.items[&key].clone());
+        let session_control = matches!(
+            asked,
+            Asked::Set { .. } | Asked::Own { .. } | Asked::NewSession
+        );
+        let current_session = session_control
+            && target_key.is_some()
+            && self.current_session(&chat.id.0) == target_key;
+        let answers = target_key.clone().filter(|_| answering);
+        let target = target_key.map(|key| self.saved.items[&key].clone());
         // A Stop in a subagent's thread stops that subagent and those it started (D-149).
         let subagent = (target.as_ref())
             .filter(|_| matches!(asked, Asked::Interrupt))
@@ -869,9 +876,9 @@ impl Conversation {
                 Some(Reason::AlreadyAnswered)
             } else if answering && !waiting {
                 Some(Reason::NotWaiting)
-            } else if !record.open() && !joined_item(record) {
-                // The core's own session item is finished as it is sent, and still offers what
-                // can be set before a session starts (D-175).
+            } else if !record.open() && !current_session {
+                // `set`, `own` and `new_session` act on the chat's current session item whatever
+                // its state, including the core's joined item and an ended session (D-175, D-190).
                 Some(Reason::NothingToDo)
             } else {
                 None

@@ -1158,6 +1158,136 @@ fn a_request_about_a_finished_item_does_nothing() {
     ));
 }
 
+// D-190 (#282): `set`, `own` and `new_session` act on the chat's current session item whatever its
+// state, including after its session has ended; `interrupt` and older session items keep the
+// finished-item rule.
+#[test]
+fn session_controls_act_on_the_current_session_item_after_it_ends() {
+    let mut talk = conversation(Saved::default());
+    let g = GroupKey::from("g-direct");
+    let (_, joined_key, _) = the_item(&mut talk, |t| t.chat_members(&g, keys(&[AGENT, OWNER])));
+    talk.sent(&joined_key, EventKey::from("e-join"));
+
+    let prompt = the_prompt(talk.heard(heard(direct(), "e1", OWNER, "hello")));
+    let chat = prompt.chat.id.0.clone();
+    let session_event = |item: &str, session: &str, state: State| {
+        let mut header = event(item, state, Body::Session(body::Session::default()))
+            .header()
+            .clone();
+        header.session = Some(session.into());
+        header.turn = None;
+        AgentEvent::new(header, Body::Session(body::Session::default()), None).unwrap()
+    };
+
+    sent(
+        &mut talk,
+        &chat,
+        session_event("s1", "th1", State::Running),
+        "e-s1",
+    );
+    assert_eq!(
+        the_item(&mut talk, |t| t
+            .emitted(emitted(&chat, session_event("s1", "th1", State::Done))))
+        .2
+        .version,
+        2
+    );
+
+    let set = request(
+        direct(),
+        "r-set",
+        OWNER,
+        Some("e-s1"),
+        Asked::Set {
+            setting: "model".into(),
+            value: "o3".into(),
+        },
+    );
+    assert!(matches!(
+        talk.asked(set).as_slice(),
+        [Act::Control(c)] if matches!(
+            &c.action,
+            Action::Set { session, setting, value }
+                if session == &SessionId::from("th1") && setting == "model" && value == "o3"
+        )
+    ));
+
+    let own = request(
+        direct(),
+        "r-own",
+        OWNER,
+        Some("e-s1"),
+        Asked::Own {
+            id: "compact".into(),
+        },
+    );
+    assert!(matches!(
+        talk.asked(own).as_slice(),
+        [Act::Control(c)] if matches!(
+            &c.action,
+            Action::Own { session, id }
+                if session == &SessionId::from("th1") && id == "compact"
+        )
+    ));
+
+    let fresh = request(direct(), "r-new", OWNER, Some("e-s1"), Asked::NewSession);
+    assert!(matches!(
+        talk.asked(fresh).as_slice(),
+        [Act::Control(c)] if matches!(
+            &c.action,
+            Action::NewSession { session, .. }
+                if session.as_ref() == Some(&SessionId::from("th1"))
+        )
+    ));
+
+    let stop = request(direct(), "r-stop", OWNER, Some("e-s1"), Asked::Interrupt);
+    assert!(is_refused(
+        &the_item(&mut talk, |t| t.asked(stop)).2,
+        "nothing_to_do"
+    ));
+
+    // Once a newer session takes its place, older ended session items — including the core's
+    // joined item — are refused as `nothing_to_do`.
+    sent(
+        &mut talk,
+        &chat,
+        session_event("s2", "th2", State::Running),
+        "e-s2",
+    );
+    for (id, target, asked) in [
+        (
+            "r-old-set",
+            "e-s1",
+            Asked::Set {
+                setting: "model".into(),
+                value: "o3".into(),
+            },
+        ),
+        (
+            "r-old-own",
+            "e-s1",
+            Asked::Own {
+                id: "compact".into(),
+            },
+        ),
+        ("r-old-new", "e-s1", Asked::NewSession),
+        (
+            "r-old-join",
+            "e-join",
+            Asked::Set {
+                setting: "model".into(),
+                value: "o3".into(),
+            },
+        ),
+    ] {
+        let req = request(direct(), id, OWNER, Some(target), asked);
+        assert!(
+            is_refused(&the_item(&mut talk, |t| t.asked(req)).2, "nothing_to_do"),
+            "{id} targeting older session item {target} should be refused"
+        );
+    }
+}
+
 // Codex puts a file edit's whole diff in the item, so a large diff is cut like large output,
 // and text that JSON escapes heavily still ends under the limit (D-057).
 #[test]
