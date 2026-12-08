@@ -43,7 +43,8 @@ macro_rules! with_scenarios {
             new_session_unnamed,
             folder,
             send_file,
-            settings
+            settings,
+            context
         );
     };
 }
@@ -987,6 +988,56 @@ pub async fn settings<S: Subject>(subject: S) -> Result<(), Violation> {
             return Err(broke("L1", "the setting was never settled"));
         }
         run.drain(Duration::from_millis(20)).await;
+    }
+    run.end().await
+}
+
+/// Context window usage on the session item (D-197): absent when the harness reports nothing, and
+/// present with `{used, size}` after a turn where the harness reports both numbers.
+pub async fn context<S: Subject>(subject: S) -> Result<(), Violation> {
+    let mut run = Run::start(subject).await;
+    let plain = taken(run.prompt("c-1", "hello").await?, "the first prompt")?;
+    run.wait("L2", "the first turn's end", ended_turn_of(&plain))
+        .await?;
+    let saw_context = |seen: &[Emitted]| {
+        seen.iter().rev().find_map(|e| match e.event.body() {
+            Body::Session(s) if e.chat.as_ref().is_some_and(|c| c.0 == "c-1") => Some(s.context),
+            _ => None,
+        })
+    };
+    if let Some(Some(ctx)) = saw_context(&run.seen) {
+        return Err(broke(
+            "D-197",
+            format!("session reported context when the harness sent none: {ctx:?}"),
+        ));
+    }
+
+    let with_ctx = taken(run.prompt("c-1", "#context").await?, "the context prompt")?;
+    run.wait("L2", "the context turn's end", ended_turn_of(&with_ctx))
+        .await?;
+    let expected = marmot_agent_events::body::Context {
+        used: 12_000,
+        size: 200_000,
+    };
+    if run.subject.reports_context() {
+        let deadline = tokio::time::Instant::now() + run.patience;
+        while saw_context(&run.seen) != Some(Some(expected)) {
+            if tokio::time::Instant::now() > deadline {
+                return Err(broke(
+                    "D-197",
+                    format!(
+                        "session context did not reach {expected:?}; last seen: {:?}",
+                        saw_context(&run.seen)
+                    ),
+                ));
+            }
+            run.drain(Duration::from_millis(20)).await;
+        }
+    } else if let Some(Some(ctx)) = saw_context(&run.seen) {
+        return Err(broke(
+            "D-197",
+            format!("driver that reports no context emitted: {ctx:?}"),
+        ));
     }
     run.end().await
 }

@@ -434,6 +434,10 @@ struct Record {
     /// longer had the `task` item: it goes in the main chat (D-142).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     main_chat: bool,
+    /// For a session item: the latest mid-turn `context`-only edit held back until fill moves by
+    /// at least [`CONTEXT_STEP_PERCENT`] percentage points or the turn ends (D-198).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_session: Option<AgentEvent>,
 }
 
 /// Something queued to be sent to a group.
@@ -1253,6 +1257,8 @@ impl Conversation {
         let subagent = (header.subagent.as_ref())
             .filter(|_| self.capabilities.subagents)
             .map(|task| format!("{chat}/{}", task.as_str()));
+        let turn_open =
+            matches!(emitted.event.body(), Body::Session(_)) && self.has_open_turn(&chat);
         let record = self.saved.items.entry(key.clone()).or_insert_with(|| {
             let (first, first_token, version, thread) =
                 match self.saved.forgotten.iter().position(|f| f.key == key) {
@@ -1276,12 +1282,24 @@ impl Conversation {
                 subagent: None,
                 thread,
                 main_chat: false,
+                held_session: None,
             }
         });
         if record.first.is_none() && record.subagent.is_none() {
             record.subagent = subagent;
         }
+        // Hold mid-turn `context`-only session edits until fill moves by a coarse step or the
+        // turn ends, so a burst of updates does not flood the encrypted group chat (D-198).
+        if record.version > 0
+            && emitted.settles.is_empty()
+            && turn_open
+            && should_hold_context_edit(&record.last, &emitted.event)
+        {
+            record.held_session = Some(emitted.event);
+            return Vec::new();
+        }
         let was_waiting = record.last.header().state == State::Waiting;
+        record.held_session = None;
         record.last = emitted.event.clone();
         if record.started_by.is_none() {
             record.started_by = started_by;
@@ -1386,6 +1404,42 @@ impl Conversation {
             }
         }
         self.keep_track(key, open);
+        if matches!(emitted.event.body(), Body::Turn(_)) && !open && !self.has_open_turn(&chat) {
+            acts.extend(self.flush_held_sessions(&chat, &group));
+        }
+        acts
+    }
+
+    /// Whether a main-chat turn is currently open in `chat` (subagent turns do not count).
+    fn has_open_turn(&self, chat: &str) -> bool {
+        self.saved.items.values().any(|r| {
+            r.chat == chat
+                && r.subagent.is_none()
+                && matches!(r.last.body(), Body::Turn(_))
+                && r.open()
+        })
+    }
+
+    /// Flushes any mid-turn `context`-only session edits held for `chat` once its turn ends (D-198).
+    fn flush_held_sessions(&mut self, chat: &str, group: &GroupKey) -> Vec<Act> {
+        let keys: Vec<String> = self
+            .saved
+            .items
+            .iter()
+            .filter(|(_, r)| r.chat == chat && r.held_session.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut acts = Vec::new();
+        for key in keys {
+            let Some(record) = self.saved.items.get_mut(&key) else {
+                continue;
+            };
+            let Some(held) = record.held_session.take() else {
+                continue;
+            };
+            record.last = held.clone();
+            acts.extend(self.queue_versions(&key, group, held, Vec::new(), None));
+        }
         acts
     }
 
@@ -2455,6 +2509,9 @@ impl Conversation {
             mid_turn: self.capabilities.mid_turn,
             files_in: self.capabilities.files_in,
         });
+        // D-197: `context.size` is strictly positive when set; drop malformed zero-size context
+        // from any connector so apps never divide by zero.
+        session.context = session.context.filter(|c| c.size > 0);
     }
 
     /// Who is in `group` now, as MDK lists its members, the agent among them. The chat's session
@@ -2471,7 +2528,8 @@ impl Conversation {
         // Kept, so a session of a state from before stays the chat's once it ends.
         self.saved.current.insert(chat.clone(), key.clone());
         let record = &self.saved.items[&key];
-        let Body::Session(was) = record.last.body() else {
+        let base = record.held_session.as_ref().unwrap_or(&record.last);
+        let Body::Session(was) = base.body() else {
             return Vec::new();
         };
         let mut session = was.clone();
@@ -2491,13 +2549,15 @@ impl Conversation {
             return Vec::new();
         }
         let event = AgentEvent::new(
-            record.last.header().clone(),
+            base.header().clone(),
             Body::Session(session),
-            record.last.native().cloned(),
+            base.native().cloned(),
         )
         .expect("a session item repeats no secret");
         let group = record.group.clone();
-        self.saved.items.get_mut(&key).expect("found").last = event.clone();
+        let record = self.saved.items.get_mut(&key).expect("found");
+        record.held_session = None;
+        record.last = event.clone();
         self.queue_versions(&key, &group, event, Vec::new(), None)
     }
 
@@ -2664,6 +2724,15 @@ impl Conversation {
             .filter(|(_, r)| r.open())
             .map(|(k, _)| k.clone())
             .collect();
+        // Fold any held mid-turn session edit into `record.last` before closing open items so
+        // closing a turn does not flush a redundant running edit right before cancellation.
+        for key in &open {
+            if let Some(record) = self.saved.items.get_mut(key)
+                && let Some(held) = record.held_session.take()
+            {
+                record.last = held;
+            }
+        }
         let mut acts = Vec::new();
         for key in open {
             let record = &self.saved.items[&key];
@@ -2779,6 +2848,48 @@ fn welcome(queued: &Queued) -> bool {
 /// (D-175).
 fn joined_item(record: &Record) -> bool {
     matches!(record.last.body(), Body::Session(_)) && record.last.header().session.is_none()
+}
+
+/// Percentage-point step before a mid-turn `context`-only session edit goes out (D-198).
+const CONTEXT_STEP_PERCENT: u128 = 5;
+
+/// Whether `next` is a mid-turn `session` edit whose only change from `last_sent` is `context`
+/// moving by less than [`CONTEXT_STEP_PERCENT`] percentage points (D-198).
+fn should_hold_context_edit(last_sent: &AgentEvent, next: &AgentEvent) -> bool {
+    let (Body::Session(was), Body::Session(now)) = (last_sent.body(), next.body()) else {
+        return false;
+    };
+    let (h_was, h_now) = (last_sent.header(), next.header());
+    if h_was.state != State::Running
+        || h_now.state != State::Running
+        || h_was.title != h_now.title
+        || h_was.text != h_now.text
+        || h_was.session != h_now.session
+    {
+        return false;
+    }
+    if was.context == now.context {
+        return false;
+    }
+    let mut was_without = was.clone();
+    let mut now_without = now.clone();
+    was_without.context = None;
+    now_without.context = None;
+    if was_without != now_without {
+        return false;
+    }
+    match (was.context, now.context) {
+        (Some(a), Some(b)) if a.size == b.size && a.size > 0 => {
+            let pct_a = u128::from(a.used) * 100 / u128::from(a.size);
+            let pct_b = u128::from(b.used) * 100 / u128::from(b.size);
+            pct_b.abs_diff(pct_a) < CONTEXT_STEP_PERCENT
+        }
+        (None, Some(b)) if b.size > 0 => {
+            let pct_b = u128::from(b.used) * 100 / u128::from(b.size);
+            pct_b < CONTEXT_STEP_PERCENT
+        }
+        _ => false,
+    }
 }
 
 /// A notice of the core's own, to send: the first and only version of an item of its own.

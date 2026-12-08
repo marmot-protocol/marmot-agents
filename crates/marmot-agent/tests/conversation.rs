@@ -5646,3 +5646,359 @@ fn skipped_attachment_filename_cannot_bypass_approval_authorization() {
         "expected not_allowed notice, got {acts:?}"
     );
 }
+
+// D-198: mid-turn `context`-only session edits are held back until fill moves by at least 5
+// percentage points (or `size` changes), and any held edit is flushed once when the turn ends.
+// Out-of-turn updates and edits that also change another session field go out immediately.
+#[test]
+fn context_only_session_edits_are_throttled_mid_turn_and_flushed_at_turn_end() {
+    let mut talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights(),
+        capabilities(),
+        Saved::default(),
+    );
+    let prompt = the_prompt(talk.heard(heard(direct(), "e-msg", OWNER, "hi")));
+    let chat = prompt.chat.id.0;
+
+    // Initial session item (no context) goes out immediately.
+    let mut s = session_item(false);
+    let shown = sent(
+        &mut talk,
+        &chat,
+        event("s1", State::Running, Body::Session(s.clone())),
+        "e-s1",
+    );
+    assert_eq!(session_of(&shown).context, None);
+
+    // Start a turn in the main chat.
+    let turn_start = event(
+        "t1",
+        State::Running,
+        Body::Turn(body::Turn {
+            started_by: body::StartedBy::User,
+            duration_ms: None,
+            usage: None,
+        }),
+    );
+    sent(&mut talk, &chat, turn_start, "e-t1");
+
+    let send_ctx = |talk: &mut Conversation, s: &mut body::Session, used: u64, size: u64| {
+        s.context = Some(body::Context { used, size });
+        talk.emitted(Emitted {
+            event: event("s1", State::Running, Body::Session(s.clone())),
+            chat: Some(ChatId::from(chat.as_str())),
+            prompts: Vec::new(),
+            settles: Vec::new(),
+        })
+    };
+
+    // Burst of 1%..4% updates produces zero session edits.
+    for pct in 1..=4 {
+        assert!(
+            send_ctx(&mut talk, &mut s, pct * 1_000, 100_000).is_empty(),
+            "update at {pct}% should be held"
+        );
+    }
+
+    // Crossing the 5-point step sends one edit at 5%.
+    let acts = send_ctx(&mut talk, &mut s, 5_000, 100_000);
+    assert_eq!(acts.len(), 1);
+    let (_, Sending::Item { key, item }) = sends(&talk, acts).pop().expect("queued") else {
+        panic!("expected session edit");
+    };
+    assert_eq!(
+        session_of(&item).context,
+        Some(body::Context {
+            used: 5_000,
+            size: 100_000,
+        })
+    );
+    talk.sent(&key, EventKey::from("e-s1-v2"));
+
+    // 6%..9% are all held; 10% sends one edit; 12% is held until turn end.
+    for pct in 6..=9 {
+        assert!(send_ctx(&mut talk, &mut s, pct * 1_000, 100_000).is_empty());
+    }
+    let acts = send_ctx(&mut talk, &mut s, 10_000, 100_000);
+    assert_eq!(acts.len(), 1);
+    let (_, Sending::Item { key, item }) = sends(&talk, acts).pop().expect("queued") else {
+        panic!("expected session edit");
+    };
+    assert_eq!(
+        session_of(&item).context,
+        Some(body::Context {
+            used: 10_000,
+            size: 100_000,
+        })
+    );
+    talk.sent(&key, EventKey::from("e-s1-v3"));
+
+    assert!(send_ctx(&mut talk, &mut s, 12_000, 100_000).is_empty());
+
+    // Ending the turn queues the turn close AND flushes the held 12% session edit.
+    let turn_end = event(
+        "t1",
+        State::Done,
+        Body::Turn(body::Turn {
+            started_by: body::StartedBy::User,
+            duration_ms: Some(10),
+            usage: None,
+        }),
+    );
+    let acts = talk.emitted(Emitted {
+        event: turn_end,
+        chat: Some(ChatId::from(chat.as_str())),
+        prompts: Vec::new(),
+        settles: Vec::new(),
+    });
+    assert_eq!(acts.len(), 2, "turn close + flushed session edit");
+    let drained = sends(&talk, acts);
+    assert_eq!(drained.len(), 2);
+    let Sending::Item {
+        key: key1,
+        item: item1,
+    } = &drained[0].1
+    else {
+        panic!("expected turn close");
+    };
+    assert!(matches!(item1.event.body(), Body::Turn(_)));
+    talk.sent(key1, EventKey::from("e-t1-v2"));
+
+    let Sending::Item {
+        key: key2,
+        item: item2,
+    } = &drained[1].1
+    else {
+        panic!("expected flushed session edit");
+    };
+    assert_eq!(
+        session_of(item2).context,
+        Some(body::Context {
+            used: 12_000,
+            size: 100_000,
+        })
+    );
+    talk.sent(key2, EventKey::from("e-s1-v4"));
+
+    // Outside a turn, even a 1% update goes out immediately.
+    let acts = send_ctx(&mut talk, &mut s, 13_000, 100_000);
+    assert_eq!(acts.len(), 1);
+    let (_, Sending::Item { key, item }) = sends(&talk, acts).pop().expect("queued") else {
+        panic!("expected out-of-turn session edit");
+    };
+    assert_eq!(
+        session_of(&item).context,
+        Some(body::Context {
+            used: 13_000,
+            size: 100_000,
+        })
+    );
+    talk.sent(&key, EventKey::from("e-s1-v5"));
+}
+
+// D-198: a mid-turn edit that changes another session field (such as `title`) alongside a small
+// `context` delta is sent immediately, and clears any previously held `context`-only edit.
+#[test]
+fn non_context_session_change_mid_turn_sends_immediately_and_clears_held_edit() {
+    let mut talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights(),
+        capabilities(),
+        Saved::default(),
+    );
+    let prompt = the_prompt(talk.heard(heard(direct(), "e-msg", OWNER, "hi")));
+    let chat = prompt.chat.id.0;
+
+    let mut s = session_item(false);
+    sent(
+        &mut talk,
+        &chat,
+        event("s1", State::Running, Body::Session(s.clone())),
+        "e-s1",
+    );
+    sent(
+        &mut talk,
+        &chat,
+        event(
+            "t1",
+            State::Running,
+            Body::Turn(body::Turn {
+                started_by: body::StartedBy::User,
+                duration_ms: None,
+                usage: None,
+            }),
+        ),
+        "e-t1",
+    );
+
+    // Small context update (2%) is held.
+    s.context = Some(body::Context {
+        used: 2_000,
+        size: 100_000,
+    });
+    assert!(
+        talk.emitted(Emitted {
+            event: event("s1", State::Running, Body::Session(s.clone())),
+            chat: Some(ChatId::from(chat.as_str())),
+            prompts: Vec::new(),
+            settles: Vec::new(),
+        })
+        .is_empty()
+    );
+
+    // Changing `title` sends immediately with the 2% context.
+    s.title = Some("Renamed".into());
+    let shown = sent(
+        &mut talk,
+        &chat,
+        event("s1", State::Running, Body::Session(s)),
+        "e-s1-v2",
+    );
+    assert_eq!(session_of(&shown).title.as_deref(), Some("Renamed"));
+    assert_eq!(
+        session_of(&shown).context,
+        Some(body::Context {
+            used: 2_000,
+            size: 100_000,
+        })
+    );
+
+    // Ending the turn produces only the turn close (no stale held edit).
+    let acts = talk.emitted(Emitted {
+        event: event(
+            "t1",
+            State::Done,
+            Body::Turn(body::Turn {
+                started_by: body::StartedBy::User,
+                duration_ms: Some(10),
+                usage: None,
+            }),
+        ),
+        chat: Some(ChatId::from(chat.as_str())),
+        prompts: Vec::new(),
+        settles: Vec::new(),
+    });
+    assert_eq!(acts.len(), 1);
+}
+
+// D-197: a held mid-turn context edit survives a save/reload of `Saved`, is folded into a
+// `chat_members` rights edit (clearing the held edit), and is folded into `driver_stopped`
+// cancellation without emitting an extra running edit.
+#[test]
+fn held_context_edit_survives_restart_and_folds_into_members_and_stop() {
+    let mut talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights(),
+        capabilities(),
+        Saved::default(),
+    );
+    let g = group().group;
+    let (_, join_key, _) = the_item(&mut talk, |t| t.chat_members(&g, keys(&[AGENT, OWNER])));
+    talk.sent(&join_key, EventKey::from("e-join"));
+
+    let mut msg = heard(group(), "e-msg", OWNER, "@agent hi");
+    msg.mentions_agent = true;
+    let prompt = the_prompt(talk.heard(msg));
+    let chat = prompt.chat.id.0;
+
+    let mut s = session_item(false);
+    sent(
+        &mut talk,
+        &chat,
+        event("s1", State::Running, Body::Session(s.clone())),
+        "e-s1",
+    );
+    sent(
+        &mut talk,
+        &chat,
+        event(
+            "t1",
+            State::Running,
+            Body::Turn(body::Turn {
+                started_by: body::StartedBy::User,
+                duration_ms: None,
+                usage: None,
+            }),
+        ),
+        "e-t1",
+    );
+
+    // Hold a 2% context update mid-turn.
+    s.context = Some(body::Context {
+        used: 2_000,
+        size: 100_000,
+    });
+    assert!(
+        talk.emitted(Emitted {
+            event: event("s1", State::Running, Body::Session(s.clone())),
+            chat: Some(ChatId::from(chat.as_str())),
+            prompts: Vec::new(),
+            settles: Vec::new(),
+        })
+        .is_empty()
+    );
+
+    // Round-trip `Saved` through JSON: the held edit survives.
+    let saved_json = serde_json::to_string(talk.saved()).unwrap();
+    let restored: Saved = serde_json::from_str(&saved_json).unwrap();
+    let mut talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights(),
+        capabilities(),
+        restored,
+    );
+
+    // A membership/rights change folds the held 2% context into the rights edit and clears it.
+    let (_, key, edited) = the_item(&mut talk, |t| {
+        t.chat_members(&g, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    assert_eq!(
+        session_of(&edited).context,
+        Some(body::Context {
+            used: 2_000,
+            size: 100_000,
+        })
+    );
+    talk.sent(&key, EventKey::from("e-s1-v2"));
+
+    // Hold a second small update (3%) and then stop the driver: `driver_stopped` cancels the
+    // session with the 3% context directly, with no extra running edit.
+    s.context = Some(body::Context {
+        used: 3_000,
+        size: 100_000,
+    });
+    assert!(
+        talk.emitted(Emitted {
+            event: event("s1", State::Running, Body::Session(s)),
+            chat: Some(ChatId::from(chat.as_str())),
+            prompts: Vec::new(),
+            settles: Vec::new(),
+        })
+        .is_empty()
+    );
+    let acts = talk.ended();
+    let stopped = sends(&talk, acts);
+    let session_closes: Vec<_> = stopped
+        .into_iter()
+        .filter_map(|(_, sending)| match sending {
+            Sending::Item { item, .. } if matches!(item.event.body(), Body::Session(_)) => {
+                Some(*item)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(session_closes.len(), 1);
+    assert_eq!(session_closes[0].event.header().state, State::Cancelled);
+    assert_eq!(
+        session_of(&session_closes[0]).context,
+        Some(body::Context {
+            used: 3_000,
+            size: 100_000,
+        })
+    );
+}

@@ -197,6 +197,7 @@ impl Translator {
             }],
             commands: Vec::new(),
             title: k.title.clone(),
+            context: k.context,
             ..Session::default()
         };
         if self.subagent.is_some() {

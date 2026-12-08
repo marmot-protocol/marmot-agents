@@ -38,7 +38,7 @@ function frame(kind: string): void {
   out({ frame: kind });
 }
 
-const WORDS = ["#ask", "#quiz", "#sleep"] as const;
+const WORDS = ["#ask", "#quiz", "#sleep", "#context"] as const;
 
 /** Claude Code as the SDK presents it, playing a script for each message. */
 class Scripted implements QueryLike {
@@ -72,25 +72,37 @@ class Scripted implements QueryLike {
     this.wake?.();
   }
 
-  private words(text: string): void {
+  private words(text: string, usage?: Json): void {
+    const message: Json = {
+      id: `msg-${randomUUID()}`,
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: `Done: ${text}` }],
+    };
+    if (usage !== undefined) message["usage"] = usage;
     this.say({
       type: "assistant",
-      message: { id: `msg-${randomUUID()}`, type: "message", role: "assistant", content: [{ type: "text", text: `Done: ${text}` }] },
+      message,
       parent_tool_use_id: null,
       session_id: this.session,
       uuid: randomUUID(),
     });
   }
 
-  private end(error = false): void {
+  private end(error = false, modelUsage?: Json): void {
     const result: Json = { type: "result", subtype: "success", is_error: false, session_id: this.session, duration_ms: 1, usage: {} };
     if (error) Object.assign(result, { subtype: "error_during_execution", is_error: true });
+    if (modelUsage !== undefined) result["modelUsage"] = modelUsage;
     this.say(result);
   }
 
   private async turn(text: string): Promise<void> {
     this.say({ type: "system", subtype: "init", session_id: this.session, uuid: randomUUID(), model: "scripted", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] });
     const script = WORDS.find((w) => text.includes(w));
+    if (script === "#context") {
+      this.words(text, { input_tokens: 11900, output_tokens: 100 });
+      return this.end(false, { scripted: { contextWindow: 200000 } });
+    }
     if (script === "#sleep") {
       await new Promise<void>((r) => (this.interrupted = r));
       return this.end(true);

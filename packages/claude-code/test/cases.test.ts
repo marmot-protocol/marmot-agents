@@ -485,3 +485,67 @@ test("a new TodoWrite list after one finished in the same turn gets a fresh item
     ],
   );
 });
+
+test("closeSession clears context so a fresh session does not inherit stale usage", () => {
+  const translator = new Translator();
+  feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u1", model: "m-small", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u2", parent_tool_use_id: null, message: { content: [{ type: "text", text: "hi" }], usage: { input_tokens: 20_000, output_tokens: 100 } } } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u3", duration_ms: 1, usage: {}, modelUsage: { "m-small": { contextWindow: 200_000 } } } },
+  );
+  translator.closeSession();
+  const fresh = feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s2", uuid: "u4", model: "m-small", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+  );
+  const sessions = fresh.filter((e) => e.type === "session");
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0]?.body["context"], undefined);
+});
+
+test("changed('model', ...) clears stale contextWindow until the new model reports its own", () => {
+  const translator = new Translator();
+  feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u1", model: "m-200k", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u2", parent_tool_use_id: null, message: { content: [{ type: "text", text: "hi" }], usage: { input_tokens: 10_000, output_tokens: 0 } } } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u3", duration_ms: 1, usage: {}, modelUsage: { "m-200k": { contextWindow: 200_000 } } } },
+  );
+  const switched = translator.changed("model", "m-1m");
+  assert.equal(switched[0]?.body["context"], undefined);
+
+  // Next turn's init + assistant with the new model must NOT pair with the old 200k window.
+  const midTurn = feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u4", model: "m-1m", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u5", parent_tool_use_id: null, message: { content: [{ type: "text", text: "ok" }], usage: { input_tokens: 15_000, output_tokens: 0 } } } },
+  );
+  assert.deepEqual(midTurn.filter((e) => e.type === "session"), []);
+
+  // Result announces context with the new 1M window BEFORE closing the turn.
+  const done = feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u6", duration_ms: 1, usage: {}, modelUsage: { "m-200k": { contextWindow: 200_000 }, "m-1m": { contextWindow: 1_000_000 } } } },
+  );
+  assert.deepEqual(done.map((e) => e.type), ["session", "turn"]);
+  assert.deepEqual(done[0]?.body["context"], { used: 15_000, size: 1_000_000 });
+});
+
+test("synthetic assistant messages do not overwrite real context usage", () => {
+  const translator = new Translator();
+  feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u1", model: "m-1m", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u2", parent_tool_use_id: null, message: { model: "m-1m", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 31_402, output_tokens: 0 } } } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u3", duration_ms: 1, usage: {}, modelUsage: { "m-1m": { contextWindow: 1_000_000 } } } },
+  );
+  // A synthetic reply (e.g. `/context`) carries zero usage and must not zero out context.
+  const synth = feed(
+    translator,
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u4", model: "m-1m", permissionMode: "default", claude_code_version: "2.1.0", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "assistant", session_id: "s1", uuid: "u5", parent_tool_use_id: null, message: { model: "<synthetic>", content: [{ type: "text", text: "Context usage: 3%" }], usage: { input_tokens: 0, output_tokens: 0 } } } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u6", duration_ms: 1, usage: {} } },
+  );
+  assert.deepEqual(synth.filter((e) => e.type === "session"), []);
+});

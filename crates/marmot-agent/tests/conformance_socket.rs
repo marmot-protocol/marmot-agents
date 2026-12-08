@@ -423,6 +423,10 @@ impl Subject for OnSocket {
     fn never(&self) -> &'static str {
         "handle_message"
     }
+
+    fn reports_context(&self) -> bool {
+        matches!(self.connector, Connector::ClaudeCode)
+    }
 }
 
 // One test for each scenario a connector runs, for each connector. A scenario a connector leaves
@@ -459,7 +463,7 @@ macro_rules! run {
 // Chat isolation (S5), each request settled once (S1), what the next connection is handed (S1, S11,
 // S13) and a connection that drops after delivery and before the response (S4, S11), for each.
 conformance!(hermes, Connector::Hermes; one_turn, two_chats, answered_once, reconnect, dropped_after_delivery);
-conformance!(claude_code, Connector::ClaudeCode; one_turn, two_chats, answered_once, restart, reconnect, dropped_after_delivery);
+conformance!(claude_code, Connector::ClaudeCode; one_turn, two_chats, answered_once, restart, reconnect, dropped_after_delivery, context);
 conformance!(openclaw, Connector::OpenClaw; one_turn, two_chats, answered_once, reconnect);
 
 // OpenClaw's plugin sends the event that settles an answer before its response to it. When the

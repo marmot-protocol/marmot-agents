@@ -171,16 +171,20 @@ pub enum Script {
     /// Calls the driver's `send_file` tool with [`file_for`] the prompt, and goes on once it has
     /// the result. A harness the driver gives no such tool answers in words.
     File,
+    /// Reports context window fill (`used: 12000, size: 200000`) when the harness supports it,
+    /// then answers in words (D-197).
+    Context,
 }
 
 impl Script {
     /// The words, as a prompt carries them.
-    pub const WORDS: [(&str, Script); 5] = [
+    pub const WORDS: [(&str, Script); 6] = [
         ("#ask", Script::Ask),
         ("#quiz", Script::Quiz),
         ("#sleep", Script::Sleep),
         ("#die", Script::Die),
         ("#file", Script::File),
+        ("#context", Script::Context),
     ];
 
     /// What a prompt's text asks for.

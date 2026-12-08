@@ -226,7 +226,7 @@ impl Pi {
         }
         self.run = Some(run);
         match script {
-            Script::Reply => self.finish("ok", false, out),
+            Script::Reply | Script::Context => self.finish("ok", false, out),
             Script::File if !self.sends_files => self.finish("no send_file tool", false, out),
             Script::Die => out.die(),
             _ => {}

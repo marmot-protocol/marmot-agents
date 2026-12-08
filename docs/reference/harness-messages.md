@@ -428,7 +428,7 @@ the client.
 | `agent_message_chunk` | 27 | Part of a `message` item |
 | `tool_call` | 16 | A `tool` item |
 | `available_commands_update` | 15 | The `session` item's commands |
-| `usage_update` | 15 | Not sent: the context window's size and use, and a cost of 0 |
+| `usage_update` | 15 | The `session` item's `context` (`used` and `size`, [D-198](../decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits)); cost is ignored |
 | `config_option_update` | 12 | The `session` item's settings |
 | `user_message_chunk` | 1 | Not sent: only in the replay of `session/load`. OpenCode never echoes a prompt |
 

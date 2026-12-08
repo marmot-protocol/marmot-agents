@@ -74,6 +74,10 @@ impl Subject for OnFake {
     fn sends_files(&self) -> bool {
         true
     }
+
+    fn reports_context(&self) -> bool {
+        true
+    }
 }
 
 // One test for each scenario, made from the suite's one list of them.
