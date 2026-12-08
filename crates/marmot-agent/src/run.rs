@@ -454,6 +454,9 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     unread: BTreeMap<GroupKey, Again>,
     /// When to list the groups again, for a catch-up that MDK could not list them for.
     listing: Option<Again>,
+    /// For each pending invitation whose last decision failed: when to try again, and how long it
+    /// waited last.
+    invites: BTreeMap<GroupKey, Again>,
     /// How many tries of a send MDK may drop before it is given up: [`REJECTED_TRIES`].
     rejected_tries: u32,
     /// How many sends each group made in this turn of the loop, at most [`DRAIN`].
@@ -590,6 +593,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             queued: HashSet::new(),
             unread: BTreeMap::new(),
             listing: None,
+            invites: BTreeMap::new(),
             rejected_tries: REJECTED_TRIES,
             drained: HashMap::new(),
             bounded: true,
@@ -705,7 +709,8 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.flush_all().await?;
         let recovered = self.conversation.recover();
         self.carry_out(recovered).await?;
-        self.consider_invitations().await?;
+        self.reconcile_invitations().await?;
+        self.show_rights().await?;
         self.catch_up().await?;
         tokio::pin!(stop);
         let mut clock = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -713,7 +718,10 @@ impl<D: Driver, M: Side> Core<D, M> {
             // Each group may send a few more events in this turn.
             self.drained.clear();
             let sends = self.retry.values().map(|(at, _)| *at);
-            let reads = (self.unread.values().chain(&self.listing)).filter_map(|a| a.at);
+            let reads = (self.unread.values())
+                .chain(&self.listing)
+                .chain(self.invites.values())
+                .filter_map(|a| a.at);
             // A group with more to read is read on in this turn, after other work.
             let behind = (!self.behind.is_empty()).then(Instant::now);
             let retry = sends.chain(reads).chain(behind).min();
@@ -780,7 +788,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             match woke {
                 Woke::Tick => {
                     self.settle_overdue().await?;
-                    if self.members_again {
+                    let joined = self.reconcile_invitations().await?;
+                    if joined || self.members_again {
                         self.show_rights().await?;
                     }
                     // MDK can store a message with no notice, as one imported: every group is
@@ -792,6 +801,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 Woke::Retry => {
                     self.flush_all().await?;
                     self.read_again().await?;
+                    self.retry_invitations().await?;
                 }
                 Woke::Driver(Some(output)) => {
                     self.take(output).await?;
@@ -807,7 +817,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                 Woke::Marmot(Live::Message(message)) => self.live(message).await?,
                 Woke::Marmot(Live::Groups) => self.consider_invitations().await?,
                 Woke::Marmot(Live::Other) => {}
-                Woke::Marmot(Live::Lagged) => self.catch_up().await?,
+                Woke::Marmot(Live::Lagged) => {
+                    self.reconcile_invitations().await?;
+                    self.show_rights().await?;
+                    self.catch_up().await?;
+                }
                 Woke::Marmot(Live::Closed) | Woke::Stop => break,
             }
         }
@@ -953,13 +967,55 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.started.elapsed().as_secs()
     }
 
-    /// Accepts an invitation from someone who may add the agent, and declines the rest. A group
-    /// the agent has just joined is read from its start: the agent cannot read anything sent
-    /// before it joined, so everything stored is for it. The mark that says so is saved before
-    /// the agent accepts, so a crash in between never leaves a group accepted with no mark, which
-    /// would take what arrived meanwhile as history.
+    /// Reconciles pending invitations, updates rights for every group, and catches up when any
+    /// invitation was accepted.
     async fn consider_invitations(&mut self) -> Result<(), Unsaved> {
-        let invitations: Vec<(GroupKey, bool)> = (self.marmot.invitations().into_iter())
+        let joined = self.reconcile_invitations().await?;
+        // A group joined, or one whose members changed, is shown its rights before anything
+        // stored in it is read (D-175, D-176).
+        self.show_rights().await?;
+        if joined {
+            self.catch_up().await?;
+        }
+        Ok(())
+    }
+
+    /// Tries again each pending invitation whose backoff has elapsed.
+    async fn retry_invitations(&mut self) -> Result<(), Unsaved> {
+        let now = Instant::now();
+        if !self
+            .invites
+            .values()
+            .any(|a| a.at.is_some_and(|at| at <= now))
+        {
+            return Ok(());
+        }
+        if self.reconcile_invitations().await? {
+            self.show_rights().await?;
+            self.catch_up().await?;
+        }
+        Ok(())
+    }
+
+    /// Accepts an invitation from someone who may add the agent, and declines the rest, skipping
+    /// any still waiting to retry after a failed decision. Returns whether any group was joined.
+    /// A group the agent has just joined is read from its start: the agent cannot read anything
+    /// sent before it joined, so everything stored is for it. The mark that says so is saved
+    /// before the agent accepts, so a crash in between never leaves a group accepted with no mark,
+    /// which would take what arrived meanwhile as history.
+    async fn reconcile_invitations(&mut self) -> Result<bool, Unsaved> {
+        let now = Instant::now();
+        for again in self.invites.values_mut() {
+            if again.at.is_some_and(|at| at <= now) {
+                again.at = None;
+            }
+        }
+        let pending = self.marmot.invitations();
+        self.invites
+            .retain(|group, _| pending.iter().any(|(g, _)| g == group));
+        let invitations: Vec<(GroupKey, bool)> = pending
+            .into_iter()
+            .filter(|(group, _)| self.invites.get(group).is_none_or(|a| a.at.is_none()))
             .map(|(group, welcomer)| {
                 let allowed = welcomer.as_ref().is_some_and(|w| self.config.may_invite(w));
                 (group, allowed)
@@ -979,15 +1035,23 @@ impl<D: Driver, M: Side> Core<D, M> {
         let mut joined = false;
         for (group, allowed) in invitations {
             // A mark left for an invitation not accepted is never read: only accepted groups are.
-            joined |= self.marmot.decide(&group, allowed).await && allowed;
+            if self.marmot.decide(&group, allowed).await {
+                self.invites.remove(&group);
+                joined |= allowed;
+            } else {
+                let last = self.invites.get(&group);
+                if last.is_none() {
+                    // Neither the group nor MDK's words are printed (D-071).
+                    eprintln!(
+                        "marmot-agent: an invitation could not be decided; it will be tried again"
+                    );
+                }
+                if let Some(again) = Again::after(last) {
+                    self.invites.insert(group, again);
+                }
+            }
         }
-        // A group joined, or one whose members changed, is shown its rights before anything
-        // stored in it is read (D-175, D-176).
-        self.show_rights().await?;
-        if joined {
-            self.catch_up().await?;
-        }
-        Ok(())
+        Ok(joined)
     }
 
     /// Hands the conversation who is in each group now, so each chat's session item shows who
