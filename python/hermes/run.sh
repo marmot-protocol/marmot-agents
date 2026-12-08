@@ -53,7 +53,20 @@ done
 inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
 inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$home" | sha256sum | cut -c1-16)"
 case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
-mkdir -p "$inbox" && chmod 0700 "$inbox"
+if [ -L "$inbox" ]; then
+    echo "error: the inbound attachment inbox must not be a symlink" >&2; exit 2
+fi
+if [ ! -e "$inbox" ]; then
+    mkdir -m 0700 "$inbox"
+fi
+if [ -L "$inbox" ] || [ ! -d "$inbox" ] || [ ! -O "$inbox" ]; then
+    echo "error: the inbound attachment inbox must be an owned directory" >&2; exit 2
+fi
+inbox_real=$(realpath "$inbox")
+if inside "$inbox_real" "$home" || inside "$home" "$inbox_real"; then
+    echo "error: the inbound attachment inbox must stay outside the agent's home" >&2; exit 2
+fi
+chmod 0700 "$inbox"
 
 docker image inspect "$image" >/dev/null 2>&1 \
     || docker build --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" \

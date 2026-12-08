@@ -1740,13 +1740,20 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.read.insert(group.clone(), order);
             self.carry_out(vec![notice]).await?;
         } else {
+            // Save the advanced read mark BEFORE handing the prompt to the driver so a crash or
+            // save failure never delivers the same prompt twice (D-037, S4). Restore it only when
+            // the driver reports it had already ended (D-180).
+            let prev_read = self.read.insert(group.clone(), order);
+            self.save()?;
             let result = self.driver.prompt(prompt.clone()).await;
             if result.as_ref().is_err_and(|r| r.ended) {
-                // Leave the read mark before this message for the next driver (D-180).
+                if let Some(prev) = prev_read {
+                    self.read.insert(group, prev);
+                    self.save()?;
+                }
                 self.gone = true;
                 return Ok(());
             }
-            self.read.insert(group.clone(), order);
             let mut acts = Vec::new();
             if let Some(detail) = failure {
                 acts.push(self.conversation.attachment_notice(

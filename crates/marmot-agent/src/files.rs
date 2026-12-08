@@ -696,7 +696,10 @@ impl Drop for Inbox {
         for item in self.staged.drain(..) {
             let _ = std::fs::remove_file(&item.path);
         }
-        if self.dir.take().is_some() {
+        // Keep a per-account inbox directory intact across core reconnects and restarts so
+        // read-only container bind-mounts (`packages/openclaw/run.sh`, `python/hermes/run.sh`)
+        // never point at a deleted inode; `purge_stale` cleans any leftovers on startup.
+        if self.dir.take().is_some() && self.home.is_none() {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -1242,7 +1245,15 @@ mod tests {
 
         let second = Inbox::for_home(Some(home.path()));
         assert!(!stale_path.exists(), "startup must purge stale inbox files");
+        let root = stale_path.parent().unwrap().to_path_buf();
+        let ino_before = std::fs::metadata(&root).unwrap().ino();
         drop(second);
+        assert!(
+            root.exists(),
+            "per-account inbox directory stays for container mounts"
+        );
+        assert_eq!(std::fs::metadata(&root).unwrap().ino(), ino_before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
