@@ -760,6 +760,26 @@ pub fn edit_target(tags: &[Vec<String>]) -> Option<&str> {
     targets.next().is_none().then_some(target)
 }
 
+/// Whether an event of `kind` and `tags` is a readable session item, or an edit of one (D-175).
+///
+/// Checks the item's envelope with MDK's own reader and inspects only `fields.type`, without
+/// parsing `fields.body` into [`marmot_agent_events::body::Session`], so a newer agent whose
+/// session body carries an enumerated value this core does not know is still recognised as an
+/// agent. Who sent an edit is the reader's to check.
+pub fn is_session_item(kind: u64, tags: &[Vec<String>]) -> bool {
+    let item = match kind {
+        ITEM_KIND => cgka_traits::agent_events::validate_agent_item_tags(tags).ok(),
+        EDIT_KIND => match single(tags, "e") {
+            Ok(Some(target)) if is_event_id(target) => {
+                cgka_traits::agent_events::validate_agent_item_edit_tags(&but_target(tags)).ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    item.is_some_and(|item| item.item_type == "session")
+}
+
 /// Reads an item back from an event: its first version, of kind [`ITEM_KIND`], or a later one,
 /// an edit of kind [`EDIT_KIND`] whose one `e` tag names the first. `None` when it is neither, as
 /// an edit of the agent's words is not. Who sent an edit is the reader's to check: only the
@@ -1118,6 +1138,57 @@ mod tests {
         // The bytes: a turn long enough that its tag and one `settles` come to the limit.
         let turn = TurnId("t".repeat(WORDS_TAG_BYTES_MAX - "turn".len() - settles_bytes));
         assert_eq!(words_settles_fit(Some(&turn), false, &requests), 1);
+    }
+
+    // #271. A newer agent's session item (or an edit of one) may carry an enumerated value inside
+    // its body that this core does not know (such as a future `rights` value). Recognising another
+    // agent (D-175) checks the item's envelope and `fields.type == "session"` without parsing the
+    // body into `Session`, while still rejecting non-session items, chat edits and malformed tags.
+    #[test]
+    fn a_session_item_with_an_unknown_enum_value_still_marks_an_agent() {
+        let session_tags = |fields: &str| {
+            vec![
+                tag(["v", "1"]),
+                tag(["state", "done"]),
+                tag(["title", "Session"]),
+                tag(["harness", "codex"]),
+                tag(["item_id", "core-1"]),
+                tag(["seq", "1"]),
+                tag(["fields", fields]),
+            ]
+        };
+        let target = "a".repeat(64);
+        let unknown_rights = r#"{"type":"session","body":{"harness_version":"2","rights":{"prompt":"x-future-holder","approve":"everyone"}}}"#;
+        let first_tags = session_tags(unknown_rights);
+
+        // Confirm the sample value actually fails typed deserialization so this test cannot go stale.
+        assert!(read_item(ITEM_KIND, "", &first_tags).is_none());
+
+        // First version and edit of a session item with an unknown enumerated value in its body.
+        assert!(is_session_item(ITEM_KIND, &first_tags));
+        let mut edit = first_tags.clone();
+        edit.push(tag(["e", &target]));
+        assert!(is_session_item(EDIT_KIND, &edit));
+
+        // Non-session item (even with an unknown enum), chat edit, and other kinds are not session items.
+        let unknown_tool = r#"{"type":"tool","body":{"kind":"shell","name":"sh"}}"#;
+        assert!(!is_session_item(ITEM_KIND, &session_tags(unknown_tool)));
+        assert!(!is_session_item(EDIT_KIND, &[tag(["e", &target])]));
+        assert!(!is_session_item(9, &first_tags));
+
+        // Malformed envelopes are rejected: edit without target, edit with non-hex target, edit
+        // with two targets, and first event with a bare `e` tag.
+        assert!(!is_session_item(EDIT_KIND, &first_tags));
+        let mut bad_target = first_tags.clone();
+        bad_target.push(tag(["e", "not-a-64-hex-event-id"]));
+        assert!(!is_session_item(EDIT_KIND, &bad_target));
+        let mut two_targets = first_tags.clone();
+        two_targets.push(tag(["e", &target]));
+        two_targets.push(tag(["e", &"b".repeat(64)]));
+        assert!(!is_session_item(EDIT_KIND, &two_targets));
+        let mut bare_e = first_tags;
+        bare_e.push(tag(["e", &target]));
+        assert!(!is_session_item(ITEM_KIND, &bare_e));
     }
 }
 
