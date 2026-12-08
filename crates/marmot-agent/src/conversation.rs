@@ -1257,7 +1257,8 @@ impl Conversation {
         let subagent = (header.subagent.as_ref())
             .filter(|_| self.capabilities.subagents)
             .map(|task| format!("{chat}/{}", task.as_str()));
-        let turn_open = self.has_open_turn(&chat);
+        let turn_open =
+            matches!(emitted.event.body(), Body::Session(_)) && self.has_open_turn(&chat);
         let record = self.saved.items.entry(key.clone()).or_insert_with(|| {
             let (first, first_token, version, thread) =
                 match self.saved.forgotten.iter().position(|f| f.key == key) {

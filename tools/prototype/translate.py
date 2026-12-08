@@ -1015,7 +1015,8 @@ class Claude(Translator):
         body = {"started_by": started, "duration_ms": m.get("duration_ms"),
                 "usage": {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")}}
         text = "" if ok else clip("; ".join(map(str, m.get("errors") or [])) or str(m.get("result") or ""))
-        self.emit(f"turn:{self.turn}", "turn", state, title, text, body, f"result / {st}", m)
+        # Announce updated context before closing the turn so the core folds it into any held
+        # mid-turn edit and flushes a single session edit when the turn closes (D-197).
         iterations = usage.get("iterations")
         if isinstance(iterations, list) and iterations:
             iter_used = _claude_context_tokens(iterations[-1])
@@ -1039,6 +1040,7 @@ class Claude(Translator):
                         self.context_size = w
         if self.context_used is not None and self.context_size is not None:
             self.announce(f"result / {st}", m)
+        self.emit(f"turn:{self.turn}", "turn", state, title, text, body, f"result / {st}", m)
         self.todo_rev.clear()
         self.turn = None
 

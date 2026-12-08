@@ -435,6 +435,7 @@ export class Translator {
     this.settings = {};
     this.commands = [];
     this.title = null;
+    this.contextUsed = this.contextSize = null;
     return this.shaped();
   }
 
@@ -457,6 +458,9 @@ export class Translator {
    */
   changed(setting: "model" | "permission_mode", value: string): AgentEvent[] {
     this.made = [];
+    if (setting === "model" && this.settings["model"] !== value) {
+      this.contextSize = this.contextWindows.get(value) ?? null;
+    }
     this.settings[setting] = value;
     this.announce("(none: a setting the driver changed)", {});
     return this.shaped();
@@ -703,7 +707,8 @@ export class Translator {
     };
     const errors = list(m["errors"]).map(word).join("; ");
     const text = ok ? "" : errors || word(or(m["result"], ""));
-    this.emit(`turn:${this.turn}`, "turn", state, title, text, body, `result / ${word(st)}`, m);
+    // Announce updated context before closing the turn so the core folds it into any held
+    // mid-turn edit and flushes a single session edit when the turn closes (D-197).
     const iterations = list(usage["iterations"]);
     if (iterations.length > 0) {
       const iterUsed = contextTokens(object(iterations[iterations.length - 1]));
@@ -727,6 +732,7 @@ export class Translator {
     if (this.contextUsed !== null && this.contextSize !== null) {
       this.announce(`result / ${word(st)}`, m);
     }
+    this.emit(`turn:${this.turn}`, "turn", state, title, text, body, `result / ${word(st)}`, m);
     this.todoRev.clear();
     this.turn = null;
   }
