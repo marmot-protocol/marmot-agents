@@ -32,11 +32,12 @@
 use crate::activity::{self, FullActivity};
 use crate::carrier::{self, Asked, Item, SETTLES_MAX, Thread, Unreadable};
 use crate::chat_folder::{FOLDER, FolderRule, LABEL};
+use crate::files::MAX_INBOUND_FILES_PER_MESSAGE;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::{Right, Rights, needed_for};
 use marmot_agent_driver::{
-    Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, Given, MessageId,
-    Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
+    Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, FilesIn, Given,
+    MessageId, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
 };
 use marmot_agent_events::body::{Body, Notice, NoticeKind, Session, SessionCapabilities, Setting};
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
@@ -65,6 +66,27 @@ pub struct Where {
     pub members: usize,
 }
 
+/// A file attached to an incoming chat message, not downloaded yet.
+///
+/// Printed for debugging, it shows nothing: the name, type and tag are the sender's (D-071).
+#[derive(Clone, PartialEq, Eq)]
+pub struct IncomingFile {
+    /// The file's name, as the message's `imeta` tag gives it.
+    pub name: String,
+    /// The file's media type, such as `image/png`.
+    pub media_type: String,
+    /// The raw `imeta` tag, handed to MDK only after the prompt is admitted.
+    pub imeta: Vec<String>,
+    /// The epoch the message arrived in, when known, for key derivation.
+    pub source_epoch: Option<u64>,
+}
+
+impl std::fmt::Debug for IncomingFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingFile").finish_non_exhaustive()
+    }
+}
+
 /// A chat message the agent received.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Heard {
@@ -84,6 +106,9 @@ pub struct Heard {
     pub mentions_agent: bool,
     /// Files sent with it, already written to disk.
     pub attachments: Vec<Attachment>,
+    /// Files attached to the Marmot message, not downloaded yet; downloaded and staged only after
+    /// the prompt is admitted.
+    pub incoming_files: Vec<IncomingFile>,
 }
 
 /// The message a chat message replies to.
@@ -123,6 +148,18 @@ pub struct HeardRequest {
 pub enum Act {
     /// Hand a prompt to the driver, then call [`Conversation::prompted`].
     Prompt(Prompt),
+    /// Download and stage `files`, attach them to `prompt`, hand the prompt to the driver, and
+    /// call [`Conversation::prompted`] (or notify the sender when no attachment or text remains).
+    PromptWithFiles {
+        /// The admitted prompt, with any already-staged attachments.
+        prompt: Prompt,
+        /// The group the message arrived in, for downloading media and sending failure notices.
+        group: GroupKey,
+        /// The incoming message event, for failure notices.
+        event: EventKey,
+        /// The accepted inbound files to download and stage.
+        files: Vec<IncomingFile>,
+    },
     /// Hand an answer to the driver, then call [`Conversation::requested`].
     Answer(Answer),
     /// Hand a control to the driver, then call [`Conversation::requested`].
@@ -755,6 +792,36 @@ impl Conversation {
                 Vec::new(),
             )];
         }
+        let mut accepted = Vec::new();
+        let mut skipped = Vec::new();
+        for file in heard.incoming_files {
+            if accepted.len() >= MAX_INBOUND_FILES_PER_MESSAGE {
+                skipped.push((file, "too many attachments on one message"));
+                continue;
+            }
+            match self.capabilities.files_in {
+                FilesIn::None => skipped.push((file, "this agent does not accept files")),
+                FilesIn::Images
+                    if !file
+                        .media_type
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("image/") =>
+                {
+                    skipped.push((file, "this agent accepts images only"));
+                }
+                FilesIn::Images | FilesIn::Any => accepted.push(file),
+            }
+        }
+        let mut text = heard.text;
+        for (file, why) in skipped {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            let name = excerpt_field(&file.name, 200);
+            let kind = excerpt_field(&file.media_type, 200);
+            text.push_str(&format!("[attachment not passed: {name} ({kind}); {why}]"));
+        }
         let message = self.make_id("m");
         self.messages.insert(message.clone(), heard.event.clone());
         let reply_to = heard.reply_to.map(|q| Quoted {
@@ -771,15 +838,37 @@ impl Conversation {
         if let Some(folder) = self.moving_to(&chat.id.0) {
             chat.folder = Some(folder);
         }
-        vec![Act::Prompt(Prompt {
+        let prompt = Prompt {
             message: MessageId(message),
-            text: heard.text,
+            text,
             chat,
             sender: self.person(&heard.author, heard.author_name),
             reply_to,
             attachments: heard.attachments,
             session,
-        })]
+        };
+        if accepted.is_empty() {
+            vec![Act::Prompt(prompt)]
+        } else {
+            vec![Act::PromptWithFiles {
+                prompt,
+                group: heard.chat.group,
+                event: heard.event,
+                files: accepted,
+            }]
+        }
+    }
+
+    /// Tells a chat why one or more inbound attachments could not reach the harness.
+    pub fn attachment_notice(
+        &mut self,
+        group: &GroupKey,
+        chat: &Chat,
+        about: Option<EventKey>,
+        detail: &str,
+    ) -> Act {
+        let notice = self.notice(group, chat, "failed", detail.into());
+        self.send_notice(group, notice, about, Vec::new())
     }
 
     /// The driver took a prompt, or refused it. A refused prompt is not sent again (D-037); the
@@ -2754,6 +2843,17 @@ fn not_allowed(right: Right) -> String {
     match right {
         Right::Prompt => "Only people the owner chose can direct this agent.".into(),
         Right::Approve => "Only people the owner chose can approve what this agent does.".into(),
+    }
+}
+
+fn excerpt_field(text: &str, max: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    match clean.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &clean[..end]),
+        None => clean,
     }
 }
 

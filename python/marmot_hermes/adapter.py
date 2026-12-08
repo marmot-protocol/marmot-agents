@@ -79,7 +79,7 @@ CAPABILITIES = {
     "sessions": "own",
     "resume": True,
     "approvals": True,
-    "files_in": "none",
+    "files_in": "any",
     # Typed commands that answer an approval or change what the agent may do without asking (D-032,
     # D-047), as read in Hermes's source at the pinned commit (`docs/reference/hermes-messages.md`), each
     # with the other names Hermes's command registry gives it, since Hermes runs a command by any of them
@@ -409,13 +409,27 @@ class MarmotAdapter(BasePlatformAdapter):
 
     # -- what the connector asks of Hermes
 
-    async def inject(self, chat: dict, sender: dict, message_id: str, text: str, reply_to: dict | None) -> None:
+    async def inject(self, chat: dict, sender: dict, message_id: str, text: str, reply_to: dict | None,
+                     attachments: list[dict] | None = None) -> None:
+        media_urls: list[str] = []
+        media_types: list[str] = []
+        for att in attachments or []:
+            raw_path = att.get("path") if isinstance(att, dict) else None
+            if not isinstance(raw_path, str) or not raw_path.strip() or not Path(raw_path).is_file():
+                self.warn("an inbound attachment could not be read")
+                raise Refusal("failed", "The attachment could not be read by Hermes.")
+            media_urls.append(raw_path)
+            media_type = att.get("media_type") if isinstance(att, dict) else None
+            media_types.append(str(media_type or "application/octet-stream"))
         source = self.build_source(
             chat_id=str(chat.get("id")), chat_name=chat.get("name") or None,
             chat_type="group" if chat.get("group") else "dm",
             user_id=str(sender.get("id")), user_name=sender.get("name") or None, message_id=message_id)
         event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, raw_message=None,
                              message_id=message_id, timestamp=datetime.now(timezone.utc))
+        if media_urls:
+            event.media_urls = media_urls
+            event.media_types = media_types
         if reply_to:
             author = reply_to.get("author") if isinstance(reply_to.get("author"), dict) else {}
             event.reply_to_message_id = reply_to.get("message")

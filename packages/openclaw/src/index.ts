@@ -18,6 +18,7 @@
  */
 
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -31,6 +32,7 @@ import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime"
 import { listChatCommands, resolveCommandArgChoices } from "openclaw/plugin-sdk/native-command-registry";
 import { buildModelsProviderData } from "openclaw/plugin-sdk/models-provider-runtime";
 import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "openclaw/plugin-sdk/agent-runtime";
+import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 
 import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.ts";
 import { fitEvent } from "./fit.ts";
@@ -124,6 +126,10 @@ function port(gw: Gateway): Port {
       object(await fn("inbound.ingress.resolveStable")({ ...params, cfg, accessGroups: cfg["accessGroups"] })),
     context: async (params, ingress) =>
       fn("inbound.buildContext")({ ...params, channelIngress: ingress, resolveSupplementalMedia: true, suppressSelfQuoteBody: false }),
+    stageMedia: async (attachment) => {
+      const buffer = await readFile(attachment.path);
+      return saveMediaBuffer(buffer, attachment.mediaType, "inbound", undefined, attachment.name);
+    },
     run: async (t) => {
       const route = t.route;
       const storePath = fn("session.resolveStorePath")(object(cfg["session"])["store"], { agentId: route["agentId"] });

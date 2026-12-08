@@ -74,6 +74,7 @@ impl Mdk {
             recorded_at: 1,
             received_at: 1,
             order: Some(order),
+            source_epoch: None,
         });
         drop(stored);
         self.stored_now.notify_one();
@@ -134,6 +135,7 @@ impl Side for Mdk {
             reply_to: None,
             mentions_agent: true,
             attachments: Vec::new(),
+            incoming_files: Vec::new(),
         })))
     }
 

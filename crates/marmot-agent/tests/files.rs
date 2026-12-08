@@ -305,3 +305,246 @@ async fn a_slow_upload_holds_up_nothing_else() {
     core.stop().await;
     world.runtime.shutdown().await;
 }
+
+#[derive(Clone)]
+struct ReceivedFile {
+    name: String,
+    media_type: String,
+    bytes: Vec<u8>,
+    path: std::path::PathBuf,
+}
+
+#[derive(Clone)]
+struct ReceivedPrompt {
+    text: String,
+    files: Vec<ReceivedFile>,
+}
+
+/// A driver that accepts any inbound file (`FilesIn::Any`) and records each prompt's text and
+/// staged attachment bytes.
+struct Receiver {
+    received: Arc<Mutex<Vec<ReceivedPrompt>>>,
+}
+
+impl Driver for Receiver {
+    fn harness(&self) -> Harness {
+        Harness {
+            name: "receiver".into(),
+            version: None,
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            interrupt: false,
+            mid_turn: MidTurn::Queue,
+            sessions: Sessions::Own,
+            resume: true,
+            approvals: false,
+            files_in: FilesIn::Any,
+            subagents: false,
+            stop_subagent: false,
+            approval_commands: Vec::new(),
+        }
+    }
+
+    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
+        let mut files = Vec::new();
+        for att in prompt.attachments {
+            let bytes = std::fs::read(&att.path).expect("staged attachment is readable");
+            files.push(ReceivedFile {
+                name: att.name,
+                media_type: att.media_type,
+                bytes,
+                path: att.path,
+            });
+        }
+        self.received.lock().unwrap().push(ReceivedPrompt {
+            text: prompt.text,
+            files,
+        });
+        Ok(())
+    }
+
+    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Option<Output> {
+        std::future::pending().await
+    }
+}
+
+// Inbound attachments: an authorized captioned image sent over Marmot is downloaded, decrypted,
+// staged outside the account home, and delivered to a FilesIn::Any driver with the original bytes
+// and caption; a broken attachment sends a clear notice rather than an empty prompt (#287).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_captioned_image_reaches_driver_and_failed_attachment_notifies_sender() {
+    let world = World::new("[connector]\n").await;
+    world.runtime.start().await.unwrap();
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let driver = Receiver {
+        received: received.clone(),
+    };
+    let core = world.start(driver);
+    let group = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    let group_hex = world.joined(&group).await;
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-payload".to_vec();
+    let request = marmot_app::MediaUploadRequest {
+        attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+            file_name: "screenshot.png".into(),
+            media_type: "image/png".into(),
+            plaintext: png_bytes.clone(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: Some("What is in this screenshot?".into()),
+        send: true,
+        blossom_server: None,
+        message_tags: Vec::new(),
+    };
+    world
+        .runtime
+        .upload_media(&world.person, &group, request)
+        .await
+        .unwrap();
+
+    let delivered = eventually(|| {
+        let got = received.lock().unwrap();
+        (!got.is_empty()).then(|| got[0].clone())
+    })
+    .await;
+    assert_eq!(delivered.text, "What is in this screenshot?");
+    assert_eq!(delivered.files.len(), 1);
+    let got = &delivered.files[0];
+    assert_eq!(got.name, "screenshot.png");
+    assert_eq!(got.media_type, "image/png");
+    assert_eq!(got.bytes, png_bytes);
+    let staged_path = &got.path;
+    assert!(
+        !staged_path.starts_with(&world.config.home),
+        "staged attachment must never live inside the account home"
+    );
+
+    // An uncaptioned attachment whose Blossom blob returns 404 notifies the sender and sends no
+    // empty prompt.
+    let dead_blossom = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve_base = base.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let serve_base = serve_base.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..end]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while req.len() < end + len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let body = &req[end..end + len];
+                    let method = head.split_whitespace().next().unwrap_or("");
+                    let (status, ctype, reply) = if method == "PUT" {
+                        let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body));
+                        let desc = serde_json::json!({
+                            "url": format!("{serve_base}/{hash}.bin"),
+                            "sha256": hash,
+                            "size": body.len(),
+                            "type": "application/octet-stream",
+                            "uploaded": 1,
+                        });
+                        (201, "application/json", desc.to_string().into_bytes())
+                    } else {
+                        (404, "text/plain", b"not found".to_vec())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&reply).await;
+                });
+            }
+        });
+        base
+    };
+    world
+        .runtime
+        .upload_media(
+            &world.person,
+            &group,
+            marmot_app::MediaUploadRequest {
+                attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+                    file_name: "missing.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: b"gone".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: Some(dead_blossom),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let notice = eventually(|| {
+        world
+            .items(&group_hex)
+            .into_iter()
+            .map(|(_, read)| read.item.event)
+            .find(|e| matches!(e.body(), Body::Notice(n) if n.kind == NoticeKind::Refused && n.reason.as_deref() == Some("failed")))
+    })
+    .await;
+    let shown = serde_json::to_string(&notice).unwrap();
+    assert!(
+        !shown.contains(staged_path.to_str().unwrap()),
+        "failure notice must not leak local paths"
+    );
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "broken uncaptioned attachment must not deliver an empty prompt"
+    );
+
+    core.stop().await;
+    assert!(
+        !staged_path.exists(),
+        "staged inbound files must be cleaned up when the core stops"
+    );
+    world.runtime.shutdown().await;
+}

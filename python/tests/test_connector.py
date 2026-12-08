@@ -54,11 +54,13 @@ class FakeHermes:
         self.refuses = {}  # a person Hermes does not let answer a confirmation -> its words
         self.pause = None  # what a confirmed command waits on before it finishes, if anything
         self.look_fails = None  # an error reading which confirmation waits raises
+        self.attachments = []  # attachments passed with each injected prompt
 
-    async def inject(self, chat, sender, message_id, text, reply_to):
+    async def inject(self, chat, sender, message_id, text, reply_to, attachments=None):
         if self.fails is not None:
             raise self.fails
         self.typed.append((chat["id"], sender["id"], message_id, text))
+        self.attachments.append(attachments)
         if self.answer is not None:
             self.answer(text, message_id)
 

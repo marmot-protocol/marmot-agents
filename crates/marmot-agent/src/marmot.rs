@@ -8,7 +8,7 @@
 use crate::activity::{FullActivity, owners_chat};
 use crate::carrier::{self, EDIT_KIND, ITEM_KIND, REQUEST_KIND};
 use crate::config::Config;
-use crate::conversation::{Heard, HeardQuote, HeardRequest, Sending, Token, Where};
+use crate::conversation::{Heard, HeardQuote, HeardRequest, IncomingFile, Sending, Token, Where};
 use crate::files::{Folders, Outgoing};
 use crate::groups::Listed;
 use crate::keys::{EventKey, GroupKey, PubKey};
@@ -119,6 +119,8 @@ pub struct Message {
     /// whatever their senders' clocks say. Known for a stored message; a live one has none, since
     /// it only wakes its group's reader, which reads it from storage.
     pub order: Option<i64>,
+    /// The MLS epoch the message arrived in, when known, for encrypted media key derivation.
+    pub source_epoch: Option<u64>,
 }
 
 /// Prints the kind and nothing else (D-071).
@@ -143,6 +145,7 @@ impl From<AppMessageRecord> for Message {
             recorded_at: record.recorded_at,
             received_at: record.received_at,
             order: Some(record.insert_order),
+            source_epoch: record.source_epoch,
         }
     }
 }
@@ -160,6 +163,7 @@ impl From<marmot_app::ReceivedMessage> for Message {
             recorded_at: message.recorded_at,
             received_at: message.received_at,
             order: None,
+            source_epoch: None,
         }
     }
 }
@@ -362,6 +366,7 @@ impl Marmot {
             .iter()
             .any(|t| t.len() >= 2 && t[0] == "p" && t[1] == self.agent.as_str());
         let reply_to = self.quoted(&message)?;
+        let incoming_files = incoming_files_of(&message.tags, message.source_epoch);
         Ok(Some(Incoming::Heard(Heard {
             chat,
             event: message.event,
@@ -371,6 +376,7 @@ impl Marmot {
             reply_to,
             mentions_agent,
             attachments: Vec::new(),
+            incoming_files,
         })))
     }
 
@@ -876,6 +882,31 @@ fn files_of(tags: &[Vec<String>], source_epoch: Option<u64>) -> Vec<(String, Str
         .collect()
 }
 
+/// The inbound attachment descriptors on a message, read from its `imeta` tags without fetching
+/// anything. A tag that cannot be parsed is still kept with fallback metadata so an admitted
+/// prompt reports a clear download error instead of silently dropping the attachment.
+fn incoming_files_of(tags: &[Vec<String>], source_epoch: Option<u64>) -> Vec<IncomingFile> {
+    (tags.iter())
+        .filter(|tag| tag.first().is_some_and(|name| name == "imeta"))
+        .map(|tag| {
+            let (name, media_type) =
+                match marmot_app::media_attachment_from_imeta_tag(tag, source_epoch, true) {
+                    Ok(file) => (file.file_name, file.media_type),
+                    Err(_) => (
+                        "attachment".to_string(),
+                        "application/octet-stream".to_string(),
+                    ),
+                };
+            IncomingFile {
+                name,
+                media_type,
+                imeta: tag.clone(),
+                source_epoch,
+            }
+        })
+        .collect()
+}
+
 /// The group's id, as MDK takes it.
 fn group_id(group: &GroupKey) -> Option<GroupId> {
     hex::decode(group.as_str()).ok().map(GroupId::new)
@@ -977,6 +1008,17 @@ pub trait Side: Clone + Send + Sync + 'static {
     /// slow disk does.
     fn read_file(&self, folders: &Folders, path: &Path) -> Result<Outgoing, Refusal> {
         folders.read(path)
+    }
+
+    /// Downloads and decrypts an inbound attachment for an admitted prompt, returning its
+    /// plaintext bytes.
+    fn download_media(
+        &self,
+        _group: &GroupKey,
+        _file: &IncomingFile,
+        _allow_loopback: bool,
+    ) -> impl Future<Output = Result<Vec<u8>, MediaDownloadFailed>> + Send {
+        std::future::ready(Err(MediaDownloadFailed::Failed))
     }
 
     /// What became of a send handed to MDK under `token`, as MDK says when asked: the send is
@@ -1082,6 +1124,15 @@ pub enum FileFailed {
     /// MDK's account was busy and did not take it: it may be offered again.
     Busy,
     /// Anything else, which may have come after MDK took it.
+    Failed,
+}
+
+/// What a failed inbound media download means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaDownloadFailed {
+    /// The `imeta` tag was malformed or used a disallowed URL.
+    Invalid,
+    /// Downloading or decrypting the attachment failed.
     Failed,
 }
 
@@ -1318,6 +1369,29 @@ impl Side for Marmot {
                 AppError::AccountWorkerBusy => FileFailed::Busy,
                 _ => FileFailed::Failed,
             })
+    }
+
+    async fn download_media(
+        &self,
+        group: &GroupKey,
+        file: &IncomingFile,
+        allow_loopback: bool,
+    ) -> Result<Vec<u8>, MediaDownloadFailed> {
+        let Some(id) = group_id(group) else {
+            return Err(MediaDownloadFailed::Invalid);
+        };
+        let reference = marmot_app::media_attachment_from_imeta_tag(
+            &file.imeta,
+            file.source_epoch,
+            allow_loopback,
+        )
+        .map_err(|_| MediaDownloadFailed::Invalid)?;
+        let downloaded = self
+            .runtime
+            .download_media(&self.label, &id, reference)
+            .await
+            .map_err(|_| MediaDownloadFailed::Failed)?;
+        Ok(downloaded.plaintext)
     }
 }
 

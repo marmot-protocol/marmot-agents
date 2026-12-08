@@ -740,5 +740,57 @@ class Hello(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((first, second), (0, 1))
 
 
+class InboundAttachments(unittest.IsolatedAsyncioTestCase):
+    """Inbound attachments from the core reach Hermes on MessageEvent.media_urls / media_types."""
+
+    async def test_inject_passes_staged_attachments_and_refuses_missing_files(self):
+        self.assertEqual(adapter_module.CAPABILITIES["files_in"], "any")
+        with tempfile.TemporaryDirectory() as folder:
+            img = Path(folder) / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            doc = Path(folder) / "notes.pdf"
+            doc.write_bytes(b"%PDF-1.7")
+            with mock.patch.dict("os.environ", {"HERMES_HOME": folder}):
+                adapter = MarmotAdapter({})
+            adapter.build_source = lambda **kw: Source(chat_id=kw["chat_id"], user_id=kw["user_id"], chat_type=kw["chat_type"])
+            seen: list[MessageEvent] = []
+
+            async def handle(event):
+                seen.append(event)
+
+            adapter.handle_message = handle
+            chat = {"id": "c-1", "group": True, "name": "Dev"}
+            sender = {"id": "u-1", "name": "Alice"}
+
+            # Captioned image + document reach Hermes with original paths and media types.
+            await adapter.inject(
+                chat, sender, "m-1", "Check these", None,
+                attachments=[
+                    {"path": str(img), "name": "shot.png", "media_type": "image/png"},
+                    {"path": str(doc), "name": "notes.pdf", "media_type": "application/pdf"},
+                ],
+            )
+            # Uncaptioned image is also accepted.
+            await adapter.inject(
+                chat, sender, "m-2", "", None,
+                attachments=[{"path": str(img), "name": "shot.png", "media_type": "image/png"}],
+            )
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0].text, "Check these")
+            self.assertEqual(seen[0].media_urls, [str(img), str(doc)])
+            self.assertEqual(seen[0].media_types, ["image/png", "application/pdf"])
+            self.assertEqual(seen[1].text, "")
+            self.assertEqual(seen[1].media_urls, [str(img)])
+            self.assertEqual(seen[1].media_types, ["image/png"])
+
+            # A missing attachment file is refused clearly so the core can notify the sender.
+            with self.assertRaises(Refusal) as ctx:
+                await adapter.inject(
+                    chat, sender, "m-3", "Missing", None,
+                    attachments=[{"path": str(Path(folder) / "gone.png"), "name": "gone.png", "media_type": "image/png"}],
+                )
+            self.assertEqual(ctx.exception.reason, "failed")
+
+
 if __name__ == "__main__":
     unittest.main()

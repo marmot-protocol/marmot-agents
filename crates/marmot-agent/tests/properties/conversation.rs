@@ -150,6 +150,7 @@ proptest! {
             reply_to: None,
             mentions_agent: false,
             attachments: Vec::new(),
+            incoming_files: Vec::new(),
         };
         let chat = match talk.heard(heard).pop() {
             Some(Act::Prompt(prompt)) => prompt.chat.id,

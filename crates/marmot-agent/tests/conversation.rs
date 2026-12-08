@@ -89,6 +89,7 @@ fn heard(chat: Where, event: &str, author: &str, text: &str) -> Heard {
         reply_to: None,
         mentions_agent: false,
         attachments: Vec::new(),
+        incoming_files: Vec::new(),
     }
 }
 
@@ -5480,5 +5481,112 @@ fn session_items_carry_the_drivers_capabilities_in_every_chat() {
                 files_in: changed.files_in,
             })
         );
+    }
+}
+
+#[test]
+fn inbound_files_filter_by_files_in_and_require_admission_before_download() {
+    use marmot_agent::IncomingFile;
+
+    let img = || IncomingFile {
+        name: "shot.png".into(),
+        media_type: "image/png".into(),
+        imeta: vec!["imeta".into(), "m image/png".into()],
+        source_epoch: Some(1),
+    };
+    let pdf = || IncomingFile {
+        name: "spec.pdf".into(),
+        media_type: "application/pdf".into(),
+        imeta: vec!["imeta".into(), "m application/pdf".into()],
+        source_epoch: Some(1),
+    };
+
+    // Unauthorized sender: refused with not_allowed, never emits PromptWithFiles.
+    let mut any_talk = Conversation::new(
+        PubKey::from(AGENT),
+        "openclaw",
+        rights(),
+        Capabilities {
+            files_in: FilesIn::Any,
+            ..capabilities()
+        },
+        Saved::default(),
+    );
+    let mut unauth = heard(direct(), "e-unauth", OTHER, "look");
+    unauth.incoming_files = vec![img()];
+    let acts = any_talk.heard(unauth);
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, Act::Prompt(_) | Act::PromptWithFiles { .. })),
+        "unauthorized sender must not trigger prompt or download"
+    );
+
+    // FilesIn::Any admits both image and PDF into PromptWithFiles.
+    let mut ok = heard(direct(), "e-any", OWNER, "look");
+    ok.incoming_files = vec![img(), pdf()];
+    let acts = any_talk.heard(ok);
+    match acts.as_slice() {
+        [Act::PromptWithFiles { prompt, files, .. }] => {
+            assert_eq!(prompt.text, "look");
+            assert_eq!(files.len(), 2);
+        }
+        other => panic!("expected PromptWithFiles, got {other:?}"),
+    }
+
+    // FilesIn::Images admits only image and notes the skipped PDF in prompt text.
+    let mut img_talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights(),
+        Capabilities {
+            files_in: FilesIn::Images,
+            ..capabilities()
+        },
+        Saved::default(),
+    );
+    let mut mixed = heard(direct(), "e-mix", OWNER, "check");
+    mixed.incoming_files = vec![img(), pdf()];
+    match img_talk.heard(mixed).as_slice() {
+        [Act::PromptWithFiles { prompt, files, .. }] => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, "shot.png");
+            assert!(prompt.text.contains("spec.pdf"), "{}", prompt.text);
+        }
+        other => panic!("expected PromptWithFiles with skipped note, got {other:?}"),
+    }
+
+    // Uncaptioned unsupported file carries a skipped-file note so the agent can tell the sender.
+    let mut pdf_only = heard(direct(), "e-pdf", OWNER, "");
+    pdf_only.incoming_files = vec![pdf()];
+    match img_talk.heard(pdf_only).as_slice() {
+        [Act::Prompt(prompt)] => {
+            assert!(prompt.text.contains("spec.pdf"), "{}", prompt.text);
+            assert!(prompt.text.contains("images only"), "{}", prompt.text);
+        }
+        other => panic!("expected Prompt with skipped note, got {other:?}"),
+    }
+    let mut none_talk = Conversation::new(
+        PubKey::from(AGENT),
+        "none",
+        rights(),
+        Capabilities {
+            files_in: FilesIn::None,
+            ..capabilities()
+        },
+        Saved::default(),
+    );
+    let mut img_only = heard(direct(), "e-none", OWNER, "");
+    img_only.incoming_files = vec![img()];
+    match none_talk.heard(img_only).as_slice() {
+        [Act::Prompt(prompt)] => {
+            assert!(prompt.text.contains("shot.png"), "{}", prompt.text);
+            assert!(
+                prompt.text.contains("does not accept files"),
+                "{}",
+                prompt.text
+            );
+        }
+        other => panic!("expected Prompt with skipped note, got {other:?}"),
     }
 }

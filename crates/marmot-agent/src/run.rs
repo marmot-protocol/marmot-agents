@@ -31,14 +31,15 @@ use crate::carrier;
 use crate::chat_folder::FolderRule;
 use crate::config::Config;
 use crate::conversation::{Act, AgentInfo, Conversation, Saved, Sending};
-use crate::files::Folders;
+use crate::files::{Folders, Inbox, MAX_INBOUND_FILE, MAX_INBOUND_MESSAGE, StageError};
 use crate::keys::{EventKey, GroupKey};
 use crate::marmot::{
-    FileFailed, Incoming, Live, Marmot, Message, NotNow, Outcome, SendFailed, Side, Subscribed,
+    FileFailed, Incoming, Live, Marmot, MediaDownloadFailed, Message, NotNow, Outcome, SendFailed,
+    Side, Subscribed,
 };
 use crate::socket::SocketDriver;
 use crate::welcome::Welcome;
-use marmot_agent_driver::{Driver, Output, Reason, Refusal, SendFile};
+use marmot_agent_driver::{Action, Driver, Output, Reason, Refusal, SendFile};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -428,6 +429,8 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     config: Config,
     /// The folders the agent may send files from (D-090).
     folders: Folders,
+    /// Bounded temporary storage for decrypted inbound attachments, outside the account home.
+    inbox: Inbox,
     /// The files the agent asked to send that are uploading or waiting to (D-145).
     files: Files,
     /// The core's clock, which never jumps, for how long a control has waited (D-087). Tokio's,
@@ -585,6 +588,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             history: kept.history,
             store,
             folders,
+            inbox: Inbox::for_home(Some(&config.home)),
             files: Files::default(),
             config: config.clone(),
             started: Instant::now(),
@@ -1485,12 +1489,99 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
                 self.conversation.prompted(&prompt, result)
             }
+            Act::PromptWithFiles {
+                mut prompt,
+                group,
+                event,
+                files,
+            } => {
+                let mut total_bytes: usize = 0;
+                let mut failure: Option<&'static str> = None;
+                for file in files {
+                    match self
+                        .marmot
+                        .download_media(&group, &file, self.config.allow_loopback_relays)
+                        .await
+                    {
+                        Ok(bytes) => {
+                            if bytes.len() > MAX_INBOUND_FILE
+                                || total_bytes.saturating_add(bytes.len()) > MAX_INBOUND_MESSAGE
+                            {
+                                failure.get_or_insert(
+                                    "An attachment was too large to pass to the agent (64 MiB limit).",
+                                );
+                                continue;
+                            }
+                            match self.inbox.stage(
+                                &prompt.chat.id,
+                                &file.name,
+                                &file.media_type,
+                                &bytes,
+                            ) {
+                                Ok(attachment) => {
+                                    total_bytes = total_bytes.saturating_add(bytes.len());
+                                    prompt.attachments.push(attachment);
+                                }
+                                Err(StageError::TooLarge) => {
+                                    failure.get_or_insert(
+                                        "An attachment was too large to pass to the agent (64 MiB limit).",
+                                    );
+                                }
+                                Err(StageError::InHome | StageError::Io) => {
+                                    failure.get_or_insert(
+                                        "An attachment could not be staged for the agent.",
+                                    );
+                                }
+                            }
+                        }
+                        Err(MediaDownloadFailed::Invalid) => {
+                            failure.get_or_insert(
+                                "An attachment could not be read and was not passed to the agent.",
+                            );
+                        }
+                        Err(MediaDownloadFailed::Failed) => {
+                            failure.get_or_insert(
+                                "An attachment could not be downloaded and was not passed to the agent.",
+                            );
+                        }
+                    }
+                }
+                if prompt.attachments.is_empty() && prompt.text.trim().is_empty() {
+                    let detail =
+                        failure.unwrap_or("The attachment could not be delivered to the agent.");
+                    return Ok(vec![self.conversation.attachment_notice(
+                        &group,
+                        &prompt.chat,
+                        Some(event),
+                        detail,
+                    )]);
+                }
+                let result = self.driver.prompt(prompt.clone()).await;
+                if result.as_ref().is_err_and(|r| r.ended) {
+                    self.gone = true;
+                    return Ok(Vec::new());
+                }
+                let mut acts = Vec::new();
+                if let Some(detail) = failure {
+                    acts.push(self.conversation.attachment_notice(
+                        &group,
+                        &prompt.chat,
+                        Some(event),
+                        detail,
+                    ));
+                }
+                acts.extend(self.conversation.prompted(&prompt, result));
+                acts
+            }
             Act::Answer(answer) => {
                 let request = answer.request.clone();
                 let result = self.driver.answer(answer).await;
                 self.conversation.requested(&request, result, self.clock())
             }
             Act::Control(control) => {
+                if let Action::NewSession { chat, .. } = &control.action {
+                    self.inbox.clear_chat(&chat.id);
+                }
                 let request = control.request.clone();
                 let result = self.driver.control(control).await;
                 self.conversation.requested(&request, result, self.clock())
@@ -2108,6 +2199,7 @@ mod tests {
                     recorded_at: 1,
                     received_at: 1,
                     order: Some(order),
+                    source_epoch: None,
                 })
                 .collect();
             let last = messages.last().and_then(|m| m.order);
@@ -2509,6 +2601,7 @@ mod tests {
                 recorded_at: 1,
                 received_at: 1,
                 order: Some(order),
+                source_epoch: None,
             });
             self.stored_now.notify_one();
         }
@@ -2608,6 +2701,7 @@ mod tests {
                 reply_to: None,
                 mentions_agent: false,
                 attachments: Vec::new(),
+                incoming_files: Vec::new(),
             })))
         }
 
@@ -3879,6 +3973,7 @@ mod tests {
             recorded_at: received_at,
             received_at,
             order: Some(order),
+            source_epoch: None,
         };
 
         let mut edit_session_tags = session_tags(session_fields);

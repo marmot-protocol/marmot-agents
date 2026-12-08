@@ -721,6 +721,7 @@ impl World {
             recorded_at: m.recorded_at,
             received_at: Self::secs_at(arrived),
             order: None,
+            source_epoch: None,
         };
         if self.listening {
             self.live.push_back(Live::Message(message));
