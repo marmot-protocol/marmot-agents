@@ -542,6 +542,11 @@ pub struct Notice {
     /// `not_allowed` or `busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// For `status`: whether the agent's core is running or stopped cleanly, when it last checked
+    /// in, and how often it refreshes while running (D-197). The core sends it in the owner's
+    /// two-person chat alone; a driver does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<Liveness>,
 }
 
 /// What a notice is about.
@@ -564,6 +569,35 @@ pub enum NoticeKind {
     /// A message, an answer or a control was not acted on, and why, in `reason` (D-010, D-028).
     /// The core sends it; a driver does not.
     Refused,
+    /// Whether the agent's core is running or stopped cleanly, with its heartbeat time and
+    /// interval (D-197). The core sends it in the owner's two-person chat alone; a driver does
+    /// not.
+    Status,
+}
+
+/// Whether the agent's core is running or stopped cleanly, and how fresh that report is (D-197).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Liveness {
+    /// Whether the core is running or stopped cleanly.
+    pub status: LivenessStatus,
+    /// When the core wrote this update, in whole Unix seconds.
+    pub updated_at: u64,
+    /// How often the core refreshes this item while running, in whole seconds. An app treats a
+    /// `running` status whose `updated_at` is older than `heartbeat_secs` (plus grace for clock
+    /// skew and relay delivery) as stale — the core crashed or its machine went offline.
+    pub heartbeat_secs: u64,
+}
+
+/// Whether the agent's core is running or stopped cleanly (D-197).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LivenessStatus {
+    /// The core is running and refreshing this item every `heartbeat_secs`.
+    Running,
+    /// The core stopped cleanly.
+    Stopped,
 }
 
 // --------------------------------------------------------------------------------------- error

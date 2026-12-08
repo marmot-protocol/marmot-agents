@@ -1133,6 +1133,7 @@ fn notice(kind: NoticeKind) -> Notice {
         kind,
         duration_ms: None,
         reason: None,
+        liveness: None,
     }
 }
 

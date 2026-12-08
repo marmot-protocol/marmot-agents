@@ -30,7 +30,9 @@
 use crate::carrier;
 use crate::chat_folder::FolderRule;
 use crate::config::Config;
-use crate::conversation::{Act, AgentInfo, Conversation, IncomingFile, Saved, Sending};
+use crate::conversation::{
+    Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
+};
 use crate::files::{Folders, Inbox, MAX_INBOUND_FILE, MAX_INBOUND_MESSAGE, StageError};
 use crate::keys::{EventKey, GroupKey};
 use crate::marmot::{
@@ -40,6 +42,7 @@ use crate::marmot::{
 use crate::socket::SocketDriver;
 use crate::welcome::Welcome;
 use marmot_agent_driver::{Action, Driver, Output, Prompt, Reason, Refusal, SendFile};
+use marmot_agent_events::body::LivenessStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -73,6 +76,11 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a stop waits, in all, for MDK to take into its engine the sends it has queued.
 const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a newly started core stays up before sending its first `Running` liveness update
+/// (D-197): a harness that fails immediately on every start never announces `Running`, so its
+/// status goes stale and a crash loop never floods the owner's chat.
+const START_GRACE: Duration = Duration::from_secs(60);
 
 /// How many tries of one send MDK may take and drop before it went out, before the core gives
 /// it up as refused. Each such try sent nothing, so the next is made under a new token.
@@ -498,6 +506,13 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// The core's clock, which never jumps, for how long a control has waited (D-087). Tokio's,
     /// which is the system's except in a simulation, whose clock is virtual.
     started: Instant,
+    /// Owner two-person chats this core is tracking liveness for, with when each chat's next
+    /// heartbeat is due on the core's monotonic clock (D-197). In order, so heartbeats and clean
+    /// shutdown iterate groups deterministically.
+    next_heartbeat: BTreeMap<GroupKey, Instant>,
+    /// Whether the loop ended because `stop` resolved (a clean shutdown), rather than because the
+    /// driver ended or MDK's live stream closed: only a clean shutdown sends `Stopped` (D-197).
+    clean_stop: bool,
     /// When this core subscribed to MDK's live events ([`Subscribed`]), by the machine's clock,
     /// in whole seconds as MDK gives the time a message arrived; zero until it runs.
     since: u64,
@@ -655,6 +670,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             files: Files::default(),
             config: config.clone(),
             started: Instant::now(),
+            next_heartbeat: BTreeMap::new(),
+            clean_stop: false,
             since: 0,
             behind: BTreeSet::new(),
             retry: HashMap::new(),
@@ -754,6 +771,15 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.retry.clear();
         self.bounded = false;
         self.carry_out(ended).await?;
+        if self.clean_stop {
+            let groups: Vec<GroupKey> = self.next_heartbeat.keys().cloned().collect();
+            for group in groups {
+                if self.conversation.has_status(&group) {
+                    self.send_liveness(&group, LivenessStatus::Stopped, false)
+                        .await?;
+                }
+            }
+        }
         self.flush_all().await?;
         // What MDK has queued is asked after until its engine takes it, for a while, and what
         // comes after it is sent then. What MDK is busy for waits for the next start.
@@ -865,6 +891,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             match woke {
                 Woke::Tick => {
                     self.settle_overdue().await?;
+                    self.heartbeat().await?;
                     let joined = self.reconcile_invitations().await?;
                     if joined || self.members_again {
                         self.show_rights().await?;
@@ -900,7 +927,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.show_rights().await?;
                     self.catch_up().await?;
                 }
-                Woke::Marmot(Live::Closed) | Woke::Stop => break,
+                Woke::Marmot(Live::Closed) => break,
+                Woke::Stop => {
+                    self.clean_stop = true;
+                    break;
+                }
             }
         }
         Ok(())
@@ -1148,6 +1179,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     let acts = self.conversation.chat_members(&group, members);
                     self.carry_out(acts).await?;
                     self.welcome(&group).await?;
+                    self.liveness_start(&group).await?;
                 }
                 Ok(None) => {}
                 Err(NotNow) => self.members_again = true,
@@ -1192,6 +1224,83 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
         }
         let acts = self.conversation.welcome(group, welcome.text());
+        self.carry_out(acts).await
+    }
+
+    /// Schedules the first `Running` liveness update for `group` after [`START_GRACE`] if it is
+    /// the owner's two-person chat and this core is not already tracking it (D-197). Waiting for
+    /// the grace period ensures a harness that fails on every start never announces `Running` and
+    /// never floods the owner's chat during a restart loop.
+    async fn liveness_start(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
+        if self.next_heartbeat.contains_key(group) {
+            return Ok(());
+        }
+        let two = match self.marmot.two_people(group) {
+            Ok(two) => two,
+            Err(NotNow) => {
+                self.members_again = true;
+                return Ok(());
+            }
+        };
+        self.conversation.members_now(group, two.as_deref());
+        if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
+            return Ok(());
+        }
+        self.next_heartbeat
+            .insert(group.clone(), Instant::now() + START_GRACE);
+        Ok(())
+    }
+
+    /// Refreshes the liveness status item in each owner two-person chat whose heartbeat interval
+    /// has elapsed (D-197).
+    async fn heartbeat(&mut self) -> Result<(), Unsaved> {
+        let now = Instant::now();
+        let due: Vec<GroupKey> = (self.next_heartbeat.iter())
+            .filter(|(_, at)| **at <= now)
+            .map(|(group, _)| group.clone())
+            .collect();
+        for group in due {
+            self.send_liveness(&group, LivenessStatus::Running, true)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Verifies `group` is still the owner's two-person chat and queues a liveness status update
+    /// there (D-197). Never sends to any other chat, even when `full_activity = "all"`. Only
+    /// advances the next heartbeat timer when a fresh `Running` update is actually queued, so a
+    /// skipped coalesced heartbeat retries promptly once the pending send drains.
+    async fn send_liveness(
+        &mut self,
+        group: &GroupKey,
+        status: LivenessStatus,
+        coalesce: bool,
+    ) -> Result<(), Unsaved> {
+        let two = match self.marmot.two_people(group) {
+            Ok(two) => two,
+            Err(NotNow) => {
+                self.members_again = true;
+                return Ok(());
+            }
+        };
+        self.conversation.members_now(group, two.as_deref());
+        if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
+            self.next_heartbeat.remove(group);
+            return Ok(());
+        }
+        let acts = self
+            .conversation
+            .liveness(group, status, unix_now(), coalesce);
+        if status == LivenessStatus::Running {
+            if !acts.is_empty() {
+                self.next_heartbeat.insert(
+                    group.clone(),
+                    Instant::now() + Duration::from_secs(HEARTBEAT_SECS),
+                );
+            }
+        } else {
+            self.next_heartbeat.remove(group);
+        }
         self.carry_out(acts).await
     }
 

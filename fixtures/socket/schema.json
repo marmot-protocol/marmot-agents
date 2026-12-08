@@ -2112,6 +2112,17 @@
             "null"
           ],
           "description": "For `model_changed`: why, when the harness says. For `refused`: why, in a word such as\n`not_allowed` or `busy`."
+        },
+        "liveness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Liveness"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For `status`: whether the agent's core is running or stopped cleanly, when it last checked\nin, and how often it refreshes while running (D-197). The core sends it in the owner's\ntwo-person chat alone; a driver does not."
         }
       },
       "required": [
@@ -2156,9 +2167,57 @@
           "type": "string",
           "const": "refused",
           "description": "A message, an answer or a control was not acted on, and why, in `reason` (D-010, D-028).\nThe core sends it; a driver does not."
+        },
+        {
+          "type": "string",
+          "const": "status",
+          "description": "Whether the agent's core is running or stopped cleanly, with its heartbeat time and\ninterval (D-197). The core sends it in the owner's two-person chat alone; a driver does\nnot."
         }
       ],
       "description": "What a notice is about."
+    },
+    "Liveness": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/LivenessStatus",
+          "description": "Whether the core is running or stopped cleanly."
+        },
+        "updated_at": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When the core wrote this update, in whole Unix seconds."
+        },
+        "heartbeat_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How often the core refreshes this item while running, in whole seconds. An app treats a\n`running` status whose `updated_at` is older than `heartbeat_secs` (plus grace for clock\nskew and relay delivery) as stale — the core crashed or its machine went offline."
+        }
+      },
+      "required": [
+        "status",
+        "updated_at",
+        "heartbeat_secs"
+      ],
+      "description": "Whether the agent's core is running or stopped cleanly, and how fresh that report is (D-197).",
+      "unevaluatedProperties": false
+    },
+    "LivenessStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "running",
+          "description": "The core is running and refreshing this item every `heartbeat_secs`."
+        },
+        {
+          "type": "string",
+          "const": "stopped",
+          "description": "The core stopped cleanly."
+        }
+      ],
+      "description": "Whether the agent's core is running or stopped cleanly (D-197)."
     },
     "Error": {
       "type": "object",

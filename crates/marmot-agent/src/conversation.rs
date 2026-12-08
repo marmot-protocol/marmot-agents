@@ -39,7 +39,9 @@ use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, FilesIn, Given,
     MessageId, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
 };
-use marmot_agent_events::body::{Body, Notice, NoticeKind, Session, SessionCapabilities, Setting};
+use marmot_agent_events::body::{
+    Body, Liveness, LivenessStatus, Notice, NoticeKind, Session, SessionCapabilities, Setting,
+};
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -317,6 +319,11 @@ pub struct Saved {
     /// that has not ended, or else the core's own, sent when the agent joined (D-175).
     #[serde(default)]
     current: BTreeMap<String, String>,
+    /// Each owner two-person chat's liveness status item key, by the core's chat id (D-197): kept
+    /// across restarts so the core edits the same status item on start, heartbeat, and clean
+    /// shutdown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    status: BTreeMap<String, String>,
     /// The members of each group that have sent a session item there: other agents (D-175).
     #[serde(default)]
     agents: BTreeMap<GroupKey, BTreeSet<PubKey>>,
@@ -569,6 +576,13 @@ struct Pending {
 
 /// How long a control the driver took may wait for its effect before the core settles it.
 pub const EFFECT_LIMIT_SECS: u64 = 120;
+
+/// How often the core refreshes its liveness status item in the owner's two-person chat (D-197):
+/// 15 minutes.
+pub const HEARTBEAT_SECS: u64 = 15 * 60;
+
+/// The title of the liveness status item in the owner's two-person chat (D-197).
+const STATUS_TITLE: &str = "Agent status";
 
 /// What a send MDK refused is settled with.
 const NOT_DELIVERED: &str = "Something the agent sent could not be delivered to the chat.";
@@ -1476,21 +1490,54 @@ impl Conversation {
     fn set_owners(&mut self, group: &GroupKey, owners: bool) {
         self.owners.insert(group.clone(), owners);
         if !owners {
-            // The welcome goes only to the owner's two-person chat, whatever the settings send
-            // the agent's full activity to (D-192). One MDK was handed is asked after
-            // ([`Conversation::handed_otherwise`]).
-            (self.saved.outbox)
-                .retain(|q| !(q.group == *group && q.tried_at.is_none() && welcome(q)));
+            // The welcome and liveness status go only to the owner's two-person chat, whatever
+            // the settings send the agent's full activity to (D-192, D-197). One MDK was handed
+            // is asked after ([`Conversation::handed_otherwise`]).
+            let mut dropped = Vec::new();
+            let mut at = 0;
+            while at < self.saved.outbox.len() {
+                let q = &self.saved.outbox[at];
+                if q.group == *group
+                    && q.tried_at.is_none()
+                    && (welcome(q) || self.is_status_key(q.what.key()))
+                {
+                    dropped.push(self.saved.outbox.remove(at).expect("found"));
+                } else {
+                    at += 1;
+                }
+            }
+            for q in dropped.into_iter().rev() {
+                self.rollback_status_version(&q);
+            }
         }
         if !self.sent_everything(group) {
             self.hold_back(group);
         }
     }
 
-    /// Whether `queued` is the welcome, and its chat, as MDK last said, is not the owner's
-    /// two-person chat (D-192).
-    fn welcome_misplaced(&self, queued: &Queued) -> bool {
-        welcome(queued) && self.owners.get(&queued.group) != Some(&true)
+    /// Whether `queued` is owner-chat-only (the welcome or the core's liveness status item), and
+    /// its chat, as MDK last said, is not the owner's two-person chat (D-192, D-197).
+    fn owner_only_misplaced(&self, queued: &Queued) -> bool {
+        (welcome(queued) || self.is_status_key(queued.what.key()))
+            && self.owners.get(&queued.group) != Some(&true)
+    }
+
+    /// Whether `key` is one of the core's own liveness status items (D-197).
+    fn is_status_key(&self, key: &str) -> bool {
+        self.saved.status.values().any(|k| k == key)
+    }
+
+    /// Rolls back a status item's version when an unsent update is dropped before MDK takes it,
+    /// keeping version numbers contiguous if the chat later becomes the owner's two-person chat
+    /// again (S3).
+    fn rollback_status_version(&mut self, queued: &Queued) {
+        if let Sending::Item { key, item } = &queued.what
+            && self.is_status_key(key)
+            && let Some(record) = self.saved.items.get_mut(key)
+            && record.version == item.version
+        {
+            record.version -= 1;
+        }
     }
 
     /// Whether the group is sent the agent's full activity: the owner's two-person chat with it,
@@ -1558,7 +1605,7 @@ impl Conversation {
                 let unknown = q.bare.is_none();
                 q.tried_at.is_some()
                     && ((!everything && self.full_activity_only(q))
-                        || self.welcome_misplaced(q)
+                        || self.owner_only_misplaced(q)
                         || (Self::native(q) && (unknown || self.bare(q) == everything)))
             })
     }
@@ -1572,9 +1619,11 @@ impl Conversation {
             return;
         };
         let group = self.saved.outbox[at].group.clone();
-        // The welcome, which goes nowhere but the owner's two-person chat, is dropped (D-192).
-        if self.welcome_misplaced(&self.saved.outbox[at]) {
-            self.saved.outbox.remove(at);
+        // Owner-chat-only sends (welcome, liveness status) are dropped if the chat grew (D-192,
+        // D-197).
+        if self.owner_only_misplaced(&self.saved.outbox[at]) {
+            let dropped = self.saved.outbox.remove(at).expect("found");
+            self.rollback_status_version(&dropped);
             return;
         }
         let everything = self.sent_everything(&group);
@@ -1629,6 +1678,7 @@ impl Conversation {
                 kind: NoticeKind::Warning,
                 duration_ms: None,
                 reason: Some("not_shown".into()),
+                liveness: None,
             });
             let event = AgentEvent::new(header, body, None).expect("a notice repeats no secret");
             self.send_notice(group, event, None, settles.to_vec());
@@ -1950,6 +2000,7 @@ impl Conversation {
             kind: NoticeKind::Warning,
             duration_ms: None,
             reason: Some("not_delivered".into()),
+            liveness: None,
         });
         let event = AgentEvent::new(header.clone(), body.clone(), None)
             .expect("a notice repeats no secret");
@@ -2611,6 +2662,120 @@ impl Conversation {
         vec![self.queue_as(group, what, None, true)]
     }
 
+    /// Whether `group` already has a persisted liveness status item (D-197).
+    pub fn has_status(&self, group: &GroupKey) -> bool {
+        self.saved
+            .chats
+            .get(group)
+            .and_then(|chat| self.saved.status.get(chat))
+            .is_some_and(|key| self.saved.items.contains_key(key))
+    }
+
+    /// Queues a liveness status update for `group`, which the caller has verified is the owner's
+    /// two-person chat with the agent and noted via [`Conversation::members_now`] (D-197).
+    ///
+    /// The first update creates one `notice` item (`kind = "status"`, `state = "done"`) in that
+    /// chat; every later update (restart, heartbeat, clean shutdown) edits that same item with a
+    /// higher version. Nothing stands in for it if MDK refuses it (`last_resort = true`), and it
+    /// is dropped unsent if the chat is no longer the owner's two-person chat when tried.
+    ///
+    /// When `coalesce` is true (periodic heartbeats), if an update for the same status item is
+    /// already queued in the outbox, no duplicate heartbeat is appended.
+    pub fn liveness(
+        &mut self,
+        group: &GroupKey,
+        status: LivenessStatus,
+        updated_at: u64,
+        coalesce: bool,
+    ) -> Vec<Act> {
+        // Deliberate second layer behind the caller's check: liveness never leaves the owner's
+        // two-person chat.
+        if self.owners.get(group) != Some(&true) {
+            return Vec::new();
+        }
+        let chat = self.chat_id(group);
+        let existing = self
+            .saved
+            .status
+            .get(&chat)
+            .filter(|k| self.saved.items.contains_key(*k))
+            .cloned();
+        let (key, item_id) = match existing {
+            Some(key) => {
+                if coalesce && self.saved.outbox.iter().any(|q| q.what.key() == key) {
+                    return Vec::new();
+                }
+                let item_id = self.saved.items[&key].last.header().item.clone();
+                (key, item_id)
+            }
+            None => {
+                let item_id = ItemId(self.make_id("core"));
+                let key = format!("{chat}/{}", item_id.as_str());
+                (key, item_id)
+            }
+        };
+        let header = Header {
+            harness: self.harness.clone(),
+            session: None,
+            turn: None,
+            subagent: None,
+            item: item_id,
+            seq: 1,
+            state: State::Done,
+            title: STATUS_TITLE.into(),
+            text: match status {
+                LivenessStatus::Running => "Running".into(),
+                LivenessStatus::Stopped => "Stopped".into(),
+            },
+        };
+        let body = Body::Notice(Notice {
+            kind: NoticeKind::Status,
+            duration_ms: None,
+            reason: None,
+            liveness: Some(Liveness {
+                status,
+                updated_at,
+                heartbeat_secs: HEARTBEAT_SECS,
+            }),
+        });
+        let event = AgentEvent::new(header, body, None).expect("a status notice repeats no secret");
+        let record = self
+            .saved
+            .items
+            .entry(key.clone())
+            .or_insert_with(|| Record {
+                group: group.clone(),
+                chat: chat.clone(),
+                first: None,
+                first_token: None,
+                version: 0,
+                last: event.clone(),
+                words: None,
+                started_by: None,
+                held: Vec::new(),
+                closed_in_chat: false,
+                subagent: None,
+                thread: None,
+                main_chat: false,
+                held_session: None,
+            });
+        record.last = event.clone();
+        record.version += 1;
+        let what = Sending::Item {
+            key: key.clone(),
+            item: Box::new(Item {
+                event,
+                version: record.version,
+                first: record.first.clone(),
+                started_by: None,
+                settles: Vec::new(),
+                thread: None,
+            }),
+        };
+        self.saved.status.insert(chat, key);
+        vec![self.queue_as(group, what, None, true)]
+    }
+
     /// The chat's session item now: the one the core noted, or, in a state from before it noted
     /// one, the item of the chat's session.
     fn current_session(&self, chat: &str) -> Option<String> {
@@ -2712,7 +2877,8 @@ impl Conversation {
             && record.last.header().session.is_some()
             && self.saved.sessions.get(&record.chat) == record.last.header().session.as_ref();
         let current = self.saved.current.get(&record.chat).map(String::as_str) == Some(key);
-        !record.open() && !session && !current && !queued.contains(key)
+        let status = self.saved.status.get(&record.chat).map(String::as_str) == Some(key);
+        !record.open() && !session && !current && !status && !queued.contains(key)
     }
 
     /// Closes every open item as interrupted.
@@ -2812,6 +2978,7 @@ impl Conversation {
             kind: NoticeKind::Refused,
             duration_ms: None,
             reason: Some(reason.into()),
+            liveness: None,
         });
         AgentEvent::new(header, body, None).expect("a notice repeats no secret")
     }

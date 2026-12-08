@@ -128,6 +128,7 @@ fn the_net_window_starts_when_the_driver_acknowledges() {
                     kind: NoticeKind::Refused,
                     duration_ms: None,
                     reason: Some("no_effect".into()),
+                    liveness: None,
                 }),
                 None,
             )
@@ -274,6 +275,7 @@ fn an_item_mdk_cannot_read_is_refused_and_fails_s3() {
                 kind: NoticeKind::Refused,
                 duration_ms: None,
                 reason: Some("not_allowed".into()),
+                liveness: None,
             });
             Sending::Item {
                 key: "notice/core-1".into(),

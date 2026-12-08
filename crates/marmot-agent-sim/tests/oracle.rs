@@ -60,6 +60,7 @@ fn notice(reason: &str) -> Body {
         kind: NoticeKind::Refused,
         duration_ms: None,
         reason: Some(reason.into()),
+        liveness: None,
     })
 }
 
@@ -309,6 +310,7 @@ fn an_item_left_open_after_a_refused_open_version_fails_s2() {
             kind: NoticeKind::Warning,
             duration_ms: None,
             reason: Some("not_delivered".into()),
+            liveness: None,
         }),
         Vec::new(),
     );

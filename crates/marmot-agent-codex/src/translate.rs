@@ -628,6 +628,7 @@ impl Translator {
                     kind: NoticeKind::ModelChanged,
                     duration_ms: None,
                     reason: p.reason,
+                    liveness: None,
                 });
                 let native = native(method, params);
                 self.emit(
@@ -1082,6 +1083,7 @@ fn notice(kind: NoticeKind) -> Notice {
         kind,
         duration_ms: None,
         reason: None,
+        liveness: None,
     }
 }
 

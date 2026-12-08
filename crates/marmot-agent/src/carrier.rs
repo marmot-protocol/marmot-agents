@@ -256,6 +256,7 @@ fn stand_in(item: &Item) -> Outgoing {
         kind: NoticeKind::Warning,
         duration_ms: None,
         reason: Some("too_large".into()),
+        liveness: None,
     });
     let slim = Item {
         event: AgentEvent::new(header, body, None).expect("a notice repeats no secret"),

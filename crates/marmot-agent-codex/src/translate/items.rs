@@ -265,6 +265,7 @@ impl Translator {
                     kind: NoticeKind::Waiting,
                     duration_ms: it.duration_ms,
                     reason: None,
+                    liveness: None,
                 });
                 self.emit(out, &iid, body, state, "Waiting", &text, native());
             }

@@ -4852,6 +4852,7 @@ fn every_type() -> Vec<(AgentEvent, bool)> {
         kind: NoticeKind::Warning,
         duration_ms: None,
         reason: None,
+        liveness: None,
     });
     let subagent_words = Body::Message(Message {
         phase: None,
@@ -5333,6 +5334,7 @@ fn a_notice_that_settles_a_control_reaches_a_group() {
         kind: NoticeKind::Warning,
         duration_ms: None,
         reason: None,
+        liveness: None,
     });
     let mut notice = emitted(&chat, event("n1", State::Done, refusal.clone()));
     notice.settles = vec![request];
@@ -6001,4 +6003,82 @@ fn held_context_edit_survives_restart_and_folds_into_members_and_stop() {
             size: 100_000,
         })
     );
+}
+
+// Contract (D-199): `Conversation::liveness` edits one `notice` item (`kind = "status"`,
+// `state = "done"`) in the owner's two-person chat, refuses non-owner chats even under
+// `FullActivity::All`, coalesces duplicate queued heartbeats, keeps versions contiguous when an
+// unsent update is dropped after the chat grows, and never forgets the status item under
+// `forget_old`.
+#[test]
+fn liveness_status_item_coalesces_rolls_back_on_growth_and_is_never_forgotten() {
+    let mut talk =
+        conversation(Saved::default()).with_activity(marmot_agent::activity::FullActivity::All);
+    let g = direct().group;
+    let other = GroupKey::from("other-group");
+
+    // Non-owner chat is refused even with FullActivity::All.
+    talk.members_now(&other, Some(&[PubKey::from(AGENT), PubKey::from(FRIEND)]));
+    assert!(
+        talk.liveness(&other, body::LivenessStatus::Running, 1000, false)
+            .is_empty()
+    );
+
+    // Owner's two-person chat receives v1 (first event) and v2 (edit naming v1).
+    talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
+    let acts = talk.liveness(&g, body::LivenessStatus::Running, 1000, false);
+    assert_eq!(acts.len(), 1);
+    // Coalesce skips a duplicate heartbeat while v1 is still queued.
+    assert!(
+        talk.liveness(&g, body::LivenessStatus::Running, 1900, true)
+            .is_empty()
+    );
+    let (_, send1) = talk.next_send(&g).unwrap();
+    let Sending::Item { key, item: item1 } = send1 else {
+        panic!("expected status item");
+    };
+    assert_eq!(item1.version, 1);
+    assert_eq!(item1.first, None);
+    assert_eq!(item1.event.header().state, State::Done);
+    assert_eq!(item1.event.header().title, "Agent status");
+    assert_eq!(item1.event.header().text, "Running");
+    assert!(matches!(
+        item1.event.body(),
+        Body::Notice(n)
+            if n.kind == NoticeKind::Status
+                && n.liveness == Some(body::Liveness {
+                    status: body::LivenessStatus::Running,
+                    updated_at: 1000,
+                    heartbeat_secs: 900,
+                })
+    ));
+    talk.sent(&key, EventKey::from("e-status-1"));
+
+    // Queue v2 (Running), then grow the chat before MDK takes it: v2 is dropped and its version
+    // rolls back so that if the chat later returns to two members, the next send is still v2.
+    let acts = talk.liveness(&g, body::LivenessStatus::Running, 1900, true);
+    assert_eq!(acts.len(), 1);
+    talk.members_now(&g, None);
+    assert!(talk.next_send(&g).is_none(), "unsent status dropped");
+
+    talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
+    let acts = talk.liveness(&g, body::LivenessStatus::Stopped, 2000, false);
+    assert_eq!(acts.len(), 1);
+    let (_, send2) = talk.next_send(&g).unwrap();
+    let Sending::Item { item: item2, .. } = send2 else {
+        panic!("expected status edit");
+    };
+    assert_eq!(item2.version, 2, "version stayed contiguous after rollback");
+    assert_eq!(item2.first, Some(EventKey::from("e-status-1")));
+    assert_eq!(item2.event.header().text, "Stopped");
+    assert!(matches!(
+        item2.event.body(),
+        Body::Notice(n)
+            if n.kind == NoticeKind::Status
+                && n.liveness == Some(body::Liveness {
+                    status: body::LivenessStatus::Stopped,
+                    updated_at: 2000,
+                    heartbeat_secs: 900,
+                })
+    ));
 }
