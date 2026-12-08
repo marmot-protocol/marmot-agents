@@ -345,6 +345,93 @@ mod tests {
         let read: body::Session = serde_json::from_value(older).unwrap();
         assert!(read.title.is_none() && read.rights.is_none());
         assert!(read.label.is_none() && read.owner.is_none());
+        assert!(read.capabilities.is_none());
+    }
+
+    // D-196: a session item's capabilities carry interrupt, mid_turn and files_in, round-trip
+    // cleanly, ignore unknown fields inside the object, and stay optional so older items without
+    // them still decode.
+    #[test]
+    fn a_sessions_capabilities_round_trip_and_are_optional() {
+        let cases = [
+            (
+                true,
+                body::MidTurn::Fold,
+                "fold",
+                body::FilesIn::Images,
+                "images",
+            ),
+            (
+                true,
+                body::MidTurn::Restart,
+                "restart",
+                body::FilesIn::Any,
+                "any",
+            ),
+            (
+                false,
+                body::MidTurn::Queue,
+                "queue",
+                body::FilesIn::None,
+                "none",
+            ),
+        ];
+        for (interrupt, mid_turn, mid_turn_str, files_in, files_in_str) in cases {
+            let caps = body::SessionCapabilities {
+                interrupt,
+                mid_turn,
+                files_in,
+            };
+            let session = body::Session {
+                harness_version: "1".into(),
+                capabilities: Some(caps),
+                ..body::Session::default()
+            };
+            let written = json!({
+                "harness_version": "1",
+                "settings": [],
+                "actions": [],
+                "commands": [],
+                "capabilities": {
+                    "interrupt": interrupt,
+                    "mid_turn": mid_turn_str,
+                    "files_in": files_in_str,
+                },
+            });
+            assert_eq!(serde_json::to_value(&session).unwrap(), written);
+            assert!(serde_json::from_value::<body::Session>(written).unwrap() == session);
+        }
+
+        // An older item without `capabilities` decodes as unknown (`None`) and omits it when written.
+        let older = json!({"harness_version": "1"});
+        let read: body::Session = serde_json::from_value(older).unwrap();
+        assert_eq!(read.capabilities, None);
+        assert!(
+            serde_json::to_value(&read)
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
+
+        // Unknown fields inside `capabilities` are passed over for forward compatibility.
+        let future = json!({
+            "harness_version": "1",
+            "capabilities": {
+                "interrupt": true,
+                "mid_turn": "fold",
+                "files_in": "none",
+                "stop_subagent": true,
+            },
+        });
+        let read: body::Session = serde_json::from_value(future).unwrap();
+        assert_eq!(
+            read.capabilities,
+            Some(body::SessionCapabilities {
+                interrupt: true,
+                mid_turn: body::MidTurn::Fold,
+                files_in: body::FilesIn::None,
+            })
+        );
     }
 
     // D-041: the answer to a secret question is never repeated in the item's answer. It cannot

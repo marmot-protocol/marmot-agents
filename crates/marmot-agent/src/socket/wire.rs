@@ -11,6 +11,7 @@
 //! field: a field added to the trait does not compile until it has a place on the socket.
 
 use marmot_agent_driver as driver;
+pub use marmot_agent_events::body::{FilesIn, MidTurn};
 use serde::{Deserialize, Serialize};
 
 /// The version of JSON-RPC every message names (D-033).
@@ -409,22 +410,14 @@ impl From<Capabilities> for driver::Capabilities {
             interrupt,
             subagents,
             stop_subagent,
-            mid_turn: match mid_turn {
-                MidTurn::Fold => driver::MidTurn::Fold,
-                MidTurn::Restart => driver::MidTurn::Restart,
-                MidTurn::Queue => driver::MidTurn::Queue,
-            },
+            mid_turn,
             sessions: match sessions {
                 Sessions::Core => driver::Sessions::Core,
                 Sessions::Own => driver::Sessions::Own,
             },
             resume,
             approvals,
-            files_in: match files_in {
-                FilesIn::None => driver::FilesIn::None,
-                FilesIn::Images => driver::FilesIn::Images,
-                FilesIn::Any => driver::FilesIn::Any,
-            },
+            files_in,
             approval_commands: approval_commands
                 .into_iter()
                 .map(
@@ -441,20 +434,6 @@ impl From<Capabilities> for driver::Capabilities {
     }
 }
 
-/// What a harness does with a prompt that arrives while a turn is running.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(Debug))]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum MidTurn {
-    /// Folds it into the running turn.
-    Fold,
-    /// Ends the turn and starts another.
-    Restart,
-    /// Holds it until the turn ends.
-    Queue,
-}
-
 /// Who picks the session a prompt goes to.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Debug))]
@@ -465,20 +444,6 @@ pub enum Sessions {
     Core,
     /// The harness routes prompts by its own rules, as a gateway does.
     Own,
-}
-
-/// Which attachments a prompt may carry.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(Debug))]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum FilesIn {
-    /// None.
-    None,
-    /// Images only.
-    Images,
-    /// Any file.
-    Any,
 }
 
 /// A typed command that needs the right to approve.

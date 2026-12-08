@@ -38,7 +38,7 @@ use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, Given, MessageId,
     Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
 };
-use marmot_agent_events::body::{Body, Notice, NoticeKind, Session, Setting};
+use marmot_agent_events::body::{Body, Notice, NoticeKind, Session, SessionCapabilities, Setting};
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -2352,8 +2352,8 @@ impl Conversation {
         Emitted { event, ..emitted }
     }
 
-    /// Fills in what the core shows in a session item of `group`'s (D-175, D-176), keeping the
-    /// rights `last`, its version before, showed while the chat's members are not known.
+    /// Fills in what the core shows in a session item of `group`'s (D-175, D-176, D-196), keeping
+    /// the rights `last`, its version before, showed while the chat's members are not known.
     fn fill(&self, session: &mut Session, group: &GroupKey, last: Option<&Record>) {
         let before = last.and_then(|r| match r.last.body() {
             Body::Session(s) => s.rights.clone(),
@@ -2364,6 +2364,11 @@ impl Conversation {
             .or(before);
         session.label = self.info.label.clone();
         session.owner = (self.info.show_owner).then(|| self.rights.owner.as_str().to_string());
+        session.capabilities = Some(SessionCapabilities {
+            interrupt: self.capabilities.interrupt,
+            mid_turn: self.capabilities.mid_turn,
+            files_in: self.capabilities.files_in,
+        });
     }
 
     /// Who is in `group` now, as MDK lists its members, the agent among them. The chat's session

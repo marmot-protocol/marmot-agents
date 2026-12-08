@@ -9,6 +9,8 @@
 //! anything has happened. What a harness reports once it is working, such as tools, thinking or
 //! questions, is not a flag: the items say it.
 
+pub use marmot_agent_events::body::{FilesIn, MidTurn};
+
 /// What a harness can do, as its driver states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -42,17 +44,6 @@ pub struct Capabilities {
     pub approval_commands: Vec<ApprovalCommand>,
 }
 
-/// What a harness does with a prompt that arrives while a turn is running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MidTurn {
-    /// Folds it into the running turn.
-    Fold,
-    /// Ends the turn and starts another.
-    Restart,
-    /// Holds it until the turn ends.
-    Queue,
-}
-
 /// Who picks the session a prompt goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sessions {
@@ -60,17 +51,6 @@ pub enum Sessions {
     Core,
     /// The harness routes prompts to sessions by its own rules, as a gateway does.
     Own,
-}
-
-/// Which attachments a prompt may carry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FilesIn {
-    /// None.
-    None,
-    /// Images only.
-    Images,
-    /// Any file.
-    Any,
 }
 
 /// A typed command that needs the right to approve.

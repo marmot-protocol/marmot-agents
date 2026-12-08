@@ -2251,6 +2251,17 @@
             "null"
           ],
           "description": "The owner's key, in hex, when the owner chose to show it (D-175), as a field of the item\nand not a `p` tag (D-179)."
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a person in the chat can do with this agent: whether a turn can be stopped, what\nhappens to a message sent during a turn, and which files it can read (D-196). The core\nfills it in from the driver's capabilities, not the driver."
         }
       },
       "required": [
@@ -2395,6 +2406,30 @@
         }
       ],
       "description": "The word `everyone`."
+    },
+    "SessionCapabilities": {
+      "type": "object",
+      "properties": {
+        "interrupt": {
+          "type": "boolean",
+          "description": "Whether a running turn can be stopped."
+        },
+        "mid_turn": {
+          "$ref": "#/$defs/MidTurn",
+          "description": "What the harness does with a prompt that arrives during a turn (D-040)."
+        },
+        "files_in": {
+          "$ref": "#/$defs/FilesIn",
+          "description": "Which attachments a prompt may carry."
+        }
+      },
+      "required": [
+        "interrupt",
+        "mid_turn",
+        "files_in"
+      ],
+      "description": "What a person in the chat can do with this agent, copied by the core from the driver's\ncapability flags (D-196).",
+      "unevaluatedProperties": false
     },
     "Native": {
       "type": "object",
