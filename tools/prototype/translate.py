@@ -820,6 +820,27 @@ class Claude(Translator):
         "WebFetch": "fetch", "Agent": "subagent", "Task": "subagent",
     }
     NOT_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
+    TODO_STATES = {"pending": "pending", "in_progress": "running", "completed": "done"}
+
+    @classmethod
+    def _todo_entries(cls, inp):
+        """Reads a `TodoWrite` input into `plan` entries, or returns None when the shape is unknown."""
+        if not isinstance(inp, dict):
+            return None
+        todos = inp.get("todos")
+        if not isinstance(todos, list):
+            return None
+        entries = []
+        for item in todos:
+            if not isinstance(item, dict):
+                return None
+            text = item.get("content")
+            status = item.get("status")
+            state = cls.TODO_STATES.get(status) if isinstance(status, str) else None
+            if not isinstance(text, str) or state is None:
+                return None
+            entries.append({"text": text, "state": state})
+        return entries
     NOT_SENT_SYSTEM = {"thinking_tokens", "background_tasks_changed", "vcs_state_changed",
                        "code_change_published", "commands_changed", "hook_started", "hook_response"}
 
@@ -828,6 +849,7 @@ class Claude(Translator):
         self.prompted = False  # a user prompt has been sent since the last result
         self.turn_n = 0
         self.tools: dict[str, dict] = {}  # tool_use id -> last body
+        self.todo_rev: dict[str, int] = {}  # completed to-do plan counts per base key in the current turn
         self.approvals: dict[str, str] = {}  # tool name -> open approval item, for answers with no id
         self.approval_ids: dict[str, str] = {}  # the callback's request id -> open approval item
         self.settings: dict = {}
@@ -953,6 +975,7 @@ class Claude(Translator):
                 "usage": {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")}}
         text = "" if ok else clip("; ".join(map(str, m.get("errors") or [])) or str(m.get("result") or ""))
         self.emit(f"turn:{self.turn}", "turn", state, title, text, body, f"result / {st}", m)
+        self.todo_rev.clear()
         self.turn = None
 
     # -- content
@@ -983,6 +1006,20 @@ class Claude(Translator):
                     self.tools[b.get("id")] = {"kind": "internal", "name": name}
                     self.skip(f"tool call that is really a question or a plan ({name})")
                     continue
+                if name == "TodoWrite":
+                    entries = self._todo_entries(inp)
+                    if entries is not None:
+                        self.tools[b.get("id")] = {"kind": "internal", "name": name}
+                        done = bool(entries) and all(e["state"] == "done" for e in entries)
+                        text = "\n".join(f"[{'x' if e['state'] == 'done' else ' '}] {e['text']}" for e in entries)
+                        base = f"todo:{self.turn}:{parent}" if parent else f"todo:{self.turn}"
+                        rev = self.todo_rev.get(base, 0)
+                        item = base if rev == 0 else f"{base}:{rev}"
+                        self.emit(item, "plan", "done" if done else "running", "Plan", text, {"entries": entries},
+                                  "assistant [tool_use: TodoWrite]", m)
+                        if done:
+                            self.todo_rev[base] = rev + 1
+                        continue
                 kind = "mcp" if str(name).startswith("mcp__") else self.TOOL_KINDS.get(name, "other")
                 body = {"kind": kind, "name": name}
                 if kind == "command":
