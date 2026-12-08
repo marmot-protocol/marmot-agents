@@ -584,7 +584,13 @@ jobs:
           cargo kani --version
 
       - name: Every proof holds
-        run: cargo kani -p marmot-agent --output-format terse
+        # Kani compiles with its own nightly toolchain, which omits llvm-tools-preview;
+        # marmot-markdown's build script falls back to PATH for llvm-nm and llvm-objcopy.
+        run: |
+          set -euo pipefail
+          llvm_bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin"
+          export PATH="${PATH}:${llvm_bin}"
+          cargo kani -p marmot-agent --output-format terse
 
       - if: (github.event_name == 'workflow_dispatch' || inputs.save_caches == true) && steps.rust.outputs.hit != 'true'
         uses: ./.github/actions/rust
