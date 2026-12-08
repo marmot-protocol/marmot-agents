@@ -5391,3 +5391,94 @@ fn sending_and_token_debug_name_the_shape_and_omit_values() {
     };
     assert_eq!(format!("{token:?}"), "Token { .. }");
 }
+
+// D-196: the core copies the driver's `interrupt`, `mid_turn` and `files_in` flags into every
+// session item — both the core's join item and driver-emitted session items — in every chat
+// (including non-full-activity groups), and edits an older saved session item that lacks them.
+#[test]
+fn session_items_carry_the_drivers_capabilities_in_every_chat() {
+    let profiles = [
+        (true, MidTurn::Fold, FilesIn::Images),
+        (true, MidTurn::Restart, FilesIn::Any),
+        (true, MidTurn::Restart, FilesIn::None),
+        (false, MidTurn::Queue, FilesIn::None),
+    ];
+    for (interrupt, mid_turn, files_in) in profiles {
+        let mut caps = capabilities();
+        caps.interrupt = interrupt;
+        caps.mid_turn = mid_turn;
+        caps.files_in = files_in;
+        let expected = Some(body::SessionCapabilities {
+            interrupt,
+            mid_turn,
+            files_in,
+        });
+
+        let mut talk = Conversation::new(
+            PubKey::from(AGENT),
+            "codex",
+            rights(),
+            caps.clone(),
+            Saved::default(),
+        );
+        // Non-full-activity group chat: the core's join item carries capabilities.
+        let g = group().group;
+        let everyone = keys(&[AGENT, OWNER, FRIEND]);
+        let (_, join_key, join_item) =
+            the_item(&mut talk, |t| t.chat_members(&g, everyone.clone()));
+        assert_eq!(session_of(&join_item).capabilities, expected);
+        talk.sent(&join_key, EventKey::from("e-join"));
+
+        // Re-reading the same members with the same capabilities sends no edit.
+        assert!(talk.chat_members(&g, everyone.clone()).is_empty());
+
+        // A driver-emitted session item (with `capabilities: None`) gets the driver's flags,
+        // even in a chat without full activity.
+        let mut message = heard(group(), "e-msg", OWNER, "@agent hi");
+        message.mentions_agent = true;
+        let prompt = the_prompt(talk.heard(message));
+        let chat = prompt.chat.id.0;
+        let mut driver_session = session_item(false);
+        assert_eq!(driver_session.capabilities, None);
+        driver_session.capabilities = Some(body::SessionCapabilities {
+            interrupt: !interrupt,
+            mid_turn: MidTurn::Queue,
+            files_in: FilesIn::Any,
+        });
+        let shown = sent(
+            &mut talk,
+            &chat,
+            event("s1", State::Running, Body::Session(driver_session)),
+            "e-s1",
+        );
+        assert_eq!(
+            session_of(&shown).capabilities,
+            expected,
+            "the core's driver capabilities overwrite anything the driver sent"
+        );
+
+        // If the driver's capabilities change across a restart (for instance an ACP agent
+        // gaining or losing steering), `chat_members` edits the current session item.
+        let mut changed = caps;
+        changed.mid_turn = match mid_turn {
+            MidTurn::Fold => MidTurn::Restart,
+            MidTurn::Restart | MidTurn::Queue => MidTurn::Fold,
+        };
+        let mut restarted = Conversation::new(
+            PubKey::from(AGENT),
+            "codex",
+            rights(),
+            changed.clone(),
+            talk.saved().clone(),
+        );
+        let (_, _, edited) = the_item(&mut restarted, |t| t.chat_members(&g, everyone));
+        assert_eq!(
+            session_of(&edited).capabilities,
+            Some(body::SessionCapabilities {
+                interrupt: changed.interrupt,
+                mid_turn: changed.mid_turn,
+                files_in: changed.files_in,
+            })
+        );
+    }
+}

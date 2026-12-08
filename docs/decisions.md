@@ -4572,3 +4572,27 @@ and `upgrade_put_back` already restores it, moving `harness_commit` before `star
 new image while preserving rollback on failure (#285).
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review.
+
+## D-196 The session item carries whether the agent can stop, what a message during a turn does, and which files it reads
+
+**Decision.** The `session` item's own fields include an optional `capabilities` object holding three flags copied
+from the driver's capabilities ([D-058](#d-058-the-driver-trait-and-the-capability-flags)):
+
+- `interrupt`: boolean, whether a running turn can be stopped.
+- `mid_turn`: `"fold"`, `"restart"` or `"queue"`, what the harness does with a prompt that arrives during a turn
+  ([D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness),
+  [D-186](#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)).
+- `files_in`: `"none"`, `"images"` or `"any"`, which attachments a prompt may carry.
+
+The core fills `capabilities` in on every session item it sends — both its own join item
+([D-175](#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)) and
+every driver-emitted session item — and sends it to every chat, including groups without full activity
+([D-136](#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)).
+Drivers and connectors do not set it; the field is optional on the wire so older session items without it decode
+as unknown, and unknown fields inside `capabilities` are ignored.
+
+**Why.** Each driver already states these three flags to the core, and D-040 and D-058 intended apps to read them
+so a client can show Stop only where it works, explain what a mid-turn message will do, and warn when a file will
+not be read. Without them on the session item, those flags stopped at the core and never reached apps (#294).
+
+Provisional, 2026-12-08, recommended by the builder for the project owner's review.

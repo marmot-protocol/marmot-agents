@@ -616,6 +616,50 @@ pub struct Session {
     /// and not a `p` tag (D-179).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// What a person in the chat can do with this agent: whether a turn can be stopped, what
+    /// happens to a message sent during a turn, and which files it can read (D-196). The core
+    /// fills it in from the driver's capabilities, not the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<SessionCapabilities>,
+}
+
+/// What a person in the chat can do with this agent, copied by the core from the driver's
+/// capability flags (D-196).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionCapabilities {
+    /// Whether a running turn can be stopped.
+    pub interrupt: bool,
+    /// What the harness does with a prompt that arrives during a turn (D-040).
+    pub mid_turn: MidTurn,
+    /// Which attachments a prompt may carry.
+    pub files_in: FilesIn,
+}
+
+/// What a harness does with a prompt that arrives while a turn is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MidTurn {
+    /// Folds it into the running turn.
+    Fold,
+    /// Ends the turn and starts another.
+    Restart,
+    /// Holds it until the turn ends.
+    Queue,
+}
+
+/// Which attachments a prompt may carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FilesIn {
+    /// None.
+    None,
+    /// Images only.
+    Images,
+    /// Any file.
+    Any,
 }
 
 /// Who in a chat may prompt and who may approve (D-032, D-176).

@@ -159,6 +159,10 @@ Built on 2026-11-21 while fixing the known gaps of [testing and verification](ve
   item's id, state, version, first event and `settles`, and a `cut` tag `item` with the size of the event it
   stands in for. Nothing over 64 KB is sent: a send that would be, stand-in included, is refused before MDK
   sees it, and dropped with a `failed` notice.
+- **`capabilities` on `session` items** (2026-12-08, [D-196](../decisions.md#d-196-the-session-item-carries-whether-the-agent-can-stop-what-a-message-during-a-turn-does-and-which-files-it-reads)).
+  A `session` item's `fields` body carries an optional `capabilities` object with `interrupt` (boolean), `mid_turn`
+  (`"fold"`, `"restart"` or `"queue"`) and `files_in` (`"none"`, `"images"` or `"any"`), filled in by the core from
+  the driver's capabilities and sent to every chat. Older session items without `capabilities` decode as unknown.
 - **The core's close of an item whose closing version was dropped** (2026-11-22). When MDK refuses an item's
   closing version, or the core gives it up after its tries, and nothing later of the item is queued, the core
   sends the item's next version itself, so the chat does not show it open for good: the item's ids, its final
