@@ -63,9 +63,7 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
 - The kinds, their edits and the tags on the agent's words are defined by the Marmot specification's feature
   document `features/agents-in-chats.md`, adopted on 2026-11-28; its subagent threads are not normative yet
   ([D-184](decisions.md#d-184-the-specification-of-agents-in-chats-is-proposed-to-the-marmot-repository),
-  [D-190](decisions.md#d-190-the-marmot-specification-adopts-agents-in-chats)). The core does not yet take a
-  session control that names a session item whose session has ended
-  ([#282](https://github.com/marmot-protocol/marmot-agents/issues/282)).
+  [D-190](decisions.md#d-190-the-marmot-specification-adopts-agents-in-chats)).
 - A later version of a waiting approval keeps its `subject` and its choices' ids and effects; a different action
   is a new approval ([D-189](decisions.md#d-189-a-waiting-approval-keeps-the-action-an-answer-agrees-to)).
 - The core's own notices carry `seq` from 1, and a `refused` notice about a message names it with `started_by`.
