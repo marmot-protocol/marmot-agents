@@ -6020,20 +6020,20 @@ fn liveness_status_item_coalesces_rolls_back_on_growth_and_is_never_forgotten() 
     // Non-owner chat is refused even with FullActivity::All.
     talk.members_now(&other, Some(&[PubKey::from(AGENT), PubKey::from(FRIEND)]));
     assert!(
-        talk.liveness(&other, body::LivenessStatus::Running, 1000, 900, false)
+        talk.liveness(&other, body::LivenessStatus::Running, 1000, false)
             .is_empty()
     );
 
     // Owner's two-person chat receives v1 (first event) and v2 (edit naming v1).
     talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
-    let acts = talk.liveness(&g, body::LivenessStatus::Running, 1000, 900, false);
+    let acts = talk.liveness(&g, body::LivenessStatus::Running, 1000, false);
     assert_eq!(acts.len(), 1);
     // Coalesce skips a duplicate heartbeat while v1 is still queued.
     assert!(
-        talk.liveness(&g, body::LivenessStatus::Running, 1900, 900, true)
+        talk.liveness(&g, body::LivenessStatus::Running, 1900, true)
             .is_empty()
     );
-    let (tok1, send1) = talk.next_send(&g).unwrap();
+    let (_, send1) = talk.next_send(&g).unwrap();
     let Sending::Item { key, item: item1 } = send1 else {
         panic!("expected status item");
     };
@@ -6052,18 +6052,17 @@ fn liveness_status_item_coalesces_rolls_back_on_growth_and_is_never_forgotten() 
                     heartbeat_secs: 900,
                 })
     ));
-    let _ = tok1;
     talk.sent(&key, EventKey::from("e-status-1"));
 
     // Queue v2 (Running), then grow the chat before MDK takes it: v2 is dropped and its version
     // rolls back so that if the chat later returns to two members, the next send is still v2.
-    let acts = talk.liveness(&g, body::LivenessStatus::Running, 1900, 900, true);
+    let acts = talk.liveness(&g, body::LivenessStatus::Running, 1900, true);
     assert_eq!(acts.len(), 1);
     talk.members_now(&g, None);
     assert!(talk.next_send(&g).is_none(), "unsent status dropped");
 
     talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
-    let acts = talk.liveness(&g, body::LivenessStatus::Stopped, 2000, 900, false);
+    let acts = talk.liveness(&g, body::LivenessStatus::Stopped, 2000, false);
     assert_eq!(acts.len(), 1);
     let (_, send2) = talk.next_send(&g).unwrap();
     let Sending::Item { item: item2, .. } = send2 else {

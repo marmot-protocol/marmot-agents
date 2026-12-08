@@ -1493,24 +1493,21 @@ impl Conversation {
             // The welcome and liveness status go only to the owner's two-person chat, whatever
             // the settings send the agent's full activity to (D-192, D-197). One MDK was handed
             // is asked after ([`Conversation::handed_otherwise`]).
-            let mut dropped_status = Vec::new();
-            self.saved.outbox.retain(|q| {
-                if q.group == *group && q.tried_at.is_none() && (welcome(q) || is_status_item(q)) {
-                    if let Sending::Item { key, item } = &q.what
-                        && is_status_item(q)
-                    {
-                        dropped_status.push((key.clone(), item.version));
-                    }
-                    return false;
-                }
-                true
-            });
-            for (key, version) in dropped_status.into_iter().rev() {
-                if let Some(record) = self.saved.items.get_mut(&key)
-                    && record.version == version
+            let mut dropped = Vec::new();
+            let mut at = 0;
+            while at < self.saved.outbox.len() {
+                let q = &self.saved.outbox[at];
+                if q.group == *group
+                    && q.tried_at.is_none()
+                    && (welcome(q) || self.is_status_key(q.what.key()))
                 {
-                    record.version -= 1;
+                    dropped.push(self.saved.outbox.remove(at).expect("found"));
+                } else {
+                    at += 1;
                 }
+            }
+            for q in dropped.into_iter().rev() {
+                self.rollback_status_version(&q);
             }
         }
         if !self.sent_everything(group) {
@@ -1518,10 +1515,29 @@ impl Conversation {
         }
     }
 
-    /// Whether `queued` is owner-chat-only (the welcome or a liveness status item), and its chat,
-    /// as MDK last said, is not the owner's two-person chat (D-192, D-197).
+    /// Whether `queued` is owner-chat-only (the welcome or the core's liveness status item), and
+    /// its chat, as MDK last said, is not the owner's two-person chat (D-192, D-197).
     fn owner_only_misplaced(&self, queued: &Queued) -> bool {
-        (welcome(queued) || is_status_item(queued)) && self.owners.get(&queued.group) != Some(&true)
+        (welcome(queued) || self.is_status_key(queued.what.key()))
+            && self.owners.get(&queued.group) != Some(&true)
+    }
+
+    /// Whether `key` is one of the core's own liveness status items (D-197).
+    fn is_status_key(&self, key: &str) -> bool {
+        self.saved.status.values().any(|k| k == key)
+    }
+
+    /// Rolls back a status item's version when an unsent update is dropped before MDK takes it,
+    /// keeping version numbers contiguous if the chat later becomes the owner's two-person chat
+    /// again (S3).
+    fn rollback_status_version(&mut self, queued: &Queued) {
+        if let Sending::Item { key, item } = &queued.what
+            && self.is_status_key(key)
+            && let Some(record) = self.saved.items.get_mut(key)
+            && record.version == item.version
+        {
+            record.version -= 1;
+        }
     }
 
     /// Whether the group is sent the agent's full activity: the owner's two-person chat with it,
@@ -1607,13 +1623,7 @@ impl Conversation {
         // D-197).
         if self.owner_only_misplaced(&self.saved.outbox[at]) {
             let dropped = self.saved.outbox.remove(at).expect("found");
-            if let Sending::Item { key, item } = &dropped.what
-                && is_status_item(&dropped)
-                && let Some(record) = self.saved.items.get_mut(key)
-                && record.version == item.version
-            {
-                record.version -= 1;
-            }
+            self.rollback_status_version(&dropped);
             return;
         }
         let everything = self.sent_everything(&group);
@@ -2652,6 +2662,24 @@ impl Conversation {
         vec![self.queue_as(group, what, None, true)]
     }
 
+    /// How many seconds old the saved `Running` liveness status for `group` is at `now`, if it
+    /// is still within [`HEARTBEAT_SECS`] (D-197). Used on startup to avoid flooding the owner's
+    /// chat with redundant `Running` edits during a crash loop.
+    pub fn running_liveness_age(&self, group: &GroupKey, now: u64) -> Option<u64> {
+        let chat = self.saved.chats.get(group)?;
+        let key = self.saved.status.get(chat)?;
+        let record = self.saved.items.get(key)?;
+        let Body::Notice(notice) = record.last.body() else {
+            return None;
+        };
+        let liveness = notice.liveness?;
+        if liveness.status != LivenessStatus::Running || liveness.updated_at > now {
+            return None;
+        }
+        let age = now - liveness.updated_at;
+        (age < HEARTBEAT_SECS).then_some(age)
+    }
+
     /// Queues a liveness status update for `group`, which the caller has verified is the owner's
     /// two-person chat with the agent and noted via [`Conversation::members_now`] (D-197).
     ///
@@ -2667,9 +2695,10 @@ impl Conversation {
         group: &GroupKey,
         status: LivenessStatus,
         updated_at: u64,
-        heartbeat_secs: u64,
         coalesce: bool,
     ) -> Vec<Act> {
+        // Deliberate second layer behind the caller's check: liveness never leaves the owner's
+        // two-person chat.
         if self.owners.get(group) != Some(&true) {
             return Vec::new();
         }
@@ -2715,7 +2744,7 @@ impl Conversation {
             liveness: Some(Liveness {
                 status,
                 updated_at,
-                heartbeat_secs,
+                heartbeat_secs: HEARTBEAT_SECS,
             }),
         });
         let event = AgentEvent::new(header, body, None).expect("a status notice repeats no secret");
@@ -2988,15 +3017,6 @@ fn folder_setting(folder: &std::path::Path) -> Setting {
 /// Whether `queued` is the welcome (D-192).
 fn welcome(queued: &Queued) -> bool {
     queued.what.key().starts_with(WELCOME)
-}
-
-/// Whether `queued` is a core liveness status notice (D-197).
-fn is_status_item(queued: &Queued) -> bool {
-    matches!(
-        &queued.what,
-        Sending::Item { item, .. }
-            if matches!(item.event.body(), Body::Notice(n) if n.kind == NoticeKind::Status)
-    )
 }
 
 /// Whether `record` is the session item the core sends a chat on joining, which names no session

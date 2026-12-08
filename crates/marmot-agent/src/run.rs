@@ -501,13 +501,13 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// The core's clock, which never jumps, for how long a control has waited (D-087). Tokio's,
     /// which is the system's except in a simulation, whose clock is virtual.
     started: Instant,
-    /// When this core was constructed, in whole Unix seconds, so [`Core::liveness_now`] stays
-    /// monotonic against minor clock steps and advances under virtual time in tests.
-    started_unix: u64,
-    /// Owner two-person chats this core has sent its `Running` liveness update to, with when each
-    /// was last refreshed on the core's monotonic clock (D-197). In order, so heartbeats and
-    /// clean shutdown iterate groups deterministically.
-    liveness_at: BTreeMap<GroupKey, Instant>,
+    /// Owner two-person chats this core is tracking liveness for, with when each chat's next
+    /// heartbeat is due on the core's monotonic clock (D-197). In order, so heartbeats and clean
+    /// shutdown iterate groups deterministically.
+    next_heartbeat: BTreeMap<GroupKey, Instant>,
+    /// Whether the loop ended because `stop` resolved (a clean shutdown), rather than because the
+    /// driver ended or MDK's live stream closed: only a clean shutdown sends `Stopped` (D-197).
+    clean_stop: bool,
     /// When this core subscribed to MDK's live events ([`Subscribed`]), by the machine's clock,
     /// in whole seconds as MDK gives the time a message arrived; zero until it runs.
     since: u64,
@@ -665,8 +665,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             files: Files::default(),
             config: config.clone(),
             started: Instant::now(),
-            started_unix: unix_now(),
-            liveness_at: BTreeMap::new(),
+            next_heartbeat: BTreeMap::new(),
+            clean_stop: false,
             since: 0,
             behind: BTreeSet::new(),
             retry: HashMap::new(),
@@ -766,10 +766,12 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.retry.clear();
         self.bounded = false;
         self.carry_out(ended).await?;
-        let groups: Vec<GroupKey> = self.liveness_at.keys().cloned().collect();
-        for group in groups {
-            self.send_liveness(&group, LivenessStatus::Stopped, false)
-                .await?;
+        if self.clean_stop {
+            let groups: Vec<GroupKey> = self.next_heartbeat.keys().cloned().collect();
+            for group in groups {
+                self.send_liveness(&group, LivenessStatus::Stopped, false)
+                    .await?;
+            }
         }
         self.flush_all().await?;
         // What MDK has queued is asked after until its engine takes it, for a while, and what
@@ -918,7 +920,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.show_rights().await?;
                     self.catch_up().await?;
                 }
-                Woke::Marmot(Live::Closed) | Woke::Stop => break,
+                Woke::Marmot(Live::Closed) => break,
+                Woke::Stop => {
+                    self.clean_stop = true;
+                    break;
+                }
             }
         }
         Ok(())
@@ -1214,16 +1220,29 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.carry_out(acts).await
     }
 
-    /// Whole Unix seconds for liveness updates: real wall-clock time in production, advancing
-    /// monotonically with the core's clock (including under virtual time in tests).
-    fn liveness_now(&self) -> u64 {
-        unix_now().max(self.started_unix.saturating_add(self.clock()))
-    }
-
-    /// Sends the initial `Running` liveness status item to `group` if it is the owner's
-    /// two-person chat and this core has not announced itself there yet (D-197).
+    /// Announces `Running` in `group` if it is the owner's two-person chat and this core has not
+    /// started tracking it yet (D-197). If the saved status item already reports `Running` within
+    /// [`HEARTBEAT_SECS`], skips the duplicate edit and schedules the next heartbeat for the
+    /// remaining window so a crash-looping harness never floods the owner's chat.
     async fn liveness_start(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
-        if self.liveness_at.contains_key(group) {
+        if self.next_heartbeat.contains_key(group) {
+            return Ok(());
+        }
+        let two = match self.marmot.two_people(group) {
+            Ok(two) => two,
+            Err(NotNow) => {
+                self.members_again = true;
+                return Ok(());
+            }
+        };
+        self.conversation.members_now(group, two.as_deref());
+        if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
+            return Ok(());
+        }
+        if let Some(age) = self.conversation.running_liveness_age(group, unix_now()) {
+            let remaining = Duration::from_secs(HEARTBEAT_SECS - age);
+            self.next_heartbeat
+                .insert(group.clone(), Instant::now() + remaining);
             return Ok(());
         }
         self.send_liveness(group, LivenessStatus::Running, false)
@@ -1233,8 +1252,9 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// Refreshes the liveness status item in each owner two-person chat whose heartbeat interval
     /// has elapsed (D-197).
     async fn heartbeat(&mut self) -> Result<(), Unsaved> {
-        let due: Vec<GroupKey> = (self.liveness_at.iter())
-            .filter(|(_, at)| at.elapsed() >= Duration::from_secs(HEARTBEAT_SECS))
+        let now = Instant::now();
+        let due: Vec<GroupKey> = (self.next_heartbeat.iter())
+            .filter(|(_, at)| **at <= now)
             .map(|(group, _)| group.clone())
             .collect();
         for group in due {
@@ -1245,7 +1265,9 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Verifies `group` is still the owner's two-person chat and queues a liveness status update
-    /// there (D-197). Never sends to any other chat, even when `full_activity = "all"`.
+    /// there (D-197). Never sends to any other chat, even when `full_activity = "all"`. Only
+    /// advances the next heartbeat timer when a fresh `Running` update is actually queued, so a
+    /// skipped coalesced heartbeat retries promptly once the pending send drains.
     async fn send_liveness(
         &mut self,
         group: &GroupKey,
@@ -1261,17 +1283,21 @@ impl<D: Driver, M: Side> Core<D, M> {
         };
         self.conversation.members_now(group, two.as_deref());
         if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
-            self.liveness_at.remove(group);
+            self.next_heartbeat.remove(group);
             return Ok(());
         }
-        let now = self.liveness_now();
         let acts = self
             .conversation
-            .liveness(group, status, now, HEARTBEAT_SECS, coalesce);
+            .liveness(group, status, unix_now(), coalesce);
         if status == LivenessStatus::Running {
-            self.liveness_at.insert(group.clone(), Instant::now());
+            if !acts.is_empty() {
+                self.next_heartbeat.insert(
+                    group.clone(),
+                    Instant::now() + Duration::from_secs(HEARTBEAT_SECS),
+                );
+            }
         } else {
-            self.liveness_at.remove(group);
+            self.next_heartbeat.remove(group);
         }
         self.carry_out(acts).await
     }

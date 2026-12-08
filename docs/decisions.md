@@ -4677,10 +4677,13 @@ chat with the agent alone. Its `body` carries an optional `liveness` object:
 - `heartbeat_secs`: how often the core refreshes the item while running (currently `900`, 15 minutes).
 
 The core sends or edits this item when it starts (or joins the owner's two-person chat), refreshes it every
-`heartbeat_secs` while running, and edits it to `"stopped"` on clean shutdown. It is never sent to any other
-chat — even when `full_activity = "all"` — and an unsent update is dropped if a third member joins that chat.
-An app treats `"stopped"` as offline, and treats `"running"` whose `updated_at` is older than `heartbeat_secs`
-(plus grace for clock skew and relay delivery) as stale — meaning the core crashed or its machine went offline.
+`heartbeat_secs` while running, and edits it to `"stopped"` on clean shutdown (only when the core itself is
+stopped, not when a driver exits). A restart whose saved status is already `"running"` within `heartbeat_secs`
+skips a redundant edit and schedules the next heartbeat for the remaining window, so a crash-looping harness
+never floods the owner's chat. Drivers do not send `status` notices. It is never sent to any other chat — even
+when `full_activity = "all"` — and an unsent update is dropped if a third member joins that chat. An app treats
+`"stopped"` as offline, and treats `"running"` whose `updated_at` is older than `heartbeat_secs` (plus grace for
+clock skew and relay delivery) as stale — meaning the core crashed or its machine went offline.
 
 **Why.** When an agent's core is stopped, crashed, or its harness fails to start (D-180), prompts go unanswered
 with no indication why. Keeping one status item in the owner's two-person chat costs a few edits per hour in one
