@@ -938,7 +938,7 @@ mod tests {
     // The request's time covers its write and its answer together: a connector that reads the
     // request only late in that time, and answers after it ran out, is given up, though the
     // answer came well within the time from when it read the request (D-138).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_late_read_leaves_the_answer_only_what_is_left_of_the_time() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (core, mut connector) = UnixStream::pair().unwrap();
@@ -969,11 +969,29 @@ mod tests {
                 .await;
             reader
         });
-        let result = driver.request(big).await.unwrap_err();
+        let limit = within * 5;
+        let result = tokio::time::timeout(limit, driver.request(big))
+            .await
+            .expect("the request is given up in time")
+            .unwrap_err();
         assert_eq!(result.reason, Reason::Failed);
         assert!(result.unanswered, "written whole, so the connector has it");
-        assert!(driver.next_event().await.is_none(), "given up");
-        drop(peer.await.unwrap());
+        assert!(
+            tokio::time::timeout(limit, driver.next_event())
+                .await
+                .expect("given up without waiting")
+                .is_none(),
+            "given up"
+        );
+        // Drop the driver before joining the peer so a half-written line cannot leave the peer
+        // blocked on `read_line` if `write_line` ever times out early.
+        drop(driver);
+        drop(
+            tokio::time::timeout(limit, peer)
+                .await
+                .expect("the peer finishes in time")
+                .unwrap(),
+        );
     }
 
     // The connection drops after the connector sent the event that shows a request's effect, and
