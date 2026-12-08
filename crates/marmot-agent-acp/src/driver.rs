@@ -21,6 +21,7 @@
 use crate::mcp::{self, Call, Named, Owner, Server, Tokens};
 use crate::{Direction, Translator};
 use agent_client_protocol_schema::v1 as acp;
+use base64::Engine as _;
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MessageId,
     MidTurn, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile, Sessions,
@@ -116,6 +117,9 @@ pub struct Acp {
     /// What the agent said it can do: take up a session again, with or without replaying it.
     load: bool,
     resume: bool,
+    /// Prompt content block capabilities from `agentCapabilities.promptCapabilities`.
+    prompt_image: bool,
+    prompt_embedded_context: bool,
     /// The folder a new session works in.
     cwd: String,
     next_id: i64,
@@ -240,6 +244,8 @@ impl Acp {
             version: None,
             load: false,
             resume: false,
+            prompt_image: false,
+            prompt_embedded_context: false,
             cwd: cwd.to_string(),
             next_id: millis * 1000,
             greeting: Vec::new(),
@@ -315,6 +321,9 @@ impl Acp {
         acp.version = result["agentInfo"]["version"].as_str().map(String::from);
         acp.load = result["agentCapabilities"]["loadSession"].as_bool() == Some(true);
         acp.resume = result["agentCapabilities"]["sessionCapabilities"]["resume"].is_object();
+        let prompt_caps = &result["agentCapabilities"]["promptCapabilities"];
+        acp.prompt_image = prompt_caps["image"].as_bool() == Some(true);
+        acp.prompt_embedded_context = prompt_caps["embeddedContext"].as_bool() == Some(true);
         acp.steers = result["_meta"]["steering"]["supported"].as_bool() == Some(true);
         let name = result["agentInfo"]["name"].as_str().unwrap_or_default();
         let is_antigravity = name.eq_ignore_ascii_case("Antigravity ACP Server");
@@ -1070,7 +1079,12 @@ impl Acp {
     /// ended, or it refused. The prompt then goes as any other. So does a slash command, which
     /// OpenCode reads as plain text when steered, and a message for a turn being stopped, which
     /// would end with the turn.
-    async fn steer(&mut self, chat: &ChatId, prompt: &Prompt) -> Result<bool, Refusal> {
+    async fn steer(
+        &mut self,
+        chat: &ChatId,
+        prompt: &Prompt,
+        blocks: &[acp::ContentBlock],
+    ) -> Result<bool, Refusal> {
         if prompt.text.starts_with('/') || self.cancelling.contains(chat) {
             return Ok(false);
         }
@@ -1084,8 +1098,7 @@ impl Acp {
         {
             return Ok(false);
         }
-        let params =
-            json!({"sessionId": session, "prompt": [{"type": "text", "text": text(prompt)}]});
+        let params = json!({"sessionId": session, "prompt": blocks});
         let purpose = Purpose::Steer(prompt.message.clone(), turn);
         let id = (self.request(chat, "_session/steering", params, purpose)).await?;
         let deadline = Instant::now() + self.patience;
@@ -1152,7 +1165,13 @@ impl Driver for Acp {
             sessions: Sessions::Core,
             resume: self.resume || self.load,
             approvals: true,
-            files_in: FilesIn::None,
+            files_in: if self.prompt_embedded_context {
+                FilesIn::Any
+            } else if self.prompt_image {
+                FilesIn::Images
+            } else {
+                FilesIn::None
+            },
             subagents: false,
             stop_subagent: false,
             approval_commands: Vec::new(),
@@ -1167,9 +1186,8 @@ impl Driver for Acp {
         if self.gone {
             return Err(Refusal::ended());
         }
-        if !prompt.attachments.is_empty() {
-            return Err(Refusal::new(Reason::NotSupported));
-        }
+        let blocks =
+            prompt_blocks(&prompt, self.prompt_image, self.prompt_embedded_context).await?;
         let chat = prompt.chat.id.clone();
         // The core names a session only to take it up again (D-065).
         let wanted = prompt.session.as_ref().map(|s| s.as_str().to_string());
@@ -1181,7 +1199,7 @@ impl Driver for Acp {
         }
         self.chat(&chat);
         self.picked(&chat).await?;
-        if self.steers && self.steer(&chat, &prompt).await? {
+        if self.steers && self.steer(&chat, &prompt, &blocks).await? {
             return Ok(());
         }
         // A message during a turn restarts it (`mid_turn: restart`). A turn waiting on the core's
@@ -1215,8 +1233,7 @@ impl Driver for Acp {
             .translator(&chat)
             .and_then(Translator::session)
             .map(String::from);
-        let params =
-            json!({"sessionId": session, "prompt": [{"type": "text", "text": text(&prompt)}]});
+        let params = json!({"sessionId": session, "prompt": blocks});
         self.request(
             &chat,
             "session/prompt",
@@ -1321,6 +1338,81 @@ impl Driver for Acp {
             let _ = reply.send(result);
         }
     }
+}
+
+/// Turns a prompt and its staged attachments into ACP content blocks according to the agent's
+/// `promptCapabilities`: images go as inline base64 `image` blocks when `prompt_image` is true,
+/// and other files (or images when `prompt_image` is false) go as `resource_link` blocks when
+/// `prompt_embedded_context` is true.
+async fn prompt_blocks(
+    prompt: &Prompt,
+    prompt_image: bool,
+    prompt_embedded_context: bool,
+) -> Result<Vec<acp::ContentBlock>, Refusal> {
+    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text(prompt)))];
+    for attachment in &prompt.attachments {
+        if !attachment.path.is_absolute() {
+            return Err(Refusal::new(Reason::Invalid));
+        }
+        let media_type = attachment
+            .media_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let media_type = if media_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            media_type
+        };
+        let uri = file_uri(&attachment.path)?;
+        let name = if attachment.name.is_empty() {
+            attachment
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "file".into())
+        } else {
+            attachment.name.clone()
+        };
+        if media_type.starts_with("image/") && prompt_image {
+            let bytes = tokio::fs::read(&attachment.path)
+                .await
+                .map_err(|_| Refusal::new(Reason::Failed))?;
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            blocks.push(acp::ContentBlock::Image(
+                acp::ImageContent::new(data, media_type).uri(uri),
+            ));
+        } else if prompt_embedded_context {
+            blocks.push(acp::ContentBlock::ResourceLink(
+                acp::ResourceLink::new(name, uri).mime_type(media_type),
+            ));
+        } else {
+            return Err(Refusal::new(Reason::NotSupported));
+        }
+    }
+    Ok(blocks)
+}
+
+/// Encodes an absolute filesystem path as a `file://` URI, percent-encoding non-unreserved bytes.
+fn file_uri(path: &Path) -> Result<String, Refusal> {
+    use std::fmt::Write as _;
+    if !path.is_absolute() {
+        return Err(Refusal::new(Reason::Invalid));
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut uri = String::with_capacity("file://".len() + bytes.len());
+    uri.push_str("file://");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(char::from(b));
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    Ok(uri)
 }
 
 /// Now, on the runtime's clock, as [`Driver::arrived`] gives it.

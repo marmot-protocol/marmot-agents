@@ -177,7 +177,11 @@ pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
     let mut input = vec![json!({"type": "text", "text": text(prompt), "text_elements": []})];
     for attachment in &prompt.attachments {
         // Codex takes images and nothing else (`files_in: images`).
-        if !attachment.media_type.starts_with("image/") {
+        if !attachment
+            .media_type
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+        {
             return Err(Refusal::new(Reason::NotSupported));
         }
         let Some(path) = attachment.path.to_str() else {

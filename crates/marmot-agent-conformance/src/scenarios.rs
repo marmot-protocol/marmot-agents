@@ -5,7 +5,9 @@
 use crate::check::{Violation, broke, mark};
 use crate::fake::{Heard, Knobs, Progress, file_for};
 use crate::run::{Run, Subject, turn_ended, waiting};
-use marmot_agent_driver::{ChatId, Driver, Emitted, MessageId, Output, Reason, Refusal, SendFile};
+use marmot_agent_driver::{
+    Attachment, ChatId, Driver, Emitted, FilesIn, MessageId, Output, Reason, Refusal, SendFile,
+};
 use marmot_agent_events::{Body, State};
 use std::time::Duration;
 
@@ -43,6 +45,7 @@ macro_rules! with_scenarios {
             new_session_unnamed,
             folder,
             send_file,
+            inbound_attachments,
             settings,
             context
         );
@@ -1139,6 +1142,97 @@ pub async fn replay<S: Subject>(subject: S, words: &str) -> Result<(), Violation
     run.drain(Duration::from_millis(100)).await;
     run.check.all_settled();
     run.ok()
+}
+
+/// Inbound attachments honour the driver's advertised `files_in` capability:
+/// `None` refuses images and PDFs with `NotSupported`; `Images` accepts images and refuses PDFs;
+/// `Any` accepts both images and PDFs.
+pub async fn inbound_attachments<S: Subject>(subject: S) -> Result<(), Violation> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut run = Run::start(subject).await;
+    let dir = std::env::temp_dir().join(format!(
+        "marmot-conformance-in-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp attachment dir");
+    let png_path = dir.join("shot.png");
+    let pdf_path = dir.join("spec.pdf");
+    std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").expect("write png");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("write pdf");
+    let img = Attachment {
+        path: png_path,
+        name: "shot.png".into(),
+        media_type: "image/png".into(),
+    };
+    let pdf = Attachment {
+        path: pdf_path,
+        name: "spec.pdf".into(),
+        media_type: "application/pdf".into(),
+    };
+
+    let result = async {
+        match run.driver.capabilities().files_in {
+            FilesIn::None => {
+                let err = run
+                    .prompt_with_attachments("c-1", "img", vec![img])
+                    .await?
+                    .expect_err("files_in=none must refuse image attachment");
+                if err.reason != Reason::NotSupported {
+                    return Err(broke(
+                        "files_in",
+                        format!("expected NotSupported for image, got {:?}", err.reason),
+                    ));
+                }
+                let err = run
+                    .prompt_with_attachments("c-1", "pdf", vec![pdf])
+                    .await?
+                    .expect_err("files_in=none must refuse pdf attachment");
+                if err.reason != Reason::NotSupported {
+                    return Err(broke(
+                        "files_in",
+                        format!("expected NotSupported for pdf, got {:?}", err.reason),
+                    ));
+                }
+            }
+            FilesIn::Images => {
+                let err = run
+                    .prompt_with_attachments("c-1", "pdf", vec![pdf])
+                    .await?
+                    .expect_err("files_in=images must refuse pdf attachment");
+                if err.reason != Reason::NotSupported {
+                    return Err(broke(
+                        "files_in",
+                        format!("expected NotSupported for pdf, got {:?}", err.reason),
+                    ));
+                }
+                let m = taken(
+                    run.prompt_with_attachments("c-1", "img", vec![img]).await?,
+                    "image prompt",
+                )?;
+                run.until("L2", "image turn's end", ended_turn_of(&m))
+                    .await?;
+            }
+            FilesIn::Any => {
+                let m = taken(
+                    run.prompt_with_attachments("c-1", "both", vec![img, pdf])
+                        .await?,
+                    "mixed attachments prompt",
+                )?;
+                run.until("L2", "mixed attachments turn's end", ended_turn_of(&m))
+                    .await?;
+            }
+        }
+        run.drain(Duration::from_millis(100)).await;
+        run.check.all_settled();
+        run.ok()
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// Replays a recording that allowed its first approval, refusing it instead, to show the replay

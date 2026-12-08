@@ -9,8 +9,8 @@
 use crate::check::{Checker, Violation, broke, mark};
 use crate::fake::{Fake, Heard};
 use marmot_agent_driver::{
-    Action, Answer, Chat, ChatId, Control, Driver, Emitted, Given, MessageId, Output, Person,
-    Prompt, Refusal, Reply, RequestId, SendFile,
+    Action, Answer, Attachment, Chat, ChatId, Control, Driver, Emitted, Given, MessageId, Output,
+    Person, Prompt, Refusal, Reply, RequestId, SendFile,
 };
 use marmot_agent_events::ItemId;
 use marmot_agent_events::body::Effect;
@@ -275,6 +275,26 @@ impl<S: Subject> Run<S> {
         words: &str,
         session: Option<&str>,
     ) -> Result<Result<MessageId, Refusal>, Violation> {
+        self.prompt_with(chat_id, words, session, Vec::new()).await
+    }
+
+    /// A prompt carrying staged inbound attachments.
+    pub async fn prompt_with_attachments(
+        &mut self,
+        chat_id: &str,
+        words: &str,
+        attachments: Vec<Attachment>,
+    ) -> Result<Result<MessageId, Refusal>, Violation> {
+        self.prompt_with(chat_id, words, None, attachments).await
+    }
+
+    async fn prompt_with(
+        &mut self,
+        chat_id: &str,
+        words: &str,
+        session: Option<&str>,
+        attachments: Vec<Attachment>,
+    ) -> Result<Result<MessageId, Refusal>, Violation> {
         self.next_message += 1;
         let message = MessageId(format!("m-{}", self.next_message));
         let text = format!("{} {} {words}", mark(chat_id), message.0);
@@ -287,7 +307,7 @@ impl<S: Subject> Run<S> {
             chat: chat(chat_id, self.folders.get(chat_id)),
             sender: person(),
             reply_to: None,
-            attachments: Vec::new(),
+            attachments,
             session: session.map(SessionId::from),
         };
         self.notice_deaths();

@@ -4622,20 +4622,28 @@ tell the sender; attachments that fail to download, exceed the size limit, or fa
 sender in the chat as a notice naming no local paths ([D-071](#d-071-what-may-be-logged)).
 Hermes and OpenClaw advertise `files_in = "any"`: Hermes passes the staged paths on `MessageEvent.media_urls` /
 `media_types`, and OpenClaw re-stages each file into its allowlisted inbound media store via `saveMediaBuffer` and
-passes `media` to `inbound.buildContext`. Codex already advertises `files_in = "images"` and receives inbound
-images through the same core seam. Accepted limits: MDK's `download_media` buffers up to its own ceiling before
-returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can remove a staged file that
-a slow queued harness has not read yet (recoverable by resending).
+passes `media` to `inbound.buildContext`. Codex advertises `files_in = "images"` and turns image attachments into
+`localImage` inputs. Claude Code advertises `files_in = "any"`: JPEG, PNG, GIF and WebP images within the
+Messages API's 5 MiB base64 cap go as inline base64 `image` blocks, and other files (or larger / non-inline
+images) are named by path in the prompt text so Claude Code can read them. The ACP driver follows the agent's
+`agentCapabilities.promptCapabilities`: `files_in = "any"` when `embeddedContext` is true, `files_in = "images"`
+when only `image` is true, and `files_in = "none"` otherwise; images go as inline base64 `image` blocks when
+`image` is true, and other files (or images when `image` is false) go as `resource_link` blocks (`file://` URI)
+when `embeddedContext` is true. Containerized Goose (`tools/goose/goose-acp.sh`) receives images inline over ACP
+stdio; non-image resource links require host filesystem access. Accepted limits: MDK's `download_media` buffers up
+to its own ceiling before returning plaintext when an `imeta` tag omits `size`; FIFO eviction or `NewSession` can
+remove a staged file that a slow queued harness has not read yet (recoverable by resending).
 
 **Why.** Downloading only after admission (with authorization checked on the final text) prevents unauthorized
 senders from triggering network fetches, disk writes, or approval-command smuggling via skipped filenames. Running
 downloads in bounded background tasks keeps other chats, approvals, and Stop responsive during slow transfers.
 Staging in a per-account temporary directory outside the account home lets every harness and connector read
-attachments without exposing keys, purges crash leftovers on restart, and gives #293 the exact same harness-agnostic
-core and socket seam ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). Re-staging into OpenClaw's media
-store preserves parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
+attachments without exposing keys, purges crash leftovers on restart, and gives every coding driver and gateway
+plugin the exact same harness-agnostic core and socket seam
+([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). Re-staging into OpenClaw's media store preserves
+parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
 
-Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287).
+Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287, #293).
 
 ## D-198 The session item carries how full the context window is, and the core throttles mid-turn edits
 

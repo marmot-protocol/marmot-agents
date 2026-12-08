@@ -59,7 +59,14 @@ class Scripted implements QueryLike {
     void (async () => {
       for await (const m of prompt) {
         if (this.closed) return;
-        const text = m.message.content;
+        const content = m.message.content;
+        const text =
+          typeof content === "string"
+            ? content
+            : content
+                .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                .map((b) => b.text)
+                .join("\n");
         heard("prompt", { session, text, refused: false });
         frame("prompt");
         await this.turn(text);

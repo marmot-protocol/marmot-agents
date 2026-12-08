@@ -18,7 +18,9 @@ serde = { version = "1", features = ["derive"] }
 # `raw_value` keeps the agent's own message as the exact text it arrived as.
 serde_json = { version = "1", features = ["raw_value"] }
 # Runs the agent and reads it without blocking the core.
-tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
+# Encodes inbound image attachments for ACP `image` content blocks.
+base64 = "0.23"
 # The driver's own MCP server, which gives the agent its `send_file` tool (D-090), with the official
 # MCP library (D-006), served over HTTP on the loopback address by hyper.
 rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-streamable-http-server"] }

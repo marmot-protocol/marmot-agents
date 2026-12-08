@@ -3249,6 +3249,7 @@ name = "marmot-agent-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "base64 0.23.1",
  "bytes",
  "getrandom 0.3.4",
  "http",

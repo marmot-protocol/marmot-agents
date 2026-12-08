@@ -17,6 +17,7 @@ import type { AgentEvent, Line } from "./translate.ts";
 import { Translator } from "./translate.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileServer, SEND_FILE_TOOL, type FileServer } from "./files.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal, type Capabilities, type Hello } from "./socket.ts";
@@ -30,13 +31,31 @@ type Json = Record<string, unknown>;
  */
 export const TAKEN_WITHIN_MS = 2000;
 
+/** Image media types the Anthropic Messages API takes as inline base64 `image` blocks. */
+export type InlineImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
+
+/** One block of a multi-part user message, matching Anthropic's `MessageParam`. */
+export type UserContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; source: { type: "base64"; media_type: InlineImageMediaType; data: string } };
+
 /** A user message, as the SDK takes it on its streaming input. */
 export interface UserMessage {
   type: "user";
-  message: { role: "user"; content: string };
+  message: { role: "user"; content: string | UserContentBlock[] };
   parent_tool_use_id: null;
   priority?: "now" | "next" | "later";
 }
+
+const INLINE_IMAGE_TYPES: ReadonlySet<string> = new Set<InlineImageMediaType>([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+]);
+
+/** Raw byte cap so a base64-encoded image stays within the Anthropic Messages API's 5 MiB limit. */
+const MAX_INLINE_IMAGE_BYTES = Math.floor((5 * 1024 * 1024 * 3) / 4);
 
 /** What `canUseTool` resolves to. */
 export type PermissionResult =
@@ -255,6 +274,7 @@ export class Connector {
     if (folder === undefined) throw new Refusal("invalid");
     // A session another chat has had is never taken into this one, open or closed (D-065).
     if (session !== null && (this.owners.get(session) ?? chatId) !== chatId) throw new Refusal("invalid");
+    const content = await this.promptContent(params);
     // A prompt names a session only to take it up again (D-065).
     if (session !== null && chat.run !== null && chat.translator.currentSession !== session) {
       this.endRun(chat, []);
@@ -264,7 +284,7 @@ export class Connector {
     const run = chat.run!;
     const msg: UserMessage = {
       type: "user",
-      message: { role: "user", content: promptText(params) },
+      message: { role: "user", content },
       parent_tool_use_id: null,
     };
     // During a turn Claude Code ends it and starts another with the new message (D-040).
@@ -272,6 +292,74 @@ export class Connector {
     chat.prompts.push(message);
     this.feed(chat, { dir: "out", via: "prompt", msg });
     run.inbox.push(msg);
+  }
+
+  /**
+   * Turns a core prompt and its staged attachments into Claude Agent SDK message content:
+   * supported images within the Messages API cap go as inline base64 `image` blocks, and other
+   * files (or oversized / non-inline images) are named by path so Claude Code can read them.
+   */
+  private async promptContent(params: Json): Promise<string | UserContentBlock[]> {
+    let body = promptText(params);
+    const raw = params["attachments"];
+    if (raw === undefined) return body;
+    if (!Array.isArray(raw)) throw new Refusal("invalid");
+    if (raw.length === 0) return body;
+
+    const images: UserContentBlock[] = [];
+    for (const entry of raw) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Refusal("invalid");
+      const a = entry as Json;
+      const path = a["path"];
+      if (typeof path !== "string" || path === "" || !isAbsolute(path)) throw new Refusal("invalid");
+      const name = text(a["name"]).replace(/[\r\n]+/g, " ").trim() || "file";
+      const mediaType = (text(a["media_type"]).split(";")[0] ?? "").replace(/[\r\n]+/g, " ").trim().toLowerCase() || "application/octet-stream";
+
+      let inlined = false;
+      if (INLINE_IMAGE_TYPES.has(mediaType)) {
+        let size: number;
+        let isFile: boolean;
+        try {
+          const info = await stat(path);
+          size = info.size;
+          isFile = info.isFile();
+        } catch {
+          this.warn("an inbound attachment could not be read");
+          throw new Refusal("failed", "The attachment could not be read.");
+        }
+        if (isFile && size > 0 && size <= MAX_INLINE_IMAGE_BYTES) {
+          let bytes: Buffer;
+          try {
+            bytes = await readFile(path);
+          } catch {
+            this.warn("an inbound attachment could not be read");
+            throw new Refusal("failed", "The attachment could not be read.");
+          }
+          if (bytes.length > 0 && bytes.length <= MAX_INLINE_IMAGE_BYTES) {
+            images.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: mediaType as InlineImageMediaType,
+                data: bytes.toString("base64"),
+              },
+            });
+            inlined = true;
+          }
+        }
+      }
+
+      if (!inlined) {
+        if (body !== "") body += "\n";
+        body += `[attached file: ${name} (${mediaType}) at ${path}]`;
+      }
+    }
+
+    if (images.length === 0) return body;
+    const blocks: UserContentBlock[] = [];
+    if (body !== "") blocks.push({ type: "text", text: body });
+    blocks.push(...images);
+    return blocks;
   }
 
   /** Starts the chat's `query()` in `folder`, resuming `resume` when it is given. */
@@ -740,7 +828,7 @@ export const CAPABILITIES: Capabilities = {
   sessions: "core",
   resume: true,
   approvals: true,
-  files_in: "none",
+  files_in: "any",
   approval_commands: [],
 };
 
