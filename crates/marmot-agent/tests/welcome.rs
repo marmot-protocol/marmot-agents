@@ -15,6 +15,7 @@ use marmot_agent_driver::{
     Sessions,
 };
 use marmot_agent_events::TurnId;
+use marmot_agent_events::body::{Body, NoticeKind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -92,9 +93,17 @@ impl Mdk {
             .collect()
     }
 
-    /// What went, as "item" or "words", in order.
+    /// What went, as "item" or "words", in order, leaving out the core's liveness status notices
+    /// (D-197).
     fn kinds(&self) -> Vec<&'static str> {
         (self.0.lock().unwrap().sent.iter())
+            .filter(|s| {
+                !matches!(
+                    s,
+                    Sending::Item { item, .. }
+                        if matches!(item.event.body(), Body::Notice(n) if n.kind == NoticeKind::Status)
+                )
+            })
             .map(|s| match s {
                 Sending::Words { .. } => "words",
                 Sending::Item { .. } => "item",

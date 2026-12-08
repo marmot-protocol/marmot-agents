@@ -129,6 +129,7 @@ mod tests {
             kind: body::NoticeKind::Waiting,
             duration_ms: None,
             reason: None,
+            liveness: None,
         };
         vec![
             Body::Turn(turn),
@@ -285,6 +286,7 @@ mod tests {
             kind: body::NoticeKind::CommandOutput,
             duration_ms: None,
             reason: None,
+            liveness: None,
         };
         let mut header = header(State::Done);
         header.session = None;
@@ -294,6 +296,63 @@ mod tests {
         for absent in ["session", "turn", "native"] {
             assert!(written.get(absent).is_none(), "{absent} was written");
         }
+        assert!(written["body"].get("liveness").is_none());
+    }
+
+    // D-197: a status notice carries liveness (`running` or `stopped`, `updated_at`,
+    // `heartbeat_secs`), round-trips cleanly, ignores unknown fields, and stays optional on
+    // other notices.
+    #[test]
+    fn a_status_notices_liveness_round_trips_and_is_optional() {
+        for (status, status_str) in [
+            (body::LivenessStatus::Running, "running"),
+            (body::LivenessStatus::Stopped, "stopped"),
+        ] {
+            let notice = body::Notice {
+                kind: body::NoticeKind::Status,
+                duration_ms: None,
+                reason: None,
+                liveness: Some(body::Liveness {
+                    status,
+                    updated_at: 1_796_743_200,
+                    heartbeat_secs: 900,
+                }),
+            };
+            let written = serde_json::to_value(&notice).unwrap();
+            assert_eq!(
+                written,
+                json!({
+                    "kind": "status",
+                    "liveness": {
+                        "status": status_str,
+                        "updated_at": 1_796_743_200u64,
+                        "heartbeat_secs": 900u64,
+                    }
+                })
+            );
+            assert!(serde_json::from_value::<body::Notice>(written).unwrap() == notice);
+        }
+        let with_extra = json!({
+            "kind": "status",
+            "liveness": {
+                "status": "running",
+                "updated_at": 1_796_743_200u64,
+                "heartbeat_secs": 900u64,
+                "future_field": true
+            }
+        });
+        let read: body::Notice = serde_json::from_value(with_extra).unwrap();
+        assert_eq!(read.kind, body::NoticeKind::Status);
+        assert_eq!(
+            read.liveness,
+            Some(body::Liveness {
+                status: body::LivenessStatus::Running,
+                updated_at: 1_796_743_200,
+                heartbeat_secs: 900,
+            })
+        );
+        let older: body::Notice = serde_json::from_value(json!({"kind": "warning"})).unwrap();
+        assert!(older.liveness.is_none());
     }
 
     // D-030 and D-045: a session always says the harness's version, and a command always has

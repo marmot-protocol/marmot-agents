@@ -30,7 +30,9 @@
 use crate::carrier;
 use crate::chat_folder::FolderRule;
 use crate::config::Config;
-use crate::conversation::{Act, AgentInfo, Conversation, IncomingFile, Saved, Sending};
+use crate::conversation::{
+    Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
+};
 use crate::files::{Folders, Inbox, MAX_INBOUND_FILE, MAX_INBOUND_MESSAGE, StageError};
 use crate::keys::{EventKey, GroupKey};
 use crate::marmot::{
@@ -40,6 +42,7 @@ use crate::marmot::{
 use crate::socket::SocketDriver;
 use crate::welcome::Welcome;
 use marmot_agent_driver::{Action, Driver, Output, Prompt, Reason, Refusal, SendFile};
+use marmot_agent_events::body::LivenessStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -498,6 +501,13 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// The core's clock, which never jumps, for how long a control has waited (D-087). Tokio's,
     /// which is the system's except in a simulation, whose clock is virtual.
     started: Instant,
+    /// When this core was constructed, in whole Unix seconds, so [`Core::liveness_now`] stays
+    /// monotonic against minor clock steps and advances under virtual time in tests.
+    started_unix: u64,
+    /// Owner two-person chats this core has sent its `Running` liveness update to, with when each
+    /// was last refreshed on the core's monotonic clock (D-197). In order, so heartbeats and
+    /// clean shutdown iterate groups deterministically.
+    liveness_at: BTreeMap<GroupKey, Instant>,
     /// When this core subscribed to MDK's live events ([`Subscribed`]), by the machine's clock,
     /// in whole seconds as MDK gives the time a message arrived; zero until it runs.
     since: u64,
@@ -655,6 +665,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             files: Files::default(),
             config: config.clone(),
             started: Instant::now(),
+            started_unix: unix_now(),
+            liveness_at: BTreeMap::new(),
             since: 0,
             behind: BTreeSet::new(),
             retry: HashMap::new(),
@@ -754,6 +766,11 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.retry.clear();
         self.bounded = false;
         self.carry_out(ended).await?;
+        let groups: Vec<GroupKey> = self.liveness_at.keys().cloned().collect();
+        for group in groups {
+            self.send_liveness(&group, LivenessStatus::Stopped, false)
+                .await?;
+        }
         self.flush_all().await?;
         // What MDK has queued is asked after until its engine takes it, for a while, and what
         // comes after it is sent then. What MDK is busy for waits for the next start.
@@ -865,6 +882,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             match woke {
                 Woke::Tick => {
                     self.settle_overdue().await?;
+                    self.heartbeat().await?;
                     let joined = self.reconcile_invitations().await?;
                     if joined || self.members_again {
                         self.show_rights().await?;
@@ -1148,6 +1166,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     let acts = self.conversation.chat_members(&group, members);
                     self.carry_out(acts).await?;
                     self.welcome(&group).await?;
+                    self.liveness_start(&group).await?;
                 }
                 Ok(None) => {}
                 Err(NotNow) => self.members_again = true,
@@ -1192,6 +1211,68 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
         }
         let acts = self.conversation.welcome(group, welcome.text());
+        self.carry_out(acts).await
+    }
+
+    /// Whole Unix seconds for liveness updates: real wall-clock time in production, advancing
+    /// monotonically with the core's clock (including under virtual time in tests).
+    fn liveness_now(&self) -> u64 {
+        unix_now().max(self.started_unix.saturating_add(self.clock()))
+    }
+
+    /// Sends the initial `Running` liveness status item to `group` if it is the owner's
+    /// two-person chat and this core has not announced itself there yet (D-197).
+    async fn liveness_start(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
+        if self.liveness_at.contains_key(group) {
+            return Ok(());
+        }
+        self.send_liveness(group, LivenessStatus::Running, false)
+            .await
+    }
+
+    /// Refreshes the liveness status item in each owner two-person chat whose heartbeat interval
+    /// has elapsed (D-197).
+    async fn heartbeat(&mut self) -> Result<(), Unsaved> {
+        let due: Vec<GroupKey> = (self.liveness_at.iter())
+            .filter(|(_, at)| at.elapsed() >= Duration::from_secs(HEARTBEAT_SECS))
+            .map(|(group, _)| group.clone())
+            .collect();
+        for group in due {
+            self.send_liveness(&group, LivenessStatus::Running, true)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Verifies `group` is still the owner's two-person chat and queues a liveness status update
+    /// there (D-197). Never sends to any other chat, even when `full_activity = "all"`.
+    async fn send_liveness(
+        &mut self,
+        group: &GroupKey,
+        status: LivenessStatus,
+        coalesce: bool,
+    ) -> Result<(), Unsaved> {
+        let two = match self.marmot.two_people(group) {
+            Ok(two) => two,
+            Err(NotNow) => {
+                self.members_again = true;
+                return Ok(());
+            }
+        };
+        self.conversation.members_now(group, two.as_deref());
+        if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
+            self.liveness_at.remove(group);
+            return Ok(());
+        }
+        let now = self.liveness_now();
+        let acts = self
+            .conversation
+            .liveness(group, status, now, HEARTBEAT_SECS, coalesce);
+        if status == LivenessStatus::Running {
+            self.liveness_at.insert(group.clone(), Instant::now());
+        } else {
+            self.liveness_at.remove(group);
+        }
         self.carry_out(acts).await
     }
 

@@ -463,12 +463,14 @@ async fn an_items_later_version_is_mdks_edit_of_its_first_event() {
     assert_eq!(again, Ok(edit.clone()), "the same edit");
 
     let kinds = |kind: u64| sent_by_core(&world, &group, kind);
-    // Beside the session item the core sent the chat when it joined (D-175).
+    // Beside the session item (D-175) and liveness status item (D-197) the core sent the chat.
     let approvals = (kinds(ITEM_KIND).into_iter())
-        .filter(|m| m.plaintext != "No session has started yet.")
+        .filter(|m| m.plaintext != "No session has started yet." && m.plaintext != "Running")
         .count();
     assert_eq!(approvals, 1);
-    let edits = kinds(EDIT_KIND);
+    let edits: Vec<_> = (kinds(EDIT_KIND).into_iter())
+        .filter(|m| m.plaintext != "Stopped" && m.plaintext != "Running")
+        .collect();
     assert_eq!(edits.len(), 1, "the later version went out once");
     let named: Vec<_> = (edits[0].tags.iter()).filter(|t| t[0] == "e").collect();
     assert_eq!(named, vec![&vec!["e".to_string(), first.0.clone()]]);

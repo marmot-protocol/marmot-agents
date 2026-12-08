@@ -4665,3 +4665,27 @@ core keeps a burst of mid-turn updates from flooding the encrypted group chat an
 built-in drivers and socket connectors (#303).
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review.
+
+## D-199 The core reports its liveness in one status notice in the owner's two-person chat
+
+**Decision.** The core reports whether it is running or stopped by editing one `notice` item of kind `status`
+(`state = "done"`, `title = "Agent status"`, plain `text` `"Running"` or `"Stopped"`) in the owner's two-person
+chat with the agent alone. Its `body` carries an optional `liveness` object:
+
+- `status`: `"running"` or `"stopped"`.
+- `updated_at`: whole Unix seconds when the core wrote the update.
+- `heartbeat_secs`: how often the core refreshes the item while running (currently `900`, 15 minutes).
+
+The core sends or edits this item when it starts (or joins the owner's two-person chat), refreshes it every
+`heartbeat_secs` while running, and edits it to `"stopped"` on clean shutdown. It is never sent to any other
+chat — even when `full_activity = "all"` — and an unsent update is dropped if a third member joins that chat.
+An app treats `"stopped"` as offline, and treats `"running"` whose `updated_at` is older than `heartbeat_secs`
+(plus grace for clock skew and relay delivery) as stale — meaning the core crashed or its machine went offline.
+
+**Why.** When an agent's core is stopped, crashed, or its harness fails to start (D-180), prompts go unanswered
+with no indication why. Keeping one status item in the owner's two-person chat costs a few edits per hour in one
+chat, survives crashes via the stale heartbeat, keeps the information private to the owner, uses the existing
+`notice` item type (so MDK accepts it and older clients render `"Agent status"` / `"Running"` or `"Stopped"`
+cleanly without alerting), and stays orthogonal to session items (#44).
+
+Provisional, 2026-12-08, recommended by the builder for the project owner's review.
