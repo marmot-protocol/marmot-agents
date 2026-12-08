@@ -334,19 +334,26 @@ impl Running {
     }
 }
 
-// Contract (D-197): in the owner's two-person chat, the core sends one status item on start
-// (`running`), edits that same item every 15 minutes on its heartbeat, and edits it to `stopped`
-// on clean shutdown.
+// Contract (D-197): in the owner's two-person chat, the core sends one status item after the
+// 60-second start grace period (`running`), edits that same item every 15 minutes on its
+// heartbeat, and edits it to `stopped` on clean shutdown.
 #[tokio::test(start_paused = true)]
 async fn the_owner_chat_receives_start_heartbeat_and_clean_shutdown_liveness() {
     let mdk = Mdk::new(Members::Owners);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
 
-    // Startup sends v1: Running.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Nothing is sent during the 60-second start grace period.
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(
+        mdk.statuses().is_empty(),
+        "no Running status before start grace period"
+    );
+
+    // Once the 60-second start grace period elapses, v1 goes out as Running.
+    tokio::time::sleep(Duration::from_secs(15)).await;
     let at_start = mdk.statuses();
-    assert_eq!(at_start.len(), 1, "one status item at start");
+    assert_eq!(at_start.len(), 1, "one status item after start grace");
     let (first_event, v1, target1, state1, text1, live1) = &at_start[0];
     assert_eq!(*v1, 1);
     assert_eq!(*target1, None);
@@ -383,14 +390,14 @@ async fn the_owner_chat_receives_start_heartbeat_and_clean_shutdown_liveness() {
 }
 
 // Contract (D-197): a crash sends no `stopped` edit, leaving the last `running` status to go
-// stale past `heartbeat_secs`; restarting after it has gone stale edits the same item back to
-// `running`.
+// stale past `heartbeat_secs`; restarting and staying up past the start grace period edits the
+// same item back to `running`.
 #[tokio::test(start_paused = true)]
 async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_item() {
     let mdk = Mdk::new(Members::Owners);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(65)).await;
     let at_start = mdk.statuses();
     assert_eq!(at_start.len(), 1);
     let (first_event, _, _, _, _, live1) = at_start[0].clone();
@@ -400,25 +407,14 @@ async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_it
     assert_eq!(mdk.statuses().len(), 1, "crash sends no stopped edit");
     assert_eq!(mdk.statuses()[0].5.status, LivenessStatus::Running);
 
-    // Simulate > heartbeat_secs of wall-clock downtime in the persisted status item.
-    let path = state.path().join("marmot-agent-state.json");
-    let mut saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let stale_ts = live1.updated_at.saturating_sub(live1.heartbeat_secs + 60);
-    for item in saved["conversation"]["items"]
-        .as_object_mut()
-        .unwrap()
-        .values_mut()
-    {
-        if item["last"]["type"] == "notice" && item["last"]["body"]["kind"] == "status" {
-            item["last"]["body"]["liveness"]["updated_at"] = serde_json::json!(stale_ts);
-        }
-    }
-    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    // Time passes beyond one heartbeat: nothing is sent while crashed.
+    tokio::time::sleep(Duration::from_secs(live1.heartbeat_secs + 60)).await;
+    assert_eq!(mdk.statuses().len(), 1, "nothing sent while crashed");
 
-    // Restart on the same state store: edits the SAME status item (v2) with fresh Running.
+    // Restart on the same state store: after the start grace period, edits the SAME status item
+    // (v2) with fresh Running.
     let restarted = Running::start(&mdk, state.path(), false);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(65)).await;
     let after_restart = mdk.statuses();
     assert_eq!(after_restart.len(), 2);
     let (_, v2, target2, _, text2, live2) = &after_restart[1];
@@ -436,9 +432,9 @@ async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_it
     assert_eq!(after_stop[2].5.status, LivenessStatus::Stopped);
 }
 
-// Contract (D-197): a driver exiting is not a clean shutdown (no `stopped` edit), and rapid
-// restarts within `heartbeat_secs` skip redundant `running` edits so a crash-looping harness
-// never floods the owner's chat.
+// Contract (D-197): a harness that fails on every start never survives the start grace period,
+// sends zero status updates across repeated restarts, and leaves any earlier status to go stale
+// so the owner's app shows it as offline rather than "Running" forever.
 #[tokio::test(start_paused = true)]
 async fn a_crash_looping_driver_does_not_flood_the_owners_chat() {
     let mdk = Mdk::new(Members::Owners);
@@ -447,13 +443,10 @@ async fn a_crash_looping_driver_does_not_flood_the_owners_chat() {
         let core = Running::start_with(&mdk, state.path(), false, Dying);
         assert!(core.task.await.unwrap().is_ok());
     }
-    let statuses = mdk.statuses();
-    assert_eq!(
-        statuses.len(),
-        1,
-        "only the first start sends Running; driver exits send no Stopped and rapid restarts skip duplicate Running"
+    assert!(
+        mdk.statuses().is_empty(),
+        "a driver that dies before the start grace period sends no Running or Stopped status"
     );
-    assert_eq!(statuses[0].5.status, LivenessStatus::Running);
 }
 
 // Contract (D-197): when a heartbeat is skipped because an earlier status update is still queued,
@@ -466,8 +459,9 @@ async fn a_skipped_heartbeat_retries_promptly_after_pending_delivery_drains() {
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
 
-    // Hold v1 in the outbox past the first 15-minute heartbeat so the heartbeat is coalesced.
-    tokio::time::sleep(Duration::from_secs(920)).await;
+    // Hold v1 (queued at 60 s) in the outbox past the next 15-minute heartbeat (960 s) so that
+    // heartbeat is coalesced.
+    tokio::time::sleep(Duration::from_secs(980)).await;
     assert!(mdk.statuses().is_empty(), "v1 still held while MDK is busy");
 
     // Release delivery: v1 drains, and on the next tick a fresh v2 heartbeat goes out promptly
@@ -495,7 +489,7 @@ async fn non_owner_chats_never_receive_liveness_even_with_full_activity_all() {
         let mdk = Mdk::new(members);
         let state = tempfile::tempdir().unwrap();
         let core = Running::start(&mdk, state.path(), true);
-        tokio::time::sleep(Duration::from_secs(920)).await;
+        tokio::time::sleep(Duration::from_secs(980)).await;
         core.stop().await;
         assert!(
             mdk.statuses().is_empty(),
@@ -512,7 +506,7 @@ async fn a_status_update_is_dropped_if_someone_joins_the_owners_chat() {
     mdk.set(|s| s.status_busy = true);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(65)).await;
     assert!(mdk.statuses().is_empty(), "held while MDK is busy");
 
     // A third person joins before MDK takes the status item.

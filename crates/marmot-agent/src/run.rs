@@ -77,6 +77,11 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a stop waits, in all, for MDK to take into its engine the sends it has queued.
 const STOP_WAIT: Duration = Duration::from_secs(60);
 
+/// How long a newly started core stays up before sending its first `Running` liveness update
+/// (D-197): a harness that fails immediately on every start never announces `Running`, so its
+/// status goes stale and a crash loop never floods the owner's chat.
+const START_GRACE: Duration = Duration::from_secs(60);
+
 /// How many tries of one send MDK may take and drop before it went out, before the core gives
 /// it up as refused. Each such try sent nothing, so the next is made under a new token.
 pub const REJECTED_TRIES: u32 = 10;
@@ -769,8 +774,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         if self.clean_stop {
             let groups: Vec<GroupKey> = self.next_heartbeat.keys().cloned().collect();
             for group in groups {
-                self.send_liveness(&group, LivenessStatus::Stopped, false)
-                    .await?;
+                if self.conversation.has_status(&group) {
+                    self.send_liveness(&group, LivenessStatus::Stopped, false)
+                        .await?;
+                }
             }
         }
         self.flush_all().await?;
@@ -1220,10 +1227,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.carry_out(acts).await
     }
 
-    /// Announces `Running` in `group` if it is the owner's two-person chat and this core has not
-    /// started tracking it yet (D-197). If the saved status item already reports `Running` within
-    /// [`HEARTBEAT_SECS`], skips the duplicate edit and schedules the next heartbeat for the
-    /// remaining window so a crash-looping harness never floods the owner's chat.
+    /// Schedules the first `Running` liveness update for `group` after [`START_GRACE`] if it is
+    /// the owner's two-person chat and this core is not already tracking it (D-197). Waiting for
+    /// the grace period ensures a harness that fails on every start never announces `Running` and
+    /// never floods the owner's chat during a restart loop.
     async fn liveness_start(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
         if self.next_heartbeat.contains_key(group) {
             return Ok(());
@@ -1239,14 +1246,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
             return Ok(());
         }
-        if let Some(age) = self.conversation.running_liveness_age(group, unix_now()) {
-            let remaining = Duration::from_secs(HEARTBEAT_SECS - age);
-            self.next_heartbeat
-                .insert(group.clone(), Instant::now() + remaining);
-            return Ok(());
-        }
-        self.send_liveness(group, LivenessStatus::Running, false)
-            .await
+        self.next_heartbeat
+            .insert(group.clone(), Instant::now() + START_GRACE);
+        Ok(())
     }
 
     /// Refreshes the liveness status item in each owner two-person chat whose heartbeat interval

@@ -141,9 +141,9 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
   ([D-198](decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits),
   provisional).
 - The core reports its liveness by editing one `notice` item of kind `status` (`state = "done"`, with a `liveness`
-  object carrying `status`, `updated_at`, and `heartbeat_secs = 900`) in the owner's two-person chat alone: at
-  start, every 15 minutes while running, and as `stopped` on clean shutdown; a crash shows up as a stale
-  heartbeat, and other chats receive nothing
+  object carrying `status`, `updated_at`, and `heartbeat_secs = 900`) in the owner's two-person chat alone: after
+  a 60-second start grace period, every 15 minutes while running, and as `stopped` on clean shutdown; a crash or
+  crash-looping harness shows up as a stale heartbeat, and other chats receive nothing
   ([D-199](decisions.md#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat),
   provisional).
 - Each connector lists the typed commands that need the right to approve, by every name its harness runs them

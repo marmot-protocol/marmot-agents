@@ -169,10 +169,11 @@ Built on 2026-11-21 while fixing the known gaps of [testing and verification](ve
   to coarse 5-point steps plus a flush at turn end. Older session items without `context` decode as unknown.
 - **Liveness `status` notice in the owner's two-person chat** (2026-12-08, [D-199](../decisions.md#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat)).
   The core edits one `notice` item (`kind = "status"`, `state = "done"`, `title = "Agent status"`, plain content
-  `"Running"` or `"Stopped"`) in the owner's two-person chat alone at start, every 15 minutes while running, and on
-  clean shutdown. Its `fields` body carries an optional `liveness` object with `status` (`"running"` or `"stopped"`),
-  `updated_at` (Unix seconds) and `heartbeat_secs` (`900`). It never alerts, and an app treats a `"running"` status
-  older than `heartbeat_secs` (plus grace) as stale after a crash or offline host.
+  `"Running"` or `"Stopped"`) in the owner's two-person chat alone after a 60-second start grace period, every 15
+  minutes while running, and on clean shutdown. Its `fields` body carries an optional `liveness` object with
+  `status` (`"running"` or `"stopped"`), `updated_at` (Unix seconds) and `heartbeat_secs` (`900`). It never alerts,
+  and an app treats a `"running"` status older than `heartbeat_secs` (plus grace) as stale after a crash,
+  crash-looping harness, or offline host.
 - **The core's close of an item whose closing version was dropped** (2026-11-22). When MDK refuses an item's
   closing version, or the core gives it up after its tries, and nothing later of the item is queued, the core
   sends the item's next version itself, so the chat does not show it open for good: the item's ids, its final

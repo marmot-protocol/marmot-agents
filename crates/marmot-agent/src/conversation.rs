@@ -2662,22 +2662,13 @@ impl Conversation {
         vec![self.queue_as(group, what, None, true)]
     }
 
-    /// How many seconds old the saved `Running` liveness status for `group` is at `now`, if it
-    /// is still within [`HEARTBEAT_SECS`] (D-197). Used on startup to avoid flooding the owner's
-    /// chat with redundant `Running` edits during a crash loop.
-    pub fn running_liveness_age(&self, group: &GroupKey, now: u64) -> Option<u64> {
-        let chat = self.saved.chats.get(group)?;
-        let key = self.saved.status.get(chat)?;
-        let record = self.saved.items.get(key)?;
-        let Body::Notice(notice) = record.last.body() else {
-            return None;
-        };
-        let liveness = notice.liveness?;
-        if liveness.status != LivenessStatus::Running || liveness.updated_at > now {
-            return None;
-        }
-        let age = now - liveness.updated_at;
-        (age < HEARTBEAT_SECS).then_some(age)
+    /// Whether `group` already has a persisted liveness status item (D-197).
+    pub fn has_status(&self, group: &GroupKey) -> bool {
+        self.saved
+            .chats
+            .get(group)
+            .and_then(|chat| self.saved.status.get(chat))
+            .is_some_and(|key| self.saved.items.contains_key(key))
     }
 
     /// Queues a liveness status update for `group`, which the caller has verified is the owner's
@@ -2766,6 +2757,7 @@ impl Conversation {
                 subagent: None,
                 thread: None,
                 main_chat: false,
+                held_session: None,
             });
         record.last = event.clone();
         record.version += 1;
