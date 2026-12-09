@@ -2368,6 +2368,13 @@
           },
           "description": "The values it accepts. Absent when nobody has said what they are."
         },
+        "option_labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Display labels for `options`, keyed by the raw wire value in `options`, when any option's\ndisplay name differs from its wire value (e.g. Cursor ACP's\n`grok-4.7[context=256k,...]` -> `\"grok-4.7\"`). Absent when every option's label equals its\nvalue (D-201)."
+        },
         "approve": {
           "type": "boolean",
           "description": "Whether changing it needs the right to approve (D-043). A setting that decides what the\nagent may do without asking does."

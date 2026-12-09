@@ -261,7 +261,11 @@ class Translator:
         if self.sessions.get(item) == key:
             return
         self.sessions[item] = key
-        text = ", ".join(f"{x['label']}: {x['value']}" for x in settings if x.get("value") is not None)
+        text = ", ".join(
+            f"{x['label']}: {(x.get('option_labels') or {}).get(x['value'], x['value'])}"
+            for x in settings
+            if x.get("value") is not None
+        )
         turn, self.turn = self.turn, None  # a session belongs to no turn
         self.emit(item, "session", "running", "Session", text, body, native_kind, native)
         self.turn = turn
@@ -279,8 +283,11 @@ class Translator:
         self.turn = turn
 
     @staticmethod
-    def setting(id_, label, value, options=None, approve=False):
-        return {"id": id_, "label": label, "value": value, "options": options, "approve": approve}
+    def setting(id_, label, value, options=None, approve=False, option_labels=None):
+        s = {"id": id_, "label": label, "value": value, "options": options, "approve": approve}
+        if option_labels:
+            s["option_labels"] = option_labels
+        return s
 
     def control(self, name, native):
         self.controls[(name, native)] += 1
@@ -1771,9 +1778,18 @@ class Acp(Translator):
             for x in o.get("options") or []:
                 flat += x.get("options") if isinstance(x.get("options"), list) else [x]  # options in groups
             value = o.get("currentValue")
+            option_labels = {
+                x["value"]: x["name"]
+                for x in flat
+                if isinstance(x.get("value"), str)
+                and isinstance(x.get("name"), str)
+                and x["name"]
+                and x["name"] != x["value"]
+            }
             settings.append(self.setting(o.get("id"), o.get("name"), value if isinstance(value, str) else None,
                                          [x.get("value") for x in flat] if flat else None,
-                                         approve=o.get("category") == "mode"))
+                                         approve=o.get("category") == "mode",
+                                         option_labels=option_labels or None))
         before = len(self.events)
         self.session_item(self.session, settings, native_kind, native, commands=self.commands,
                           version=self.version or "", title=self.title, context=self.context)

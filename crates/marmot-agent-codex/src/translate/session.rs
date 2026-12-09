@@ -248,6 +248,7 @@ fn setting(
         label: label.to_string(),
         value,
         options,
+        option_labels: std::collections::BTreeMap::new(),
         approve,
     }
 }

@@ -1143,6 +1143,7 @@ fn setting(id: &str, label: &str, value: Option<String>, options: Option<Vec<Str
         label: label.to_string(),
         value,
         options,
+        option_labels: std::collections::BTreeMap::new(),
         approve: false,
     }
 }

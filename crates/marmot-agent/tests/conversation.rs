@@ -405,6 +405,7 @@ fn session_item(approve_sandbox: bool) -> body::Session {
             label: "Sandbox".into(),
             value: Some("workspace-write".into()),
             options: None,
+            option_labels: std::collections::BTreeMap::new(),
             approve: approve_sandbox,
         }],
         actions: Vec::new(),
