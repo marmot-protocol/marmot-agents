@@ -3198,6 +3198,7 @@ fn folder_setting(folder: &std::path::Path) -> Setting {
         label: LABEL.into(),
         value: Some(folder.display().to_string()),
         options: None,
+        option_labels: std::collections::BTreeMap::new(),
         approve: true,
     }
 }
@@ -3217,6 +3218,7 @@ fn chat_right_setting_item(right: Right, value: Option<ChatWho>) -> Setting {
             CHAT_OWNER.into(),
             CHAT_EVERYONE.into(),
         ]),
+        option_labels: std::collections::BTreeMap::new(),
         approve: true,
     }
 }

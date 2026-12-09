@@ -1565,30 +1565,45 @@ impl Translator {
             .config
             .iter()
             .map(|o| {
-                let (value, options) = match &o.kind {
+                let (value, options, option_labels) = match &o.kind {
                     SessionConfigKind::Select(select) => {
-                        let flat: Vec<String> = match &select.options {
-                            SessionConfigSelectOptions::Ungrouped(options) => {
-                                options.iter().map(|x| x.value.0.to_string()).collect()
+                        let mut flat = Vec::new();
+                        let mut labels = std::collections::BTreeMap::new();
+                        let mut push_opt = |val: String, name: &str| {
+                            if !name.is_empty() && name != val {
+                                labels.insert(val.clone(), name.to_string());
                             }
-                            SessionConfigSelectOptions::Grouped(groups) => groups
-                                .iter()
-                                .flat_map(|g| g.options.iter().map(|x| x.value.0.to_string()))
-                                .collect(),
-                            _ => Vec::new(),
+                            flat.push(val);
                         };
+                        match &select.options {
+                            SessionConfigSelectOptions::Ungrouped(options) => {
+                                for x in options {
+                                    push_opt(x.value.0.to_string(), &x.name);
+                                }
+                            }
+                            SessionConfigSelectOptions::Grouped(groups) => {
+                                for g in groups {
+                                    for x in &g.options {
+                                        push_opt(x.value.0.to_string(), &x.name);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                         (
                             Some(select.current_value.0.to_string()),
                             (!flat.is_empty()).then_some(flat),
+                            labels,
                         )
                     }
-                    _ => (None, None),
+                    _ => (None, None, std::collections::BTreeMap::new()),
                 };
                 Setting {
                     id: o.id.0.to_string(),
                     label: o.name.clone(),
                     value,
                     options,
+                    option_labels,
                     approve: matches!(o.category, Some(SessionConfigOptionCategory::Mode)),
                 }
             })
@@ -1610,7 +1625,7 @@ impl Translator {
         let text = body
             .settings
             .iter()
-            .filter_map(|s| s.value.as_ref().map(|v| format!("{}: {v}", s.label)))
+            .filter_map(|s| s.display_value().map(|v| format!("{}: {v}", s.label)))
             .collect::<Vec<_>>()
             .join(", ");
         let turn = self.turn.take();
@@ -1952,5 +1967,72 @@ fn id_text(id: Option<&RawValue>) -> String {
         Some(Ok(Value::String(s))) => s,
         Some(_) => id.map_or_else(|| "None".into(), |id| id.get().to_string()),
         None => "None".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_option_labels_capture_display_names_and_format_plain_text() {
+        let mut tr = Translator::new();
+        let _ = tr.feed(
+            Direction::Out,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}"#,
+        );
+        let events = tr.feed(
+            Direction::In,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","configOptions":[
+                {"id":"model","name":"Model","category":"model","type":"select",
+                 "currentValue":"grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+                 "options":[
+                    {"value":"default[]","name":"Auto"},
+                    {"value":"grok-4.7[context=256k,reasoning_effort=high,fast=true]","name":"grok-4.7"}
+                 ]},
+                {"id":"mode","name":"Mode","category":"mode","type":"select",
+                 "currentValue":"build",
+                 "options":[
+                    {"value":"build","name":"build"}
+                 ]}
+            ]}}"#,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].header().text, "Model: grok-4.7, Mode: build");
+        let Body::Session(session) = events[0].body() else {
+            panic!("expected session event");
+        };
+        assert_eq!(session.settings.len(), 2);
+
+        let model = &session.settings[0];
+        assert_eq!(
+            model.value.as_deref(),
+            Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+        );
+        assert_eq!(model.display_value(), Some("grok-4.7"));
+        assert_eq!(
+            model.options.as_deref(),
+            Some(
+                &[
+                    "default[]".to_string(),
+                    "grok-4.7[context=256k,reasoning_effort=high,fast=true]".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            model.option_labels.get("default[]").map(String::as_str),
+            Some("Auto")
+        );
+        assert_eq!(
+            model
+                .option_labels
+                .get("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+                .map(String::as_str),
+            Some("grok-4.7")
+        );
+
+        let mode = &session.settings[1];
+        assert!(mode.option_labels.is_empty());
+        assert_eq!(mode.display_value(), Some("build"));
     }
 }

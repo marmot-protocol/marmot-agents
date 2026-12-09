@@ -4741,3 +4741,23 @@ keeps drivers and the socket protocol untouched, and every client that renders s
 immediately.
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review (Tier 1 scope confirmed by the project owner).
+
+## D-201 Session settings carry optional display labels alongside raw wire option values
+
+**Decision.** `body::Setting` gains an optional `option_labels` map (`BTreeMap<String, String>`, omitted from JSON
+when empty) keyed by the raw wire values in `Setting.options`. `Setting.options` stays `Option<Vec<String>>` holding
+the exact wire values that a `kind 1202` `set` control must send back. Drivers populate `option_labels` for any
+option whose human-readable display name differs from its wire value — in particular the ACP driver populates it from
+`SessionConfigSelectOption.name` (fixing Cursor's `grok-4.7[context=256k,…]` -> `"grok-4.7"` and `default[]` ->
+`"Auto"`, as well as OpenCode, Goose, and Antigravity) — and use the display label when formatting the session item's
+plain `text`. If a `session` item exceeds the 64 KB carrier limit ([D-026](#d-026-an-agent-item-is-at-most-64-kb),
+[D-057](#d-057-the-core-applies-the-64-kb-limit)), the core may drop `option_labels` right after command descriptions
+while keeping `options` intact so `set` controls still work.
+
+**Why.** Live testing against Cursor ACP showed model options packed with parameter strings in `value` while ACP
+already provides a clean `name` alongside `value` (#343). Keeping `options` as raw wire strings and adding an
+optional `option_labels` map is strictly additive for the socket protocol (`marmot.agent-control.v3`) and existing
+clients, and lets apps show clean labels (and optionally parse or subtitle the raw parameters) while sending the
+exact wire value back in `set`.
+
+Provisional, 2026-12-09, recommended by the builder for the project owner's review.

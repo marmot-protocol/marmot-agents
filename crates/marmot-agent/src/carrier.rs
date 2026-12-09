@@ -235,6 +235,7 @@ pub fn fit(item: &Item) -> Result<Outgoing, TooLarge> {
         let more = over * 2 + 256;
         if !fitting.cut(more, true)
             && !fitting.drop_descriptions()
+            && !fitting.drop_option_labels()
             && !fitting.cut(more, false)
             && !fitting.thin()
         {
@@ -369,6 +370,25 @@ impl Fitting {
             .count();
         if dropped > 0 {
             self.counts.push(("descriptions", dropped));
+        }
+        dropped > 0
+    }
+
+    /// Drops display labels for a session's setting options, keeping the raw option values so
+    /// `set` controls still work (D-201). Whether any were dropped.
+    fn drop_option_labels(&mut self) -> bool {
+        let Body::Session(session) = &mut self.body else {
+            return false;
+        };
+        let mut dropped = 0usize;
+        for s in &mut session.settings {
+            if !s.option_labels.is_empty() {
+                dropped += s.option_labels.len();
+                s.option_labels.clear();
+            }
+        }
+        if dropped > 0 {
+            self.counts.push(("option_labels", dropped));
         }
         dropped > 0
     }
@@ -1190,6 +1210,75 @@ mod tests {
         let mut bare_e = first_tags;
         bare_e.push(tag(["e", &target]));
         assert!(!is_session_item(ITEM_KIND, &bare_e));
+    }
+
+    // D-201. A session item whose `option_labels` push it over 64 KB drops the labels while
+    // keeping raw `options` intact so `set` controls still work, and records the dropped count.
+    #[test]
+    fn a_session_over_the_limit_drops_option_labels_while_keeping_options() {
+        use marmot_agent_events::body::{Session, Setting};
+        use std::collections::BTreeMap;
+
+        let mut options = Vec::new();
+        let mut option_labels = BTreeMap::new();
+        for i in 0..80 {
+            let value = format!("model-{i}[context=256k]");
+            let label = format!("Model {i}: {}", "x".repeat(900));
+            option_labels.insert(value.clone(), label);
+            options.push(value);
+        }
+        let body = Body::Session(Session {
+            harness_version: "1.0".into(),
+            settings: vec![Setting {
+                id: "model".into(),
+                label: "Model".into(),
+                value: Some(options[0].clone()),
+                options: Some(options.clone()),
+                option_labels,
+                approve: false,
+            }],
+            actions: Vec::new(),
+            commands: Vec::new(),
+            ..Session::default()
+        });
+        let event = AgentEvent::new(
+            Header {
+                harness: "cursor".into(),
+                session: Some(SessionId("s1".into())),
+                turn: None,
+                subagent: None,
+                item: ItemId("session:s1".into()),
+                seq: 1,
+                state: State::Running,
+                title: "Session".into(),
+                text: "Model: Model 0".into(),
+            },
+            body,
+            None,
+        )
+        .expect("valid session event");
+        let item = Item {
+            event,
+            version: 1,
+            first: None,
+            started_by: None,
+            settles: Vec::new(),
+            thread: None,
+        };
+        let out = fit(&item).expect("fits after dropping option_labels");
+        assert!(out.size() <= LIMIT);
+        assert!(
+            out.tags
+                .iter()
+                .any(|t| t.as_slice() == ["cut", "option_labels", "80"])
+        );
+        let read = read_item(out.kind, &out.content, &out.tags).expect("reads back");
+        let Body::Session(session) = read.item.event.body() else {
+            panic!("expected session body");
+        };
+        assert_eq!(session.settings.len(), 1);
+        assert_eq!(session.settings[0].options.as_ref(), Some(&options));
+        assert!(session.settings[0].option_labels.is_empty());
     }
 }
 

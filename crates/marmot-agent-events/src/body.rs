@@ -8,6 +8,7 @@
 use crate::event::ItemId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// An item type together with its own fields.
@@ -755,10 +756,26 @@ pub struct Setting {
     /// The values it accepts. Absent when nobody has said what they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    /// Display labels for `options`, keyed by the raw wire value in `options`, when any option's
+    /// display name differs from its wire value (e.g. Cursor ACP's
+    /// `grok-4.7[context=256k,...]` -> `"grok-4.7"`). Absent when every option's label equals its
+    /// value (D-201).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_labels: BTreeMap<String, String>,
     /// Whether changing it needs the right to approve (D-043). A setting that decides what the
     /// agent may do without asking does.
     #[serde(default, skip_serializing_if = "is_false")]
     pub approve: bool,
+}
+
+impl Setting {
+    /// Human-readable display text for the current `value`, using `option_labels` when present
+    /// and falling back to the raw `value`.
+    pub fn display_value(&self) -> Option<&str> {
+        self.value
+            .as_deref()
+            .map(|v| self.option_labels.get(v).map(String::as_str).unwrap_or(v))
+    }
 }
 
 /// An action of the harness's own.
@@ -849,5 +866,43 @@ impl fmt::Debug for BadQuestion {
             Self::NotAsked { .. } => "BadQuestion::NotAsked",
             Self::SecretAnswer { .. } => "BadQuestion::SecretAnswer",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_option_labels_omitted_when_empty_and_round_tripped_when_present() {
+        let plain = Setting {
+            id: "mode".into(),
+            label: "Mode".into(),
+            value: Some("build".into()),
+            options: Some(vec!["build".into()]),
+            option_labels: BTreeMap::new(),
+            approve: false,
+        };
+        let encoded = serde_json::to_string(&plain).expect("serialize");
+        assert!(!encoded.contains("option_labels"));
+        let decoded: Setting = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, plain);
+        assert_eq!(decoded.display_value(), Some("build"));
+
+        let mut labels = BTreeMap::new();
+        labels.insert("default[]".into(), "Auto".into());
+        let labelled = Setting {
+            id: "model".into(),
+            label: "Model".into(),
+            value: Some("default[]".into()),
+            options: Some(vec!["default[]".into()]),
+            option_labels: labels,
+            approve: false,
+        };
+        let encoded = serde_json::to_string(&labelled).expect("serialize");
+        assert!(encoded.contains("\"option_labels\""));
+        let decoded: Setting = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, labelled);
+        assert_eq!(decoded.display_value(), Some("Auto"));
     }
 }
