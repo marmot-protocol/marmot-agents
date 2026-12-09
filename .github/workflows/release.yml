@@ -53,12 +53,16 @@ on:
         description: Plan only (print next version, tag, and changelog without building or publishing)
         type: boolean
         default: true
+      existing_tag:
+        description: Optional already-pushed signed release tag to build and publish (requires dry_run=false)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref || format('dispatch-{0}-{1}', inputs.track, inputs.channel) }}
+  group: release-${{ github.event_name == 'push' && github.ref || (inputs.existing_tag != '' && format('refs/tags/{0}', inputs.existing_tag) || format('dispatch-{0}-{1}', inputs.track, inputs.channel)) }}
   cancel-in-progress: false
 
 env:
@@ -98,6 +102,7 @@ jobs:
           INPUT_TRACK: ${{ inputs.track }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_EXISTING_TAG: ${{ inputs.existing_tag }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "push" ]; then
@@ -114,6 +119,28 @@ jobs:
             exit 1
           fi
           canary_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/canary" --jq .object.sha)"
+          if [ -n "${INPUT_EXISTING_TAG}" ]; then
+            if [ "${INPUT_DRY_RUN}" = "true" ]; then
+              echo "::error::existing_tag requires dry_run=false to build and publish."
+              exit 1
+            fi
+            if ! git rev-parse --verify --quiet "refs/tags/${INPUT_EXISTING_TAG}^{commit}" >/dev/null; then
+              echo "::error::existing_tag ${INPUT_EXISTING_TAG} does not exist in the repository's tags."
+              exit 1
+            fi
+            tag_sha="$(git rev-parse "refs/tags/${INPUT_EXISTING_TAG}^{commit}")"
+            if ! git merge-base --is-ancestor "${tag_sha}" "${canary_sha}"; then
+              echo "::error::existing_tag ${INPUT_EXISTING_TAG} (${tag_sha}) is not an ancestor of canary (${canary_sha})."
+              exit 1
+            fi
+            git checkout --detach "${tag_sha}"
+            python3 tools/release/resolve_release.py \
+              --tag "${INPUT_EXISTING_TAG}" \
+              --commit "${tag_sha}" \
+              --notes-out notes/release-notes.md \
+              --github-output "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           git checkout --detach "${canary_sha}"
           args=(
             tools/release/resolve_release.py
