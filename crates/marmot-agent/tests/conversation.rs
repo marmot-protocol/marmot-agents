@@ -6528,3 +6528,205 @@ fn chat_rights_settings_hide_in_owners_direct_chat_and_reject_invalid_values() {
         Some("everyone")
     );
 }
+
+// The owner can opt only one group into ordinary messages, without widening either right.
+#[test]
+fn group_answers_are_opt_in_and_persist_per_chat() {
+    let mut talk = conversation(Saved::default());
+    let g = group();
+    let other = Where {
+        group: GroupKey::from("other-group"),
+        ..group()
+    };
+    let (_, key, initial) = the_item(&mut talk, |t| {
+        t.chat_members(&g.group, keys(&[AGENT, OWNER, FRIEND, STRANGER]))
+    });
+    let setting = chat_right_setting_shown(&initial, "answers").unwrap();
+    assert_eq!(setting.value.as_deref(), Some("mentions"));
+    assert!(setting.approve);
+    talk.sent(&key, EventKey::from("session"));
+
+    assert!(
+        talk.heard(heard(g.clone(), "m0", OWNER, "hello"))
+            .is_empty()
+    );
+    let (_, edit_key, edit) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "enable",
+            OWNER,
+            Some("session"),
+            "answers",
+            "every_message",
+        ))
+    });
+    assert_eq!(key, edit_key);
+    assert_eq!(edit.settles, vec![EventKey::from("enable")]);
+    assert_eq!(
+        chat_right_setting_shown(&edit, "answers")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("every_message")
+    );
+    assert_eq!(rights_shown(&edit), rights_shown(&initial));
+
+    the_prompt(talk.heard(heard(g.clone(), "m1", OWNER, "hello")));
+    the_prompt(talk.heard(heard(g.clone(), "m2", FRIEND, "hello")));
+    assert!(
+        talk.heard(heard(g.clone(), "m3", STRANGER, "hello"))
+            .is_empty()
+    );
+    assert!(
+        talk.heard(heard(g.clone(), "m4", FRIEND, "fine, /approve it"))
+            .is_empty()
+    );
+    assert!(
+        talk.heard(heard(other.clone(), "m5", OWNER, "hello"))
+            .is_empty()
+    );
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.heard(heard_in_group(g.clone(), "m6", STRANGER, "hello"))
+        })
+        .2,
+        "not_allowed"
+    ));
+
+    // Even an explicitly listed peer agent must address this agent; its ordinary replies
+    // cannot implicitly start another turn.
+    talk.agent_seen(&g.group, &PubKey::from(FRIEND));
+    assert!(
+        talk.heard(heard(g.clone(), "m7", FRIEND, "peer answer"))
+            .is_empty()
+    );
+    the_prompt(talk.heard(heard_in_group(
+        g.clone(),
+        "m8",
+        FRIEND,
+        "explicit peer prompt",
+    )));
+
+    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    let mut restarted = conversation(saved);
+    the_prompt(restarted.heard(heard(g.clone(), "m9", OWNER, "after restart")));
+    assert!(
+        restarted
+            .heard(heard(other, "m10", OWNER, "still silent"))
+            .is_empty()
+    );
+    let (_, _, reset) = the_item(&mut restarted, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "disable",
+            OWNER,
+            None,
+            "answers",
+            "mentions",
+        ))
+    });
+    assert_eq!(
+        chat_right_setting_shown(&reset, "answers")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("mentions")
+    );
+    assert!(
+        restarted
+            .heard(heard(g, "m11", OWNER, "silent again"))
+            .is_empty()
+    );
+    the_prompt(restarted.heard(heard(direct(), "m12", OWNER, "direct chat unchanged")));
+}
+
+// The setting accepts an addressed text command as well as an app's set control. Only the
+// owner can change it, and both routes update the same saved setting without a driver request.
+#[test]
+fn group_answers_can_be_changed_by_an_addressed_owner_command() {
+    let mut talk = conversation(Saved::default());
+    let g = group();
+    assert!(
+        talk.heard(heard(
+            g.clone(),
+            "unaddressed",
+            OWNER,
+            "/marmot answers every_message"
+        ))
+        .is_empty()
+    );
+    let (_, _, denied) = the_item(&mut talk, |t| {
+        t.heard(heard_in_group(
+            g.clone(),
+            "friend-command",
+            FRIEND,
+            "/marmot answers every_message",
+        ))
+    });
+    assert!(is_refused(&denied, "not_allowed"));
+    let (_, _, denied) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "friend-set",
+            FRIEND,
+            None,
+            "answers",
+            "every_message",
+        ))
+    });
+    assert!(is_refused(&denied, "not_allowed"));
+    let (_, _, invalid) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "invalid",
+            OWNER,
+            None,
+            "answers",
+            "unknown",
+        ))
+    });
+    assert!(is_refused(&invalid, "invalid"));
+
+    let (_, _, enabled) = the_item(&mut talk, |t| {
+        t.heard(heard_in_group(
+            g.clone(),
+            "owner-command",
+            OWNER,
+            "/marmot answers every_message",
+        ))
+    });
+    assert_eq!(
+        chat_right_setting_shown(&enabled, "answers")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("every_message")
+    );
+    the_prompt(talk.heard(heard(g.clone(), "plain", OWNER, "hello")));
+    assert!(
+        talk.heard(heard(
+            g.clone(),
+            "other-agent-command",
+            OWNER,
+            "/marmot answers mentions"
+        ))
+        .is_empty()
+    );
+    the_prompt(talk.heard(heard(g.clone(), "still-enabled", OWNER, "hello")));
+    let (_, _, disabled) = the_item(&mut talk, |t| {
+        t.heard(heard_in_group(
+            g.clone(),
+            "owner-disable",
+            OWNER,
+            "/marmot answers mentions",
+        ))
+    });
+    assert_eq!(
+        chat_right_setting_shown(&disabled, "answers")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("mentions")
+    );
+    assert!(talk.heard(heard(g, "off", OWNER, "hello")).is_empty());
+}

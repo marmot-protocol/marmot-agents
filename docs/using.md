@@ -15,12 +15,15 @@ This page describes what is built; the decisions it links to say why.
 ## Talking to it
 
 - **In your two-person chat,** every message is for it.
-- **In a group,** mention it, or reply to one of its messages
-  ([D-075](decisions.md#d-075-in-a-group-the-agent-answers-when-mentioned-or-replied-to-in-a-direct-chat-always)).
+- **In a group,** mention it, or reply to one of its messages by default. The owner can change **Group answers**
+  to **Every message** in this agent's session settings, or mention the agent and send
+  `/marmot answers every_message`. To switch back, choose **Mentions and replies** or address the agent with
+  `/marmot answers mentions`. The choice applies only to this agent in this chat and preserves the existing
+  prompt and approval rights ([D-202](decisions.md#d-202-the-owner-may-opt-an-agent-into-answering-every-message-in-a-group)).
 - **Approvals and questions** appear in the chat with their choices. Tap one to answer. An answer from someone
   without the right is refused, with the reason.
 - **To stop it,** tap **Stop** while it works. **New session**, in its session controls, starts over with an
-  empty context. A message that starts with a slash goes to the harness as typed
+  empty context. Other slash commands go to the harness as typed
   ([D-031](decisions.md#d-031-a-slash-command-is-a-message-for-the-harness)).
 
 ## What each chat sees

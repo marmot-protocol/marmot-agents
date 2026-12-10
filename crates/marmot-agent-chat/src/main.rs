@@ -593,7 +593,7 @@ fn first_question<'a>(
 }
 
 /// How to answer a question answered by a plain message in `place`. A secret is typed only where
-/// the person and the agent are alone (D-041); in a group, the core hears only a message that
+/// the person and the agent are alone (D-041); in a group, the core defaults to hearing only a message that
 /// mentions the agent or replies to it, a named group of two included.
 fn by_message(item: &Question, place: Place, agent: &str) -> String {
     if secret_where_others_read(item, place) {
@@ -606,7 +606,7 @@ fn by_message(item: &Question, place: Place, agent: &str) -> String {
         return reply.into();
     }
     let npub = marmot_app::npub_for_account_id(agent).unwrap_or_default();
-    format!("{reply}; in a group it hears only one that mentions it, so start with nostr:{npub}")
+    format!("{reply}; in a group with default settings, start with nostr:{npub}")
 }
 
 /// Whether `item` asks for a secret in a chat others read, so it is answered in the harness's
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(chat(&later), Ok((group_hex(CHAT_B), OTHER.to_string())));
     }
 
-    // Review of #141. In a group the core hears only a message that mentions the agent or
+    // Review of #141. In a group the core defaults to hearing only a message that mentions the agent or
     // replies to it, a named group of two included: a question answered by a plain message says
     // to mention the agent there, and so does the refusal of `:answer` and `:pick`. In a direct
     // chat every message reaches it.

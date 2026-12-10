@@ -478,6 +478,8 @@ Decided 2026-11-18. The recordings were checked against the first ten types. The
 
 ## D-031 A slash command is a message for the harness
 
+Extended by [D-202](#d-202-the-owner-may-opt-an-agent-into-answering-every-message-in-a-group): two owner-only core controls are the exception.
+
 **Decision.** A message that starts with a slash is passed to the harness exactly as typed. The core has no
 typed commands of its own. Its controls are kind 1202 events, which an app sends from a button or a menu.
 
@@ -1369,6 +1371,8 @@ finding cases that only a running system could confirm or rule out.
 Decided 2026-11-21.
 
 ## D-075 In a group the agent answers when mentioned or replied to; in a direct chat, always
+
+Extended by [D-202](#d-202-the-owner-may-opt-an-agent-into-answering-every-message-in-a-group); this remains the default.
 
 **Decision.** In a chat with one person, every message is for the agent. In a group, a message is for the agent
 only when it mentions the agent or replies to one of the agent's messages; any other message is not a prompt,
@@ -4761,3 +4765,24 @@ clients, and lets apps show clean labels (and optionally parse or subtitle the r
 exact wire value back in `set`.
 
 Provisional, 2026-12-09, recommended by the builder for the project owner's review.
+
+## D-202 The owner may opt an agent into answering every message in a group
+
+**Decision.** Extend D-075 without changing its default. The core owns a per-chat setting `answers`
+(label "Group answers", options `mentions` and `every_message`). In a group with `every_message`, an
+unaddressed message from a person may start or steer a turn if that person holds the required right.
+Unaddressed messages from other recognized agents or people without the required right are ignored.
+Direct chats still answer every message. An explicit mention or reply retains the existing rules.
+
+Only the agent's owner may change the setting, via the existing `set` control on the session item, or by
+addressing the agent with the exact text `/marmot answers every_message` or `/marmot answers mentions`, with no attachment.
+These two commands are core controls, an exception to D-031. The setting takes effect immediately,
+survives restarts and edits the current session item without restarting the harness session.
+It changes no prompt or approval rights.
+
+**Why.** An owner can dedicate a group to talking with one agent without mentioning it every time.
+Keeping D-075 as the default avoids disrupting shared groups. The two commands let a client without
+a settings UI make the same change without granting the harness access to the core's account state.
+
+Provisional, 2026-12-10, proposed for review in #354. A harness tool that changes this setting when the
+owner asks in natural language is a separate part of #354, requiring a scoped, authorized tool call.

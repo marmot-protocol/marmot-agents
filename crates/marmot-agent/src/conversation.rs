@@ -9,7 +9,7 @@
 //! The rules it applies, by decision:
 //!
 //! - who the agent answers: everyone in a direct chat, and in a group only a message that
-//!   mentions it or replies to it (D-075);
+//!   mentions it or replies to it by default (D-075), with a per-chat opt-in;
 //! - who may do what: the right to prompt or to approve (D-010, D-032, D-039, D-043, D-047), and
 //!   a secret answer only in a two-person chat (D-041);
 //! - the ids a driver sees are the core's own (D-036);
@@ -57,6 +57,9 @@ const SEEN: usize = 4096;
 /// How many finished items are kept, beyond those still open and each chat's session item; and
 /// how many forgotten ones the core still knows where they stood.
 const KEPT: usize = 2048;
+const ANSWERS: &str = "answers";
+const MENTIONS: &str = "mentions";
+const EVERY_MESSAGE: &str = "every_message";
 
 /// A chat as the Marmot side knows it.
 #[derive(Clone, PartialEq, Eq)]
@@ -333,6 +336,9 @@ pub struct Saved {
     /// Per-chat overrides for who may prompt and approve, by the core's chat id (D-200).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chat_rights: BTreeMap<String, ChatRights>,
+    /// Chats whose owner opted this agent into answering unaddressed messages.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    every_message: BTreeSet<String>,
 }
 
 impl Saved {
@@ -648,6 +654,8 @@ pub struct Conversation {
     /// before each send, and from each message heard. Never saved: a group not yet read is sent
     /// only what every chat is sent (D-136).
     owners: HashMap<GroupKey, bool>,
+    /// Groups MDK marks as direct chats, as the messages heard from them say.
+    directs: HashSet<GroupKey>,
     /// The rule for a chat's folder, when the driver works in one a chat may move (D-101).
     folders: Option<FolderRule>,
     /// Whether the owner may override who may prompt and approve per chat from the chat (D-200).
@@ -693,6 +701,7 @@ impl Conversation {
             capabilities,
             activity: FullActivity::default(),
             owners: HashMap::new(),
+            directs: HashSet::new(),
             folders: None,
             allow_chat_rights: true,
             saved,
@@ -807,10 +816,42 @@ impl Conversation {
                 .reply_to
                 .as_ref()
                 .is_some_and(|q| q.author == self.agent);
-        if !addressed {
+        let implicit = !addressed
+            && self.answers_every_message(&heard.chat.group)
+            && !self.is_agent(&heard.chat.group, &heard.author);
+        if !addressed && !implicit {
             return Vec::new();
         }
         let chat = self.chat(&heard.chat);
+        // A text control is deliberately exact and handled by the core, never by a model or
+        // harness. It must address this agent, including in every-message mode.
+        if let Some(value) = heard.text.trim().strip_prefix("/marmot answers ")
+            && matches!(value, MENTIONS | EVERY_MESSAGE)
+            && heard.attachments.is_empty()
+            && heard.incoming_files.is_empty()
+        {
+            if !addressed {
+                return Vec::new();
+            }
+            if heard.author == self.rights.owner {
+                return self.set_answers(&heard.chat.group, &chat.id.0, value, Vec::new());
+            }
+            if self.is_agent(&heard.chat.group, &heard.author) {
+                return Vec::new();
+            }
+            let notice = self.notice(
+                &heard.chat.group,
+                &chat,
+                "not_allowed",
+                "Only the owner can change how this agent answers a group.".into(),
+            );
+            return vec![self.send_notice(
+                &heard.chat.group,
+                notice,
+                Some(heard.event),
+                Vec::new(),
+            )];
+        }
         let mut accepted = Vec::new();
         let mut skipped = Vec::new();
         for file in heard.incoming_files {
@@ -840,9 +881,8 @@ impl Conversation {
         // approval directive past `needed_for` (D-032, D-047).
         let right = needed_for(&text, &self.capabilities.approval_commands);
         if !self.holds(&heard.chat.group, &heard.author, right) {
-            // Another agent is told nothing: a notice could start the two answering each other
-            // without end (D-175).
-            if self.is_agent(&heard.chat.group, &heard.author) {
+            // Stay silent for unaddressed messages and other agents (D-175).
+            if implicit || self.is_agent(&heard.chat.group, &heard.author) {
                 return Vec::new();
             }
             let notice = self.notice(&heard.chat.group, &chat, "not_allowed", not_allowed(right));
@@ -955,21 +995,25 @@ impl Conversation {
             }
         };
         if let Asked::Set { setting, value } = &asked
-            && let Some(chat_right) = chat_right_setting(setting)
+            && (setting == ANSWERS || chat_right_setting(setting).is_some())
         {
-            // Only the owner may change per-chat rights — never a person who only holds
-            // `approve`, and never another agent (D-175, D-200). Checked before inspecting any
-            // target item (S6).
+            // Only the owner may change these core-owned settings, checked before inspecting
+            // any target item (S6).
             if heard.author != self.rights.owner {
                 let notice = self.notice(
                     &heard.chat.group,
                     &chat,
                     "not_allowed",
-                    "Only the owner can change who may prompt or approve in a chat.".into(),
+                    if setting == ANSWERS {
+                        "Only the owner can change how this agent answers a group."
+                    } else {
+                        "Only the owner can change who may prompt or approve in a chat."
+                    }
+                    .into(),
                 );
                 return vec![self.send_notice(&heard.chat.group, notice, None, vec![heard.event])];
             }
-            if !self.allow_chat_rights {
+            if setting != ANSWERS && !self.allow_chat_rights {
                 return self.refuse_now(
                     &heard,
                     &chat,
@@ -997,6 +1041,13 @@ impl Conversation {
                     return self.refuse_now(&heard, &chat, Refusal::new(Reason::NothingToDo));
                 }
             }
+            if setting == ANSWERS {
+                if !matches!(value.as_str(), MENTIONS | EVERY_MESSAGE) {
+                    return self.refuse_now(&heard, &chat, Refusal::new(Reason::Invalid));
+                }
+                return self.set_answers(&heard.chat.group, &chat.id.0, value, vec![heard.event]);
+            }
+            let chat_right = chat_right_setting(setting).expect("core-owned setting");
             let Some(parsed) = ChatWho::parse_setting(value) else {
                 return self.refuse_now(
                     &heard,
@@ -1551,6 +1602,11 @@ impl Conversation {
     /// Notes, from a message or a request heard in `place`, whether it is the owner's two-person
     /// chat with the agent: a direct chat, of two accounts, that the owner writes in (D-136).
     fn note_place(&mut self, place: &Where, author: &PubKey) {
+        if place.direct {
+            self.directs.insert(place.group.clone());
+        } else {
+            self.directs.remove(&place.group);
+        }
         let owners = place.direct && *author == self.rights.owner;
         self.set_owners(&place.group, owners);
     }
@@ -2636,7 +2692,13 @@ impl Conversation {
             .or(before);
         session
             .settings
-            .retain(|s| chat_right_setting(&s.id).is_none());
+            .retain(|s| s.id != ANSWERS && chat_right_setting(&s.id).is_none());
+        // A direct chat always answers, so the setting would do nothing there.
+        if !self.directs.contains(group) {
+            session
+                .settings
+                .push(answers_setting(self.answers_every_message(group)));
+        }
         if self.allow_chat_rights && !self.is_owners_direct(group) {
             let chat_rights = self.chat_rights_for(group);
             session
@@ -2727,14 +2789,39 @@ impl Conversation {
         } else {
             self.saved.chat_rights.insert(chat.to_string(), entry);
         }
+        self.update_chat_settings(group, chat, vec![request_event])
+    }
+
+    /// Applies the owner's answer mode for this chat; the current session is preserved.
+    fn set_answers(
+        &mut self,
+        group: &GroupKey,
+        chat: &str,
+        value: &str,
+        settles: Vec<EventKey>,
+    ) -> Vec<Act> {
+        if value == EVERY_MESSAGE {
+            self.saved.every_message.insert(chat.to_string());
+        } else {
+            self.saved.every_message.remove(chat);
+        }
+        self.update_chat_settings(group, chat, settles)
+    }
+
+    fn update_chat_settings(
+        &mut self,
+        group: &GroupKey,
+        chat: &str,
+        settles: Vec<EventKey>,
+    ) -> Vec<Act> {
         let Some(key) = self.current_session(chat) else {
-            return self.join_settling(chat, vec![request_event]);
+            return self.join_settling(chat, settles);
         };
         self.saved.current.insert(chat.to_string(), key.clone());
         let record = &self.saved.items[&key];
         let base = record.held_session.as_ref().unwrap_or(&record.last);
         let Body::Session(was) = base.body() else {
-            return self.join_settling(chat, vec![request_event]);
+            return self.join_settling(chat, settles);
         };
         let mut session = was.clone();
         self.fill(&mut session, group, Some(record));
@@ -2748,7 +2835,7 @@ impl Conversation {
         let record = self.saved.items.get_mut(&key).expect("found");
         record.held_session = None;
         record.last = event.clone();
-        self.queue_versions(&key, &group, event, vec![request_event], None)
+        self.queue_versions(&key, &group, event, settles, None)
     }
 
     /// The session item the core sends a chat it has none for: the harness and its version, the
@@ -2963,6 +3050,13 @@ impl Conversation {
     /// Whether `person` is another agent in `group`: one that sent a session item there (D-175).
     fn is_agent(&self, group: &GroupKey, person: &PubKey) -> bool {
         (self.saved.agents.get(group)).is_some_and(|agents| agents.contains(person))
+    }
+
+    fn answers_every_message(&self, group: &GroupKey) -> bool {
+        self.saved
+            .chats
+            .get(group)
+            .is_some_and(|chat| self.saved.every_message.contains(chat))
     }
 
     /// Effective rights for `group`, applying any saved per-chat override when enabled (D-200).
@@ -3199,6 +3293,28 @@ fn folder_setting(folder: &std::path::Path) -> Setting {
         value: Some(folder.display().to_string()),
         options: None,
         option_labels: std::collections::BTreeMap::new(),
+        approve: true,
+    }
+}
+
+/// The core's answer mode; direct chats always answer regardless of this setting.
+fn answers_setting(every_message: bool) -> Setting {
+    Setting {
+        id: ANSWERS.into(),
+        label: "Group answers".into(),
+        value: Some(
+            if every_message {
+                EVERY_MESSAGE
+            } else {
+                MENTIONS
+            }
+            .into(),
+        ),
+        options: Some(vec![MENTIONS.into(), EVERY_MESSAGE.into()]),
+        option_labels: BTreeMap::from([
+            (MENTIONS.into(), "Mentions and replies".into()),
+            (EVERY_MESSAGE.into(), "Every message".into()),
+        ]),
         approve: true,
     }
 }
