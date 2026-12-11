@@ -15,6 +15,7 @@
 //! - [`chat_folder`]: which folder a chat may move its harness to (D-101).
 //! - [`import`]: taking over one of today's connector installs (D-089).
 //! - [`welcome`]: the message the agent sends its owner once (D-192).
+//! - [`updates`]: the update check, which the owner turns on (D-210).
 
 pub mod activity;
 pub mod answers;
@@ -31,6 +32,7 @@ pub mod ready;
 pub mod rights;
 pub mod run;
 pub mod socket;
+pub mod updates;
 pub mod welcome;
 
 pub use activity::FullActivity;

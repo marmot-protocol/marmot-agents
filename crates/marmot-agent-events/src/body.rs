@@ -577,7 +577,7 @@ pub enum NoticeKind {
 }
 
 /// Whether the agent's core is running or stopped cleanly, and how fresh that report is (D-197).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Liveness {
     /// Whether the core is running or stopped cleanly.
@@ -588,6 +588,23 @@ pub struct Liveness {
     /// `running` status whose `updated_at` is older than `heartbeat_secs` (plus grace for clock
     /// skew and relay delivery) as stale — the core crashed or its machine went offline.
     pub heartbeat_secs: u64,
+    /// What has a newer stable release than the one running, the core or its connector, when the
+    /// owner turned the update check on (D-210). Left out when nothing does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates: Vec<Update>,
+}
+
+/// A program of the agent's that has a newer stable release than the one running (D-210).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Update {
+    /// The program: `marmot-agent` for the core, which the built-in drivers ship inside, or a
+    /// connector's name as its hello gives it, such as `marmot-agent-claude-code`.
+    pub name: String,
+    /// The version running.
+    pub running: String,
+    /// The newest stable release's version.
+    pub newest: String,
 }
 
 /// Whether the agent's core is running or stopped cleanly (D-197).

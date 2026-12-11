@@ -70,6 +70,11 @@ They are in `~/.local/share/marmot-agent/agents/<name>/settings.toml` (under `$X
   there, by key
   ([D-175](decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)).
 - `full_activity`, `files_from`, `folders`: as above.
+- `update_check = true`: about once a day, ask GitHub whether a newer stable release of the core or its connector
+  is out, and say so in the agent's status in your two-person chat. Off by default, since each request tells
+  GitHub that this machine runs an agent; you can also turn it on from "Check for updates" on that chat's session
+  item. It installs nothing
+  ([D-210](decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice)).
 
 What each setting means is written in `crates/marmot-agent/src/config.rs`.
 

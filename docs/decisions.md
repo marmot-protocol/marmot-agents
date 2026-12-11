@@ -5048,3 +5048,57 @@ password. A rule on the machine gives the agent no more than the owner chose, an
 front of it.
 
 Decided 2026-12-11 by the project owner.
+
+## D-210 The owner can turn on a daily check for newer releases, shown in the status notice
+
+**Decision.** Following [D-203](#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item),
+the core can check for newer releases of itself and of its connector, and show them in its status notice
+([D-199](#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat)). This answers
+[issue 11](https://github.com/marmot-protocol/marmot-agents/issues/11) in a small form.
+
+- **Off unless the owner turns it on.** It is a setting for the whole agent, `update_check`, on the session item
+  of the owner's two-person chat with the agent and nowhere else, with the options `default`, `on` and `off`.
+  `default` falls back to a new key in the settings file, `update_check = true`, itself off when absent. Only the
+  owner changes it, as D-203 says. Anyone else, someone who may approve and another agent included, is refused
+  `not_allowed`; a `set` of it in another chat is refused `invalid`. The core keeps the choice in its saved state.
+  Off, the core makes no network request for it at all.
+- **When it asks.** On, the core asks while there is an owner's two-person chat to report in: two minutes after
+  it starts, past the status notice's start grace, then once a day, and never within an hour of the last time,
+  across restarts. A request runs on the side and holds up nothing.
+- **What it asks.** The core lists this repository's releases on GitHub's API
+  (`api.github.com/repos/marmot-protocol/marmot-agents/releases`, up to three pages of 100), without signing in,
+  over TLS checked against the usual roots. For the core's track (`vX.Y.Z`) and, when a connector is on the
+  socket, that connector's (`claude-code-vX.Y.Z`, `openclaw-vX.Y.Z` or `hermes-vX.Y.Z`,
+  [D-165](#d-165-four-independent-release-tracks-decoupled-by-the-socket-protocol-version)), it takes the newest
+  stable release and compares it with the version running: the core's own, and the one the connector's hello
+  gives. A built-in driver ships inside the core, so the core's version covers it.
+- **Stable releases only, on either channel.** A release candidate is never shown, even on an install of the
+  staging channel ([D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+  The core cannot read the channel: the installer keeps it in its own data folder, not in the settings file. And
+  a release candidate reports its version without its `-rc.N`, so it could not tell which candidate it is.
+- **What a request discloses.** Each request tells GitHub, and anything between, that a machine at this address
+  runs a marmot-agent, and roughly when it started and how often it runs. It carries the User-Agent
+  `marmot-agent` and nothing else that names the owner, the agent, its version, its connector or the machine.
+- **How the owner is told.** When something is behind, the core edits its status notice: its `liveness` body
+  gains `updates`, a list with each program's `name` (`marmot-agent` or the connector's name), its `running`
+  version and the `newest`, and its plain text gains each by its tag, as in `Running · v0.2.0 available`. It
+  sends no new message, raises no alert, and goes to no other chat. The core edits the notice only when what it
+  shows would change, comparing with the notice's last version, which it keeps across restarts. Off, `updates`
+  is left out again.
+- **Failures are quiet.** A request that fails, or an answer it cannot read, changes nothing; its kind is logged
+  ([D-071](#d-071-what-may-be-logged)) and the next request is made a day later.
+- **Not built.** Installing anything, and the automatic updates of
+  [issue 12](https://github.com/marmot-protocol/marmot-agents/issues/12). This only reports.
+
+**Why.** An owner learns of a release only by looking, and a connector can fall behind the core unseen. A request
+to GitHub tells an outside service that this machine runs an agent, and when, so the owner has to choose it
+([comment on issue 11](https://github.com/marmot-protocol/marmot-agents/issues/11#issuecomment-6950901747)). The
+status notice already lives in the owner's two-person chat alone and is edited without alerting, so reporting there
+starts no activity in any chat that nobody asked for.
+
+Decided 2026-12-11 by the project owner: off by default, a setting for the whole agent in the owner's two-person
+chat, a daily anonymous request to GitHub's releases, and reporting by editing the status notice. Provisional,
+chosen by the builder, for apps to see: the setting's id `update_check`, its values `default`, `on` and `off`,
+its label "Check for updates" and its option labels "Default (off)" or "Default (on)", "On" and "Off", the
+`updates` field and its `name`, `running` and `newest`, and the text `· <tag> available`. The timing, two
+minutes, a day and an hour, is the builder's too.

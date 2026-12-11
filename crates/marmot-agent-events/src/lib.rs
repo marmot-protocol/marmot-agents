@@ -316,6 +316,7 @@ mod tests {
                     status,
                     updated_at: 1_796_743_200,
                     heartbeat_secs: 900,
+                    updates: Vec::new(),
                 }),
             };
             let written = serde_json::to_value(&notice).unwrap();
@@ -349,10 +350,44 @@ mod tests {
                 status: body::LivenessStatus::Running,
                 updated_at: 1_796_743_200,
                 heartbeat_secs: 900,
+                updates: Vec::new(),
             })
         );
         let older: body::Notice = serde_json::from_value(json!({"kind": "warning"})).unwrap();
         assert!(older.liveness.is_none());
+    }
+
+    // D-210: a status notice names what has a newer stable release, the version running and the
+    // newest, and an older reader that does not know `updates` still reads the rest. Catches the
+    // field written when empty, or read as required.
+    #[test]
+    fn a_status_notices_updates_round_trip_and_are_optional() {
+        let liveness = body::Liveness {
+            status: body::LivenessStatus::Running,
+            updated_at: 1_796_743_200,
+            heartbeat_secs: 900,
+            updates: vec![body::Update {
+                name: "marmot-agent".into(),
+                running: "0.1.0".into(),
+                newest: "0.2.0".into(),
+            }],
+        };
+        let written = serde_json::to_value(&liveness).unwrap();
+        assert_eq!(
+            written["updates"],
+            json!([{"name": "marmot-agent", "running": "0.1.0", "newest": "0.2.0"}])
+        );
+        assert!(serde_json::from_value::<body::Liveness>(written).unwrap() == liveness);
+        let none = body::Liveness {
+            updates: Vec::new(),
+            ..liveness
+        };
+        assert!(
+            serde_json::to_value(&none)
+                .unwrap()
+                .get("updates")
+                .is_none()
+        );
     }
 
     // D-030 and D-045: a session always says the harness's version, and a command always has

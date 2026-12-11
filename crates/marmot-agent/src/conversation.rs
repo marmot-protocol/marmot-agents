@@ -40,12 +40,14 @@ use crate::rights::{
     CHAT_APPROVE, CHAT_DEFAULT, CHAT_EVERYONE, CHAT_OWNER, CHAT_PROMPT, ChatRights, ChatWho, Right,
     Rights, chat_right_setting, needed_for,
 };
+use crate::updates::{self, Program, UPDATE_CHECK};
 use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, FilesIn, Given,
     MessageId, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
 };
 use marmot_agent_events::body::{
     Body, Liveness, LivenessStatus, Notice, NoticeKind, Session, SessionCapabilities, Setting,
+    Update,
 };
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
 use serde::{Deserialize, Serialize};
@@ -342,6 +344,22 @@ pub struct Saved {
     /// id; a chat not here is at `default` (D-206).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     activity: BTreeMap<String, Level>,
+    /// Whether the owner turned the update check on or off in their two-person chat with the
+    /// agent; `None` falls back to the settings file (D-210).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_check: Option<bool>,
+    /// When the core last asked for the releases, in whole Unix seconds, so a restart does not
+    /// ask again at once (D-210).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    checked_at: u64,
+    /// The newest stable release the last check found, by tag prefix, until the check is
+    /// turned off (D-210).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    newest: BTreeMap<String, String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Saved {
@@ -666,6 +684,10 @@ pub struct Conversation {
     allow_chat_rights: bool,
     /// Which messages a group's agent answers where the owner has not chosen (D-204).
     answers: Answers,
+    /// Whether the core checks for newer releases where the owner has not chosen (D-210).
+    update_check: bool,
+    /// What runs, which the update check looks for newer releases of (D-210).
+    programs: Vec<Program>,
     saved: Saved,
     /// Chats the driver has taken a prompt or a new session for since it started (D-065).
     taken: HashSet<String>,
@@ -711,6 +733,8 @@ impl Conversation {
             folders: None,
             allow_chat_rights: true,
             answers: Answers::default(),
+            update_check: false,
+            programs: Vec::new(),
             saved,
             taken: HashSet::new(),
             late: HashMap::new(),
@@ -740,6 +764,14 @@ impl Conversation {
     /// replies by default (D-075).
     pub fn with_answers(mut self, answers: Answers) -> Self {
         self.answers = answers;
+        self
+    }
+
+    /// Checks for newer releases of `programs` where the owner has not chosen otherwise when
+    /// `standing` is true (D-210). Off by default.
+    pub fn with_update_check(mut self, standing: bool, programs: Vec<Program>) -> Self {
+        self.update_check = standing;
+        self.programs = programs;
         self
     }
 
@@ -2652,6 +2684,10 @@ impl Conversation {
         }
         // In every chat, the owner's two-person chat included (D-206).
         (session.settings).push(Level::setting(self.activity_level(group)));
+        // For the whole agent: in the owner's two-person chat alone (D-203, D-210).
+        if self.owners.get(group) == Some(&true) {
+            (session.settings).push(updates::setting(self.saved.update_check, self.update_check));
+        }
         session.label = self.info.label.clone();
         session.owner = (self.info.show_owner).then(|| self.rights.owner.as_str().to_string());
         session.capabilities = Some(SessionCapabilities {
@@ -2733,6 +2769,7 @@ impl Conversation {
                 CoreSetting::Activity => {
                     "Only the owner can change how much of the agent's activity a chat is sent."
                 }
+                CoreSetting::UpdateCheck => "Only the owner can turn the update check on or off.",
             };
             let notice = self.notice(&heard.chat.group, chat, "not_allowed", text.into());
             return vec![self.send_notice(
@@ -2815,6 +2852,21 @@ impl Conversation {
                 if !self.sent_everything(&heard.chat.group) {
                     self.hold_back(&heard.chat.group);
                 }
+            }
+            CoreSetting::UpdateCheck => {
+                // A setting for the whole agent, shown in the owner's two-person chat alone.
+                if self.owners.get(&heard.chat.group) != Some(&true) {
+                    let elsewhere = refusal(
+                        Reason::Invalid,
+                        "The update check is set in the owner's own chat with the agent.",
+                    );
+                    return self.refuse_now(heard, chat, elsewhere);
+                }
+                let Some(chosen) = updates::parse_setting(value) else {
+                    let invalid = refusal(Reason::Invalid, "Choose default, on, or off.");
+                    return self.refuse_now(heard, chat, invalid);
+                };
+                self.saved.update_check = chosen;
             }
         }
         self.show_core_settings(&heard.chat.group, &id, heard.event.clone())
@@ -2927,6 +2979,65 @@ impl Conversation {
             .is_some_and(|key| self.saved.items.contains_key(key))
     }
 
+    /// Whether the core checks for newer releases: as the owner chose in their two-person chat,
+    /// or else as the settings file says (D-210).
+    pub fn checks_updates(&self) -> bool {
+        self.saved.update_check.unwrap_or(self.update_check)
+    }
+
+    /// The release tags the update check looks at, by prefix: the core's, and the connector's
+    /// when one runs (D-210).
+    pub fn update_tracks(&self) -> Vec<&'static str> {
+        updates::tracks(&self.programs)
+    }
+
+    /// When the core last asked for the releases, in whole Unix seconds; zero for never.
+    pub fn checked_at(&self) -> u64 {
+        self.saved.checked_at
+    }
+
+    /// Notes that the core asks for the releases now, at `at`, in whole Unix seconds.
+    pub fn checking(&mut self, at: u64) {
+        self.saved.checked_at = at;
+    }
+
+    /// Keeps `newest`, the newest stable release by tag prefix, which the status notice shows from
+    /// its next version on.
+    pub fn found_releases(&mut self, newest: BTreeMap<String, String>) {
+        self.saved.newest = newest;
+    }
+
+    /// Forgets the releases the last check found, as the check is off (D-210).
+    pub fn forget_releases(&mut self) {
+        self.saved.newest.clear();
+    }
+
+    /// What has a newer stable release than the one running, while the update check is on.
+    fn updates(&self) -> Vec<Update> {
+        if !self.checks_updates() {
+            return Vec::new();
+        }
+        updates::behind(&self.programs, &self.saved.newest)
+    }
+
+    /// Whether `group`'s status item shows other updates than there are now: one to edit (D-210).
+    /// No item, none to edit: the first version shows them.
+    pub fn status_out_of_date(&self, group: &GroupKey) -> bool {
+        let shown = (self.saved.chats.get(group))
+            .and_then(|chat| self.saved.status.get(chat))
+            .and_then(|key| self.saved.items.get(key));
+        let Some(record) = shown else {
+            return false;
+        };
+        match record.last.body() {
+            Body::Notice(Notice {
+                liveness: Some(liveness),
+                ..
+            }) => liveness.updates != self.updates(),
+            _ => false,
+        }
+    }
+
     /// Queues a liveness status update for `group`, which the caller has verified is the owner's
     /// two-person chat with the agent and noted via [`Conversation::members_now`] (D-197).
     ///
@@ -2950,6 +3061,7 @@ impl Conversation {
             return Vec::new();
         }
         let chat = self.chat_id(group);
+        let updates = self.updates();
         let existing = self
             .saved
             .status
@@ -2979,10 +3091,7 @@ impl Conversation {
             seq: 1,
             state: State::Done,
             title: STATUS_TITLE.into(),
-            text: match status {
-                LivenessStatus::Running => "Running".into(),
-                LivenessStatus::Stopped => "Stopped".into(),
-            },
+            text: status_text(status, &updates),
         };
         let body = Body::Notice(Notice {
             kind: NoticeKind::Status,
@@ -2992,6 +3101,7 @@ impl Conversation {
                 status,
                 updated_at,
                 heartbeat_secs: HEARTBEAT_SECS,
+                updates,
             }),
         });
         let event = AgentEvent::new(header, body, None).expect("a status notice repeats no secret");
@@ -3354,6 +3464,8 @@ enum CoreSetting {
     Answers,
     /// How much of the agent's activity the chat is sent (D-206).
     Activity,
+    /// Whether the core checks for newer releases, for the whole agent (D-210).
+    UpdateCheck,
 }
 
 impl CoreSetting {
@@ -3364,6 +3476,9 @@ impl CoreSetting {
         }
         if id == ACTIVITY {
             return Some(Self::Activity);
+        }
+        if id == UPDATE_CHECK {
+            return Some(Self::UpdateCheck);
         }
         chat_right_setting(id).map(Self::Right)
     }
@@ -3381,6 +3496,19 @@ fn answers_setting_item(standing: Answers, chosen: Option<Answers>) -> Setting {
         approve: true,
         owner_only: true,
     }
+}
+
+/// The status notice's text: running or stopped, and each newer release by its tag (D-199,
+/// D-210), such as "Running · v0.2.0 available".
+fn status_text(status: LivenessStatus, updates: &[Update]) -> String {
+    let mut text = String::from(match status {
+        LivenessStatus::Running => "Running",
+        LivenessStatus::Stopped => "Stopped",
+    });
+    for update in updates {
+        text.push_str(&format!(" · {} available", updates::tag(update)));
+    }
+    text
 }
 
 /// Whether `queued` is the welcome (D-192).

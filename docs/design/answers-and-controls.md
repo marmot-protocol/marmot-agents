@@ -245,9 +245,13 @@ The core also holds settings that only the owner may change, whatever rights oth
 ([D-203](../decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)):
 `prompt` and `approve`, who may prompt and approve in that chat
 ([D-200](../decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone)),
-and, in a group, `answers`, whether the agent answers only mentions and replies or every message from those who may
-prompt ([D-204](../decisions.md#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)).
-Each offers `default`, which falls back to the settings file. A `set` of one never reaches the driver: the core
+in a group, `answers`, whether the agent answers only mentions and replies or every message from those who may
+prompt ([D-204](../decisions.md#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)),
+`activity`, how much of the agent's activity the chat is sent
+([D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)),
+and, in the owner's two-person chat alone, `update_check`, whether the core checks for newer releases, for the
+whole agent ([D-210](../decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice),
+provisional names). Each offers `default`, which falls back to the settings file. A `set` of one never reaches the driver: the core
 applies it and edits the session item, settling the request.
 
 ### 10. Late and repeated events
