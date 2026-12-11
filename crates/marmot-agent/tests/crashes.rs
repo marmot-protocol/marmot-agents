@@ -1834,6 +1834,19 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
     let (driver, events, seen) = stub(false);
     let core = world.start(driver);
     let (chat, id) = a_chat(&world, &seen).await;
+    // The chat's own first sends, such as its session item, go out before the fault is set, so
+    // the send MDK holds is `t`'s and not one of them (#365).
+    world.nothing_queued().await;
+    let store = Store::new(world.state.path());
+    let is_t = |q: &serde_json::Value| {
+        let what = &q["what"];
+        let key = what["Item"]["key"]
+            .as_str()
+            .or(what["Words"]["key"].as_str());
+        key.is_some_and(|k| k.ends_with("/t"))
+    };
+    let outbox = || json(&store.load().unwrap())["conversation"]["outbox"].clone();
+    let t_queued = || (outbox().as_array().into_iter().flatten()).any(is_t);
     world
         .marmot
         .faults
@@ -1852,11 +1865,14 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
         prompts().iter().any(|p| p == "meanwhile").then_some(())
     })
     .await;
-    let store = Store::new(world.state.path());
-    let queued =
-        || (json(&store.load().unwrap())["conversation"]["outbox"].as_array()).map(Vec::len);
-    assert_eq!(queued(), Some(1), "still queued");
-    within(20, || (queued() == Some(0)).then_some(())).await;
+    // The held send is `t`'s, first in the outbox; what the core queued after it may wait behind it.
+    assert!(
+        (outbox().as_array())
+            .and_then(|o| o.first())
+            .is_some_and(is_t),
+        "still queued, and the one MDK holds"
+    );
+    within(20, || (!t_queued()).then_some(())).await;
     within(10, || (!versions(&chat, "t").is_empty()).then_some(())).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(versions(&chat, "t").len(), 1, "went out once");
@@ -1964,10 +1980,12 @@ async fn a_chats_backlog_does_not_hold_up_another() {
         (closes(&chat).len() == 20 && closes(&other).len() == 1).then_some(())
     })
     .await;
-    let last_direct = closes(&chat).into_iter().max().unwrap();
+    let (direct, team) = (closes(&chat), closes(&other));
+    let last_direct = direct.iter().copied().max().unwrap();
     assert!(
-        closes(&other)[0] < last_direct,
-        "the team's close went before the direct chat's backlog was done"
+        team[0] < last_direct,
+        "the team's close went before the direct chat's backlog was done: \
+         team at {team:?}, direct chat at {direct:?}"
     );
     core.stop().await;
     world.runtime.shutdown().await;
