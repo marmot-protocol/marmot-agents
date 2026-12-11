@@ -12,7 +12,8 @@ name: Release
 # releases) so install scripts downloading from `/releases/latest` keep working. Manual
 # `workflow_dispatch` plans from the verified `canary` branch (`dry_run: true` by default) and can
 # cut `-rc.N` prereleases directly from `canary` once the track's manifest matches the planned base
-# version; stable tags (`v*`, `claude-code-v*`, `openclaw-v*`, `hermes-v*` excluding `*-rc.*`) are
+# version; nightly.yml dispatches it for every track after a night that passes, with the commit it
+# tested, and a track with nothing new since its last release candidate cuts nothing (D-202). Stable tags (`v*`, `claude-code-v*`, `openclaw-v*`, `hermes-v*` excluding `*-rc.*`) are
 # protected by the `Release tags` ruleset and must be pushed as signed tags.
 #
 # Rules for this file, as for ci.yml: every action is pinned to a commit, the only secret is the
@@ -55,6 +56,10 @@ on:
         default: true
       existing_tag:
         description: Optional already-pushed signed release tag to build and publish (requires dry_run=false)
+        type: string
+        default: ""
+      commit:
+        description: Optional commit on canary to plan or cut from instead of canary's tip (nightly passes the one it tested)
         type: string
         default: ""
 
@@ -103,6 +108,7 @@ jobs:
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_EXISTING_TAG: ${{ inputs.existing_tag }}
+          INPUT_COMMIT: ${{ inputs.commit }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "push" ]; then
@@ -141,11 +147,24 @@ jobs:
               --github-output "${GITHUB_OUTPUT}"
             exit 0
           fi
-          git checkout --detach "${canary_sha}"
+          target_sha="${canary_sha}"
+          if [ -n "${INPUT_COMMIT}" ]; then
+            # Nightly cuts release candidates from the commit it tested (D-202), which canary may
+            # have moved past since; it must still be a commit canary verified.
+            if ! target_sha="$(git rev-parse --verify --quiet "${INPUT_COMMIT}^{commit}")"; then
+              echo "::error::commit ${INPUT_COMMIT} does not exist in the repository."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "${target_sha}" "${canary_sha}"; then
+              echo "::error::commit ${target_sha} is not on canary (${canary_sha})."
+              exit 1
+            fi
+          fi
+          git checkout --detach "${target_sha}"
           args=(
             tools/release/resolve_release.py
             --dispatch
-            --ref "${canary_sha}"
+            --ref "${target_sha}"
             --track "${INPUT_TRACK}"
             --channel "${INPUT_CHANNEL}"
             --summary-out "${GITHUB_STEP_SUMMARY}"

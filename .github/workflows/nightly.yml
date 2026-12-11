@@ -9,8 +9,8 @@ name: Nightly
 # request; a job that fails opens an issue, or adds to the one it opened before.
 #
 # Rules for this file, as for ci.yml: every action is pinned to a commit and every downloaded
-# tool to a version and a checksum, the token can only read except in the job that writes issues,
-# and no job uses a secret. No job sets RUSTFLAGS; cargo-fuzz sets it for its own build (the Fuzzing job).
+# tool to a version and a checksum, the token can only read except in the job that writes issues
+# and the one that starts release.yml, and no job uses a secret. No job sets RUSTFLAGS; cargo-fuzz sets it for its own build (the Fuzzing job).
 on:
   schedule:
     # 03:17 UTC, off the hour, when the runners are quieter.
@@ -589,6 +589,38 @@ jobs:
           fi
           exit "${status}"
 
+  release-candidates:
+    name: Cut release candidates
+    # D-202: once the night's checks pass on canary's commit, every track with release-impacting
+    # changes since its last release candidate gets one, built from that commit by release.yml.
+    # The model double's cassettes and the coverage report say nothing about the code shipped, so
+    # they do not hold a release candidate back.
+    if: github.event_name == 'schedule'
+    needs:
+      - resolve
+      - simulator
+      - properties
+      - fuzzing
+      - models
+      - mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask release.yml for each track's release candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          for track in marmot-agent claude-code openclaw hermes; do
+            gh workflow run release.yml --ref master \
+              -f track="${track}" -f channel=rc -f dry_run=false -f commit="${SHA}"
+            echo "Asked for a ${track} release candidate at ${SHA}"
+          done
+
   report:
     name: Open an issue for each job that failed
     # Only the night's own run reports: a run started by hand is watched by whoever started it.
@@ -602,6 +634,7 @@ jobs:
       - coverage
       - mutants
       - cassettes
+      - release-candidates
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -632,6 +665,7 @@ jobs:
               coverage) echo "Coverage report" ;;
               mutants) echo "Mutation testing" ;;
               cassettes) echo "The model double's cassettes" ;;
+              release-candidates) echo "Cut release candidates" ;;
               *) echo "$1" ;;
             esac
           }

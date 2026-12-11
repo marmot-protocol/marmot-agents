@@ -118,19 +118,39 @@ def max_impact(a: str, b: str) -> str:
     return a if IMPACT_ORDER[a] >= IMPACT_ORDER[b] else b
 
 
-def find_latest_stable_tag(root: Path, ref: str, spec: TrackSpec) -> tuple[str | None, tuple[int, int, int] | None]:
-    """Return `(tag_name, (major, minor, patch))` for the highest stable tag reachable from `ref`."""
-    tags = git(root, "tag", "--merged", ref, "--list", f"{spec.tag_prefix}*").splitlines()
-    best_tag: str | None = None
-    best_ver: tuple[int, int, int] | None = None
+def find_latest_stable_tag(
+    root: Path, ref: str, spec: TrackSpec
+) -> tuple[str | None, tuple[int, int, int] | None, str | None]:
+    """Return `(tag_name, (major, minor, patch), since)` for the track's highest stable tag that
+    shares history with `ref`.
+
+    A stable tag cut on a `release/vX.Y` branch (D-202) is not reachable from the trunk; `since` is
+    then the commit the branch left the trunk at, so the plan counts only what landed after it.
+    """
+    tags = git(root, "tag", "--list", f"{spec.tag_prefix}*").splitlines()
+    candidates: list[tuple[tuple[int, int, int], str]] = []
     for tag in tags:
         ver = parse_stable_version(tag[len(spec.tag_prefix):])
-        if ver is None:
+        if ver is not None:
+            candidates.append((ver, tag))
+    for ver, tag in sorted(candidates, reverse=True):
+        try:
+            since = git(root, "merge-base", tag, ref).strip()
+        except subprocess.CalledProcessError:
             continue
-        if best_ver is None or ver > best_ver:
-            best_ver = ver
-            best_tag = tag
-    return best_tag, best_ver
+        return tag, ver, since
+    return None, None, None
+
+
+def latest_rc_tag(root: Path, spec: TrackSpec, base_version: str, ref: str) -> str | None:
+    """Return the highest `-rc.N` tag of `base_version` that `ref` contains, if any."""
+    prefix = f"{spec.tag_prefix}{base_version}-rc."
+    best: tuple[int, str] | None = None
+    for tag in git(root, "tag", "--merged", ref, "--list", f"{prefix}*").splitlines():
+        suffix = tag[len(prefix):]
+        if suffix.isdigit() and (best is None or int(suffix) > best[0]):
+            best = (int(suffix), tag)
+    return best[1] if best else None
 
 
 def next_rc_number(root: Path, spec: TrackSpec, base_version: str) -> int:
@@ -287,8 +307,8 @@ def plan_track(
     manifest_triple = parse_stable_version(manifest_base)
     assert manifest_triple is not None, f"validated manifest version {manifest_version!r}"
 
-    last_tag, last_ver = find_latest_stable_tag(root, ref, spec)
-    if last_tag is None or last_ver is None:
+    last_tag, last_ver, since = find_latest_stable_tag(root, ref, spec)
+    if last_tag is None or last_ver is None or since is None:
         # Initial release for this track: ship the manifest version (e.g. 0.1.0).
         next_stable = format_version(manifest_triple)
         target_version = (
@@ -315,7 +335,7 @@ def plan_track(
             "changelog": [],
         }, []
 
-    all_commits = list_commits(root, f"{last_tag}..{ref}")
+    all_commits = list_commits(root, f"{since}..{ref}")
     relevant = [c for c in all_commits if any(spec.owns_path(p) for p in c["files"])]
 
     trailer_impact = "none"
@@ -345,6 +365,7 @@ def plan_track(
 
     effective_impact = max_impact(trailer_impact, floor_impact)
     needs_release = effective_impact != "none"
+    rc_reason: str | None = None
 
     if needs_release:
         bumped = bump_version(last_ver, effective_impact)
@@ -356,6 +377,18 @@ def plan_track(
             if channel == "rc"
             else next_stable
         )
+        if channel == "rc":
+            # A release candidate is cut only when something release-impacting landed after the
+            # last one of this version (D-202), so a nightly run with nothing new cuts nothing.
+            last_rc = latest_rc_tag(root, spec, next_stable, ref)
+            if last_rc is not None:
+                since_rc = {c["sha"] for c in list_commits(root, f"{last_rc}..{ref}")}
+                if not any(
+                    c["sha"] in since_rc and (c["missing_or_invalid_impact"] or c["impact"] != "none")
+                    for c in relevant
+                ):
+                    needs_release = False
+                    rc_reason = f"no release-impacting changes since {last_rc}"
         reasons = []
         if trailer_impact != "none":
             reasons.append(f"trailers={trailer_impact}")
@@ -366,6 +399,8 @@ def plan_track(
         next_stable = format_version(last_ver)
         target_version = next_stable
         reason = f"no release-impacting changes since {last_tag}"
+    if rc_reason is not None:
+        reason = rc_reason
 
     return {
         "track": spec.name,
