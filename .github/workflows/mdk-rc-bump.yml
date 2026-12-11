@@ -1,0 +1,197 @@
+name: MDK release candidate bump
+
+# D-202: `master` pins MDK's newest release candidate. Once a day this reads MDK's feed for the
+# repositories that use it (`rc/latest.json` on MDK's `rc-meta` branch). When it names an MDK commit
+# newer than the one `master` pins, it opens a pull request that moves every pin and `Cargo.lock`
+# to it, and starts CI's full tier on it: a pull request the workflow's own token opens starts no
+# workflow by itself. When MDK's `[patch]` entries or its Odin release differ at the new revision,
+# the pull request names them, for a builder to finish by hand (they move together with the pin).
+#
+# Rules for this file, as for release.yml: every action is pinned to a commit, the only secret is
+# the job's own token, no job sets RUSTFLAGS, and only the `propose` job, which checks out and runs
+# no repository code, may write.
+on:
+  schedule:
+    # 06:41 UTC, after MDK's daily release candidates (00:17 UTC) have had time to publish.
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mdk-rc-bump
+  cancel-in-progress: false
+
+env:
+  MDK_REPO: marmot-protocol/mdk
+
+jobs:
+  prepare:
+    name: Prepare the next MDK pin
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      propose: ${{ steps.feed.outputs.propose }}
+      base: ${{ steps.feed.outputs.base }}
+      branch: ${{ steps.feed.outputs.branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read MDK's newest release candidate
+        id: feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${MDK_REPO}/contents/rc/latest.json?ref=rc-meta" > "${RUNNER_TEMP}/feed.json"
+          rev="$(jq -r .source_sha "${RUNNER_TEMP}/feed.json")"
+          version="$(jq -r .version "${RUNNER_TEMP}/feed.json")"
+          impact="$(jq -r '.impact // "patch"' "${RUNNER_TEMP}/feed.json")"
+          [[ "${rev}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the feed names no commit (${rev})"; exit 1; }
+          [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]] || { echo "::error::the feed names no release candidate (${version})"; exit 1; }
+          pin="$(python3 tools/release/bump_mdk.py pin)"
+          # Only forward: the feed can lag behind a pin a builder moved by hand.
+          status="$(gh api "repos/${MDK_REPO}/compare/${pin}...${rev}" --jq .status)"
+          branch="mdk-rc/v${version}"
+          propose=false
+          if [ "${status}" != "ahead" ]; then
+            echo "MDK ${version} (${rev}) is not newer than the pin ${pin} (${status}): nothing to do."
+          elif gh api "repos/${GH_REPO}/branches/${branch}" >/dev/null 2>&1; then
+            echo "${branch} already exists: MDK ${version} was proposed before."
+          else
+            propose=true
+          fi
+          {
+            echo "propose=${propose}"
+            echo "base=$(git rev-parse HEAD)"
+            echo "branch=${branch}"
+            echo "rev=${rev}"
+            echo "version=${version}"
+            echo "impact=${impact}"
+            echo "pin=${pin}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install the pinned toolchain
+        if: steps.feed.outputs.propose == 'true'
+        run: rustup toolchain install --profile minimal
+
+      - name: Move the pin and bring Cargo.lock up to date
+        if: steps.feed.outputs.propose == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ steps.feed.outputs.rev }}
+          VERSION: ${{ steps.feed.outputs.version }}
+          IMPACT: ${{ steps.feed.outputs.impact }}
+          PIN: ${{ steps.feed.outputs.pin }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/proposal"
+          mkdir -p "${out}/files"
+          gh api -H "Accept: application/vnd.github.raw" "repos/${MDK_REPO}/contents/Cargo.toml?ref=${REV}" > "${RUNNER_TEMP}/mdk-Cargo.toml"
+          gh api -H "Accept: application/vnd.github.raw" "repos/${MDK_REPO}/contents/scripts/install-odin.sh?ref=${REV}" > "${RUNNER_TEMP}/mdk-install-odin.sh"
+          python3 tools/release/bump_mdk.py apply --rev "${REV}" \
+            --mdk-cargo "${RUNNER_TEMP}/mdk-Cargo.toml" --mdk-odin "${RUNNER_TEMP}/mdk-install-odin.sh" \
+            --json > "${RUNNER_TEMP}/result.json"
+          # Resolving the workspace rewrites Cargo.lock for the moved git source and nothing else.
+          # When MDK's [patch] entries moved, Cargo may refuse; the pull request then says so.
+          lock_note=""
+          if ! cargo metadata --format-version 1 > /dev/null 2> "${RUNNER_TEMP}/cargo.err"; then
+            lock_note="Cargo.lock could not be brought up to date at this revision (\`cargo metadata\` failed; see the run's log)."
+            cat "${RUNNER_TEMP}/cargo.err"
+          fi
+          git diff --name-only > "${out}/changed"
+          while IFS= read -r path; do
+            mkdir -p "${out}/files/$(dirname "${path}")"
+            cp "${path}" "${out}/files/${path}"
+          done < "${out}/changed"
+          if [ "${IMPACT}" = "minor" ]; then release_impact="minor"; else release_impact="patch"; fi
+          short="${REV:0:8}"
+          {
+            echo "Bump pinned MDK to v${VERSION} (${short})"
+            echo
+            echo "Moves every pinned marmot-protocol/mdk dependency and Cargo.lock from ${PIN:0:8} to MDK's"
+            echo "newest release candidate, v${VERSION} (${REV}), as D-202 has master do."
+            echo
+            echo "Local-Checks: cargo metadata (Cargo.lock), by .github/workflows/mdk-rc-bump.yml; CI's full tier runs on the branch"
+            echo "Local-Review: exempt (automated MDK release-candidate pin bump, D-202)"
+            echo "Release-Impact: ${release_impact}"
+            echo "Changelog: Build on MDK v${VERSION}"
+          } > "${out}/message"
+          drift="$(jq -r '.drift[] | "- " + .' "${RUNNER_TEMP}/result.json")"
+          {
+            echo "## Problem"
+            echo "\`master\` pins MDK \`${PIN:0:8}\`. MDK's newest release candidate is v${VERSION} (\`${short}\`), and D-202 has \`master\` follow it."
+            echo
+            echo "## Fix"
+            echo "Moves every pinned MDK dependency and \`Cargo.lock\` to \`${REV}\`. Nothing else changes."
+            echo
+            if [ -n "${drift}" ] || [ -n "${lock_note}" ]; then
+              echo "**To finish by hand before merging.** These move together with MDK's revision and differ at it:"
+              echo
+              [ -z "${drift}" ] || echo "${drift}"
+              [ -z "${lock_note}" ] || echo "- ${lock_note}"
+              echo
+            fi
+            echo "## Verification"
+            echo "Opened by [the MDK release candidate bump](${RUN_URL}), which started CI's full tier on this branch."
+          } > "${out}/body.md"
+          cat "${out}/body.md"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.feed.outputs.propose == 'true'
+        with:
+          name: mdk-proposal
+          path: ${{ runner.temp }}/proposal
+          if-no-files-found: error
+          retention-days: 7
+
+  propose:
+    name: Open the pull request
+    needs: prepare
+    if: needs.prepare.outputs.propose == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mdk-proposal
+          path: proposal
+
+      - name: Commit on a new branch, open the pull request, and start CI
+        # The commit is made through the API, so GitHub signs it, as master's rules require.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/git/refs" -f ref="refs/heads/${BRANCH}" -f sha="${BASE}" > /dev/null
+          # Through files, not arguments: Cargo.lock in base64 is over the 128 KB one argument may hold.
+          while IFS= read -r path; do
+            base64 -w0 "proposal/files/${path}" > contents.b64
+            jq -n --arg path "${path}" --rawfile contents contents.b64 '{path: $path, contents: $contents}'
+          done < proposal/changed | jq -s . > additions.json
+          jq -n \
+            --arg repo "${GH_REPO}" --arg branch "${BRANCH}" --arg base "${BASE}" \
+            --arg headline "$(head -n 1 proposal/message)" --arg body "$(tail -n +3 proposal/message)" \
+            --slurpfile additions additions.json \
+            '{query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                                  expectedHeadOid: $base,
+                                  message: {headline: $headline, body: $body},
+                                  fileChanges: {additions: $additions[0]}}}}' > payload.json
+          gh api graphql --input payload.json --jq .data.createCommitOnBranch.commit.oid
+          gh pr create --base master --head "${BRANCH}" --title "$(head -n 1 proposal/message)" --body-file proposal/body.md
+          gh workflow run ci.yml --ref "${BRANCH}" -f tier=full
