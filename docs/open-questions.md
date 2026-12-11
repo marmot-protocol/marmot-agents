@@ -147,9 +147,12 @@ It may not in the first version
 ([D-042](decisions.md#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account)).
 Raised in [issue 4](https://github.com/marmot-protocol/marmot-agents/issues/4).
 
-The project owner agreed with this direction on 2026-11-17 and chose not to fix its shape yet. Until the swap,
-standing settings live in a configuration file and nothing else administers the core
-([D-073](decisions.md#d-073-standing-settings-live-in-a-configuration-file)). The rest waits until after it.
+The project owner agreed with this direction on 2026-11-17 and chose not to fix its shape yet. Standing settings
+live in a configuration file ([D-073](decisions.md#d-073-standing-settings-live-in-a-configuration-file)). How the
+owner administers from the chat is decided: owner-only settings the core owns on the session item, per chat or,
+on the owner's two-person chat, for the whole agent, never changed by the agent
+([D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)).
+The rest, an administration section on the socket and the account itself, waits until after the swap.
 
 ### Q-32 What does the socket's chat section carry?
 
@@ -246,7 +249,9 @@ decided: the chat's session item says
 overrides (`default`, `owner`, `everyone`) for `prompt` and `approve` are handled as core-owned settings on the
 `session` item, changeable only by the owner via `kind 1202` `set`
 ([D-200](decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone),
-provisional). Still open: per-person member pickers within a single chat (adding or removing individual members
+accepted on 2026-12-11), following the pattern of
+[D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item).
+Still open: per-person member pickers within a single chat (adding or removing individual members
 without widening the whole chat to `everyone`).
 
 ### Q-25 Can something outside the chat and the harness start a turn?
@@ -274,10 +279,10 @@ Settled for the pilot by
 the agent's full activity goes only to the owner's two-person chat with it, and to the groups the owner lists in
 the settings; every other chat is sent its words, its turns, what it asks, its errors and its session.
 
-Still open, for after the pilot: whether a chat gets more levels than these two
-([issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5)), whether the owner can change a chat's
-level from the chat ([Q-10](#q-10-how-are-permissions-changed-from-the-chat)), and whether what a chat was not
-sent can be seen later.
+The owner will set a chat's level from the chat, as a setting on its session item, with these two levels
+([D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item),
+[issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5), being built). Still open: whether a chat gets
+more levels than these two, and whether what a chat was not sent can be seen later.
 
 ### Q-12 How many events is too many?
 

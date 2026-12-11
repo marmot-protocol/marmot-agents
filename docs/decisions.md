@@ -1354,6 +1354,11 @@ environment and allow-lists, and nothing that can talk to the core can widen its
 
 Decided 2026-11-21.
 
+The words "no changing of permissions from the chat" are replaced by
+[D-200](#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone), and
+what the owner controls from the chat by [D-203](#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item):
+the settings file stays the default, and the owner can change some of it per chat from the session item.
+
 ## D-074 Every driver is tested by replay, and by one end-to-end scenario
 
 **Decision.** Each driver is tested three ways. Its translation replays its recordings and must produce the
@@ -4740,7 +4745,8 @@ settings and `kind 1202` `set` control — just as `folder` does ([D-101](decisi
 keeps drivers and the socket protocol untouched, and every client that renders session settings can control it
 immediately.
 
-Provisional, 2026-12-08, recommended by the builder for the project owner's review (Tier 1 scope confirmed by the project owner).
+Provisional, 2026-12-08, recommended by the builder for the project owner's review (Tier 1 scope confirmed by the
+project owner). Accepted by the project owner on 2026-12-11, as built; per-person pickers stay open in Q-10.
 
 ## D-201 Session settings carry optional display labels alongside raw wire option values
 
@@ -4801,5 +4807,39 @@ installs on production releases need a core built on production MDK. White Noise
 this way. One trunk keeps the fast gate, canary, the bisect agent and Meltdown Mode on a single branch. A
 `develop` and `master` pair would double that wiring and add merges back from one to the other. Release branches
 exist only while a stable line still needs patches.
+
+Decided 2026-12-11 by the project owner.
+
+## D-203 The owner controls the core from the chat through owner-only settings on the session item
+
+**Decision.** Every control the owner has over the core from a chat is a setting the core owns on the chat's
+`session` item, shown when the session item is opened and changed with the existing kind 1202 `set`, as the
+per-chat rights are ([D-200](#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone)).
+
+- **Per chat or per agent.** A setting that applies to one chat sits on that chat's session item and changes that
+  chat alone. A setting that applies to the whole agent sits on the session item of the owner's two-person chat
+  with it, and nowhere else.
+- **The owner alone.** Only the owner may change one. Anyone else, someone who holds the right to approve and
+  another agent included, is refused with `not_allowed`, as D-200 does.
+- **Never the agent.** A harness, a driver or a channel plugin never changes one, and the agent is not asked to
+  change one on someone's behalf: the core gives the harness no way to, which keeps
+  [D-042](#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account) as it is.
+- **No typed commands.** The core adds no slash commands for these; a message starting with a slash still goes to
+  the harness as typed ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness)).
+- **The file stays the default.** A per-chat setting offers `default`, which falls back to the settings file, so
+  an upgrade changes nothing until the owner chooses. The core keeps a change in its saved state, across restarts,
+  and it takes effect for the next message or send.
+
+**Why.** The owner asked for one place on the phone to control the core, and the session item already carries
+settings that every app that renders it can change
+([D-029](#d-029-three-shared-controls-and-the-rest-comes-from-the-harness)). D-200 showed that a core-owned
+setting needs no change to drivers, the socket or the wire. Asking the agent to change a setting would let anyone
+who can prompt it try to talk it into one. This settles the "later, the owner can administer from the chat" part
+of [Q-05](open-questions.md#q-05-how-is-the-agent-administered) for what the core decides about its chats; the
+account, its relays and who may invite it stay in the settings file
+([D-073](#d-073-standing-settings-live-in-a-configuration-file)). The first settings built on it are which group
+messages the agent answers ([issue 354](https://github.com/marmot-protocol/marmot-agents/issues/354)) and how much
+of its activity a chat is sent ([issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5), with
+[issue 352](https://github.com/marmot-protocol/marmot-agents/issues/352) folded in).
 
 Decided 2026-12-11 by the project owner.
