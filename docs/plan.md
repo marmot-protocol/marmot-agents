@@ -132,6 +132,11 @@ Built so far, provisional until the owner accepts what others can see:
   ([D-191](decisions.md#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it)), and the agent
   welcomes its owner once in their two-person chat
   ([D-192](decisions.md#d-192-the-agent-welcomes-its-owner-once-in-their-two-person-chat)). Built.
+- **Staging and stable releases.** `master` is the staging line on MDK's newest release candidate, with a daily
+  pull request that moves it to the next one, a release candidate after each nightly run that passes, stable
+  releases from a `release/vX.Y` branch on production MDK, and an installer channel for release candidates
+  ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+  Being built, from 2026-12-11.
 - **An agent sending a file.** A driver asks the core to send a file, and the core sends it from an allowed
   folder as an encrypted attachment tagged with its turn. Codex, Claude Code, Pi and the ACP agents (OpenCode,
   Goose and Cursor, through an MCP server the ACP driver serves on the loopback address,

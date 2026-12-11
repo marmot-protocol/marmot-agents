@@ -4761,3 +4761,45 @@ clients, and lets apps show clean labels (and optionally parse or subtitle the r
 exact wire value back in `set`.
 
 Provisional, 2026-12-09, recommended by the builder for the project owner's review.
+
+## D-202 One trunk, daily release candidates, and stable releases from a release branch
+
+**Decision.** Amending [D-166](#d-166-per-track-releases-compatibility-manifests-and-protected-release-tags) and
+[D-167](#d-167-socket-and-plugin-installers-fetch-compatible-standalone-connector-releases-atomically), releases
+follow MDK's shape: one trunk that is the staging line, and a short-lived branch for each stable line.
+
+1. **`master` is the trunk and the staging line.** Every pull request still lands there, and canary, the bisect
+   agent and nightly stay as they are ([D-163](#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches),
+   [D-164](#d-164-nightly-verification-runs-against-the-verified-canary-branch),
+   [D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)). `master`
+   pins MDK's newest release candidate, or an MDK commit its canary has verified when one is needed sooner. Each
+   track's manifest on `master` carries the next minor version after that track's last stable release: `0.2.0`
+   after `v0.1.0`. From `master` only `-rc.N` prereleases are published.
+2. **A daily bump to MDK's newest release candidate.** A scheduled workflow reads `rc/latest.json` on MDK's
+   `rc-meta` branch, the feed MDK publishes for the repositories that use it. When it names a newer MDK commit
+   than `master` pins, the workflow opens a pull request that moves every MDK pin and `Cargo.lock` to it and runs
+   the full CI tier on it. When MDK's `[patch]` entries or its Odin release changed too, the pull request says so,
+   for a builder to finish by hand.
+3. **A release candidate every day there is something new.** When the nightly run passes, each track with
+   release-impacting changes since its last release candidate gets `<tag prefix><manifest version>-rc.N`, built
+   from the commit nightly tested and published as a GitHub prerelease. A day with nothing new for a track
+   cuts nothing for it.
+4. **Stable from a release branch.** To ship `X.Y.0`, a `release/vX.Y` branch is cut at the chosen release
+   candidate. On it, MDK moves to its production release, since a stable release never ships on an MDK release
+   candidate, and the signed `vX.Y.0` tag goes on that branch. `master` then moves the track's manifest to
+   `X.(Y+1).0`. A patch release `X.Y.Z` is fixed on `master` first and brought to `release/vX.Y` by a pull
+   request, with that branch's manifest moved to `X.Y.Z`. The connector tracks follow the same rule with their own
+   tags.
+5. **Installers offer a staging channel, by choice only.** `--channel staging` installs the newest core release,
+   release candidate or stable, and lets the discovery of standalone connector releases take release candidates.
+   An installer given no channel installs stable releases only, as before. An install remembers its channel, so
+   running the script again to upgrade stays on it until `--channel stable` is given.
+
+**Why.** An account home that an MDK release candidate has migrated can be opened only by that MDK or a newer one
+(#356). So installs that run release candidates of today's connectors need a core built on the same MDK, while
+installs on production releases need a core built on production MDK. White Noise's apps and MDK already work
+this way. One trunk keeps the fast gate, canary, the bisect agent and Meltdown Mode on a single branch. A
+`develop` and `master` pair would double that wiring and add merges back from one to the other. Release branches
+exist only while a stable line still needs patches.
+
+Decided 2026-12-11 by the project owner.
