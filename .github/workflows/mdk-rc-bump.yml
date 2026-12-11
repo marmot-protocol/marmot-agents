@@ -9,8 +9,8 @@ name: MDK release candidate bump
 # Otherwise the workflow waits for that CI run and merges the commit it passed (D-205).
 #
 # Rules for this file, as for release.yml: every action is pinned to a commit, the only secret is
-# the job's own token, no job sets RUSTFLAGS, and only the `propose` job, which checks out and runs
-# no repository code, may write.
+# the job's own token, no job sets RUSTFLAGS, and only the `propose` and `merge` jobs, which check
+# out and run no repository code, may write.
 on:
   schedule:
     # 06:41 UTC, after MDK's daily release candidates (00:17 UTC) have had time to publish.
@@ -268,8 +268,12 @@ jobs:
             sleep 10
           done
           [ -n "${run}" ] || { echo "::error::CI's full tier never started on ${BRANCH}"; exit 1; }
-          if ! gh run watch "${run}" --exit-status --interval 60 > /dev/null; then
-            echo "::warning::CI's full tier failed on ${BRANCH}: the pull request waits for a builder."
+          # An error while watching fails this job, so it can be run again; a run that failed does not.
+          gh run watch "${run}" --interval 60 > /dev/null
+          conclusion="$(gh run view "${run}" --json status,conclusion --jq 'select(.status == "completed") | .conclusion')"
+          [ -n "${conclusion}" ] || { echo "::error::CI's run ${run} has not finished"; exit 1; }
+          if [ "${conclusion}" != "success" ]; then
+            echo "::warning::CI's full tier ended ${conclusion} on ${BRANCH}: the pull request waits for a builder."
             exit 0
           fi
           tree_state="$(gh api "repos/${GH_REPO}/contents/state.json?ref=tree-state" --jq '.content' \
