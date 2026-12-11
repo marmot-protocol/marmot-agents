@@ -3,7 +3,7 @@
 Status: draft 0. The principles are decided
 ([D-007](../decisions.md#d-007-one-shared-event-vocabulary),
 [D-008](../decisions.md#d-008-pass-everything-through)), and so is which chats are sent which types for the pilot
-([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)). Everything else on this page is a proposal: the item
+([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group), [D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)). Everything else on this page is a proposal: the item
 types, the fields and the rules. It is no longer a guess, though. A prototype applies it to 123 recorded sessions
 with Codex, Claude Code, Hermes and OpenClaw, and every native message either becomes an agent event or is
 deliberately not sent.
@@ -60,7 +60,9 @@ the owner lists, are sent everything. Every other chat is sent `turn`, the agent
 `question`, `error`, `session` and a harness's `notice` that settles a request; not `reasoning`, `tool`, `plan`,
 `task`, another `notice`, nor a subagent's `message`, and each item without its `native` payload. The core
 decides, not the driver, which produces every event as before
-([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)).
+([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)). The owner
+can set any chat, their own two-person chat included, to either set from the `activity` setting on its session item
+([D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)).
 
 ## An agent event
 

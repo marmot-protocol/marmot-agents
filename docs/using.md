@@ -35,6 +35,11 @@ replies, its turns, its questions and its errors. To send a group everything too
 To find a group's id, stop the agent and run `marmot-agent groups` on its settings file. Hermes may also send its
 tool steps as messages, which every chat it is in sees.
 
+You can also change it from the chat: the session item's "Activity sent" setting takes "Everything", "Words and
+requests" or "Default", which follows the settings file. Only you can change it, in any chat, your two-person chat
+included, which is how to send less on a metered connection
+([D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)).
+
 ## Files and folders
 
 - **It sends files** as encrypted attachments, only from the folders its settings allow (`files_from`), by

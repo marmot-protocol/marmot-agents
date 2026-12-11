@@ -68,7 +68,9 @@ there and `show_owner = true` names you, by key
 ([D-175](docs/decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts), [D-176](docs/decisions.md#d-176-the-session-item-says-who-in-the-chat-may-prompt-and-who-may-approve)). Its reasoning, tools, plans and
 notices go only to your two-person chat with it: a group is sent its words, its turns, what it asks and its
 errors, unless you list the group's id as `full_activity` in its settings, or set `full_activity = "all"`
-([D-136](docs/decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)).
+([D-136](docs/decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)). You can also set any chat, your two-person
+chat included, to everything or to the words alone from the "Activity sent" setting on its session item
+([D-206](docs/decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)).
 To find a group's id, stop the agent and run `marmot-agent groups` on its settings,
 `~/.local/share/marmot-agent/agents/<harness>/settings.toml`: it prints, to the terminal only, each group the
 agent is in, with its id, its name, whether it is your two-person chat and whether `full_activity` lists it. The core runs the coding

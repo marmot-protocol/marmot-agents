@@ -2813,6 +2813,9 @@ Decided 2026-11-23. The project owner decided the rule; the builder decided the 
 a send of the full activity that the core handed to MDK while the chat was the owner's, and that MDK keeps and
 posts later, can reach someone who joined in between.
 
+Replaced in part by [D-206](#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item): the owner sets any chat, their own two-person chat included, to the full
+activity or the reduced set from its session item; this rule is what `default` applies.
+
 ## D-137 A secret answer's membership check is not bound to the epoch it is sent under
 
 **Decision.** Secret answers stay as they are
@@ -4913,3 +4916,62 @@ branches need the same protection as the trunk.
 
 Decided 2026-12-11 by the project owner: auto-merge for bumps that pass CI, letting Actions open pull requests, and
 protecting release branches. Which bumps count as having nothing to finish is the builder's, and provisional.
+
+## D-206 The owner sets each chat to the agent's full activity or the reduced set, from its session item
+
+**Decision.** How much of the agent's activity a chat is sent is an owner-only setting the core owns on the chat's
+`session` item ([D-203](#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)),
+with two levels:
+
+- **Full**: everything the agent does, with each item's native payload, as the owner's two-person chat is sent
+  under [D-136](#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group).
+- **Limited**: what D-136 sends every other chat: the agent's words, its turns, its approvals and questions, its
+  errors, its session and a harness's notice that settles a request; not its reasoning, tools, plans, tasks, other
+  notices or a subagent's words, and no native payload.
+
+The setting offers `default` too, which applies D-136's rule as the settings file gives it: the owner's two-person
+chat and the groups listed in `full_activity` are sent everything, every other chat the reduced set. Every chat
+starts at `default`, so an upgrade changes nothing.
+
+- **Where it is shown.** In every chat's session item, the owner's two-person chat included. Setting that chat to
+  limited is how the owner sends less on a metered connection
+  ([issue 352](https://github.com/marmot-protocol/marmot-agents/issues/352)).
+- **The owner alone** changes it, with kind 1202 `set`. Anyone else, someone who may approve and another agent
+  included, is refused `not_allowed` before the core looks at what the request points at, as for
+  [D-200](#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone). A
+  value outside the options is refused `invalid`. The agent never changes it.
+- **Kept.** The core keeps the level in its saved state, by chat, across restarts. A change edits the chat's
+  session item at once, settling the `set`.
+- **A change during a turn.** From full to limited, the core holds back at once what of the full activity it has
+  not handed to MDK, and settles what that would have settled by the turn, or else the session, as when someone
+  joins the owner's two-person chat. A send MDK was already handed is never handed again: the core asks MDK what
+  became of it, and holds it back only if MDK never took it
+  ([D-152](#d-152-a-send-mdk-was-handed-in-a-form-its-chat-is-no-longer-sent-is-asked-after-never-handed-again),
+  [D-157](#d-157-the-core-goes-on-with-the-event-mdk-names-for-a-send-it-holds-and-never-hands-such-a-send-to-mdk-again)).
+  An item the chat was already sent stays as it was last sent. From limited to full, the change applies from the
+  next send; what was held back is not sent afterwards, though the next version of an item still open is.
+- **What it does not change.** The core's notices that go only to the owner's two-person chat, the welcome and
+  the liveness status, keep their own rule whatever the level
+  ([D-192](#d-192-the-agent-welcomes-its-owner-once-in-their-two-person-chat),
+  [D-199](#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat)). A file the
+  agent sends and the core's notices about what a person sent go to the chat they concern, as before.
+
+A third level, a summary line that stands in for the activity, and seeing later what a chat was not sent stay
+open under [Q-11](open-questions.md#q-11-what-keeps-sensitive-output-from-spreading) and
+[Q-12](open-questions.md#q-12-how-many-events-is-too-many). `full_activity` in the settings file stays, as what
+`default` falls back to.
+
+This replaces the part of D-136 that says there is no setting the level from the chat, and answers
+[issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5) and issue 352.
+
+**Why.** The owner asked for one place on the phone to say how much a chat is sent: more in a group that works with
+the agent, less in their own chat when the connection is metered. The two levels are the ones the core already
+applies, so nothing new is decided about which items each level holds, and a change during a turn takes the path
+a growing owner's chat already takes. The model `ActivityHoldBack` checks that path for a change of membership;
+the setting itself, which can make the owner's chat limited or a group full, is checked by the core's tests.
+
+Decided 2026-12-11 by the project owner: the two-level shape, `default`, where it is shown and who changes it. What
+apps can see that the builder chose, provisional for the project owner's review: the setting's id `activity`, its
+values `default`, `full` and `limited`, its label "Activity sent" and its option labels "Default", "Everything"
+and "Words and requests", and `approve = true` on it, as on D-200's settings.
+
