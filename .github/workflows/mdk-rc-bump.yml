@@ -6,6 +6,7 @@ name: MDK release candidate bump
 # to it, and starts CI's full tier on it: a pull request the workflow's own token opens starts no
 # workflow by itself. When MDK's `[patch]` entries or its Odin release differ at the new revision,
 # the pull request names them, for a builder to finish by hand (they move together with the pin).
+# Otherwise the pull request merges itself once CI passes (D-205).
 #
 # Rules for this file, as for release.yml: every action is pinned to a commit, the only secret is
 # the job's own token, no job sets RUSTFLAGS, and only the `propose` job, which checks out and runs
@@ -149,7 +150,14 @@ jobs:
             fi
             echo "## Verification"
             echo "Opened by [the MDK release candidate bump](${RUN_URL}), which started CI's full tier on this branch."
+            if [ -z "${drift}" ] && [ -z "${lock_note}" ]; then
+              echo "It merges itself once CI passes (D-205)."
+            else
+              echo "It does not merge itself: finish the steps above first (D-205)."
+            fi
           } > "${out}/body.md"
+          # D-205: only a bump with nothing to finish by hand merges itself.
+          if [ -z "${drift}" ] && [ -z "${lock_note}" ]; then echo true; else echo false; fi > "${out}/automerge"
           cat "${out}/body.md"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -200,8 +208,14 @@ jobs:
                                   expectedHeadOid: $base,
                                   message: {headline: $headline, body: $body},
                                   fileChanges: {additions: $additions[0]}}}}' > payload.json
-          gh api graphql --input payload.json --jq .data.createCommitOnBranch.commit.oid
+          commit="$(gh api graphql --input payload.json --jq .data.createCommitOnBranch.commit.oid)"
+          [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the commit was not made (${commit})"; exit 1; }
           gh pr create --base master --head "${BRANCH}" --title "$(head -n 1 proposal/message)" --body-file proposal/body.md
+          # Auto-merge waits for master's required check, which the CI run started below reports on
+          # this commit; --match-head-commit keeps it from merging anything pushed after.
+          if [ "$(cat proposal/automerge)" = "true" ]; then
+            gh pr merge "${BRANCH}" --squash --auto --match-head-commit "${commit}"
+          fi
           gh workflow run ci.yml --ref "${BRANCH}" -f tier=full
 
       - name: Remove a branch whose pull request was never opened
@@ -217,5 +231,5 @@ jobs:
           if [ -z "${prs}" ]; then
             gh api -X DELETE "repos/${GH_REPO}/git/refs/heads/${BRANCH}" || true
           else
-            echo "::error::Pull request #${prs} is open; start its CI with: gh workflow run ci.yml --ref ${BRANCH} -f tier=full"
+            echo "::error::Pull request #${prs} is open; start its CI with: gh workflow run ci.yml --ref ${BRANCH} -f tier=full (and, if it was to merge itself, gh pr merge ${prs} --squash --auto)"
           fi
