@@ -1603,18 +1603,19 @@ fetch_release_pages() {
     esac
 }
 
-# Lists stable SemVer release tags for one connector track from one or more Releases API JSON files,
-# sorted highest SemVer first. When min_version is a valid X.Y.Z, returns only strictly newer tags.
-list_connector_tags() {
-    local track=$1 min_version=$2
-    shift 2
+# Lists release tags with one prefix (`v` for the core, `<track>-v` for a connector) from one or more
+# Releases API JSON files, newest SemVer first. Stable X.Y.Z tags always; X.Y.Z-rc.N tags too when
+# with_rc is 1, the staging channel (D-202). When min_version is a valid X.Y.Z, returns only strictly
+# newer tags, so a release candidate of that same version is not newer.
+list_release_tags() {
+    local prefix=$1 min_version=$2 with_rc=$3
+    shift 3
     [ $# -gt 0 ] || return 0
-    awk -v prefix="${track}-v" -v min="$min_version" '
+    awk -v prefix="$prefix" -v min="$min_version" -v with_rc="$with_rc" '
+        function is_num(s) { return s ~ /^(0|[1-9][0-9]*)$/ }
         function parse_semver(s, a) {
             if (split(s, a, ".") != 3) return 0
-            return a[1] ~ /^(0|[1-9][0-9]*)$/ &&
-                   a[2] ~ /^(0|[1-9][0-9]*)$/ &&
-                   a[3] ~ /^(0|[1-9][0-9]*)$/
+            return is_num(a[1]) && is_num(a[2]) && is_num(a[3])
         }
         BEGIN {
             plen = length(prefix)
@@ -1629,18 +1630,53 @@ list_connector_tags() {
                 sub(/"$/, "", tok)
                 if (substr(tok, 1, plen) != prefix) continue
                 ver = substr(tok, plen + 1)
+                # A stable release sorts after every release candidate of its version.
+                stable = 1
+                rc = 0
+                if (index(ver, "-rc.") > 0) {
+                    if (with_rc != 1) continue
+                    rc = substr(ver, index(ver, "-rc.") + 4)
+                    if (!is_num(rc) || rc + 0 == 0) continue
+                    ver = substr(ver, 1, index(ver, "-rc.") - 1)
+                    stable = 0
+                }
                 if (!parse_semver(ver, v)) continue
                 if (has_min) {
                     if (v[1] + 0 < m[1] + 0) continue
                     if (v[1] + 0 == m[1] + 0 && v[2] + 0 < m[2] + 0) continue
                     if (v[1] + 0 == m[1] + 0 && v[2] + 0 == m[2] + 0 && v[3] + 0 <= m[3] + 0) continue
                 }
-                print ver
+                print v[1], v[2], v[3], stable, rc, tok
             }
         }
     ' "$@" 2>/dev/null |
-        sort -u -t. -k1,1nr -k2,2nr -k3,3nr |
-        sed "s/^/${track}-v/"
+        sort -u -k1,1nr -k2,2nr -k3,3nr -k4,4nr -k5,5nr |
+        awk '{ print $6 }'
+}
+
+# Lists one connector track's release tags strictly newer than min_version, newest first: stable
+# releases, and release candidates too on the staging channel.
+list_connector_tags() {
+    local track=$1 min_version=$2
+    shift 2
+    list_release_tags "${track}-v" "$min_version" "$(staging_flag)" "$@"
+}
+
+# 1 on the staging channel, which takes release candidates (D-202); 0 on stable.
+staging_flag() {
+    if [ "$CHANNEL" = staging ]; then printf 1; else printf 0; fi
+}
+
+# The newest core release on the staging channel, release candidate or stable, from the releases
+# index; fails when the index cannot be read, rather than falling back to an older stable release.
+staging_core_tag() {
+    local work=$1 tag
+    [ -n "$MA_RELEASES_API" ] || die "the staging channel needs the releases index: set MARMOT_AGENT_RELEASES_API"
+    fetch_release_pages "$work" "$MA_RELEASES_API" || die "could not list the releases at $MA_RELEASES_API"
+    # awk reads the whole list: head would close the pipe early, which pipefail counts as a failure.
+    tag=$(list_release_tags v "" 1 "$work"/releases-*.json | awk 'NR == 1')
+    [ -n "$tag" ] || die "$MA_RELEASES_API lists no marmot-agent release"
+    printf '%s' "$tag"
 }
 
 # Downloads one tarball and its SHA256SUMS, checks the checksum and member paths, and unpacks it.
@@ -1706,7 +1742,8 @@ fetch_connector() {
         warn "skipping $tag (no socket_protocol in latest.json; marmot-agent speaks $core_protocol)"
         return 2
     fi
-    if [ "$strict" -eq 0 ] && grep -Eq '"prerelease"[[:space:]]*:[[:space:]]*true([^A-Za-z0-9_]|$)' "$cwork/latest.json"; then
+    if [ "$strict" -eq 0 ] && [ "$CHANNEL" != staging ] &&
+        grep -Eq '"prerelease"[[:space:]]*:[[:space:]]*true([^A-Za-z0-9_]|$)' "$cwork/latest.json"; then
         warn "skipping prerelease $tag"
         return 2
     fi
@@ -1779,13 +1816,18 @@ install_core() {
         act sh -c 'cd "$1" && cargo build --locked --release -p marmot-agent' sh "$MA_ROOT"
         binary="$MA_ROOT/target/release/marmot-agent"
         tree=$MA_ROOT
-    elif [ -z "$VERSION" ] && [ -x "$MA_ROOT/bin/marmot-agent" ]; then
-        # This script is in an unpacked release: use what is beside it.
+    elif [ -z "$VERSION" ] && [ "$CHANNEL" != staging ] && [ -x "$MA_ROOT/bin/marmot-agent" ]; then
+        # This script is in an unpacked release: use what is beside it. On staging the newest release
+        # is downloaded instead, as an unpacked stable release may be older than the core installed.
         binary="$MA_ROOT/bin/marmot-agent"
         tree=$MA_ROOT
         say "installing the marmot-agent beside this script"
     elif [ "$DRY_RUN" -eq 1 ]; then
-        say "would download marmot-agent-$(release_target).tar.gz ${VERSION:-(latest)} from $MA_RELEASES and check it against SHA256SUMS"
+        if [ -z "$VERSION" ] && [ "$CHANNEL" = staging ]; then
+            say "would download the newest marmot-agent-$(release_target).tar.gz on the staging channel (release candidates too) from $MA_RELEASES and check it against SHA256SUMS"
+        else
+            say "would download marmot-agent-$(release_target).tar.gz ${VERSION:-(latest)} from $MA_RELEASES and check it against SHA256SUMS"
+        fi
         if [ -z "$CONNECTOR_VERSION" ] && [ -n "${CONNECTOR_TRACK:-}" ] && [ -n "$MA_RELEASES_API" ]; then
             say "would check $MA_RELEASES_API for a newer compatible $CONNECTOR_TRACK connector release"
         fi
@@ -1794,6 +1836,10 @@ install_core() {
     else
         program_path curl >/dev/null || die "downloading the release needs curl"
         MA_WORK=$(mktemp -d)
+        if [ -z "$VERSION" ] && [ "$CHANNEL" = staging ]; then
+            VERSION=$(staging_core_tag "$MA_WORK")
+            say "the staging channel's newest release is $VERSION"
+        fi
         say "downloading marmot-agent ${VERSION:-(latest release)}"
         tree=$(fetch_release "$MA_WORK")
         binary="$tree/bin/marmot-agent"
@@ -2340,7 +2386,9 @@ EOF
 EOF
     fi
     cat <<EOF
-  --version TAG        install this core release (default: the latest)
+  --version TAG        install this core release (default: the latest on the channel)
+  --channel CHANNEL    stable (the default) or staging, which also takes release candidates;
+                       kept for every agent on this machine, which share one core, until changed
   --from-source        build marmot-agent from this checkout instead (needs cargo and ODIN)
   --binary PATH        install this marmot-agent program instead
   --no-service         set up no service
@@ -2365,13 +2413,13 @@ takes() {
 # shellcheck disable=SC2034 # MODEL and MODEL_URL are read by the harness scripts
 parse_args() {
     DRY_RUN=0 ASSUME_YES=0 NO_SERVICE=0 NO_START=0 UNINSTALL=0 FROM_SOURCE=0
-    BINARY_FROM="" VERSION="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" OWNER_GIVEN="" RELAYS="" LOCAL_RELAY="" CWD=""
+    BINARY_FROM="" VERSION="" CHANNEL="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" OWNER_GIVEN="" RELAYS="" LOCAL_RELAY="" CWD=""
     MODEL_KEY="" MODEL="" MODEL_URL="" PERMISSION_MODE="" GOOSE_MODE="" SET_CWD=0 SET_KEY=""
     CONTAINER="" REPLACE_PLUGIN=0 CWD_WHAT=""
     while [ $# -gt 0 ]; do
         case $1 in
             --owner | --cwd | --name | --display-name | --relay | --local-relay | --version | \
-                --connector-version | --binary | --model-key | --model | --model-url | \
+                --connector-version | --channel | --binary | --model-key | --model | --model-url | \
                 --permission-mode | --goose-mode)
                 [ $# -ge 2 ] || die "$1 needs a value"
                 no_control "$1" "$2"
@@ -2384,6 +2432,7 @@ parse_args() {
 " ;;
                     --local-relay) LOCAL_RELAY=$2 ;;
                     --version) VERSION=$2 ;;
+                    --channel) CHANNEL=$2 ;;
                     --connector-version)
                         [ -n "${CONNECTOR_TRACK:-}" ] || die "install/$HARNESS.sh takes no --connector-version"
                         CONNECTOR_VERSION=$2
@@ -2424,6 +2473,7 @@ parse_args() {
     [ "$FROM_SOURCE" -eq 0 ] || count=$((count + 1))
     [ -z "$VERSION" ] || count=$((count + 1))
     [ $count -le 1 ] || die "give one of --version, --from-source and --binary"
+    case $CHANNEL in "" | stable | staging) ;; *) die "--channel takes stable or staging" ;; esac
     if [ -n "$CONNECTOR_VERSION" ]; then
         case $CONNECTOR_VERSION in
             "${CONNECTOR_TRACK}-v"[0-9]*.*) ;;
@@ -2463,6 +2513,7 @@ set_paths() {
     MA_DATA=$(canonical "${XDG_DATA_HOME:-$HOME/.local/share}/marmot-agent") || die "the data folder names a loop of links"
     MA_LIB=$MA_DATA/lib
     MA_UPGRADE=$MA_DATA/upgrade
+    MA_CHANNEL_FILE=$MA_DATA/channel
     MA_AGENT_DIR=$MA_DATA/agents/$NAME
     MA_CHANGE=$MA_AGENT_DIR/plugin-change
     MA_SETTINGS=$MA_AGENT_DIR/settings.toml
@@ -2492,6 +2543,20 @@ load_choices() {
                 ;;
         esac
     done <"$MA_AGENT_DIR/choices"
+}
+
+# The release channel (D-202): the one given, else the one the last install on this machine used,
+# else stable. It is the machine's, not one agent's: every agent here runs the one core in
+# ~/.local/bin, and an agent installed on stable must not put an older core over a staging one.
+load_channel() {
+    if [ -z "$CHANNEL" ] && [ -f "$MA_CHANNEL_FILE" ]; then
+        CHANNEL=$(head -n 1 "$MA_CHANNEL_FILE")
+        case $CHANNEL in
+            stable | staging) [ "$CHANNEL" = stable ] || say "using the staging channel, as the last install here did (--channel stable to leave it)" ;;
+            *) die "$MA_CHANNEL_FILE holds no channel this script knows: give --channel stable or --channel staging" ;;
+        esac
+    fi
+    [ -n "$CHANNEL" ] || CHANNEL=stable
 }
 
 # A choice as saved by the last run, or nothing.
@@ -2882,6 +2947,7 @@ main() {
         die "--replace-plugin is for an install moved over from today's connector: first run marmot-agent import <its home> --settings $MA_SETTINGS (docs/move.md), then this again"
     fi
 
+    load_channel
     # Whether this is the agent's first install: it has no settings yet (write_welcome).
     MA_FIRST=0
     [ -f "$MA_SETTINGS" ] || MA_FIRST=1
@@ -2938,6 +3004,11 @@ main() {
     if [ "$MA_UPGRADING" -eq 1 ]; then upgrade_end; fi
     if [ "$MA_CHANGING" -eq 1 ]; then change_end; fi
     moved_done
+    # Kept once the install is done, so an install that is put back leaves the channel as it was.
+    # Stable, the default, needs no record until a machine has been on staging.
+    if [ "$CHANNEL" = staging ] || [ -f "$MA_CHANNEL_FILE" ]; then
+        printf '%s\n' "$CHANNEL" | put "$MA_CHANNEL_FILE" 600
+    fi
     summary
 }
 

@@ -56,7 +56,11 @@ install/codex.sh --from-source --owner <your public key, hex or npub>
 `--from-source` builds the core here, which takes a while the first time, and installs it. Once a release is
 published, leave it out: the script then downloads `marmot-agent` from the latest release, for Linux on x86_64
 or arm64 or macOS on Apple silicon, and checks it against the release's `SHA256SUMS`; until then that download
-fails. The script makes the agent's identity and prints its public key, for you to
+fails. To test what comes next, give `--channel staging`: the script then takes the newest release, stable or
+release candidate, where a release candidate is cut from `master` after each nightly run that passes, on MDK's
+newest release candidate. Every install on the machine stays on staging until one is given `--channel stable`
+([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+An account home a release candidate has opened cannot be opened by an older release. The script makes the agent's identity and prints its public key, for you to
 invite it from White Noise, and runs it as a service of your account: systemd `--user` on Linux, launchd on
 macOS. Only you may prompt it or approve what it does until you change its settings; each chat's session item,
 sent as soon as the agent joins, says who there may, and in its settings `label = "laptop"` names the install

@@ -4192,12 +4192,12 @@ BUNDLED_CONNECTOR_VERSION = "0.1.0"
 class Download(unittest.TestCase):
     """The default: a release download, checked against its SHA256SUMS."""
 
-    def release(self, m: Machine, tamper=False, strip_schema=False) -> str:
+    def release(self, m: Machine, tamper=False, strip_schema=False, tag="v1.2.3") -> str:
         target = subprocess.run(
             ["bash", "-c", f'. "{HERE}/lib.sh"; OS=$(uname -s); MA_MACHINE=$(uname -m); release_target'],
             capture_output=True, text=True, check=True,
         ).stdout
-        folder = m.dir / "releases/download/v1.2.3"
+        folder = m.dir / "releases/download" / tag
         folder.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [str(ROOT / "tools/release/package.sh"), str(m.core), target, str(folder)],
@@ -4393,6 +4393,84 @@ class Download(unittest.TestCase):
         self.assertIn("skipping claude-code-v0.2.0", result.stderr)
         self.assertIn("skipping prerelease claude-code-v0.1.3", result.stderr)
         self.assertIn("using standalone claude-code connector release claude-code-v0.1.2", result.stderr)
+
+    def test_staging_channel_installs_the_newest_release_candidate_and_is_kept(self):
+        # D-202: --channel staging takes the newest core release, release candidate or stable, and
+        # the machine keeps the channel, since its agents share one core, until --channel stable.
+        m = Machine(self)
+        url = self.release(m, tag="v1.3.0-rc.2")
+        self.release(m)
+        api = m.dir / "releases.json"
+        api.write_text(json.dumps([
+            {"tag_name": "v1.2.3"},
+            {"tag_name": "v1.3.0-rc.1"},
+            {"tag_name": "v1.3.0-rc.2"},
+            {"tag_name": "v1.2.4-rc.1"},
+            {"tag_name": "v1.3.0-beta.1"},
+            {"tag_name": "claude-code-v9.0.0"},
+        ]))
+        env = {"MARMOT_AGENT_RELEASES": url, "MARMOT_AGENT_RELEASES_API": f"file://{api}"}
+        result = m.run("codex", *m.args("codex", "--channel", "staging", "--no-service"), env=env)
+        self.assertIn("the staging channel's newest release is v1.3.0-rc.2", result.stdout)
+        self.assertIn("downloading marmot-agent v1.3.0-rc.2", result.stdout)
+        self.assertEqual((m.data / "channel").read_text(), "staging\n")
+
+        # Run again with no channel, as an upgrade does: it stays on staging.
+        result = m.run("codex", *m.args("codex", "--no-service"), env=env)
+        self.assertIn("using the staging channel", result.stdout)
+        self.assertIn("downloading marmot-agent v1.3.0-rc.2", result.stdout)
+
+        # Another agent on this machine shares the core, so it is on staging too.
+        result = m.run("codex", *m.args("codex", "--name", "second", "--no-service"), env=env)
+        self.assertIn("downloading marmot-agent v1.3.0-rc.2", result.stdout)
+
+        m.run("codex", *m.args("codex", "--channel", "stable", "--version", "v1.2.3", "--no-service"), env=env)
+        self.assertEqual((m.data / "channel").read_text(), "stable\n")
+
+    def test_staging_channel_fails_without_a_releases_index(self):
+        # Staging never falls back to an older stable core, which could not open a home that a
+        # release candidate's MDK migrated.
+        m = Machine(self)
+        url = self.release(m)
+        result = m.run(
+            "codex",
+            *m.args("codex", "--channel", "staging", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": url, "MARMOT_AGENT_RELEASES_API": f"file://{m.dir}/missing.json"},
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not list the releases", result.stderr)
+        self.assertFalse((m.home / ".local/bin/marmot-agent").exists())
+        self.assertFalse((m.data / "channel").exists())
+
+    def test_channel_takes_stable_or_staging(self):
+        m = Machine(self)
+        result = m.run("codex", *m.args("codex", "--channel", "nightly"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--channel takes stable or staging", result.stderr)
+
+    def test_staging_connector_autodiscovery_takes_release_candidates(self):
+        # On staging, a standalone connector release candidate newer than the bundled connector is
+        # taken; on stable (test_connector_autodiscovery_picks_newest_compatible_newer_than_bundled)
+        # it is skipped.
+        m = Machine(self)
+        url = self.release(m)
+        self.connector_release(m, "claude-code", "claude-code-v0.2.0-rc.3", "0.2.0-rc.3", prerelease=True)
+        self.connector_release(m, "claude-code", "claude-code-v0.1.2", "0.1.2")
+        api = m.dir / "releases.json"
+        api.write_text(json.dumps([
+            {"tag_name": "claude-code-v0.1.2"},
+            {"tag_name": "claude-code-v0.2.0-rc.3"},
+            {"tag_name": "claude-code-v0.1.0-rc.9"},
+        ]))
+        result = m.run(
+            "claude-code",
+            *m.args("claude-code", "--channel", "staging", "--version", "v1.2.3", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": url, "MARMOT_AGENT_RELEASES_API": f"file://{api}"},
+        )
+        self.assertIn("using standalone claude-code connector release claude-code-v0.2.0-rc.3", result.stderr)
+        installed_pkg = json.loads((m.data / "lib/packages/claude-code/package.json").read_text())
+        self.assertEqual(installed_pkg["version"], "0.2.0-rc.3")
 
     def test_connector_autodiscovery_keeps_bundled_when_no_newer_standalone(self):
         m = Machine(self)
@@ -4647,6 +4725,21 @@ exec "{real_curl}" "$@"
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("marmot-agent declares no socket_protocol", missing.stderr)
         self.assertFalse((m2.data / "lib").exists())
+
+        # On staging, the script in an unpacked release downloads the newest release instead of
+        # installing the core beside it, which may be older than the one a staging machine runs.
+        m3 = Machine(self)
+        url3 = self.release(m3, tag="v1.3.0-rc.2")
+        api = m3.dir / "releases.json"
+        api.write_text(json.dumps([{"tag_name": "v1.2.3"}, {"tag_name": "v1.3.0-rc.2"}]))
+        staged = m3.run(
+            "codex",
+            *m3.args("codex", "--channel", "staging", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": url3, "MARMOT_AGENT_RELEASES_API": f"file://{api}"},
+            here=unpacked_install,
+        )
+        self.assertIn("downloading marmot-agent v1.3.0-rc.2", staged.stdout)
+        self.assertNotIn("installing the marmot-agent beside this script", staged.stdout)
 
     def test_default_download_rollover_verifies_against_downloaded_archive(self):
         # If /releases/latest/download rolls over to a newer protocol after the archive and
