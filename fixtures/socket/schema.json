@@ -2378,6 +2378,10 @@
         "approve": {
           "type": "boolean",
           "description": "Whether changing it needs the right to approve (D-043). A setting that decides what the\nagent may do without asking does."
+        },
+        "owner_only": {
+          "type": "boolean",
+          "description": "Whether only the owner may change it: one of the core's own settings (D-203), which an app\noffers to the owner alone. For display: the core refuses anyone else whatever it says.\nOnly the core sets it (D-207)."
         }
       },
       "required": [

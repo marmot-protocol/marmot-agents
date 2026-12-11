@@ -1605,6 +1605,7 @@ impl Translator {
                     options,
                     option_labels,
                     approve: matches!(o.category, Some(SessionConfigOptionCategory::Mode)),
+                    owner_only: false,
                 }
             })
             .collect();
