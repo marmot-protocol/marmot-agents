@@ -3,6 +3,7 @@
 //! - [`conversation`]: what the core does with each message, answer, control and agent event,
 //!   with no connection to anything, so every rule can be tested alone.
 //! - [`rights`]: who may prompt and who may approve.
+//! - [`answers`]: which messages in a group the agent answers (D-204).
 //! - [`activity`]: which chats are sent the agent's full activity (D-136).
 //! - [`carrier`]: how items, answers and controls travel in a group (D-076, D-112).
 //! - [`marmot`]: the Marmot side, through MDK.
@@ -16,6 +17,7 @@
 //! - [`welcome`]: the message the agent sends its owner once (D-192).
 
 pub mod activity;
+pub mod answers;
 pub mod carrier;
 pub mod chat_folder;
 pub mod config;
@@ -32,6 +34,7 @@ pub mod socket;
 pub mod welcome;
 
 pub use activity::FullActivity;
+pub use answers::Answers;
 pub use conversation::{
     Act, AgentInfo, Conversation, Heard, HeardQuote, HeardRequest, IncomingFile, Saved, Sending,
     Token, Where,

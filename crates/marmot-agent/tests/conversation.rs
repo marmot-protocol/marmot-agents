@@ -6,8 +6,8 @@ use marmot_agent::carrier::{self, Asked, AskedReply, Item, Unreadable};
 use marmot_agent::chat_folder::FolderRule;
 use marmot_agent::conversation::EFFECT_LIMIT_SECS;
 use marmot_agent::{
-    Act, AgentInfo, Conversation, EventKey, GroupKey, Heard, HeardQuote, HeardRequest, PubKey,
-    Rights, Saved, Sending, Token, Where, Who,
+    Act, AgentInfo, Answers, Conversation, EventKey, GroupKey, Heard, HeardQuote, HeardRequest,
+    PubKey, Rights, Saved, Sending, Token, Where, Who,
 };
 use marmot_agent_driver::{
     Action, ApprovalCommand, Capabilities, ChatId, Emitted, FilesIn, Given, MidTurn, Position,
@@ -6527,4 +6527,269 @@ fn chat_rights_settings_hide_in_owners_direct_chat_and_reject_invalid_values() {
             .as_deref(),
         Some("everyone")
     );
+}
+
+// ------------------------------------------------------------------------------- answers (D-204)
+
+/// The `answers` setting a session item shows, if it shows one.
+fn answers_shown(item: &Item) -> Option<String> {
+    chat_right_setting_shown(item, "answers").and_then(|s| s.value)
+}
+
+/// A group of four, with its session item sent as `es`.
+fn answers_group(talk: &mut Conversation, place: &Where, es: &str) -> Item {
+    let (_, key, item) = the_item(talk, |t| {
+        t.chat_members(&place.group, keys(&[AGENT, OWNER, FRIEND, STRANGER]))
+    });
+    talk.sent(&key, EventKey::from(es));
+    item
+}
+
+/// The owner sets the chat's `answers` to `value`, which edits its session item at once and
+/// settles the request (D-028, D-204).
+fn set_answers(talk: &mut Conversation, place: &Where, event: &str, value: &str) -> Item {
+    let (_, _, item) = the_item(talk, |t| {
+        t.asked(set_chat_right(
+            place.clone(),
+            event,
+            OWNER,
+            None,
+            "answers",
+            value,
+        ))
+    });
+    assert_eq!(item.settles, vec![EventKey::from(event)]);
+    assert_eq!(answers_shown(&item).as_deref(), Some(value));
+    item
+}
+
+// Contract (D-204, D-075): a group answers only mentions and replies until the owner opts it
+// into every message. Then an ordinary message is a prompt when its author may prompt there, a
+// turn running or not; from anyone else, or from another agent, it is passed over in silence;
+// prompt and approve rights, other groups and direct chats are unchanged.
+// Regression: `every_message` taking a message from someone without the right (or from another
+// agent) as a prompt, or answering it with a `not_allowed` notice, or leaking to other groups.
+#[test]
+fn every_message_admits_ordinary_messages_from_those_who_may_prompt() {
+    let mut talk = conversation(Saved::default());
+    let g = group();
+    let other = Where {
+        group: GroupKey::from("g-other"),
+        ..group()
+    };
+    let first = answers_group(&mut talk, &g, "es1");
+    let shown = chat_right_setting_shown(&first, "answers").expect("answers shown in a group");
+    assert_eq!(shown.value.as_deref(), Some("default"));
+    assert_eq!(
+        shown.options.as_deref(),
+        Some(&["default".into(), "mentions".into(), "every_message".into()][..])
+    );
+    assert!(shown.approve);
+    assert!(shown.option_labels.contains_key("every_message"));
+    answers_group(&mut talk, &other, "es2");
+
+    // `default` and an explicit `mentions` ignore what is not addressed to the agent.
+    assert!(
+        talk.heard(heard(g.clone(), "m1", OWNER, "lunch?"))
+            .is_empty()
+    );
+    set_answers(&mut talk, &g, "r-mentions", "mentions");
+    assert!(
+        talk.heard(heard(g.clone(), "m2", OWNER, "lunch?"))
+            .is_empty()
+    );
+    the_prompt(talk.heard(heard_in_group(g.clone(), "m3", OWNER, "run it")));
+
+    let opted = set_answers(&mut talk, &g, "r-every", "every_message");
+    assert_eq!(rights_shown(&opted), rights_shown(&first));
+    assert_eq!(
+        the_prompt(talk.heard(heard(g.clone(), "m4", OWNER, "run the tests"))).text,
+        "run the tests"
+    );
+    the_prompt(talk.heard(heard(g.clone(), "m5", FRIEND, "and the docs")));
+    // Someone without the right is passed over in silence, unless they address the agent.
+    assert!(
+        talk.heard(heard(g.clone(), "m6", STRANGER, "hi all"))
+            .is_empty()
+    );
+    assert!(is_refused(
+        &the_item(&mut talk, |t| {
+            t.heard(heard_in_group(g.clone(), "m7", STRANGER, "hi agent"))
+        })
+        .2,
+        "not_allowed"
+    ));
+    // A typed approval still needs the right to approve (D-047).
+    assert!(
+        talk.heard(heard(g.clone(), "m8", FRIEND, "fine, /approve it"))
+            .is_empty()
+    );
+    // Another group and the direct chat are as they were.
+    assert!(
+        talk.heard(heard(other.clone(), "m9", OWNER, "lunch?"))
+            .is_empty()
+    );
+    the_prompt(talk.heard(heard(direct(), "m10", OWNER, "hello")));
+
+    // During a turn too: the message goes to the harness as any prompt does (D-040).
+    let prompt = the_prompt(talk.heard(heard(g.clone(), "m11", OWNER, "start")));
+    talk.emitted(emitted(
+        &prompt.chat.id.0,
+        event("turn-1", State::Running, turn()),
+    ));
+    the_prompt(talk.heard(heard(g.clone(), "m12", FRIEND, "also this")));
+
+    // Another agent, listed by key so it may prompt, must still address this one (D-175).
+    talk.agent_seen(&g.group, &PubKey::from(FRIEND));
+    assert!(
+        talk.heard(heard(g.clone(), "m13", FRIEND, "done"))
+            .is_empty()
+    );
+    the_prompt(talk.heard(heard_in_group(g.clone(), "m14", FRIEND, "your turn")));
+
+    // Back to mentions.
+    set_answers(&mut talk, &g, "r-back", "mentions");
+    assert!(talk.heard(heard(g, "m15", OWNER, "lunch?")).is_empty());
+}
+
+// Contract (D-204, D-203, S6): only the owner may change `answers`. Anyone else, an approver and
+// another agent listed by key included, is refused `not_allowed` before the target is looked at,
+// and the chat keeps its setting; a value the setting does not take is refused `invalid`.
+// Regression: someone who may prompt or approve opting a group into every message.
+#[test]
+fn only_the_owner_may_change_answers() {
+    let approver = "approver-key";
+    let peer = "peer-agent-key";
+    let mut talk = with_rights(
+        Who::People(vec![PubKey::from(FRIEND)]),
+        Who::People(vec![PubKey::from(approver), PubKey::from(peer)]),
+        Saved::default(),
+    );
+    let g = group();
+    answers_group(&mut talk, &g, "es1");
+    talk.agent_seen(&g.group, &PubKey::from(peer));
+    for (n, who) in [STRANGER, FRIEND, approver, peer].into_iter().enumerate() {
+        let (_, _, item) = the_item(&mut talk, |t| {
+            t.asked(set_chat_right(
+                g.clone(),
+                &format!("r-{n}"),
+                who,
+                Some("no-such-item"),
+                "answers",
+                "every_message",
+            ))
+        });
+        assert!(is_refused(&item, "not_allowed"), "{who}");
+    }
+    assert!(
+        talk.heard(heard(g.clone(), "m1", OWNER, "lunch?"))
+            .is_empty()
+    );
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.asked(set_chat_right(
+            g.clone(),
+            "r-bad",
+            OWNER,
+            None,
+            "answers",
+            "all",
+        ))
+    });
+    assert!(is_refused(&item, "invalid"));
+}
+
+// Contract (D-204, D-203): a chat's `answers` is kept in the saved state, so a restart keeps it
+// without a new session item or a new session; `default` follows the settings file's `answers`,
+// whose own default is `mentions`.
+// Regression: a restart dropping the opt-in, or `default` ignoring the settings file.
+#[test]
+fn answers_survive_a_restart_and_default_follows_the_settings_file() {
+    let mut talk = conversation(Saved::default());
+    let g = group();
+    let other = Where {
+        group: GroupKey::from("g-other"),
+        ..group()
+    };
+    answers_group(&mut talk, &g, "es1");
+    set_answers(&mut talk, &g, "r-every", "every_message");
+    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+
+    let mut restarted = conversation(saved.clone());
+    assert!(
+        restarted
+            .chat_members(&g.group, keys(&[AGENT, OWNER, FRIEND, STRANGER]))
+            .is_empty()
+    );
+    the_prompt(restarted.heard(heard(g.clone(), "m1", OWNER, "after restart")));
+    assert!(
+        restarted
+            .heard(heard(other.clone(), "m2", OWNER, "lunch?"))
+            .is_empty()
+    );
+
+    // With `answers = "every_message"` in the settings file, `default` answers every message,
+    // and a group set to `mentions` does not.
+    let mut everyone = conversation(saved).with_answers(Answers::EveryMessage);
+    let first = answers_group(&mut everyone, &other, "es2");
+    assert_eq!(answers_shown(&first).as_deref(), Some("default"));
+    the_prompt(everyone.heard(heard(other.clone(), "m3", OWNER, "lunch?")));
+    set_answers(&mut everyone, &other, "r-mentions", "mentions");
+    assert!(
+        everyone
+            .heard(heard(other.clone(), "m4", OWNER, "lunch?"))
+            .is_empty()
+    );
+    set_answers(&mut everyone, &other, "r-default", "default");
+    the_prompt(everyone.heard(heard(other, "m5", OWNER, "lunch?")));
+}
+
+// Contract (D-204): `answers` is shown in every chat but one MDK marks direct, where every
+// message is the agent's anyway, and appears when a direct chat becomes a group. A named group
+// of two is a group, and shows it.
+// Regression: a setting that does nothing offered in a direct chat, or one that matters hidden
+// in a named group of two.
+#[test]
+fn answers_is_shown_in_every_chat_but_a_direct_one() {
+    let mut talk = conversation(Saved::default());
+    let dm = direct();
+    talk.members_now(&dm.group, Some(&keys(&[AGENT, OWNER])));
+    let (_, k, item) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER]))
+    });
+    talk.sent(&k, EventKey::from("es-dm"));
+    assert!(answers_shown(&item).is_none());
+    talk.members_now(&dm.group, None);
+    let (_, _, grown) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    assert_eq!(answers_shown(&grown).as_deref(), Some("default"));
+
+    // A direct chat with someone else shows none either, as a message there says too.
+    let pair = Where {
+        group: GroupKey::from("g-pair"),
+        ..direct()
+    };
+    the_prompt(talk.heard(heard(pair.clone(), "m1", FRIEND, "hello")));
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.chat_members(&pair.group, keys(&[AGENT, FRIEND]))
+    });
+    assert!(answers_shown(&item).is_none());
+
+    // A named group of two shows it, and its setting applies.
+    let named = Where {
+        group: GroupKey::from("g-named-pair"),
+        members: 2,
+        ..group()
+    };
+    talk.members_now(&named.group, None);
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.chat_members(&named.group, keys(&[AGENT, FRIEND]))
+    });
+    assert_eq!(answers_shown(&item).as_deref(), Some("default"));
+    assert!(
+        talk.heard(heard(named.clone(), "m2", FRIEND, "hi"))
+            .is_empty()
+    );
+    set_answers(&mut talk, &named, "r-every", "every_message");
+    the_prompt(talk.heard(heard(named, "m3", FRIEND, "hi")));
 }

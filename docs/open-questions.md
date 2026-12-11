@@ -194,7 +194,9 @@ how several of them run on one machine and behave in one group. This needs much 
 The rough shape, not decided:
 
 - **Who answers.** Decided: in a direct chat always, in a group only when mentioned or replied to
-  ([D-075](decisions.md#d-075-in-a-group-the-agent-answers-when-mentioned-or-replied-to-in-a-direct-chat-always)).
+  ([D-075](decisions.md#d-075-in-a-group-the-agent-answers-when-mentioned-or-replied-to-in-a-direct-chat-always)),
+  unless the owner sets that group to answer every message from those who may prompt there
+  ([D-204](decisions.md#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)).
 - **No loops.** Agents must not answer each other, and several must not answer at once.
 - **Handing a chat over.** One agent having the floor in a group, and a handoff to another, as the connectors
   being replaced tried it: input, with what went wrong there, is in

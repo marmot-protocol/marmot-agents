@@ -361,7 +361,8 @@ async fn only_the_owners_two_person_chat_is_welcomed() {
 }
 
 // MDK cannot say at first who is in the chat: the welcome waits, and the members are read again
-// on a tick, which sends it.
+// on a tick, which sends it, and edits the session item, which no longer offers what a direct
+// chat does not need (D-204).
 #[tokio::test(start_paused = true)]
 async fn a_chat_mdk_could_not_tell_is_welcomed_once_it_can() {
     let mdk = Mdk::new(Members::Owners);
@@ -374,7 +375,7 @@ async fn a_chat_mdk_could_not_tell_is_welcomed_once_it_can() {
     mdk.set(|s| s.unsure = false);
     Running::settle().await;
     core.stop().await;
-    assert_eq!(mdk.kinds(), ["item", "words"]);
+    assert_eq!(mdk.kinds(), ["item", "item", "words"]);
     assert!(folder.welcomed());
 }
 

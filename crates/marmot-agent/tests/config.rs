@@ -1,7 +1,7 @@
 //! The settings file: what it takes, and what it refuses.
 
 use marmot_agent::config::{Config, ConfigError};
-use marmot_agent::{FullActivity, GroupKey, PubKey, Who};
+use marmot_agent::{Answers, FullActivity, GroupKey, PubKey, Who};
 use marmot_agent_codex::{ApprovalPolicy, Sandbox};
 
 // NIP-19's own example.
@@ -291,4 +291,23 @@ fn allow_chat_rights_defaults_to_true_and_can_be_disabled() {
             .unwrap()
             .allow_chat_rights
     );
+}
+
+// D-204: which group messages the agent answers is `mentions` unless the settings file says
+// `every_message`, and no other value is taken.
+#[test]
+fn answers_defaults_to_mentions() {
+    let base =
+        format!("home = \"/tmp/agent\"\nrelays = [\"wss://relay.example\"]\nowner = \"{HEX}\"\n");
+    let parse = |extra: &str| Config::parse(&format!("{base}{extra}[connector]\n"));
+    assert_eq!(parse("").unwrap().answers, Answers::Mentions);
+    assert_eq!(
+        parse("answers = \"mentions\"\n").unwrap().answers,
+        Answers::Mentions
+    );
+    assert_eq!(
+        parse("answers = \"every_message\"\n").unwrap().answers,
+        Answers::EveryMessage
+    );
+    assert!(parse("answers = \"default\"\n").is_err());
 }
