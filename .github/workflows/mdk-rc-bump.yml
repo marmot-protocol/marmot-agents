@@ -53,6 +53,8 @@ jobs:
           rev="$(jq -r .source_sha "${RUNNER_TEMP}/feed.json")"
           version="$(jq -r .version "${RUNNER_TEMP}/feed.json")"
           impact="$(jq -r '.impact // "patch"' "${RUNNER_TEMP}/feed.json")"
+          # Every value written to GITHUB_OUTPUT below is checked: a newline would add an output.
+          [[ "${impact}" =~ ^(none|patch|minor)$ ]] || impact="patch"
           [[ "${rev}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the feed names no commit (${rev})"; exit 1; }
           [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]] || { echo "::error::the feed names no release candidate (${version})"; exit 1; }
           pin="$(python3 tools/release/bump_mdk.py pin)"
@@ -68,7 +70,7 @@ jobs:
             echo "MDK ${version} (${rev}) is not newer than the pin ${pin} (${status}): nothing to do."
           elif [ "${tree_state}" != "green" ]; then
             echo "master is frozen (tree-state ${tree_state}): MDK ${version} waits until it is green."
-          elif gh api "repos/${GH_REPO}/branches/${branch}" >/dev/null 2>&1; then
+          elif gh api "repos/${GH_REPO}/git/ref/heads/${branch}" >/dev/null 2>&1; then
             echo "${branch} already exists: MDK ${version} was proposed before."
           else
             propose=true
