@@ -213,6 +213,9 @@ jobs:
           BRANCH: ${{ needs.prepare.outputs.branch }}
         run: |
           set -euo pipefail
-          if [ -z "$(gh pr list --head "${BRANCH}" --state all --json number --jq '.[].number')" ]; then
+          prs="$(gh pr list --head "${BRANCH}" --state all --json number --jq '.[].number')"
+          if [ -z "${prs}" ]; then
             gh api -X DELETE "repos/${GH_REPO}/git/refs/heads/${BRANCH}" || true
+          else
+            echo "::error::Pull request #${prs} is open; start its CI with: gh workflow run ci.yml --ref ${BRANCH} -f tier=full"
           fi
