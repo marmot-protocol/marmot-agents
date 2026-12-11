@@ -81,6 +81,23 @@ class PlanReleaseTests(unittest.TestCase):
             rc_plan, rc_errors = planner.plan_releases(repo, ref="HEAD", channel="rc")
             self.assertEqual(rc_errors, [])
             self.assertEqual(rc_plan["tracks"]["openclaw"]["next_tag"], "openclaw-v0.1.0-rc.1")
+
+            # A track with no stable release yet still cuts no release candidate on a night with
+            # nothing new since its last one (D-202).
+            git(repo, "tag", "openclaw-v0.1.0-rc.1")
+            rc_plan, rc_errors = planner.plan_releases(repo, ref="HEAD", channel="rc")
+            self.assertEqual(rc_errors, [])
+            self.assertFalse(rc_plan["tracks"]["openclaw"]["needs_release"])
+            self.assertIsNone(rc_plan["tracks"]["openclaw"]["next_tag"])
+            commit_file(
+                repo,
+                "packages/openclaw/src/fix.ts",
+                "export const fix = 1;\n",
+                "Fix\n\nLocal-Checks: npm test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            rc_plan, rc_errors = planner.plan_releases(repo, ref="HEAD", channel="rc")
+            self.assertEqual(rc_errors, [])
+            self.assertEqual(rc_plan["tracks"]["openclaw"]["next_tag"], "openclaw-v0.1.0-rc.2")
         finally:
             tmp.cleanup()
 
@@ -161,6 +178,147 @@ class PlanReleaseTests(unittest.TestCase):
             rc, rc_errors = planner.plan_releases(repo, ref="HEAD", track="claude-code", channel="rc")
             self.assertEqual(rc_errors, [])
             self.assertEqual(rc["tracks"]["claude-code"]["next_tag"], "claude-code-v0.3.0-rc.3")
+        finally:
+            tmp.cleanup()
+
+    def test_rc_cuts_nothing_for_a_track_with_nothing_new_since_its_last_rc(self) -> None:
+        # D-202: the daily release candidate asks every track each night; a track whose last RC
+        # already holds every release-impacting change gets no new one.
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "openclaw-v0.1.0")
+            patch = "Local-Checks: npm test\nLocal-Review: human\nRelease-Impact: patch\n"
+            commit_file(repo, "packages/openclaw/src/a.ts", "export const a = 1;\n", f"Fix one\n\n{patch}")
+
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="openclaw", channel="rc")
+            self.assertEqual(errors, [])
+            self.assertEqual(rc["tracks"]["openclaw"]["next_tag"], "openclaw-v0.2.0-rc.1")
+
+            git(repo, "tag", "openclaw-v0.2.0-rc.1")
+            commit_file(
+                repo,
+                "docs/notes.md",
+                "hello\n",
+                "Docs\n\nLocal-Checks: lychee\nLocal-Review: human\nRelease-Impact: none\n",
+            )
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="openclaw", channel="rc")
+            self.assertEqual(errors, [])
+            info = rc["tracks"]["openclaw"]
+            self.assertFalse(info["needs_release"])
+            self.assertIsNone(info["next_tag"])
+            self.assertIn("openclaw-v0.2.0-rc.1", info["reason"])
+
+            # The stable plan still counts every change since the last stable release.
+            stable, errors = planner.plan_releases(repo, ref="HEAD", track="openclaw", channel="stable")
+            self.assertEqual(errors, [])
+            self.assertEqual(stable["tracks"]["openclaw"]["next_tag"], "openclaw-v0.2.0")
+
+            commit_file(repo, "packages/openclaw/src/b.ts", "export const b = 2;\n", f"Fix two\n\n{patch}")
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="openclaw", channel="rc")
+            self.assertEqual(errors, [])
+            self.assertEqual(rc["tracks"]["openclaw"]["next_tag"], "openclaw-v0.2.0-rc.2")
+        finally:
+            tmp.cleanup()
+
+    def test_rc_after_an_rc_keeps_the_socket_schema_floor(self) -> None:
+        # A socket schema change after the last release candidate is new, even when its commit's
+        # trailer says `Release-Impact: none`: the mechanical floor catches understated trailers.
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "v0.1.0")
+            commit_file(
+                repo,
+                "crates/a.rs",
+                "// a\n",
+                "Fix\n\nLocal-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            git(repo, "tag", "v0.2.0-rc.1")
+            schema_path = repo / "fixtures/socket/schema.json"
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            schema["$defs"]["Prompt"]["properties"]["priority"] = {"type": "string"}
+            commit_file(
+                repo,
+                "fixtures/socket/schema.json",
+                json.dumps(schema, indent=2),
+                "Add optional priority field\n\nLocal-Checks: cargo test\nLocal-Review: human\nRelease-Impact: none\n",
+            )
+
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="rc")
+            self.assertEqual(errors, [])
+            self.assertEqual(rc["tracks"]["marmot-agent"]["next_tag"], "v0.2.0-rc.2")
+        finally:
+            tmp.cleanup()
+
+    def test_core_rc_counts_the_connectors_its_archive_bundles(self) -> None:
+        # The core's archive bundles every connector, and a staging install takes its connectors
+        # from the core release candidate (D-202), so a connector change cuts a core RC too; the
+        # stable plan keeps the tracks apart (D-165).
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "v0.1.0")
+            commit_file(
+                repo,
+                "packages/claude-code/src/fix.ts",
+                "export const fix = 1;\n",
+                "Fix Claude Code\n\nLocal-Checks: npm test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="rc")
+            self.assertEqual(errors, [])
+            self.assertEqual(rc["tracks"]["marmot-agent"]["next_tag"], "v0.2.0-rc.1")
+
+            stable, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="stable")
+            self.assertEqual(errors, [])
+            self.assertFalse(stable["tracks"]["marmot-agent"]["needs_release"])
+        finally:
+            tmp.cleanup()
+
+    def test_stable_tag_on_a_release_branch_bases_the_trunk_plan(self) -> None:
+        # D-202: stable X.Y.0 is tagged on release/vX.Y, so the trunk never contains it; the trunk's
+        # plan counts only what landed after the branch point, not everything since the last stable
+        # tag the trunk contains.
+        tmp, repo = make_git_repo("0.3.0")
+        try:
+            git(repo, "tag", "v0.1.0")
+            patch = "Local-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch\n"
+            commit_file(repo, "crates/a.rs", "// a\n", f"Before the branch\n\n{patch}")
+            git(repo, "switch", "-q", "-c", "release/v0.2")
+            commit_file(
+                repo,
+                "Cargo.lock",
+                "# production MDK\n",
+                "Pin production MDK\n\nLocal-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            git(repo, "tag", "v0.2.0")
+            git(repo, "switch", "-q", "master")
+            commit_file(repo, "crates/b.rs", "// b\n", f"After the branch\n\n{patch}")
+
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="rc")
+            self.assertEqual(errors, [])
+            core = rc["tracks"]["marmot-agent"]
+            self.assertEqual(core["last_tag"], "v0.2.0")
+            self.assertEqual([c["subject"] for c in core["commits"]], ["After the branch"])
+            self.assertEqual(core["next_tag"], "v0.3.0-rc.1")
+        finally:
+            tmp.cleanup()
+
+    def test_a_release_branch_plans_its_patch_from_its_own_line(self) -> None:
+        # A newer stable release on another line (v0.3.0) is not release/v0.2's baseline: its
+        # manifest says 0.2.1, so its plan starts from v0.2.0.
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "v0.2.0")
+            patch = "Local-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch\n"
+            commit_file(repo, "crates/a.rs", "// a\n", f"On the trunk\n\n{patch}")
+            git(repo, "tag", "v0.3.0")
+            git(repo, "switch", "-q", "-c", "release/v0.2", "v0.2.0")
+            cargo = (repo / "Cargo.toml").read_text(encoding="utf-8").replace('"0.2.0"', '"0.2.1"', 1)
+            commit_file(repo, "Cargo.toml", cargo, f"Fix on 0.2\n\n{patch}")
+
+            plan, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="stable")
+            self.assertEqual(errors, [])
+            core = plan["tracks"]["marmot-agent"]
+            self.assertEqual(core["last_tag"], "v0.2.0")
+            self.assertEqual(core["next_tag"], "v0.2.1")
         finally:
             tmp.cleanup()
 
