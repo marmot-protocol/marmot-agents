@@ -42,10 +42,18 @@ Code, OpenCode, Cursor, Antigravity (`agy` 1.5.18 or newer, signed in with `agy 
 `openclaw`. If one is missing, the script says how to get it and stops. To connect another harness that speaks
 ACP using `[acp]` settings directly, see [Using another ACP harness](docs/design/drivers.md#using-another-acp-harness).
 
-**There is no release yet**, so for now build `marmot-agent` from a checkout of this repository. You need Rust,
-from [rustup](https://rustup.rs) (the pinned compiler installs itself on the first build), a C toolchain (on
-macOS, Xcode's command-line tools), and the exact Odin release MDK's markdown parser is built with, which
-`tools/odin/install.sh` downloads and checks. Then, from the checkout:
+From a checkout of this repository, or an unpacked release:
+
+```sh
+install/codex.sh --owner <your public key, hex or npub>
+```
+
+The script downloads `marmot-agent` from the latest
+[release](https://github.com/marmot-protocol/marmot-agents/releases), for Linux on x86_64 or arm64 or macOS on
+Apple silicon, and checks it against the release's `SHA256SUMS`. To build the core here instead, give
+`--from-source`. That needs Rust, from [rustup](https://rustup.rs) (the pinned compiler installs itself on the
+first build), a C toolchain (on macOS, Xcode's command-line tools), and the exact Odin release MDK's markdown
+parser is built with, which `tools/odin/install.sh` downloads and checks:
 
 ```sh
 bash tools/odin/install.sh "$HOME/.local/share/marmot-odin"    # once; the folder must be absolute
@@ -53,10 +61,7 @@ export ODIN="$HOME/.local/share/marmot-odin/odin"
 install/codex.sh --from-source --owner <your public key, hex or npub>
 ```
 
-`--from-source` builds the core here, which takes a while the first time, and installs it. Once a release is
-published, leave it out: the script then downloads `marmot-agent` from the latest release, for Linux on x86_64
-or arm64 or macOS on Apple silicon, and checks it against the release's `SHA256SUMS`; until then that download
-fails. To test what comes next, give `--channel staging`: the script then takes the newest release, stable or
+The first build takes a while. To test what comes next, give `--channel staging`: the script then takes the newest release, stable or
 release candidate, where a release candidate is cut from `master` after each nightly run that passes, on MDK's
 newest release candidate. Every install on the machine stays on staging until one is given `--channel stable`
 ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).

@@ -1,6 +1,6 @@
 # The swap test
 
-Status: a plan written 2026-11-26, not yet run. Steps marked *(inferred)* were worked out, not read in
+Status: a plan written 2026-11-26, not yet run; what it says of releases was brought up to date on 2026-12-11. Steps marked *(inferred)* were worked out, not read in
 a source or seen to run.
 
 The project owner runs this by hand, on a fresh Linux virtual machine. It installs today's MDK connector for every
@@ -117,9 +117,11 @@ anywhere. Check that the owner's, *B*'s and *C*'s White Noise list both.
 
 ### `marmot-agent`
 
-There is no release yet: nothing has been tagged, and `.github/workflows/release.yml` runs only on a tag that is
-the workspace's version (`v0.1.0` today). So build it on the machine from a checkout, at the `master` commit
-that has D-159 (#216, merged 2026-11-26):
+Releases are published: stable `v0.1.0` since 2026-12-09, and release candidates cut from `master`
+([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)). To
+test a release, leave out `--binary "$CORE"` below and the installers download the latest stable one, or add
+`--channel staging` for the newest release candidate, which a home MDK 0.24 has migrated needs. To test a given
+`master` commit instead, build it on the machine from a checkout:
 
 ```sh
 git clone https://github.com/marmot-protocol/marmot-agents.git ~/marmot-agents
@@ -144,9 +146,6 @@ To try the release's own layout too, package the build and use its install scrip
 tools/release/package.sh "$CORE" x86_64-unknown-linux-gnu ~/swap-test/dist
 mkdir -p ~/swap-test/release && tar -xzf ~/swap-test/dist/marmot-agent-x86_64-unknown-linux-gnu.tar.gz -C ~/swap-test/release
 ```
-
-A real pre-release (a tag such as `v0.1.0-rc.1`) would first need the workspace's version changed to match. That
-is the owner's call, and not needed for this test.
 
 ## Today's connectors
 

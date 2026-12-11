@@ -20,8 +20,11 @@ encryption state and its chats.
 
 ## Steps
 
-There is no release of `marmot-agent` yet: build it from a checkout first, as the
-[README](../README.md#installing-an-agent) says, and give the installer `--from-source` in step 3.
+The installer in step 3 downloads `marmot-agent` from the latest release. To move over with a core built from a
+checkout instead, give it `--from-source`, as the [README](../README.md#installing-an-agent) says. A home that a
+newer MDK has already migrated opens only with a core on that MDK or newer: if the old connector ran on a newer
+MDK than the latest stable release, give the installer `--channel staging`, for the newest release candidate
+([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
 
 1. See what the import would do. It reads the home, its services and its allow-lists, and changes nothing:
 
@@ -83,7 +86,7 @@ There is no release of `marmot-agent` yet: build it from a checkout first, as th
    and runs the core as the agent's service:
 
    ```sh
-   install/codex.sh --from-source
+   install/codex.sh
    ```
 
    It adds nothing to the settings: the owner, the rights, the allow-lists, `files_from` and the work folder stay
@@ -91,7 +94,7 @@ There is no release of `marmot-agent` yet: build it from a checkout first, as th
    is done, it refuses a `--cwd` that differs. A work folder that holds `~/.local/share/marmot-agent`, as your
    home does, or holds or lies inside the old home or its backup, is refused before anything changes. It checks the harness's program the settings name, as the
    old service ran it, not the one on your `PATH`. For Claude Code, give `--cwd` always, as the import's settings for it do not name the folder:
-   `install/claude-code.sh --from-source --cwd ~/work`. It runs the Claude Code connector as a service beside the
+   `install/claude-code.sh --cwd ~/work`. It runs the Claude Code connector as a service beside the
    core's. For Goose, add `--goose-mode approve` to have it ask in the chat before each tool.
 
    Before the new core first opens the old home, it stops the agent and copies the home, as an upgrade does

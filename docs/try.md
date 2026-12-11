@@ -115,8 +115,8 @@ Then invite the agent and talk to it in the client as before.
 
 The scripts in `install/` set an agent up with the harness you already have
 ([D-102](decisions.md#d-102-the-installers-connect-to-the-harness-the-person-already-has)). To try one with the
-client in place of White Noise, give it the client's relay and no service, and run its `start` script. There
-is no release yet, so give the script the core built in step 1:
+client in place of White Noise, give it the client's relay and no service, and run its `start` script. The
+script would download the latest release; give it the core built in step 1 instead:
 
 ```sh
 target/debug/marmot-agent-chat /tmp/try/person --serve 7777     # as in step 2; note your key
