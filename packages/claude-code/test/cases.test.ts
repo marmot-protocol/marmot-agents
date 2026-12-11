@@ -549,3 +549,142 @@ test("synthetic assistant messages do not overwrite real context usage", () => {
   );
   assert.deepEqual(synth.filter((e) => e.type === "session"), []);
 });
+
+test("rejected and warning rate_limit_event become plain warning notices with reset time (#371)", () => {
+  const translator = new Translator();
+  feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "system",
+      subtype: "init",
+      session_id: "s1",
+      uuid: "u1",
+      model: "m",
+      permissionMode: "default",
+      claude_code_version: "2.1.0",
+      slash_commands: [],
+    },
+  });
+
+  // Ordinary allowed events remain skipped.
+  const allowed = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "rate_limit_event",
+      session_id: "s1",
+      uuid: "rl-ok",
+      rate_limit_info: { status: "allowed", rateLimitType: "five_hour", resetsAt: 1796970000, utilization: 0.2 },
+    },
+  });
+  assert.deepEqual(allowed, []);
+
+  const wireEvent = (e: AgentEvent) => {
+    const { harness: _h, seq: _s, ...rest } = e;
+    return { ...rest, chat: "c1" };
+  };
+
+  // Approaching limit warning (ms timestamp normalized to UTC).
+  const [warn] = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "rate_limit_event",
+      session_id: "s1",
+      uuid: "rl-warn",
+      rate_limit_info: { status: "allowed_warning", rateLimitType: "seven_day_opus", resetsAt: 1796970000000, utilization: 0.85 },
+    },
+  });
+  assert.ok(warn);
+  assertValid("EventParams", wireEvent(warn), "warning rate_limit_event");
+  assert.equal(warn.type, "notice");
+  assert.equal(warn.state, "done");
+  assert.equal(warn.item, "rate-limit:rl-warn");
+  assert.equal(warn.title, "Approaching usage limit");
+  assert.equal(warn.text, "Weekly Opus usage limit at 85%. Resets 2026-12-11 06:20 UTC.");
+  assert.deepEqual(warn.body, { kind: "warning", reason: "seven_day_opus" });
+  assert.equal(warn.native?.kind, "rate_limit_event");
+
+  // Rejected limit (seconds timestamp).
+  const [rejected] = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "rate_limit_event",
+      session_id: "s1",
+      uuid: "rl-rej",
+      rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt: 1796970000, utilization: 1 },
+    },
+  });
+  assert.ok(rejected);
+  assertValid("EventParams", wireEvent(rejected), "rejected rate_limit_event");
+  assert.equal(rejected.type, "notice");
+  assert.equal(rejected.state, "done");
+  assert.equal(rejected.item, "rate-limit:rl-rej");
+  assert.equal(rejected.title, "Usage limit reached");
+  assert.equal(rejected.text, "5-hour usage limit reached. Resets 2026-12-11 06:20 UTC.");
+  assert.deepEqual(rejected.body, { kind: "warning", reason: "five_hour" });
+  assert.equal(rejected.native?.kind, "rate_limit_event");
+
+  // Missing reset time and rateLimitType still produce a clean notice.
+  const [bare] = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "rate_limit_event",
+      session_id: "s1",
+      uuid: "rl-bare",
+      rate_limit_info: { status: "rejected" },
+    },
+  });
+  assert.ok(bare);
+  assertValid("EventParams", wireEvent(bare), "bare rejected rate_limit_event");
+  assert.equal(bare.text, "Usage limit reached.");
+  assert.deepEqual(bare.body, { kind: "warning" });
+  assert.equal(bare.session, "s1");
+  assert.equal(bare.turn, "s1:u1");
+  assert.deepEqual(bare.native?.payload, {
+    type: "rate_limit_event",
+    session_id: "s1",
+    uuid: "rl-bare",
+    rate_limit_info: { status: "rejected" },
+  });
+
+  // Out-of-range reset (>= year 10000), fractional minute boundary, utilization boundary, and distinct missing-UUID IDs.
+  const [edge1] = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "rate_limit_event",
+      session_id: "s1",
+      rate_limit_info: {
+        status: "allowed_warning",
+        rateLimitType: "five_hour",
+        resetsAt: 253_402_300_800_000,
+        utilization: 0.004999999999999999,
+      },
+    },
+  });
+  const [edge2] = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: {
+      type: "rate_limit_event",
+      session_id: "s1",
+      rate_limit_info: {
+        status: "rejected",
+        rateLimitType: "five_hour",
+        resetsAt: 1796969999.9999998,
+      },
+    },
+  });
+  assert.ok(edge1 && edge2);
+  assertValid("EventParams", wireEvent(edge1), "edge1 rate_limit_event");
+  assertValid("EventParams", wireEvent(edge2), "edge2 rate_limit_event");
+  assert.equal(edge1.text, "5-hour usage limit at 0%.");
+  assert.equal(edge2.text, "5-hour usage limit reached. Resets 2026-12-11 06:19 UTC.");
+  assert.equal(edge1.item, "rate-limit:s1:u1:1");
+  assert.equal(edge2.item, "rate-limit:s1:u1:2");
+  assert.notEqual(edge1.item, edge2.item);
+});

@@ -45,8 +45,10 @@ It has no dependencies.
 from __future__ import annotations
 
 import collections
+import datetime
 import itertools
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -887,6 +889,7 @@ class Claude(Translator):
         super().__init__()
         self.prompted = False  # a user prompt has been sent since the last result
         self.turn_n = 0
+        self.rate_limit_n = 0
         self.tools: dict[str, dict] = {}  # tool_use id -> last body
         self.todo_rev: dict[str, int] = {}  # completed to-do plan counts per base key in the current turn
         self.approvals: dict[str, str] = {}  # tool name -> open approval item, for answers with no id
@@ -958,7 +961,9 @@ class Claude(Translator):
             return self.user(m)
         if t == "result":
             return self.result(st, m)
-        if t in ("stream_event", "rate_limit_event", "tool_progress", "command_lifecycle"):
+        if t == "rate_limit_event":
+            return self.rate_limit(m)
+        if t in ("stream_event", "tool_progress", "command_lifecycle"):
             return self.skip({"stream_event": "partial text (stream_event)"}.get(t, t))
         self.unknown(f"{t}/{st}" if st else str(t))
 
@@ -1285,6 +1290,81 @@ class Claude(Translator):
             text = m.get("summary") or body.get("description") or ""
             return self.emit(item, "task", state, title, text, body, f"system / {st}", m)
         self.unknown(f"system / {st}")
+
+    RATE_LIMIT_WINDOWS = {
+        "five_hour": "5-hour",
+        "seven_day": "weekly",
+        "seven_day_opus": "weekly Opus",
+        "seven_day_sonnet": "weekly Sonnet",
+        "seven_day_overage_included": "weekly",
+        "overage": "overage",
+    }
+
+    MAX_RESET_MS = 253_402_300_800_000  # 10000-01-01T00:00:00Z (exclusive)
+
+    @staticmethod
+    def _safe_float(raw):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        try:
+            val = float(raw)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) else None
+
+    @classmethod
+    def _format_reset_utc(cls, raw):
+        val = cls._safe_float(raw)
+        if val is None or val <= 0:
+            return None
+        ms_float = val if val > 1e12 else val * 1000.0
+        if not math.isfinite(ms_float) or ms_float < 0 or ms_float >= cls.MAX_RESET_MS:
+            return None
+        whole_sec = math.trunc(ms_float) // 1000
+        try:
+            dt = datetime.datetime.fromtimestamp(whole_sec, datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+        return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} {dt.hour:02d}:{dt.minute:02d} UTC"
+
+    def rate_limit(self, m):
+        """Surface rejected or warning rate_limit_event notifications as plain warning notices (#371)."""
+        info = m.get("rate_limit_info") if isinstance(m.get("rate_limit_info"), dict) else {}
+        status = info.get("status")
+        if status not in ("rejected", "allowed_warning"):
+            return self.skip("rate_limit_event")
+        self.ensure_turn(m)
+        raw_type = info.get("rateLimitType").strip() if isinstance(info.get("rateLimitType"), str) and info.get("rateLimitType").strip() else None
+        label = self.RATE_LIMIT_WINDOWS.get(raw_type, raw_type) if raw_type is not None else None
+        reset = self._format_reset_utc(info.get("resetsAt"))
+        util = self._safe_float(info.get("utilization"))
+        if util is not None and 0.0 <= util <= 1.0:
+            scaled = util * 100.0
+            whole = math.floor(scaled)
+            pct = whole + (1 if (scaled - whole) >= 0.5 else 0)
+        else:
+            pct = None
+        rejected = status == "rejected"
+        title = "Usage limit reached" if rejected else "Approaching usage limit"
+        cap = (label[0].upper() + label[1:]) if label else None
+        if rejected:
+            text = f"{cap} usage limit reached." if cap else "Usage limit reached."
+        elif pct is not None:
+            text = f"{cap} usage limit at {pct}%." if cap else f"Usage limit at {pct}%."
+        else:
+            text = f"Approaching {label} usage limit." if label else "Approaching usage limit."
+        if reset is not None:
+            text += f" Resets {reset}."
+        body = {"kind": "warning"}
+        if raw_type is not None:
+            body["reason"] = raw_type
+        raw_uuid = m.get("uuid") if isinstance(m.get("uuid"), str) and m.get("uuid") else None
+        if raw_uuid is not None:
+            item_id = f"rate-limit:{raw_uuid}"
+        else:
+            self.rate_limit_n += 1
+            item_id = f"rate-limit:{self.turn}:{self.rate_limit_n}"
+        self.emit(item_id, "notice", "done", title, text, body, "rate_limit_event", m)
 
 
 # ---------------------------------------------------------------------------- ACP

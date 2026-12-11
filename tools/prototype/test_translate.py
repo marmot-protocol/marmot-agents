@@ -717,3 +717,83 @@ class HermesDirectChatApproval(unittest.TestCase):
             hermes.feed(record)
         [approval] = [e for e in hermes.events if e["type"] == "approval"]
         self.assertEqual((approval["session"], approval["turn"]), ("dm:c-1:u-1", "m-1"))
+
+
+class ClaudeRateLimitNotice(unittest.TestCase):
+    """Parity test with packages/claude-code/test/cases.test.ts (#371)."""
+
+    def test_rejected_and_warning_rate_limit_events_emit_warning_notices(self):
+        claude = translate.Claude()
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "system", "subtype": "init", "session_id": "s1", "uuid": "u1",
+            "model": "m", "permissionMode": "default", "claude_code_version": "2.1.0", "slash_commands": [],
+        }})
+        before = len(claude.events)
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "rate_limit_event", "session_id": "s1", "uuid": "rl-ok",
+            "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "resetsAt": 1796970000, "utilization": 0.2},
+        }})
+        self.assertEqual(len(claude.events), before)
+
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "rate_limit_event", "session_id": "s1", "uuid": "rl-warn",
+            "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "seven_day_opus", "resetsAt": 1796970000000, "utilization": 0.85},
+        }})
+        warn = claude.events[-1]
+        self.assertEqual((warn["type"], warn["state"], warn["item"], warn["title"]),
+                         ("notice", "done", "rate-limit:rl-warn", "Approaching usage limit"))
+        self.assertEqual(warn["text"], "Weekly Opus usage limit at 85%. Resets 2026-12-11 06:20 UTC.")
+        self.assertEqual(warn["body"], {"kind": "warning", "reason": "seven_day_opus"})
+
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "rate_limit_event", "session_id": "s1", "uuid": "rl-rej",
+            "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1796970000, "utilization": 1},
+        }})
+        rej = claude.events[-1]
+        self.assertEqual((rej["type"], rej["state"], rej["item"], rej["title"]),
+                         ("notice", "done", "rate-limit:rl-rej", "Usage limit reached"))
+        self.assertEqual(rej["text"], "5-hour usage limit reached. Resets 2026-12-11 06:20 UTC.")
+        self.assertEqual(rej["body"], {"kind": "warning", "reason": "five_hour"})
+
+        bare_msg = {
+            "type": "rate_limit_event", "session_id": "s1", "uuid": "rl-bare",
+            "rate_limit_info": {"status": "rejected"},
+        }
+        claude.feed({"dir": "in", "via": "message", "msg": bare_msg})
+        bare = claude.events[-1]
+        self.assertEqual(bare["text"], "Usage limit reached.")
+        self.assertEqual(bare["body"], {"kind": "warning"})
+        self.assertEqual((bare["session"], bare["turn"]), ("s1", "s1:u1"))
+        self.assertEqual(bare["native"], {"kind": "rate_limit_event", "payload": bare_msg})
+
+        # Out-of-range reset (>= year 10000), fractional minute boundary, utilization boundary,
+        # oversized integer guard, and distinct missing-UUID IDs.
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "rate_limit_event", "session_id": "s1",
+            "rate_limit_info": {
+                "status": "allowed_warning", "rateLimitType": "five_hour",
+                "resetsAt": 253_402_300_800_000, "utilization": 0.004999999999999999,
+            },
+        }})
+        edge1 = claude.events[-1]
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "rate_limit_event", "session_id": "s1",
+            "rate_limit_info": {
+                "status": "rejected", "rateLimitType": "five_hour",
+                "resetsAt": 1796969999.9999998,
+            },
+        }})
+        edge2 = claude.events[-1]
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "rate_limit_event", "session_id": "s1", "uuid": "rl-big",
+            "rate_limit_info": {
+                "status": "allowed_warning", "rateLimitType": "five_hour",
+                "resetsAt": 10**400, "utilization": 10**400,
+            },
+        }})
+        big = claude.events[-1]
+        self.assertEqual(edge1["text"], "5-hour usage limit at 0%.")
+        self.assertEqual(edge2["text"], "5-hour usage limit reached. Resets 2026-12-11 06:19 UTC.")
+        self.assertEqual(edge1["item"], "rate-limit:s1:u1:1")
+        self.assertEqual(edge2["item"], "rate-limit:s1:u1:2")
+        self.assertEqual(big["text"], "Approaching 5-hour usage limit.")
