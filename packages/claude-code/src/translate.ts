@@ -355,6 +355,38 @@ function posInt(v: unknown): number | null {
   return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
 }
 
+const RATE_LIMIT_WINDOWS = new Map<string, string>([
+  ["five_hour", "5-hour"],
+  ["seven_day", "weekly"],
+  ["seven_day_opus", "weekly Opus"],
+  ["seven_day_sonnet", "weekly Sonnet"],
+  ["seven_day_overage_included", "weekly"],
+  ["overage", "overage"],
+]);
+
+function rateLimitLabel(kind: string | null): string | null {
+  if (kind === null) return null;
+  return RATE_LIMIT_WINDOWS.get(kind) ?? kind;
+}
+
+function capitalize(s: string): string {
+  return s === "" ? s : `${s[0]!.toUpperCase()}${s.slice(1)}`;
+}
+
+const MAX_RESET_MS = 253_402_300_800_000; // 10000-01-01T00:00:00Z (exclusive)
+
+/** Formats a Unix timestamp (seconds or milliseconds) as `YYYY-MM-DD HH:MM UTC`, or null. */
+function formatResetUtc(raw: unknown): string | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  const msFloat = raw > 1e12 ? raw : raw * 1000;
+  if (!Number.isFinite(msFloat) || msFloat < 0 || msFloat >= MAX_RESET_MS) return null;
+  const wholeSec = Math.floor(Math.trunc(msFloat) / 1000);
+  const d = new Date(wholeSec * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
 /** Live context tokens from a single Anthropic API call's `usage` object. */
 function contextTokens(usage: Json): number | null {
   const fields = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"];
@@ -384,6 +416,7 @@ export class Translator {
   private readonly sessions = new Map<string, string>();
   private prompted = false;
   private turnN = 0;
+  private rateLimitN = 0;
   private readonly tools = new Map<string, Json>();
   /** Completed to-do plan counts per base key in the current turn, so a closed item id is never reused. */
   private readonly todoRev = new Map<string, number>();
@@ -554,7 +587,8 @@ export class Translator {
     if (t === "assistant") return this.assistant(m);
     if (t === "user") return this.user(m);
     if (t === "result") return this.result(st, m);
-    if (t === "stream_event" || t === "rate_limit_event" || t === "tool_progress" || t === "command_lifecycle") {
+    if (t === "rate_limit_event") return this.rateLimit(m);
+    if (t === "stream_event" || t === "tool_progress" || t === "command_lifecycle") {
       return this.skip(t === "stream_event" ? "partial text (stream_event)" : t);
     }
     this.noRule(truthy(st) ? `${word(t)}/${word(st)}` : word(t));
@@ -1067,6 +1101,35 @@ export class Translator {
       return this.emit(item, "task", state, TASK_TITLES[state], text, body, `system / ${st}`, m);
     }
     this.noRule(`system / ${word(st)}`);
+  }
+
+  /** Surfaces rejected or warning `rate_limit_event` notifications as plain warning notices (#371). */
+  private rateLimit(m: Json): void {
+    const info = object(m["rate_limit_info"]);
+    const status = info["status"];
+    if (status !== "rejected" && status !== "allowed_warning") return this.skip("rate_limit_event");
+    this.ensureTurn(m);
+    const rawType = typeof info["rateLimitType"] === "string" && info["rateLimitType"].trim() !== "" ? info["rateLimitType"].trim() : null;
+    const label = rateLimitLabel(rawType);
+    const reset = formatResetUtc(info["resetsAt"]);
+    const util = info["utilization"];
+    const pct = typeof util === "number" && Number.isFinite(util) && util >= 0 && util <= 1 ? Math.round(util * 100) : null;
+    const rejected = status === "rejected";
+    const title = rejected ? "Usage limit reached" : "Approaching usage limit";
+    let text: string;
+    if (rejected) {
+      text = label !== null ? `${capitalize(label)} usage limit reached.` : "Usage limit reached.";
+    } else if (pct !== null) {
+      text = label !== null ? `${capitalize(label)} usage limit at ${pct}%.` : `Usage limit at ${pct}%.`;
+    } else {
+      text = label !== null ? `Approaching ${label} usage limit.` : "Approaching usage limit.";
+    }
+    if (reset !== null) text += ` Resets ${reset}.`;
+    const body: Json = { kind: "warning" };
+    if (rawType !== null) body["reason"] = rawType;
+    const rawUuid = typeof m["uuid"] === "string" && m["uuid"] !== "" ? m["uuid"] : null;
+    const itemId = rawUuid !== null ? `rate-limit:${rawUuid}` : `rate-limit:${word(this.turn)}:${++this.rateLimitN}`;
+    this.emit(itemId, "notice", "done", title, text, body, "rate_limit_event", m);
   }
 
   // -- counts
