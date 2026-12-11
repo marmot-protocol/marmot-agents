@@ -2617,7 +2617,7 @@ impl Conversation {
     }
 
     /// Fills in what the core shows in a session item of `group`'s (D-175, D-176, D-196, D-200,
-    /// D-204, D-206), keeping the rights `last`, its version before, showed while the chat's
+    /// D-204, D-206, D-207), keeping the rights `last`, its version before, showed while the chat's
     /// members are not known.
     fn fill(&self, session: &mut Session, group: &GroupKey, last: Option<&Record>) {
         let before = last.and_then(|r| match r.last.body() {
@@ -2631,6 +2631,10 @@ impl Conversation {
         session
             .settings
             .retain(|s| CoreSetting::named(&s.id).is_none());
+        // Only the core's own settings are the owner's alone, whatever a driver says (D-207).
+        for setting in &mut session.settings {
+            setting.owner_only = false;
+        }
         if self.allow_chat_rights && !self.is_owners_direct(group) {
             let chat_rights = self.chat_rights_for(group);
             session
@@ -3316,6 +3320,7 @@ fn folder_setting(folder: &std::path::Path) -> Setting {
         options: None,
         option_labels: std::collections::BTreeMap::new(),
         approve: true,
+        owner_only: false,
     }
 }
 
@@ -3336,6 +3341,7 @@ fn chat_right_setting_item(right: Right, value: Option<ChatWho>) -> Setting {
         ]),
         option_labels: std::collections::BTreeMap::new(),
         approve: true,
+        owner_only: true,
     }
 }
 
@@ -3373,6 +3379,7 @@ fn answers_setting_item(standing: Answers, chosen: Option<Answers>) -> Setting {
         options: Some(Answers::options()),
         option_labels: Answers::option_labels(standing),
         approve: true,
+        owner_only: true,
     }
 }
 

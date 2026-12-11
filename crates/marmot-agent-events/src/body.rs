@@ -766,6 +766,11 @@ pub struct Setting {
     /// agent may do without asking does.
     #[serde(default, skip_serializing_if = "is_false")]
     pub approve: bool,
+    /// Whether only the owner may change it: one of the core's own settings (D-203), which an app
+    /// offers to the owner alone. For display: the core refuses anyone else whatever it says.
+    /// Only the core sets it (D-207).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub owner_only: bool,
 }
 
 impl Setting {
@@ -882,6 +887,7 @@ mod tests {
             options: Some(vec!["build".into()]),
             option_labels: BTreeMap::new(),
             approve: false,
+            owner_only: false,
         };
         let encoded = serde_json::to_string(&plain).expect("serialize");
         assert!(!encoded.contains("option_labels"));
@@ -898,11 +904,37 @@ mod tests {
             options: Some(vec!["default[]".into()]),
             option_labels: labels,
             approve: false,
+            owner_only: false,
         };
         let encoded = serde_json::to_string(&labelled).expect("serialize");
         assert!(encoded.contains("\"option_labels\""));
         let decoded: Setting = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, labelled);
         assert_eq!(decoded.display_value(), Some("Auto"));
+    }
+
+    // Contract (D-207): `owner_only` is additive. Left out when false, so a harness's settings
+    // are written as before; read as false when absent, so an item from an older core reads; kept
+    // when true. Catches the field written on every setting, or required when reading.
+    #[test]
+    fn setting_owner_only_omitted_when_false_and_read_as_false_when_absent() {
+        let older: Setting =
+            serde_json::from_str(r#"{"id":"prompt","label":"Who may prompt","approve":true}"#)
+                .expect("an older setting reads");
+        assert!(!older.owner_only);
+        assert!(
+            !serde_json::to_string(&older)
+                .expect("serialize")
+                .contains("owner_only")
+        );
+
+        let owners = Setting {
+            owner_only: true,
+            ..older
+        };
+        let encoded = serde_json::to_string(&owners).expect("serialize");
+        assert!(encoded.contains(r#""owner_only":true"#));
+        let decoded: Setting = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, owners);
     }
 }

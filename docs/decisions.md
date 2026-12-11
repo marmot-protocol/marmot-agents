@@ -4755,6 +4755,10 @@ immediately.
 Provisional, 2026-12-08, recommended by the builder for the project owner's review (Tier 1 scope confirmed by the
 project owner). Accepted by the project owner on 2026-12-11, as built; per-person pickers stay open in Q-10.
 
+Extended by [D-207](#d-207-a-session-items-setting-says-when-only-the-owner-may-change-it): the wire now has an
+owner-only flag. The two settings carry `owner_only = true` as well as `approve = true`, and an app offers them to
+the owner alone.
+
 ## D-201 Session settings carry optional display labels alongside raw wire option values
 
 **Decision.** `body::Setting` gains an optional `option_labels` map (`BTreeMap<String, String>`, omitted from JSON
@@ -4975,3 +4979,37 @@ apps can see that the builder chose, provisional for the project owner's review:
 values `default`, `full` and `limited`, its label "Activity sent" and its option labels "Default", "Everything"
 and "Words and requests", and `approve = true` on it, as on D-200's settings.
 
+Clarified 2026-12-11 by the project owner: an explicit `full` set in the owner's two-person chat stays `full`
+when that chat grows into a group. Only `default` follows the membership, as D-136 does.
+
+## D-207 A session item's setting says when only the owner may change it
+
+**Decision.** A `Setting` on a `session` item carries an optional `owner_only`, false when absent and left out
+when false, as `approve` is.
+
+- **The core's own settings carry it.** The core sets `owner_only = true` on the settings it owns
+  ([D-203](#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)):
+  `prompt` and `approve`
+  ([D-200](#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone)),
+  `answers` ([D-204](#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)) and
+  `activity` ([D-206](#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)).
+  They keep `approve = true` too, so an app that does not read `owner_only` still treats them as restricted
+  ([D-043](#d-043-a-setting-says-which-right-it-needs)).
+- **Display only.** The core refuses anyone but the owner a change to one of its settings whatever the flag says,
+  as before. A driver or a channel plugin never sets it: the core clears it on every setting of a session item
+  but its own.
+- **Whom an app offers it to.** An app offers an `owner_only` setting only to the owner named in the session item's
+  `owner` field ([D-179](#d-179-the-owner-shown-in-a-session-item-is-a-field-of-the-item-not-a-p-tag)), or, when
+  that field is absent, to nobody but the owner's own app.
+- **The specification.** The Marmot specification's agents-in-chats document
+  ([D-190](#d-190-the-marmot-specification-adopts-agents-in-chats)), in the marmot repository, will need the
+  field. Changing that repository is the project owner's to arrange.
+
+The session item's plain text does not mark it: the core adds its settings to the item, not to its text.
+
+**Why.** The wire had no owner-only signal, so D-200, D-204 and D-206 marked their settings `approve = true` as
+the closest one. An app then offered them to anyone who may approve, and the core refused each of those people
+with `not_allowed`. One additive field lets an app hide them from everyone but the owner, and an item from an
+older core still reads, as false.
+
+Decided 2026-12-11 by the project owner.

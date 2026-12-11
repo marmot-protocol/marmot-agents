@@ -1236,6 +1236,7 @@ mod tests {
                 options: Some(options.clone()),
                 option_labels,
                 approve: false,
+                owner_only: false,
             }],
             actions: Vec::new(),
             commands: Vec::new(),

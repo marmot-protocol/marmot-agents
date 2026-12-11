@@ -67,8 +67,9 @@ impl Level {
             option_labels: (labels.iter())
                 .map(|(v, l)| ((*v).into(), (*l).into()))
                 .collect::<BTreeMap<_, _>>(),
-            // The closest the wire has to "the owner's alone", as D-200's settings carry.
+            // For apps that do not read `owner_only` (D-207), as D-200's settings carry.
             approve: true,
+            owner_only: true,
         }
     }
 }

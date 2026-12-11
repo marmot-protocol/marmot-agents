@@ -407,6 +407,7 @@ fn session_item(approve_sandbox: bool) -> body::Session {
             options: None,
             option_labels: std::collections::BTreeMap::new(),
             approve: approve_sandbox,
+            owner_only: false,
         }],
         actions: Vec::new(),
         commands: Vec::new(),
@@ -6809,6 +6810,36 @@ fn settled_in_queue(talk: &Conversation, group: &GroupKey) -> Vec<EventKey> {
             Sending::Words { settles, .. } => settles,
         })
         .collect()
+}
+
+// Contract (D-207): the core marks its own settings `owner_only`, in its join item and in a
+// harness's session item alike, keeping `approve` on them for older apps, and marks nothing
+// else: a harness's setting stays as the harness's rules have it, whatever its driver claims.
+// Catches a core setting an app would offer to approvers, and a driver's claim passed on.
+#[test]
+fn the_cores_own_settings_are_marked_owner_only_and_no_other() {
+    let mut talk = conversation(Saved::default());
+    let (_, joined, first) = the_item(&mut talk, |t| {
+        t.chat_members(&group().group, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    talk.sent(&joined, EventKey::from("es0"));
+    let (mut talk, chat) = prompted_in_group(talk);
+    let mut harness = session_item(true);
+    harness.settings[0].owner_only = true;
+    let shown = sent(
+        &mut talk,
+        &chat,
+        event("s", State::Running, Body::Session(harness)),
+        "es1",
+    );
+    for item in [&first, &shown] {
+        for id in ["prompt", "approve", "answers", "activity"] {
+            let setting = chat_right_setting_shown(item, id).expect(id);
+            assert!(setting.owner_only && setting.approve, "{id}");
+        }
+    }
+    let sandbox = chat_right_setting_shown(&shown, "sandbox").expect("the harness's setting");
+    assert!(sandbox.approve && !sandbox.owner_only);
 }
 
 // Contract (D-206): every chat's session item, the owner's two-person chat included, offers the

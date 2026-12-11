@@ -1145,6 +1145,7 @@ fn setting(id: &str, label: &str, value: Option<String>, options: Option<Vec<Str
         options,
         option_labels: std::collections::BTreeMap::new(),
         approve: false,
+        owner_only: false,
     }
 }
 

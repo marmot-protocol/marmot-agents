@@ -250,5 +250,6 @@ fn setting(
         options,
         option_labels: std::collections::BTreeMap::new(),
         approve,
+        owner_only: false,
     }
 }
