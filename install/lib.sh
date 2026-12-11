@@ -1815,8 +1815,9 @@ install_core() {
         act sh -c 'cd "$1" && cargo build --locked --release -p marmot-agent' sh "$MA_ROOT"
         binary="$MA_ROOT/target/release/marmot-agent"
         tree=$MA_ROOT
-    elif [ -z "$VERSION" ] && [ -x "$MA_ROOT/bin/marmot-agent" ]; then
-        # This script is in an unpacked release: use what is beside it.
+    elif [ -z "$VERSION" ] && [ "$CHANNEL" != staging ] && [ -x "$MA_ROOT/bin/marmot-agent" ]; then
+        # This script is in an unpacked release: use what is beside it. On staging the newest release
+        # is downloaded instead, as an unpacked stable release may be older than the core installed.
         binary="$MA_ROOT/bin/marmot-agent"
         tree=$MA_ROOT
         say "installing the marmot-agent beside this script"
@@ -2988,10 +2989,6 @@ main() {
     write_welcome
     write_settings
     save_choices
-    # Stable, the default, needs no record until a machine has been on staging.
-    if [ "$CHANNEL" = staging ] || [ -f "$MA_CHANNEL_FILE" ]; then
-        printf '%s\n' "$CHANNEL" | put "$MA_CHANNEL_FILE" 600
-    fi
     init_agent
     write_launchers
     if [ "$HARNESS_KIND" = plugin ]; then harness_connect; fi
@@ -3006,6 +3003,11 @@ main() {
     if [ "$MA_UPGRADING" -eq 1 ]; then upgrade_end; fi
     if [ "$MA_CHANGING" -eq 1 ]; then change_end; fi
     moved_done
+    # Kept once the install is done, so an install that is put back leaves the channel as it was.
+    # Stable, the default, needs no record until a machine has been on staging.
+    if [ "$CHANNEL" = staging ] || [ -f "$MA_CHANNEL_FILE" ]; then
+        printf '%s\n' "$CHANNEL" | put "$MA_CHANNEL_FILE" 600
+    fi
     summary
 }
 

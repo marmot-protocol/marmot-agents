@@ -4726,6 +4726,21 @@ exec "{real_curl}" "$@"
         self.assertIn("marmot-agent declares no socket_protocol", missing.stderr)
         self.assertFalse((m2.data / "lib").exists())
 
+        # On staging, the script in an unpacked release downloads the newest release instead of
+        # installing the core beside it, which may be older than the one a staging machine runs.
+        m3 = Machine(self)
+        url3 = self.release(m3, tag="v1.3.0-rc.2")
+        api = m3.dir / "releases.json"
+        api.write_text(json.dumps([{"tag_name": "v1.2.3"}, {"tag_name": "v1.3.0-rc.2"}]))
+        staged = m3.run(
+            "codex",
+            *m3.args("codex", "--channel", "staging", "--no-service"),
+            env={"MARMOT_AGENT_RELEASES": url3, "MARMOT_AGENT_RELEASES_API": f"file://{api}"},
+            here=unpacked_install,
+        )
+        self.assertIn("downloading marmot-agent v1.3.0-rc.2", staged.stdout)
+        self.assertNotIn("installing the marmot-agent beside this script", staged.stdout)
+
     def test_default_download_rollover_verifies_against_downloaded_archive(self):
         # If /releases/latest/download rolls over to a newer protocol after the archive and
         # SHA256SUMS are fetched, compatibility checks still use the downloaded archive's protocol.
