@@ -81,6 +81,23 @@ class PlanReleaseTests(unittest.TestCase):
             rc_plan, rc_errors = planner.plan_releases(repo, ref="HEAD", channel="rc")
             self.assertEqual(rc_errors, [])
             self.assertEqual(rc_plan["tracks"]["openclaw"]["next_tag"], "openclaw-v0.1.0-rc.1")
+
+            # A track with no stable release yet still cuts no release candidate on a night with
+            # nothing new since its last one (D-202).
+            git(repo, "tag", "openclaw-v0.1.0-rc.1")
+            rc_plan, rc_errors = planner.plan_releases(repo, ref="HEAD", channel="rc")
+            self.assertEqual(rc_errors, [])
+            self.assertFalse(rc_plan["tracks"]["openclaw"]["needs_release"])
+            self.assertIsNone(rc_plan["tracks"]["openclaw"]["next_tag"])
+            commit_file(
+                repo,
+                "packages/openclaw/src/fix.ts",
+                "export const fix = 1;\n",
+                "Fix\n\nLocal-Checks: npm test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            rc_plan, rc_errors = planner.plan_releases(repo, ref="HEAD", channel="rc")
+            self.assertEqual(rc_errors, [])
+            self.assertEqual(rc_plan["tracks"]["openclaw"]["next_tag"], "openclaw-v0.1.0-rc.2")
         finally:
             tmp.cleanup()
 
@@ -200,6 +217,58 @@ class PlanReleaseTests(unittest.TestCase):
             rc, errors = planner.plan_releases(repo, ref="HEAD", track="openclaw", channel="rc")
             self.assertEqual(errors, [])
             self.assertEqual(rc["tracks"]["openclaw"]["next_tag"], "openclaw-v0.2.0-rc.2")
+        finally:
+            tmp.cleanup()
+
+    def test_rc_after_an_rc_keeps_the_socket_schema_floor(self) -> None:
+        # A socket schema change after the last release candidate is new, even when its commit's
+        # trailer says `Release-Impact: none`: the mechanical floor catches understated trailers.
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "v0.1.0")
+            commit_file(
+                repo,
+                "crates/a.rs",
+                "// a\n",
+                "Fix\n\nLocal-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            git(repo, "tag", "v0.2.0-rc.1")
+            schema_path = repo / "fixtures/socket/schema.json"
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            schema["$defs"]["Prompt"]["properties"]["priority"] = {"type": "string"}
+            commit_file(
+                repo,
+                "fixtures/socket/schema.json",
+                json.dumps(schema, indent=2),
+                "Add optional priority field\n\nLocal-Checks: cargo test\nLocal-Review: human\nRelease-Impact: none\n",
+            )
+
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="rc")
+            self.assertEqual(errors, [])
+            self.assertEqual(rc["tracks"]["marmot-agent"]["next_tag"], "v0.2.0-rc.2")
+        finally:
+            tmp.cleanup()
+
+    def test_core_rc_counts_the_connectors_its_archive_bundles(self) -> None:
+        # The core's archive bundles every connector, and a staging install takes its connectors
+        # from the core release candidate (D-202), so a connector change cuts a core RC too; the
+        # stable plan keeps the tracks apart (D-165).
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "v0.1.0")
+            commit_file(
+                repo,
+                "packages/claude-code/src/fix.ts",
+                "export const fix = 1;\n",
+                "Fix Claude Code\n\nLocal-Checks: npm test\nLocal-Review: human\nRelease-Impact: patch\n",
+            )
+            rc, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="rc")
+            self.assertEqual(errors, [])
+            self.assertEqual(rc["tracks"]["marmot-agent"]["next_tag"], "v0.2.0-rc.1")
+
+            stable, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="stable")
+            self.assertEqual(errors, [])
+            self.assertFalse(stable["tracks"]["marmot-agent"]["needs_release"])
         finally:
             tmp.cleanup()
 

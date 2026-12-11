@@ -165,6 +165,29 @@ def next_rc_number(root: Path, spec: TrackSpec, base_version: str) -> int:
     return highest + 1
 
 
+def nothing_new_since_rc(
+    root: Path, spec: TrackSpec, base_version: str, ref: str, owns: Any
+) -> tuple[str | None, list[str]]:
+    """Return `(reason, errors)`: a reason when the highest `-rc.N` of `base_version` that `ref`
+    contains already holds every release-impacting change, so a nightly run cuts nothing (D-202).
+
+    A change counts when a commit on the track's paths (`owns`) carries an impact other than `none`,
+    or none that can be read, or when the socket schema floor moved since that release candidate.
+    """
+    last_rc = latest_rc_tag(root, spec, base_version, ref)
+    if last_rc is None:
+        return None, []
+    for commit in list_commits(root, f"{last_rc}..{ref}"):
+        if any(owns(p) for p in commit["files"]) and (
+            commit["missing_or_invalid_impact"] or commit["impact"] != "none"
+        ):
+            return None, []
+    floor, _, floor_errors = check_socket_floor(root, last_rc, ref, spec.name)
+    if floor_errors or floor != "none":
+        return None, floor_errors
+    return f"no release-impacting changes since {last_rc}", []
+
+
 def list_commits(root: Path, rev_range: str) -> list[dict[str, Any]]:
     """Return first-parent commits in `rev_range` (oldest first) with changed files and trailers."""
     shas = git(root, "rev-list", "--first-parent", "--reverse", rev_range).splitlines()
@@ -307,10 +330,25 @@ def plan_track(
     manifest_triple = parse_stable_version(manifest_base)
     assert manifest_triple is not None, f"validated manifest version {manifest_version!r}"
 
+    # The core's archive bundles every connector, and a staging install takes its connectors from
+    # the core's release candidate (D-202): on the rc channel a connector change counts for the
+    # core too. Stable releases keep the tracks apart (D-165).
+    bundles_connectors = channel == "rc" and spec.name == "marmot-agent"
+
+    def owns(path: str) -> bool:
+        return spec.owns_path(path) or (bundles_connectors and any(t.owns_path(path) for t in TRACKS))
+
     last_tag, last_ver, since = find_latest_stable_tag(root, ref, spec)
     if last_tag is None or last_ver is None or since is None:
         # Initial release for this track: ship the manifest version (e.g. 0.1.0).
         next_stable = format_version(manifest_triple)
+        initial_reason = f"initial release (no prior {spec.tag_prefix}* stable tag)"
+        initial_needs = True
+        if channel == "rc":
+            rc_reason, rc_errors = nothing_new_since_rc(root, spec, next_stable, ref, owns)
+            errors.extend(rc_errors)
+            if rc_reason is not None:
+                initial_needs, initial_reason = False, rc_reason
         target_version = (
             f"{next_stable}-rc.{next_rc_number(root, spec, next_stable)}"
             if channel == "rc"
@@ -322,21 +360,21 @@ def plan_track(
             "manifest_version": manifest_version,
             "last_tag": None,
             "last_version": None,
-            "needs_release": True,
-            "reason": f"initial release (no prior {spec.tag_prefix}* stable tag)",
+            "needs_release": initial_needs,
+            "reason": initial_reason,
             "trailer_impact": "none",
             "mechanical_floor": "none",
             "effective_impact": "initial",
             "schema_change": "none",
             "next_stable_version": next_stable,
             "next_version": target_version,
-            "next_tag": f"{spec.tag_prefix}{target_version}",
+            "next_tag": f"{spec.tag_prefix}{target_version}" if initial_needs else None,
             "commits": [],
             "changelog": [],
-        }, []
+        }, errors
 
     all_commits = list_commits(root, f"{since}..{ref}")
-    relevant = [c for c in all_commits if any(spec.owns_path(p) for p in c["files"])]
+    relevant = [c for c in all_commits if any(owns(p) for p in c["files"])]
 
     trailer_impact = "none"
     changelog_entries: list[str] = []
@@ -380,15 +418,10 @@ def plan_track(
         if channel == "rc":
             # A release candidate is cut only when something release-impacting landed after the
             # last one of this version (D-202), so a nightly run with nothing new cuts nothing.
-            last_rc = latest_rc_tag(root, spec, next_stable, ref)
-            if last_rc is not None:
-                since_rc = {c["sha"] for c in list_commits(root, f"{last_rc}..{ref}")}
-                if not any(
-                    c["sha"] in since_rc and (c["missing_or_invalid_impact"] or c["impact"] != "none")
-                    for c in relevant
-                ):
-                    needs_release = False
-                    rc_reason = f"no release-impacting changes since {last_rc}"
+            rc_reason, rc_errors = nothing_new_since_rc(root, spec, next_stable, ref, owns)
+            errors.extend(e for e in rc_errors if e not in errors)
+            if rc_reason is not None:
+                needs_release = False
         reasons = []
         if trailer_impact != "none":
             reasons.append(f"trailers={trailer_impact}")
