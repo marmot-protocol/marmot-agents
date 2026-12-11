@@ -281,10 +281,9 @@ Settled for the pilot by
 the agent's full activity goes only to the owner's two-person chat with it, and to the groups the owner lists in
 the settings; every other chat is sent its words, its turns, what it asks, its errors and its session.
 
-The owner will set a chat's level from the chat, as a setting on its session item, with these two levels
-([D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item),
-[issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5), being built). Still open: whether a chat gets
-more levels than these two, and whether what a chat was not sent can be seen later.
+The owner sets a chat to one of these two levels from the chat, as a setting on its session item, and `default`
+applies the rule above ([D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)). Still open: whether a chat gets more levels than these two, and
+whether what a chat was not sent can be seen later.
 
 ### Q-12 How many events is too many?
 
@@ -294,7 +293,8 @@ activity should be combined, summarised, or sent as short-lived events is open.
 Narrowed by
 [D-136](decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group):
 for the pilot a group is sent the full activity only when the owner lists it, so the question is now about the
-owner's two-person chat and the groups listed.
+owner's two-person chat and the groups listed. The owner can set any chat, their own included, to the reduced set
+from the chat ([D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)), which sends less on a metered connection.
 
 One real number: in four days of one developer's use of Claude Code, a turn averaged about 12 tool calls,
 7 reasoning blocks and 3.5 pieces of text, which is roughly 35 events if each tool call is sent twice. Those
@@ -315,7 +315,8 @@ The summary line is the strongest part. One item that keeps replacing itself ("r
 would cut the volume a great deal, and it fits how items already replace their earlier state.
 
 For the pilot, D-136 settled on two of these: every other chat is sent close to "Final", with the turn's start
-and end and the session besides. The rest needs more product thinking before anything is decided. Points to work
+and end and the session besides. [D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item) lets the owner pick either of the two for any chat. The
+rest needs more product thinking before anything is decided. Points to work
 out:
 
 - **Can the detail be seen, or recovered later?** That matters to people. If a lower level means the detail is

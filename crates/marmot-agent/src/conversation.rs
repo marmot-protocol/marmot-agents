@@ -23,14 +23,14 @@
 //!   its next session (D-101);
 //! - the agent's full activity goes to the owner's two-person chat with it, and to the chats the
 //!   owner lists; every other chat is sent its words and what people there need to answer it
-//!   (D-136);
+//!   (D-136), unless the owner set the chat to one or the other from its session item (D-206);
 //! - a subagent's work goes in its thread, under its `task` item, with NIP-22's tags, once that
 //!   item has gone out; with none sent, it goes in the main chat (D-121, D-122, D-133, D-142);
 //! - a chat is sent a session item as soon as the agent is in it, and every session item shows
 //!   who of the chat's members may prompt and approve; a member that sent a session item is an
 //!   agent, whose messages are never prompts unless the owner listed it (D-175, D-176).
 
-use crate::activity::{self, FullActivity};
+use crate::activity::{self, ACTIVITY, FullActivity, Level};
 use crate::answers::{ANSWERS, Answers};
 use crate::carrier::{self, Asked, Item, SETTLES_MAX, Thread, Unreadable};
 use crate::chat_folder::{FOLDER, FolderRule, LABEL};
@@ -338,6 +338,10 @@ pub struct Saved {
     /// Which messages each group the owner chose for answers, by the core's chat id (D-204).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chat_answers: BTreeMap<String, Answers>,
+    /// How much of the agent's activity the owner set each chat to be sent, by the core's chat
+    /// id; a chat not here is at `default` (D-206).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    activity: BTreeMap<String, Level>,
 }
 
 impl Saved {
@@ -1319,6 +1323,7 @@ impl Conversation {
             .map(|task| format!("{chat}/{}", task.as_str()));
         let turn_open =
             matches!(emitted.event.body(), Body::Session(_)) && self.has_open_turn(&chat);
+        let full_activity = self.full_activity(&group);
         let record = self.saved.items.entry(key.clone()).or_insert_with(|| {
             let (first, first_token, version, thread) =
                 match self.saved.forgotten.iter().position(|f| f.key == key) {
@@ -1370,10 +1375,7 @@ impl Conversation {
         // read yet is decided when the send is taken.
         let settles_here = (emitted.settles.iter())
             .any(|r| (self.saved.pending.get(&r.0)).is_some_and(|p| p.group == group));
-        if self.owners.get(&group) == Some(&false)
-            && !self.activity.includes(&group)
-            && !activity::for_every_chat(&emitted.event, settles_here)
-        {
+        if full_activity == Some(false) && !activity::for_every_chat(&emitted.event, settles_here) {
             let requests: Vec<String> = emitted.settles.iter().map(|r| r.0.clone()).collect();
             let acts = self.settle_for_hidden(&chat, &group, header.turn.as_ref(), &requests);
             self.keep_track(key, open);
@@ -1588,17 +1590,40 @@ impl Conversation {
         }
     }
 
-    /// Whether the group is sent the agent's full activity: the owner's two-person chat with it,
-    /// as MDK last said, and the groups the owner listed (D-136).
+    /// Whether the group is sent the agent's full activity.
     fn sent_everything(&self, group: &GroupKey) -> bool {
-        self.owners.get(group) == Some(&true) || self.activity.includes(group)
+        self.full_activity(group) == Some(true)
+    }
+
+    /// Whether the group is sent the agent's full activity, as far as the core knows: as the
+    /// owner set its chat (D-206), or else, at `default`, the owner's two-person chat with it, as
+    /// MDK last said, and the groups the settings list (D-136). `None` for a chat at `default`
+    /// whose members the core has not read yet, which is decided when its send is taken.
+    fn full_activity(&self, group: &GroupKey) -> Option<bool> {
+        match self.activity_level(group) {
+            Some(level) => Some(level == Level::Full),
+            None if self.activity.includes(group) => Some(true),
+            None => self.owners.get(group).copied(),
+        }
+    }
+
+    /// The level the owner set `group`'s chat to, or `None` at `default` (D-206).
+    fn activity_level(&self, group: &GroupKey) -> Option<Level> {
+        let chat = self.saved.chats.get(group)?;
+        self.saved.activity.get(chat).copied()
     }
 
     /// Whether a queued send is the agent's full activity, by the type of its item: one of the
-    /// core's own, with no item kept for it, is not, and a harness's notice is not when it
-    /// settles something (D-136).
+    /// core's own, with no item kept for it, is not, nor is its liveness status, which keeps its
+    /// own rule (D-199, D-206), and a harness's notice is not when it settles something (D-136).
     fn full_activity_only(&self, queued: &Queued) -> bool {
-        let Some(record) = self.saved.items.get(queued.what.key()) else {
+        let key = queued.what.key();
+        let Some(record) = self
+            .saved
+            .items
+            .get(key)
+            .filter(|_| !self.is_status_key(key))
+        else {
             return false;
         };
         let settles = match &queued.what {
@@ -2591,9 +2616,9 @@ impl Conversation {
         Emitted { event, ..emitted }
     }
 
-    /// Fills in what the core shows in a session item of `group`'s (D-175, D-176, D-196, D-200),
-    /// keeping the rights `last`, its version before, showed while the chat's members are not
-    /// known.
+    /// Fills in what the core shows in a session item of `group`'s (D-175, D-176, D-196, D-200,
+    /// D-204, D-206), keeping the rights `last`, its version before, showed while the chat's
+    /// members are not known.
     fn fill(&self, session: &mut Session, group: &GroupKey, last: Option<&Record>) {
         let before = last.and_then(|r| match r.last.body() {
             Body::Session(s) => s.rights.clone(),
@@ -2621,6 +2646,8 @@ impl Conversation {
                 self.chosen_answers(group),
             ));
         }
+        // In every chat, the owner's two-person chat included (D-206).
+        (session.settings).push(Level::setting(self.activity_level(group)));
         session.label = self.info.label.clone();
         session.owner = (self.info.show_owner).then(|| self.rights.owner.as_str().to_string());
         session.capabilities = Some(SessionCapabilities {
@@ -2680,7 +2707,7 @@ impl Conversation {
         self.queue_versions(&key, &group, event, Vec::new(), None)
     }
 
-    /// A `set` of a setting the core owns (D-200, D-203, D-204): only the owner may change one,
+    /// A `set` of a setting the core owns (D-200, D-203, D-204, D-206): only the owner may change one,
     /// and a change edits the chat's session item at once, settling the request (D-028, D-046).
     fn set_core_setting(
         &mut self,
@@ -2698,6 +2725,9 @@ impl Conversation {
                 }
                 CoreSetting::Answers => {
                     "Only the owner can change which messages the agent answers in a chat."
+                }
+                CoreSetting::Activity => {
+                    "Only the owner can change how much of the agent's activity a chat is sent."
                 }
             };
             let notice = self.notice(&heard.chat.group, chat, "not_allowed", text.into());
@@ -2764,6 +2794,23 @@ impl Conversation {
                     Some(answers) => self.saved.chat_answers.insert(id.clone(), answers),
                     None => self.saved.chat_answers.remove(&id),
                 };
+            }
+            CoreSetting::Activity => {
+                let Some(level) = Level::parse_setting(value) else {
+                    let invalid = refusal(Reason::Invalid, "Choose default, full, or limited.");
+                    return self.refuse_now(heard, chat, invalid);
+                };
+                match level {
+                    Some(level) => self.saved.activity.insert(id.clone(), level),
+                    None => self.saved.activity.remove(&id),
+                };
+                // A chat no longer sent the full activity has what of it MDK was never handed
+                // held back now, as when someone joins the owner's two-person chat; one MDK was
+                // handed is asked after when next tried ([`Conversation::handed_otherwise`]). A
+                // chat sent it from now is sent nothing held back (D-206).
+                if !self.sent_everything(&heard.chat.group) {
+                    self.hold_back(&heard.chat.group);
+                }
             }
         }
         self.show_core_settings(&heard.chat.group, &id, heard.event.clone())
@@ -3299,6 +3346,8 @@ enum CoreSetting {
     Right(Right),
     /// Which messages in a group the agent answers (D-204).
     Answers,
+    /// How much of the agent's activity the chat is sent (D-206).
+    Activity,
 }
 
 impl CoreSetting {
@@ -3306,6 +3355,9 @@ impl CoreSetting {
     fn named(id: &str) -> Option<Self> {
         if id == ANSWERS {
             return Some(Self::Answers);
+        }
+        if id == ACTIVITY {
+            return Some(Self::Activity);
         }
         chat_right_setting(id).map(Self::Right)
     }

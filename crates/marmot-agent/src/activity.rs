@@ -5,11 +5,73 @@
 //! start and end, its approvals and questions, its errors and its session. Its reasoning, tools,
 //! plans, tasks, notices and a subagent's words go to such a chat only when the owner lists it in
 //! the settings, or sets `full_activity = "all"`. The core decides this, not a driver (D-004).
+//!
+//! The owner can set any chat, their own two-person chat included, to one level or the other from
+//! the chat's session item, the setting [`ACTIVITY`]; at `default` the rule above applies (D-206).
 
 use crate::keys::{GroupKey, PubKey};
 use marmot_agent_events::AgentEvent;
-use marmot_agent_events::body::Body;
-use serde::Deserialize;
+use marmot_agent_events::body::{Body, Setting};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The id of the core's own setting on a chat's session item for how much of the agent's activity
+/// the chat is sent, and of a `set` control that changes it (D-206).
+pub const ACTIVITY: &str = "activity";
+
+/// Its value that falls back to the rule of D-136 and the settings file.
+const DEFAULT: &str = "default";
+/// Its value for the agent's full activity.
+const FULL: &str = "full";
+/// Its value for what every chat is sent.
+const LIMITED: &str = "limited";
+
+/// How much of the agent's activity the owner set a chat to be sent (D-206).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Everything the agent does.
+    Full,
+    /// What every chat is sent: its words and what people need to answer it (D-136).
+    Limited,
+}
+
+impl Level {
+    /// Reads a `set` control's value: `Some(None)` for `default`, `None` for no option.
+    pub fn parse_setting(value: &str) -> Option<Option<Self>> {
+        match value {
+            DEFAULT => Some(None),
+            FULL => Some(Some(Self::Full)),
+            LIMITED => Some(Some(Self::Limited)),
+            _ => None,
+        }
+    }
+
+    /// The setting as a chat's session item shows it, at `level`, `None` being `default`.
+    pub fn setting(level: Option<Self>) -> Setting {
+        let value = match level {
+            None => DEFAULT,
+            Some(Self::Full) => FULL,
+            Some(Self::Limited) => LIMITED,
+        };
+        let labels = [
+            (DEFAULT, "Default"),
+            (FULL, "Everything"),
+            (LIMITED, "Words and requests"),
+        ];
+        Setting {
+            id: ACTIVITY.into(),
+            label: "Activity sent".into(),
+            value: Some(value.into()),
+            options: Some(labels.iter().map(|(v, _)| (*v).into()).collect()),
+            option_labels: (labels.iter())
+                .map(|(v, l)| ((*v).into(), (*l).into()))
+                .collect::<BTreeMap<_, _>>(),
+            // The closest the wire has to "the owner's alone", as D-200's settings carry.
+            approve: true,
+        }
+    }
+}
 
 /// Which chats, besides the owner's two-person chat with the agent, are sent its full activity:
 /// the setting `full_activity` (D-136). None by default.

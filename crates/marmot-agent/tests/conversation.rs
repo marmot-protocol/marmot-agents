@@ -6793,3 +6793,234 @@ fn answers_is_shown_in_every_chat_but_a_direct_one() {
     set_answers(&mut talk, &named, "r-every", "every_message");
     the_prompt(talk.heard(heard(named, "m3", FRIEND, "hi")));
 }
+
+// ------------------------------------------------------------------- a chat's activity (D-206)
+
+/// The owner, or `author`, sets `group`'s activity to `value` as `event`, pointing at nothing.
+fn set_activity(chat: Where, event: &str, author: &str, value: &str) -> HeardRequest {
+    set_chat_right(chat, event, author, None, "activity", value)
+}
+
+/// Every request the sends queued for `group` settle, in order, each as often as it is settled.
+fn settled_in_queue(talk: &Conversation, group: &GroupKey) -> Vec<EventKey> {
+    (talk.queued(group).into_iter())
+        .flat_map(|(_, what)| match what {
+            Sending::Item { item, .. } => item.settles,
+            Sending::Words { settles, .. } => settles,
+        })
+        .collect()
+}
+
+// Contract (D-206): every chat's session item, the owner's two-person chat included, offers the
+// owner-only `activity` setting at `default`, with readable labels; at `default` a chat is sent
+// what D-136 sends it, so an upgrade changes nothing. Catches the setting hidden in the owner's
+// chat as D-200's are, and a default that no longer falls back to the settings file.
+#[test]
+fn every_chat_offers_the_activity_setting_at_default() {
+    let mut talk = conversation(Saved::default());
+    let (_, _, dm) = the_item(&mut talk, |t| {
+        t.chat_members(&direct().group, keys(&[AGENT, OWNER]))
+    });
+    let (_, _, team) = the_item(&mut talk, |t| {
+        t.chat_members(&group().group, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    for (item, label) in [(&dm, "owner's chat"), (&team, "group")] {
+        let setting = chat_right_setting_shown(item, "activity").expect(label);
+        assert_eq!(setting.value.as_deref(), Some("default"), "{label}");
+        assert_eq!(
+            setting.options.as_deref(),
+            Some(&["default".into(), "full".into(), "limited".into()][..])
+        );
+        assert!(setting.approve);
+        for option in ["default", "full", "limited"] {
+            assert!(setting.option_labels.contains_key(option), "{option}");
+        }
+    }
+    // At `default`, the group is sent what D-136 sends it.
+    let (mut talk, chat) = prompted_in_group(conversation(Saved::default()));
+    for (event, shown) in every_type() {
+        let name = event.header().item.as_str().to_string();
+        assert_eq!(goes_out(&mut talk, &chat, event), shown, "{name}");
+    }
+}
+
+// Contract (D-206): the owner sets a group to `full`: from the next send it is sent the agent's
+// full activity, native messages included, as a group listed in `full_activity` is; set back to
+// `default` it is sent the reduced set again. The `set` is settled by the chat's session item.
+// Catches the override not reaching the check made when an event is emitted or sent.
+#[test]
+fn a_group_the_owner_sets_to_full_is_sent_everything() {
+    let (mut talk, chat) = prompted_in_group(conversation(Saved::default()));
+    let acts = talk.asked(set_activity(group(), "r-full", OWNER, "full"));
+    let items = items_of(&talk, acts);
+    let [session] = items.as_slice() else {
+        panic!("{items:?}")
+    };
+    assert_eq!(session.settles, vec![EventKey::from("r-full")]);
+    assert_eq!(
+        (chat_right_setting_shown(session, "activity").unwrap().value).as_deref(),
+        Some("full")
+    );
+    for (event, _) in every_type() {
+        let name = event.header().item.as_str().to_string();
+        assert!(goes_out(&mut talk, &chat, event), "{name}");
+    }
+    assert!(goes_out(&mut talk, &chat, denied_turn_end()));
+    assert!(last_sent_native(&talk, &group().group));
+
+    talk.asked(set_activity(group(), "r-default", OWNER, "default"));
+    let reasoning = event("r2", State::Done, Body::Reasoning(body::Reasoning {}));
+    assert!(!goes_out(&mut talk, &chat, reasoning));
+}
+
+// Contract (D-206, the data-saver case of issue 352): the owner sets their own two-person chat to
+// `limited`: it is sent only what every chat is sent, without native messages, while the core's
+// own notices for that chat, such as its liveness status, keep their own rule (D-197). Catches a
+// level that only ever widens, and the owner-only notices following the level.
+#[test]
+fn the_owners_chat_set_to_limited_is_sent_what_every_chat_is() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let g = direct().group;
+    talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
+    talk.asked(set_activity(direct(), "r-limited", OWNER, "limited"));
+    for (event, shown) in every_type() {
+        let name = event.header().item.as_str().to_string();
+        assert_eq!(goes_out(&mut talk, &chat, event), shown, "{name}");
+    }
+    assert!(goes_out(&mut talk, &chat, denied_turn_end()));
+    assert!(!last_sent_native(&talk, &g));
+    let before = talk.queued(&g).len();
+    talk.liveness(&g, body::LivenessStatus::Running, 1000, false);
+    talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
+    assert_eq!(
+        talk.queued(&g).len(),
+        before + 1,
+        "the liveness status still goes to the owner's chat, read at its send too"
+    );
+}
+
+// Contract (D-206, D-136, D-152, D-157): set from `full` to `limited` mid-turn, a chat has every
+// send of the full activity MDK was never handed held back at once, and what it settled settled
+// by the turn; one MDK was handed is never handed again but asked after, and held back only once
+// MDK says it never took it. Each request is settled once. Set back to `full`, the next send goes
+// and nothing held back comes back. Catches a change that skips `hold_back`, a send handed to MDK
+// twice, and a request settled twice.
+#[test]
+fn setting_a_chat_to_limited_mid_turn_holds_back_what_was_not_handed_over() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let g = direct().group;
+    let both = [PubKey::from(AGENT), PubKey::from(OWNER)];
+    talk.members_now(&g, Some(&both));
+    sent(
+        &mut talk,
+        &chat,
+        event("t1", State::Running, turn()),
+        "e-t1",
+    );
+    let r1 = interrupt_taken(&mut talk, "r1");
+    let mut handed = emitted(&chat, event("cmd1", State::Done, command()));
+    handed.settles = vec![r1];
+    talk.emitted(handed);
+    let handed = item_token(&talk, &g);
+    assert!(talk.attempting(&handed, 1), "handed to MDK");
+    let r2 = interrupt_taken(&mut talk, "r2");
+    let mut unsent = emitted(&chat, event("cmd2", State::Done, command()));
+    unsent.settles = vec![r2];
+    talk.emitted(unsent);
+    assert!(queued_keys(&talk, &g).contains(&format!("{chat}/cmd2")));
+
+    talk.asked(set_activity(direct(), "r-limited", OWNER, "limited"));
+    talk.members_now(&g, Some(&both));
+    let queued = queued_keys(&talk, &g);
+    assert!(queued.contains(&format!("{chat}/cmd1")), "{queued:?}");
+    assert!(!queued.contains(&format!("{chat}/cmd2")), "{queued:?}");
+    assert!(
+        talk.handed_otherwise(&handed),
+        "asked after, not handed again"
+    );
+
+    // MDK never took it: held back now, and what it settled settled by the turn.
+    talk.not_kept(&handed);
+    let queued = queued_keys(&talk, &g);
+    assert!(!queued.contains(&format!("{chat}/cmd1")), "{queued:?}");
+    let mut settled = settled_in_queue(&talk, &g);
+    settled.sort();
+    assert_eq!(
+        settled,
+        ["r-limited", "r1", "r2"].map(EventKey::from).to_vec(),
+        "each settled once"
+    );
+
+    let reasoning = event("r3", State::Done, Body::Reasoning(body::Reasoning {}));
+    assert!(!goes_out(&mut talk, &chat, reasoning));
+    talk.asked(set_activity(direct(), "r-full", OWNER, "full"));
+    let queued = queued_keys(&talk, &g);
+    assert!(
+        !queued
+            .iter()
+            .any(|k| k.ends_with("/cmd2") || k.ends_with("/r3"))
+    );
+    let reasoning = event("r4", State::Done, Body::Reasoning(body::Reasoning {}));
+    assert!(goes_out(&mut talk, &chat, reasoning));
+}
+
+// Contract (D-203, D-206, S6): only the owner sets a chat's activity. Anyone else, someone who
+// may prompt, someone who may approve or another agent, is refused `not_allowed` before the core
+// looks at what the request points at, and the level is unchanged. A value outside the options is
+// refused `invalid`. Catches the setting falling through to the harness or to the right to approve.
+#[test]
+fn only_the_owner_may_set_a_chats_activity() {
+    let approver = "approver-key";
+    let peer = "peer-agent-key";
+    let rights = Rights {
+        owner: PubKey::from(OWNER),
+        prompt: Who::People(vec![PubKey::from(FRIEND)]),
+        approve: Who::People(vec![PubKey::from(approver), PubKey::from(peer)]),
+    };
+    let talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights,
+        capabilities(),
+        Saved::default(),
+    );
+    let (mut talk, chat) = prompted_in_group(talk);
+    talk.agent_seen(&group().group, &PubKey::from(peer));
+    for (at, who) in [FRIEND, approver, peer, STRANGER].iter().enumerate() {
+        let mut ask = set_activity(group(), &format!("r-{at}"), who, "full");
+        ask.target = Some(EventKey::from("no-such-item"));
+        let (_, _, item) = the_item(&mut talk, |t| t.asked(ask));
+        assert!(is_refused(&item, "not_allowed"), "{who}");
+    }
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.asked(set_activity(group(), "r-bad", OWNER, "everything"))
+    });
+    assert!(is_refused(&item, "invalid"));
+    let tool = event("cmd", State::Running, command());
+    assert!(!goes_out(&mut talk, &chat, tool), "still limited");
+}
+
+// Contract (D-203, D-206): a chat's activity level is kept in the core's saved state and holds
+// after a restart, with no new version of the session item on the first read of its members.
+// Catches a level kept only in memory.
+#[test]
+fn a_chats_activity_level_survives_a_restart() {
+    let (mut talk, chat) = prompted_in_group(conversation(Saved::default()));
+    let members_all = keys(&[AGENT, OWNER, FRIEND]);
+    let (_, key, _) = the_item(&mut talk, |t| {
+        t.chat_members(&group().group, members_all.clone())
+    });
+    talk.sent(&key, EventKey::from("es1"));
+    let mut ask = set_activity(group(), "r-full", OWNER, "full");
+    ask.target = Some(EventKey::from("es1"));
+    let (_, edited, edit) = the_item(&mut talk, |t| t.asked(ask));
+    assert_eq!((edited, edit.version), (key, 2));
+    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+
+    let mut again = conversation(saved);
+    assert!(again.chat_members(&group().group, members_all).is_empty());
+    let tool = event("cmd", State::Running, command());
+    assert!(goes_out(&mut again, &chat, tool));
+}
