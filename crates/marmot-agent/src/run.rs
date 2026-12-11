@@ -40,6 +40,7 @@ use crate::marmot::{
     Side, Subscribed,
 };
 use crate::socket::SocketDriver;
+use crate::updates::{self, Failed, GitHub, Releases};
 use crate::welcome::Welcome;
 use marmot_agent_driver::{Action, Driver, Output, Prompt, Reason, Refusal, SendFile};
 use marmot_agent_events::body::LivenessStatus;
@@ -479,12 +480,18 @@ enum Woke {
     Downloaded(DownloadEnded),
     /// A live event from the Marmot side.
     Marmot(Live),
+    /// The update check ended (D-210).
+    Checked(Checked),
     /// The core is asked to stop.
     Stop,
 }
 
 /// How many things the core's loop waits for: the variants of [`Woke`].
-const WAITS: usize = 7;
+const WAITS: usize = 8;
+
+/// How an update check ended: the newest stable release by tag prefix, or why there is none, or
+/// the task's end when it was stopped.
+type Checked = Result<Result<BTreeMap<String, String>, Failed>, tokio::task::JoinError>;
 
 /// The core: MDK, a driver, and the conversation. It reaches MDK through [`Side`], which
 /// [`Marmot`] is, so a simulator can stand in for MDK.
@@ -562,6 +569,12 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// Whether the driver refused a prompt as one that has ended: nothing more is read for it,
     /// and what it still has is taken until it ends (D-139, D-180).
     gone: bool,
+    /// Where the update check lists the releases: GitHub, unless a test stands in (D-210).
+    releases: Arc<dyn Releases>,
+    /// The update check under way, as a task of its own, so a slow network holds up nothing.
+    checking: tokio::task::JoinSet<Result<BTreeMap<String, String>, Failed>>,
+    /// When the next update check is due, while the check is on and has a chat to report in.
+    next_check: Option<Instant>,
     /// Faults put back for the simulator, to show its checks find them: none in use.
     #[cfg(feature = "sim-bugs")]
     bugs: Bugs,
@@ -641,6 +654,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         .with_activity(config.full_activity.clone())
         .with_chat_rights(config.allow_chat_rights)
         .with_answers(config.answers)
+        .with_update_check(
+            config.update_check,
+            updates::running(driver.connector().as_ref()),
+        )
         .with_info(AgentInfo {
             version: driver.harness().version,
             label: config.label.clone(),
@@ -690,6 +707,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             members_again: false,
             welcome: config.welcome.clone().filter(|w| !w.sent()),
             gone: false,
+            releases: Arc::new(GitHub),
+            checking: tokio::task::JoinSet::new(),
+            next_check: None,
             #[cfg(feature = "sim-bugs")]
             bugs: Bugs::default(),
         }
@@ -711,6 +731,12 @@ impl<D: Driver, M: Side> Core<D, M> {
     fn sharing_reads(mut self, reads: Arc<tokio::sync::Semaphore>) -> Self {
         self.files.reads = reads;
         self.files.owns_reads = false;
+        self
+    }
+
+    /// Lists the releases for the update check from `releases`, in place of GitHub: for the tests.
+    pub fn checking_releases(mut self, releases: Arc<dyn Releases>) -> Self {
+        self.releases = releases;
         self
     }
 
@@ -855,6 +881,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 });
                 let uploads = &mut self.files.uploading;
                 let downloads = &mut self.downloads.running;
+                let checking = &mut self.checking;
                 let mut live = pin!(self.marmot.next(&mut events));
                 let mut stop = stop.as_mut();
                 // A wait that used up tokio's budget for the task leaves the waits after it none
@@ -877,6 +904,10 @@ impl<D: Driver, M: Side> Core<D, M> {
                                 _ => Poll::Pending,
                             },
                             5 => live.as_mut().poll(cx).map(Woke::Marmot),
+                            6 => match checking.poll_join_next(cx) {
+                                Poll::Ready(Some(done)) => Poll::Ready(Woke::Checked(done)),
+                                _ => Poll::Pending,
+                            },
                             _ => stop.as_mut().poll(cx).map(|()| Woke::Stop),
                         };
                         if woke.is_ready() {
@@ -894,6 +925,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 Woke::Tick => {
                     self.settle_overdue().await?;
                     self.heartbeat().await?;
+                    self.check_updates().await?;
                     let joined = self.reconcile_invitations().await?;
                     if joined || self.members_again {
                         self.show_rights().await?;
@@ -930,6 +962,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.catch_up().await?;
                 }
                 Woke::Marmot(Live::Closed) => break,
+                Woke::Checked(checked) => self.checked(checked).await?,
                 Woke::Stop => {
                     self.clean_stop = true;
                     break;
@@ -1312,6 +1345,77 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.carry_out(acts).await
     }
 
+    /// Starts the update check when it is due, on the core's tick (D-210). Off, it makes no
+    /// request, stops one under way, and takes what an earlier check found off the status notice.
+    /// On, it asks only while there is an owner's two-person chat to report in: shortly after
+    /// start, past the status notice's start grace, then once a day, and never sooner after the
+    /// last time than [`updates::GAP`], across restarts.
+    async fn check_updates(&mut self) -> Result<(), Unsaved> {
+        if !self.conversation.checks_updates() {
+            self.checking.abort_all();
+            self.next_check = None;
+            self.conversation.forget_releases();
+            return self.show_updates().await;
+        }
+        if self.next_heartbeat.is_empty() || !self.checking.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let since = unix_now().saturating_sub(self.conversation.checked_at());
+        let gap = updates::GAP.saturating_sub(Duration::from_secs(since));
+        let due = *(self.next_check).get_or_insert((self.started + updates::FIRST).max(now + gap));
+        if due > now {
+            return Ok(());
+        }
+        self.next_check = Some(now + updates::EVERY);
+        self.conversation.checking(unix_now());
+        self.save()?;
+        let (releases, tracks) = (self.releases.clone(), self.conversation.update_tracks());
+        self.checking
+            .spawn(async move { updates::newest(releases.as_ref(), &tracks).await });
+        Ok(())
+    }
+
+    /// Takes what an update check found, and edits the status notice where it now shows other
+    /// updates (D-210). A check that failed changes nothing, and the next is made a day later.
+    async fn checked(&mut self, checked: Checked) -> Result<(), Unsaved> {
+        match checked {
+            // One that ended as the owner turned the check off, before the tick stopped it.
+            Ok(_) if !self.conversation.checks_updates() => Ok(()),
+            Ok(Ok(newest)) => {
+                self.conversation.found_releases(newest);
+                self.save()?;
+                self.show_updates().await
+            }
+            Ok(Err(failed)) => {
+                // Its kind only (D-071).
+                eprintln!(
+                    "marmot-agent: the update check failed ({failed:?}); it is made again in a day"
+                );
+                Ok(())
+            }
+            // Stopped, as the check was turned off.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Edits the status notice in each owner's two-person chat whose updates are out of date, once
+    /// its first version of this run is due: before, a core that fails on every start would edit
+    /// it (D-199), and that version shows them anyway.
+    async fn show_updates(&mut self) -> Result<(), Unsaved> {
+        if self.started.elapsed() < START_GRACE {
+            return Ok(());
+        }
+        let groups: Vec<GroupKey> = self.next_heartbeat.keys().cloned().collect();
+        for group in groups {
+            if self.conversation.status_out_of_date(&group) {
+                self.send_liveness(&group, LivenessStatus::Running, false)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads what was stored for each group after its mark: what arrived while the core was down,
     /// while it fell behind, or with no notice. A group with no mark starts where
     /// [`Core::start_of`] says. A group waiting to be read again is left to its time. When MDK
@@ -1620,7 +1724,16 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
         let acts = match self.marmot.incoming(message).await {
             Ok(Some(Incoming::Heard(heard))) => self.conversation.heard(heard),
-            Ok(Some(Incoming::Asked(asked))) => self.conversation.asked(asked),
+            Ok(Some(Incoming::Asked(asked))) => {
+                let acts = self.conversation.asked(asked);
+                // A check the owner just turned off stops now, before the `set` is settled, so no
+                // page of it is asked for after (D-210).
+                if !self.conversation.checks_updates() {
+                    self.checking.abort_all();
+                    self.next_check = None;
+                }
+                acts
+            }
             Ok(Some(Incoming::SessionItem(member))) => {
                 self.conversation.agent_seen(&group, &member);
                 Vec::new()

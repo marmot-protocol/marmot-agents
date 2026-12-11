@@ -3239,6 +3239,7 @@ dependencies = [
  "marmot-app",
  "nostr-relay-builder",
  "proptest",
+ "reqwest",
  "rusqlite",
  "rustix",
  "schemars 1.2.3",

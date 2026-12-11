@@ -6052,6 +6052,7 @@ fn liveness_status_item_coalesces_rolls_back_on_growth_and_is_never_forgotten() 
                     status: body::LivenessStatus::Running,
                     updated_at: 1000,
                     heartbeat_secs: 900,
+                    updates: Vec::new(),
                 })
     ));
     talk.sent(&key, EventKey::from("e-status-1"));
@@ -6081,8 +6082,102 @@ fn liveness_status_item_coalesces_rolls_back_on_growth_and_is_never_forgotten() 
                     status: body::LivenessStatus::Stopped,
                     updated_at: 2000,
                     heartbeat_secs: 900,
+                    updates: Vec::new(),
                 })
     ));
+}
+
+// ----------------------------------------------------------- the update check (D-203, D-210)
+
+/// `author` sets the update check in `chat` to `value` as `event`, pointing at nothing.
+fn set_update_check(chat: Where, event: &str, author: &str, value: &str) -> HeardRequest {
+    set_chat_right(chat, event, author, None, "update_check", value)
+}
+
+// Contract (D-203, D-210): the update check is a setting for the whole agent, shown in the owner's
+// two-person chat alone, off at `default` as the settings file has it, and the owner's alone to
+// change. Catches the setting offered in a group, where others would see it, and a default that
+// turns the check on.
+#[test]
+fn the_update_check_is_offered_in_the_owners_chat_alone_and_off_by_default() {
+    let mut talk = conversation(Saved::default());
+    talk.members_now(&direct().group, Some(&keys(&[AGENT, OWNER])));
+    let (_, _, dm) = the_item(&mut talk, |t| {
+        t.chat_members(&direct().group, keys(&[AGENT, OWNER]))
+    });
+    let (_, _, team) = the_item(&mut talk, |t| {
+        t.chat_members(&group().group, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    let setting = chat_right_setting_shown(&dm, "update_check").expect("in the owner's chat");
+    assert_eq!(setting.value.as_deref(), Some("default"));
+    assert_eq!(
+        setting.options.as_deref(),
+        Some(&["default".into(), "on".into(), "off".into()][..])
+    );
+    assert_eq!(setting.option_labels["default"], "Default (off)");
+    assert!(setting.owner_only && setting.approve);
+    assert!(chat_right_setting_shown(&team, "update_check").is_none());
+    assert!(!talk.checks_updates());
+}
+
+// Contract (D-203, D-210, S6): only the owner turns the update check on, and only in their own
+// chat with the agent. Anyone else, someone who may approve and another agent included, is
+// refused `not_allowed` before the core looks at what the request points at; the owner in a group
+// is refused `invalid`, as is a value outside the options. A change edits the owner's chat's
+// session item, settling the `set`, and holds after a restart. Catches the setting falling through
+// to the harness or to the right to approve, and a choice kept only in memory.
+#[test]
+fn only_the_owner_turns_the_update_check_on_in_their_own_chat() {
+    let (approver, peer) = ("approver-key", "peer-agent-key");
+    let rights = Rights {
+        owner: PubKey::from(OWNER),
+        prompt: Who::People(vec![PubKey::from(FRIEND)]),
+        approve: Who::People(vec![PubKey::from(approver), PubKey::from(peer)]),
+    };
+    let mut talk = Conversation::new(
+        PubKey::from(AGENT),
+        "codex",
+        rights,
+        capabilities(),
+        Saved::default(),
+    );
+    let dm = direct();
+    talk.members_now(&dm.group, Some(&keys(&[AGENT, OWNER])));
+    let (_, key, _) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER]))
+    });
+    talk.sent(&key, EventKey::from("es-dm"));
+    talk.agent_seen(&group().group, &PubKey::from(peer));
+    for (at, who) in [FRIEND, approver, peer, STRANGER].iter().enumerate() {
+        let mut ask = set_update_check(group(), &format!("r-{at}"), who, "on");
+        ask.target = Some(EventKey::from("no-such-item"));
+        let (_, _, item) = the_item(&mut talk, |t| t.asked(ask));
+        assert!(is_refused(&item, "not_allowed"), "{who}");
+    }
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.asked(set_update_check(group(), "r-group", OWNER, "on"))
+    });
+    assert!(is_refused(&item, "invalid"), "not in a group");
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.asked(set_update_check(dm.clone(), "r-bad", OWNER, "daily"))
+    });
+    assert!(is_refused(&item, "invalid"));
+    assert!(!talk.checks_updates());
+
+    let (_, edited, edit) = the_item(&mut talk, |t| {
+        t.asked(set_update_check(dm.clone(), "r-on", OWNER, "on"))
+    });
+    assert_eq!((edited, edit.version), (key, 2));
+    assert_eq!(edit.settles, vec![EventKey::from("r-on")]);
+    let shown = chat_right_setting_shown(&edit, "update_check").unwrap();
+    assert_eq!(shown.value.as_deref(), Some("on"));
+    assert!(talk.checks_updates());
+
+    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    assert!(
+        conversation(saved).checks_updates(),
+        "kept across a restart"
+    );
 }
 
 fn set_chat_right(

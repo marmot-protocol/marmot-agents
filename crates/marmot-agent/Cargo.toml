@@ -34,6 +34,9 @@ rustix = { version = "1", features = ["fs"] }
 marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "348f1aee96a2c751fc6a0aabd2b6f0bf09765de1" }
 marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "348f1aee96a2c751fc6a0aabd2b6f0bf09765de1" }
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "348f1aee96a2c751fc6a0aabd2b6f0bf09765de1" }
+# The update check asks GitHub for the releases (D-210): MDK's HTTP client, at its version, with
+# TLS checked against the usual roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # MDK's SQLite, which is SQLCipher, started on one thread before MDK opens a database
 # (`marmot::start_sqlite`). The version is MDK's, so it is the same library.
 rusqlite = { version = "0.41.0", default-features = false }

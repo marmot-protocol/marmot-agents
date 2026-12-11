@@ -21,8 +21,8 @@ pub mod lines;
 pub mod wire;
 
 use marmot_agent_driver::{
-    Answer, Capabilities, ChatId, Control, Driver, Emitted, Harness, MessageId, Output, Prompt,
-    Reason, Refusal, RequestId, SendFile,
+    Answer, Capabilities, ChatId, Connector, Control, Driver, Emitted, Harness, MessageId, Output,
+    Prompt, Reason, Refusal, RequestId, SendFile,
 };
 use marmot_agent_events::AgentEvent;
 use marmot_agent_events::body::Body;
@@ -204,6 +204,8 @@ pub struct SocketDriver {
     writer: OwnedWriteHalf,
     harness: Harness,
     capabilities: Capabilities,
+    /// The connector's name and release, as its hello gives them, for the update check (D-210).
+    connector: Option<Connector>,
     /// The folder the harness works in when a chat chose none, when the connector states one in
     /// its hello (D-101).
     folder: Option<PathBuf>,
@@ -302,6 +304,11 @@ impl SocketDriver {
                 .to_string(),
             version: params["harness"]["version"].as_str().map(String::from),
         };
+        // Read leniently, as the harness is: the hello's schema checks what this repository's
+        // connectors send.
+        let connector = wire::Connector::deserialize(&params["connector"])
+            .ok()
+            .map(|wire::Connector { name, version }| Connector { name, version });
         let welcome = wire::WelcomeMessage {
             jsonrpc: wire::JsonRpc::V2,
             id,
@@ -320,6 +327,7 @@ impl SocketDriver {
             writer,
             harness,
             capabilities,
+            connector,
             folder,
             next_id: 0,
             held: VecDeque::new(),
@@ -605,6 +613,10 @@ impl Driver for SocketDriver {
 
     fn folder(&self) -> Option<PathBuf> {
         self.folder.clone()
+    }
+
+    fn connector(&self) -> Option<Connector> {
+        self.connector.clone()
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {

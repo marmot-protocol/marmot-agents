@@ -47,6 +47,16 @@ pub struct Harness {
     pub version: Option<String>,
 }
 
+/// A program that drives the harness apart from the core, such as a connector on the socket, and
+/// its release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connector {
+    /// Its name, such as `marmot-agent-claude-code`.
+    pub name: String,
+    /// Its release version.
+    pub version: String,
+}
+
 /// An agent event, as a driver hands it to the core, with what it follows from.
 #[derive(Clone, PartialEq)]
 pub struct Emitted {
@@ -224,6 +234,12 @@ pub trait Driver: Send {
     /// it. `None`, the default, for a harness that keeps a workspace of its own, such as a gateway:
     /// the core then offers no such setting and names no folder.
     fn folder(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// The program of its own the driver is, and its release, for the update check (D-210).
+    /// `None`, the default, for a driver built into the core, which ships with it.
+    fn connector(&self) -> Option<Connector> {
         None
     }
 

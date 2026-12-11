@@ -174,6 +174,11 @@ Built on 2026-11-21 while fixing the known gaps of [testing and verification](ve
   `status` (`"running"` or `"stopped"`), `updated_at` (Unix seconds) and `heartbeat_secs` (`900`). It never alerts,
   and an app treats a `"running"` status older than `heartbeat_secs` (plus grace) as stale after a crash,
   crash-looping harness, or offline host.
+- **`updates` in the status notice's `liveness`** (2026-12-11, [D-210](../decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice), provisional).
+  With the owner's update check on, `liveness` carries an optional `updates` list naming what has a newer stable
+  release: each entry's `name` (`marmot-agent`, or the connector's name from its hello), `running` and `newest`
+  versions. The plain content adds each by its release tag, as in `"Running · v0.2.0 available"`. Left out when
+  nothing is behind; an older app reads the rest as before.
 - **The core's close of an item whose closing version was dropped** (2026-11-22). When MDK refuses an item's
   closing version, or the core gives it up after its tries, and nothing later of the item is queued, the core
   sends the item's next version itself, so the chat does not show it open for good: the item's ids, its final

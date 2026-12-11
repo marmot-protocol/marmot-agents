@@ -2194,6 +2194,13 @@
           "format": "uint64",
           "minimum": 0,
           "description": "How often the core refreshes this item while running, in whole seconds. An app treats a\n`running` status whose `updated_at` is older than `heartbeat_secs` (plus grace for clock\nskew and relay delivery) as stale — the core crashed or its machine went offline."
+        },
+        "updates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Update"
+          },
+          "description": "What has a newer stable release than the one running, the core or its connector, when the\nowner turned the update check on (D-210). Left out when nothing does."
         }
       },
       "required": [
@@ -2218,6 +2225,30 @@
         }
       ],
       "description": "Whether the agent's core is running or stopped cleanly (D-197)."
+    },
+    "Update": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The program: `marmot-agent` for the core, which the built-in drivers ship inside, or a\nconnector's name as its hello gives it, such as `marmot-agent-claude-code`."
+        },
+        "running": {
+          "type": "string",
+          "description": "The version running."
+        },
+        "newest": {
+          "type": "string",
+          "description": "The newest stable release's version."
+        }
+      },
+      "required": [
+        "name",
+        "running",
+        "newest"
+      ],
+      "description": "A program of the agent's that has a newer stable release than the one running (D-210).",
+      "unevaluatedProperties": false
     },
     "Error": {
       "type": "object",

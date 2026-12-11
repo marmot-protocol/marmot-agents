@@ -28,6 +28,9 @@
 //! label = "laptop"                     # tells two installs of one harness apart, shown in the
 //!                                      # chat's session item; none by default (D-175)
 //! show_owner = false                   # true: the session item names the owner's key (D-175)
+//! update_check = false                 # true: ask GitHub about once a day for newer releases;
+//!                                      # what the owner's chat's `update_check` setting falls
+//!                                      # back to (D-210)
 //!
 //! [codex]                              # Codex, built in; or, for a connector on the socket,
 //! cwd = "/home/me/work"                # an empty [connector] section in its place
@@ -126,6 +129,11 @@ pub struct Config {
     /// Whether each chat's session item names the owner, by key. Off by default (D-175).
     #[serde(default)]
     pub show_owner: bool,
+    /// Whether the core checks for newer releases, about once a day, where the owner has not
+    /// chosen in their two-person chat with the agent. Off by default: each check tells GitHub
+    /// that this machine runs an agent (D-210).
+    #[serde(default)]
+    pub update_check: bool,
     /// Codex, when the agent is Codex, built in.
     #[serde(default)]
     pub codex: Option<CodexConfig>,
