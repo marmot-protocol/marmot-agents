@@ -290,7 +290,7 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   here send and read only what the core does; the core itself stays lenient, and OpenClaw no longer sends the
   fields the core passes over ([D-115](decisions.md#d-115-the-sockets-schema-is-made-from-the-cores-own-types-and-checks-this-repositorys-connectors)).
 - Four tracks (`marmot-agent`, `claude-code`, `openclaw`, `hermes`) are versioned separately with real SemVer
-  versions (`0.1.0`) and declare `socketProtocol` (`marmot.agent-control.v3`). CI guards version consistency and
+  versions and declare `socketProtocol` (`marmot.agent-control.v3`). CI guards version consistency and
   protocol alignment on every run and checks direction-aware compatibility of `fixtures/socket/schema.json` on pull
   requests (`tools/ci/check_socket_compat.py`). `.github/workflows/release.yml` ships each track on its own tag
   (`v*`, `claude-code-v*`, `openclaw-v*`, `hermes-v*`, protected against deletion/updates/unsigned pushes by ruleset
