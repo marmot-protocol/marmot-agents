@@ -2,8 +2,13 @@
 """Path-aware SemVer release planner for the four release tracks (D-165, #222).
 
 Maps landed commits on a target ref (default `HEAD`, e.g. `origin/canary`) since each track's last
-reachable stable tag to the tracks they affect, combining `Release-Impact:` commit trailers (D-162)
-with a mechanical floor on `fixtures/socket/schema.json` changes (D-165):
+stable release to the tracks they affect, combining `Release-Impact:` commit trailers (D-162) with a
+mechanical floor on `fixtures/socket/schema.json` changes (D-165). The last stable release is the
+highest stable tag that shares history with the ref and is not newer than its manifest version, and
+the commits counted are those after its merge-base with the ref, since stable tags live on
+`release/vX.Y` branches the trunk does not contain (D-202). On the rc channel, a track with nothing
+release-impacting since its last release candidate plans none, and the core counts connector changes,
+whose code its archive bundles:
 
 - `marmot-agent` (tag `vX.Y.Z`): `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
   `crates/`, `install/`, `tools/pi/`, `tools/goose/`, `fixtures/socket/`
