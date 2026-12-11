@@ -8,6 +8,8 @@
 //! prompt = "owner"                     # or "everyone", or { people = ["<hex>", ...] }
 //! approve = "owner"                    # the same choices
 //! allow_chat_rights = true             # false: forbid per-chat prompt/approve overrides from the chat (D-200)
+//! answers = "mentions"                 # or "every_message": what a group's `answers` setting
+//!                                      # falls back to; the owner chooses per group (D-204)
 //! invite = ["<hex>"]                   # besides the owner, who may add the agent to a group
 //! white_noise = true                   # false: only the relays above, for a local try
 //! allow_loopback_relays = false        # true: relays on this machine may be used
@@ -52,6 +54,7 @@
 //! ```
 
 use crate::activity::FullActivity;
+use crate::answers::Answers;
 use crate::keys::{PubKey, public_key_hex};
 use crate::rights::{Rights, Who};
 use marmot_agent_codex::{ApprovalPolicy, Sandbox, Setup};
@@ -82,6 +85,10 @@ pub struct Config {
     /// On by default; set `false` to keep rights strictly in this file.
     #[serde(default = "yes")]
     pub allow_chat_rights: bool,
+    /// Which messages a group's agent answers where the owner has not chosen for that group
+    /// (D-204): mentions and replies by default (D-075).
+    #[serde(default)]
+    pub answers: Answers,
     /// Who, besides the owner, may add the agent to a group.
     #[serde(default)]
     pub invite: Vec<PubKey>,

@@ -241,6 +241,15 @@ The folder is the one setting the core holds itself rather than the harness. For
 `folder` to each session item, marked as needing the right to approve, and a `set` of it starts the chat's next
 session in the new folder; how, in [the drivers page](drivers.md#a-chats-folder) (built, provisional).
 
+The core also holds settings that only the owner may change, whatever rights others hold
+([D-203](../decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)):
+`prompt` and `approve`, who may prompt and approve in that chat
+([D-200](../decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone)),
+and, in a group, `answers`, whether the agent answers only mentions and replies or every message from those who may
+prompt ([D-204](../decisions.md#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)).
+Each offers `default`, which falls back to the settings file. A `set` of one never reaches the driver: the core
+applies it and edits the session item, settling the request.
+
 ### 10. Late and repeated events
 
 An answer or a control can arrive long after it was sent, for example when the agent's machine was off.

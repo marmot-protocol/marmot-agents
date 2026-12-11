@@ -17,6 +17,9 @@ This page describes what is built; the decisions it links to say why.
 - **In your two-person chat,** every message is for it.
 - **In a group,** mention it, or reply to one of its messages
   ([D-075](decisions.md#d-075-in-a-group-the-agent-answers-when-mentioned-or-replied-to-in-a-direct-chat-always)).
+  You alone can set a group to **Every message** in its session settings ("Answers in this group"): then each
+  message from someone who may prompt there is for it too, and others' messages are passed over in silence
+  ([D-204](decisions.md#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)).
 - **Approvals and questions** appear in the chat with their choices. Tap one to answer. An answer from someone
   without the right is refused, with the reason.
 - **To stop it,** tap **Stop** while it works. **New session**, in its session controls, starts over with an
@@ -56,6 +59,8 @@ They are in `~/.local/share/marmot-agent/agents/<name>/settings.toml` (under `$X
 
 - `prompt` and `approve`: who besides you may prompt it or approve, as `{ people = ["<hex>"] }` or `"everyone"`.
 - `invite`: who besides you may add it to a group.
+- `answers = "every_message"`: every group left at **Default** answers every message from those who may prompt;
+  `"mentions"`, the default, keeps mentions and replies.
 - `label = "laptop"`: a name for this install, shown in each chat's session item; `show_owner = true` names you
   there, by key
   ([D-175](decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)).

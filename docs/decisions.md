@@ -1389,6 +1389,10 @@ anyone in a chat. In a direct chat there is nobody else to address.
 
 Decided 2026-11-21. The project owner gave this rule.
 
+Replaced in part by [D-204](#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt): the
+owner can set a group to `every_message`, where an ordinary message from someone who may prompt there is for the
+agent too, and one from anyone else is passed over in silence. Mentions and replies stay the default.
+
 ## D-076 The tags of kinds 1201 and 1202
 
 **Decision.** Agent items, their edits, and answers and controls carry the tags in
@@ -4843,3 +4847,44 @@ of its activity a chat is sent ([issue 5](https://github.com/marmot-protocol/mar
 [issue 352](https://github.com/marmot-protocol/marmot-agents/issues/352) folded in).
 
 Decided 2026-12-11 by the project owner.
+
+## D-204 The owner can set a group to answer every message from those who may prompt
+
+**Decision.** Following [D-203](#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item),
+each group's session item carries a setting the core owns, `answers` (label "Answers in this group"), with options
+`default`, `mentions` and `every_message`, changed with kind 1202 `set` by the owner alone.
+
+- **`mentions`** is [D-075](#d-075-in-a-group-the-agent-answers-when-mentioned-or-replied-to-in-a-direct-chat-always)
+  as it was: a message is for the agent only when it mentions the agent or replies to one of its messages.
+- **`every_message`** makes an ordinary message in that group a prompt too, but only when its author holds the
+  right that message needs there, with the chat's overrides
+  ([D-200](#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone)) applied.
+  An unaddressed message from anyone else is passed over in silence, with no `not_allowed` notice; a mention or a
+  reply from them is refused as before. Another agent's messages never become prompts without a mention or a reply,
+  even when the owner listed it by key
+  ([D-175](#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)).
+  A message during a turn goes to the harness as any prompt does
+  ([D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). Who may prompt and approve is unchanged.
+- **`default`** falls back to a new optional key in the settings file, `answers = "mentions"` or
+  `"every_message"`, itself `mentions` when absent, so an upgrade changes nothing.
+- **The owner alone.** Anyone else, someone who holds the right to approve and another agent included, is refused
+  with `not_allowed` before the target is looked at, as D-200 does. The agent is never asked to change it and has no
+  way to (D-203).
+- **Kept and shown.** The core keeps the choice per chat in its saved state, across restarts and without resetting
+  the chat's session; it takes effect for the next message, and a valid change edits the chat's session item at
+  once, settling the `set` ([D-028](#d-028-an-answer-or-a-control-is-a-request-and-the-agents-reply-settles-it),
+  [D-046](#d-046-a-setting-change-is-an-edit-and-a-notice-only-when-nobody-asked-for-it)). The setting is shown only in a chat of more than two
+  members, where it changes something, and appears when a chat grows into a group; a direct chat answers every
+  message whatever it says. Other groups are untouched.
+- **The gateways.** The OpenClaw and Hermes plugins already hand their gateway every message the core lets through
+  as one meant for the agent, and leave the choice to the core, so neither changes.
+
+**Why.** Some groups exist to work with the agent, and there a mention on every message is friction (issue
+[354](https://github.com/marmot-protocol/marmot-agents/issues/354)). Keeping mentions as the default, and the choice
+per group and the owner's alone, leaves every other group as D-075 has it. Passing over an unaddressed message from
+someone without the right, rather than refusing it, keeps an agent from answering a conversation that was not for
+it; letting another agent's ordinary messages through would start two agents answering each other.
+
+Decided 2026-12-11 by the project owner: the setting, its owner-only control and the silent rule. The setting's
+label and the labels of its options ([D-201](#d-201-session-settings-carry-optional-display-labels-alongside-raw-wire-option-values)),
+which apps show, and showing it only in chats of more than two members, are provisional, chosen by the builder.
