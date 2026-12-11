@@ -4186,6 +4186,9 @@ class PutBack(unittest.TestCase):
             self.assertIn("Run this again", ran.stderr)
 
 
+BUNDLED_CONNECTOR_VERSION = "0.1.0"
+
+
 class Download(unittest.TestCase):
     """The default: a release download, checked against its SHA256SUMS."""
 
@@ -4201,16 +4204,25 @@ class Download(unittest.TestCase):
             check=True, capture_output=True,
         )
         asset = folder / f"marmot-agent-{target}.tar.gz"
+        repack = m.dir / "repack-core"
+        shutil.rmtree(repack, ignore_errors=True)
+        repack.mkdir(parents=True)
+        subprocess.run(["tar", "-xzf", str(asset), "-C", str(repack)], check=True)
+        tree = repack / f"marmot-agent-{target}"
+        # The tests below compare standalone connector releases with the connector bundled in the
+        # core archive, so the bundled one carries a fixed version, whatever the checkout's is.
+        for rel in ("packages/claude-code/package.json", "packages/openclaw/package.json"):
+            pkg = tree / rel
+            if pkg.exists():
+                data = json.loads(pkg.read_text())
+                data["version"] = BUNDLED_CONNECTOR_VERSION
+                pkg.write_text(json.dumps(data, indent=2) + "\n")
         if strip_schema:
-            repack = m.dir / "repack-core"
-            shutil.rmtree(repack, ignore_errors=True)
-            repack.mkdir(parents=True)
-            subprocess.run(["tar", "-xzf", str(asset), "-C", str(repack)], check=True)
-            schema = repack / f"marmot-agent-{target}/fixtures/socket/schema.json"
+            schema = tree / "fixtures/socket/schema.json"
             if schema.exists():
                 schema.unlink()
-            subprocess.run(["tar", "-czf", str(asset), "-C", str(repack), f"marmot-agent-{target}"], check=True)
-            shutil.rmtree(repack)
+        subprocess.run(["tar", "-czf", str(asset), "-C", str(repack), f"marmot-agent-{target}"], check=True)
+        shutil.rmtree(repack)
         digest = hashlib.sha256(asset.read_bytes()).hexdigest()
         if tamper:
             digest = ("0" if digest[0] != "0" else "1") + digest[1:]

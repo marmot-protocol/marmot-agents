@@ -1,6 +1,6 @@
 {
   "name": "marmot-agent-claude-code",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "The Claude Code driver for marmot-agent: runs Claude Code and connects it to the core over the local socket",
   "license": "MIT",
