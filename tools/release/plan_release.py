@@ -119,19 +119,20 @@ def max_impact(a: str, b: str) -> str:
 
 
 def find_latest_stable_tag(
-    root: Path, ref: str, spec: TrackSpec
+    root: Path, ref: str, spec: TrackSpec, ceiling: tuple[int, int, int]
 ) -> tuple[str | None, tuple[int, int, int] | None, str | None]:
-    """Return `(tag_name, (major, minor, patch), since)` for the track's highest stable tag that
-    shares history with `ref`.
+    """Return `(tag_name, (major, minor, patch), since)` for the track's highest stable tag, no newer
+    than `ceiling` (the line's manifest version), that shares history with `ref`.
 
     A stable tag cut on a `release/vX.Y` branch (D-202) is not reachable from the trunk; `since` is
-    then the commit the branch left the trunk at, so the plan counts only what landed after it.
+    then the commit the branch left the trunk at, so the plan counts only what landed after it. The
+    ceiling keeps a release branch on its own line when a newer line has shipped.
     """
     tags = git(root, "tag", "--list", f"{spec.tag_prefix}*").splitlines()
     candidates: list[tuple[tuple[int, int, int], str]] = []
     for tag in tags:
         ver = parse_stable_version(tag[len(spec.tag_prefix):])
-        if ver is not None:
+        if ver is not None and ver <= ceiling:
             candidates.append((ver, tag))
     for ver, tag in sorted(candidates, reverse=True):
         try:
@@ -338,7 +339,7 @@ def plan_track(
     def owns(path: str) -> bool:
         return spec.owns_path(path) or (bundles_connectors and any(t.owns_path(path) for t in TRACKS))
 
-    last_tag, last_ver, since = find_latest_stable_tag(root, ref, spec)
+    last_tag, last_ver, since = find_latest_stable_tag(root, ref, spec, manifest_triple)
     if last_tag is None or last_ver is None or since is None:
         # Initial release for this track: ship the manifest version (e.g. 0.1.0).
         next_stable = format_version(manifest_triple)

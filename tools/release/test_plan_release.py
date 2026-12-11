@@ -301,6 +301,27 @@ class PlanReleaseTests(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_a_release_branch_plans_its_patch_from_its_own_line(self) -> None:
+        # A newer stable release on another line (v0.3.0) is not release/v0.2's baseline: its
+        # manifest says 0.2.1, so its plan starts from v0.2.0.
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            git(repo, "tag", "v0.2.0")
+            patch = "Local-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch\n"
+            commit_file(repo, "crates/a.rs", "// a\n", f"On the trunk\n\n{patch}")
+            git(repo, "tag", "v0.3.0")
+            git(repo, "switch", "-q", "-c", "release/v0.2", "v0.2.0")
+            cargo = (repo / "Cargo.toml").read_text(encoding="utf-8").replace('"0.2.0"', '"0.2.1"', 1)
+            commit_file(repo, "Cargo.toml", cargo, f"Fix on 0.2\n\n{patch}")
+
+            plan, errors = planner.plan_releases(repo, ref="HEAD", track="marmot-agent", channel="stable")
+            self.assertEqual(errors, [])
+            core = plan["tracks"]["marmot-agent"]
+            self.assertEqual(core["last_tag"], "v0.2.0")
+            self.assertEqual(core["next_tag"], "v0.2.1")
+        finally:
+            tmp.cleanup()
+
     def test_missing_or_duplicate_trailer_defaults_conservatively_to_patch(self) -> None:
         tmp, repo = make_git_repo("0.1.0")
         try:
