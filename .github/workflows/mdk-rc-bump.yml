@@ -279,8 +279,9 @@ jobs:
           tree_state="$(gh api "repos/${GH_REPO}/contents/state.json?ref=tree-state" --jq '.content' \
             | tr -d '\n' | base64 -d | jq -r '.state // "unknown"')"
           if [ "${tree_state}" != "green" ]; then
-            echo "::warning::master is frozen (tree-state ${tree_state}): the pull request waits for a builder."
-            exit 0
+            # Failed, not skipped, so it is plain to re-run this job once master is green again.
+            echo "::error::master is frozen (tree-state ${tree_state}): re-run this job once it is green, or merge by hand."
+            exit 1
           fi
           # Refused if anything was pushed to the branch since: that is a builder's to merge.
           gh pr merge "${BRANCH}" --squash --match-head-commit "${COMMIT}"
