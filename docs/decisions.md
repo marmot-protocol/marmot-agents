@@ -4894,9 +4894,12 @@ which apps show, and showing it in every chat but a direct one, are provisional,
 **Decision.** Following [D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch):
 
 - **The daily MDK pin bump merges itself.** When its pull request has nothing to finish by hand, the workflow
-  arms auto-merge (squash, on the commit it made). That means MDK's `[patch]` entries and Odin release are unchanged
-  at the new revision and `Cargo.lock` was brought up to date. The pull request then lands once `CI passed`, from the
-  full tier it started, is green. A bump that names something to finish is left for a builder, as before.
+  waits for the full CI tier it started. Nothing to finish means MDK's `[patch]` entries and Odin release are
+  unchanged at the new revision and `Cargo.lock` was brought up to date. When that run passes and `master` is not
+  frozen ([D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)),
+  the workflow squash-merges the commit it made, and only that commit. A bump that names something to finish, fails
+  CI, or gets a later push is left for a builder, as before. GitHub's auto-merge is not used: it stays armed when a
+  builder pushes, and would then merge on the pull-request tier alone.
 - **GitHub Actions may open pull requests in this repository**, which the bump needs: a pull request it opens with
   its own token, the only secret it uses.
 - **`release/*` branches are protected as `master` is**, by the ruleset "Protect release branches": no deletion,
@@ -4907,12 +4910,6 @@ which apps show, and showing it in every chat but a direct one, are provisional,
 change D-202 asks for, and waiting on a person adds a day to staging for nothing. A bump whose `[patch]` entries or
 Odin release moved needs a builder's hands anyway. Stable releases are cut from release branches, so those
 branches need the same protection as the trunk.
-
-The bump's CI is started by hand (by `workflow_dispatch`), which `ci.yml`'s `tree-state` gate does not see. The
-workflow proposes nothing while `master` is frozen. A bump whose CI passes after the tree went red in the meantime
-can still land; the revert-only bisect agent
-([D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) reverts it
-like any other change. That is accepted.
 
 Decided 2026-12-11 by the project owner: auto-merge for bumps that pass CI, letting Actions open pull requests, and
 protecting release branches. Which bumps count as having nothing to finish is the builder's, and provisional.
