@@ -313,7 +313,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(TRUSTED["nightly.yml"], {
             "Resolve canary commit", "Simulator on new seeds", "TLA+ models on larger bounds",
             "Coverage report", "Mutation testing, one shard", "The model double's cassettes",
-            "Property tests at high counts", "Fuzzing",
+            "Property tests at high counts", "Fuzzing", "Cut release candidates",
             "Open an issue for each job that failed"})
 
     def test_canary_yml_gives_its_own_and_called_ci_job_names(self):
