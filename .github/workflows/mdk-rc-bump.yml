@@ -6,10 +6,11 @@ name: MDK release candidate bump
 # to it, and starts CI's full tier on it: a pull request the workflow's own token opens starts no
 # workflow by itself. When MDK's `[patch]` entries or its Odin release differ at the new revision,
 # the pull request names them, for a builder to finish by hand (they move together with the pin).
+# Otherwise the workflow waits for that CI run and merges the commit it passed (D-205).
 #
 # Rules for this file, as for release.yml: every action is pinned to a commit, the only secret is
-# the job's own token, no job sets RUSTFLAGS, and only the `propose` job, which checks out and runs
-# no repository code, may write.
+# the job's own token, no job sets RUSTFLAGS, and only the `propose` and `merge` jobs, which check
+# out and run no repository code, may write.
 on:
   schedule:
     # 06:41 UTC, after MDK's daily release candidates (00:17 UTC) have had time to publish.
@@ -149,7 +150,14 @@ jobs:
             fi
             echo "## Verification"
             echo "Opened by [the MDK release candidate bump](${RUN_URL}), which started CI's full tier on this branch."
+            if [ -z "${drift}" ] && [ -z "${lock_note}" ]; then
+              echo "It merges itself once CI passes (D-205)."
+            else
+              echo "It does not merge itself: finish the steps above first (D-205)."
+            fi
           } > "${out}/body.md"
+          # D-205: only a bump with nothing to finish by hand merges itself.
+          if [ -z "${drift}" ] && [ -z "${lock_note}" ]; then echo true; else echo false; fi > "${out}/automerge"
           cat "${out}/body.md"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -170,6 +178,9 @@ jobs:
       contents: write
       pull-requests: write
       actions: write
+    outputs:
+      commit: ${{ steps.open.outputs.commit }}
+      automerge: ${{ steps.open.outputs.automerge }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -177,6 +188,7 @@ jobs:
           path: proposal
 
       - name: Commit on a new branch, open the pull request, and start CI
+        id: open
         # The commit is made through the API, so GitHub signs it, as master's rules require.
         env:
           GH_TOKEN: ${{ github.token }}
@@ -200,9 +212,13 @@ jobs:
                                   expectedHeadOid: $base,
                                   message: {headline: $headline, body: $body},
                                   fileChanges: {additions: $additions[0]}}}}' > payload.json
-          gh api graphql --input payload.json --jq .data.createCommitOnBranch.commit.oid
+          commit="$(gh api graphql --input payload.json --jq .data.createCommitOnBranch.commit.oid)"
+          [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the commit was not made (${commit})"; exit 1; }
           gh pr create --base master --head "${BRANCH}" --title "$(head -n 1 proposal/message)" --body-file proposal/body.md
           gh workflow run ci.yml --ref "${BRANCH}" -f tier=full
+          automerge="$(cat proposal/automerge)"
+          [[ "${automerge}" =~ ^(true|false)$ ]] || automerge=false
+          { echo "commit=${commit}"; echo "automerge=${automerge}"; } >> "${GITHUB_OUTPUT}"
 
       - name: Remove a branch whose pull request was never opened
         # So that the next run proposes this release candidate again rather than finding the branch.
@@ -219,3 +235,53 @@ jobs:
           else
             echo "::error::Pull request #${prs} is open; start its CI with: gh workflow run ci.yml --ref ${BRANCH} -f tier=full"
           fi
+
+  merge:
+    name: Merge once CI passes
+    # D-205: only a bump with nothing to finish by hand, and only the commit this workflow made, after
+    # CI's full tier passed on it. GitHub's auto-merge is not used: it stays on when a builder pushes,
+    # and would then merge on the pull-request tier alone.
+    needs: [prepare, propose]
+    if: needs.propose.outputs.automerge == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Wait for CI's full tier, then merge the commit it passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          COMMIT: ${{ needs.propose.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # The oldest dispatched run on this commit is the full tier `propose` started on the new branch;
+          # a later one, a builder's pull-request tier say, never stands in for it.
+          run=""
+          for _ in $(seq 1 30); do
+            run="$(gh run list --workflow ci.yml --branch "${BRANCH}" --event workflow_dispatch --commit "${COMMIT}" \
+              --limit 100 --json databaseId,createdAt --jq 'sort_by(.createdAt) | .[0].databaseId // empty')"
+            [ -n "${run}" ] && break
+            sleep 10
+          done
+          [ -n "${run}" ] || { echo "::error::CI's full tier never started on ${BRANCH}"; exit 1; }
+          # An error while watching fails this job, so it can be run again; a run that failed does not.
+          gh run watch "${run}" --interval 60 > /dev/null
+          conclusion="$(gh run view "${run}" --json status,conclusion --jq 'select(.status == "completed") | .conclusion')"
+          [ -n "${conclusion}" ] || { echo "::error::CI's run ${run} has not finished"; exit 1; }
+          if [ "${conclusion}" != "success" ]; then
+            echo "::warning::CI's full tier ended ${conclusion} on ${BRANCH}: the pull request waits for a builder."
+            exit 0
+          fi
+          tree_state="$(gh api "repos/${GH_REPO}/contents/state.json?ref=tree-state" --jq '.content' \
+            | tr -d '\n' | base64 -d | jq -r '.state // "unknown"')"
+          if [ "${tree_state}" != "green" ]; then
+            # Failed, not skipped, so it is plain to re-run this job once master is green again.
+            echo "::error::master is frozen (tree-state ${tree_state}): re-run this job once it is green, or merge by hand."
+            exit 1
+          fi
+          # Refused if anything was pushed to the branch since: that is a builder's to merge.
+          gh pr merge "${BRANCH}" --squash --match-head-commit "${COMMIT}"
