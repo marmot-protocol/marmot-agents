@@ -147,6 +147,14 @@ Built so far, provisional until the owner accepts what others can see:
   turn the files their gateway hands the platform into `send_file` requests, and their installers list the
   gateway's work folder in `files_from`. So every harness that allows it can send a file, as the swap needs
   ([D-107](decisions.md#d-107-every-harness-that-lets-an-agent-send-a-file-gets-file-sending-before-the-swap)).
+- **The owner's controls in the chat.** Settings the core owns on the session item, changed by the owner alone
+  ([D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)):
+  who may prompt and approve in a chat, built
+  ([D-200](decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone));
+  whether the agent answers every message in a group
+  ([issue 354](https://github.com/marmot-protocol/marmot-agents/issues/354)) and how much of its activity a chat
+  is sent ([issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5)), being built, from 2026-12-11,
+  pulled forward by the project owner.
 - **Sends that survive a crash.** On MDK 0.19.0, every send in the core's outbox (the agent's words and their
   edits, items and their later versions, notices, and what stands in for a dropped send) is handed to MDK under
   a token saved with it, and a send tried again under it, after a lost answer or a restart, gives back the same
@@ -192,9 +200,9 @@ These are the project owner's to arrange. This repository does not change MDK.
 
 ## Not before the swap
 
-Each of these is wanted, and none is needed to replace what runs today: how much detail a chat gets
-([Q-11, Q-12](open-questions.md#q-11-what-keeps-sensitive-output-from-spreading)), going back to an older
-session, changing permissions from the chat
+Each of these is wanted, and none is needed to replace what runs today: more detail levels than two, or a
+summary line ([Q-11, Q-12](open-questions.md#q-11-what-keeps-sensitive-output-from-spreading)), going back to an
+older session, choosing single people's rights from the chat
 ([Q-10](open-questions.md#q-10-how-are-permissions-changed-from-the-chat)), several identities in one program
 ([Q-08](open-questions.md#q-08-how-do-several-agent-identities-run-together)), fetching output that was cut
 ([Q-02](open-questions.md#q-02-what-happens-to-large-output)), turns started by local tools
