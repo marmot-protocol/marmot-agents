@@ -8,8 +8,9 @@
 //!
 //! The rules it applies, by decision:
 //!
-//! - who the agent answers: everyone in a direct chat, and in a group only a message that
-//!   mentions it or replies to it (D-075);
+//! - who the agent answers: everyone in a direct chat, and in a group a message that mentions
+//!   it or replies to it, or, where the owner set the group to every message, any message from
+//!   someone who may prompt there (D-075, D-204);
 //! - who may do what: the right to prompt or to approve (D-010, D-032, D-039, D-043, D-047), and
 //!   a secret answer only in a two-person chat (D-041);
 //! - the ids a driver sees are the core's own (D-036);
@@ -652,6 +653,9 @@ pub struct Conversation {
     /// before each send, and from each message heard. Never saved: a group not yet read is sent
     /// only what every chat is sent (D-136).
     owners: HashMap<GroupKey, bool>,
+    /// Whether each group is a direct chat, as MDK last said: no name and two accounts. Never
+    /// saved: a group not yet read is taken for a group (D-204).
+    direct: HashMap<GroupKey, bool>,
     /// The rule for a chat's folder, when the driver works in one a chat may move (D-101).
     folders: Option<FolderRule>,
     /// Whether the owner may override who may prompt and approve per chat from the chat (D-200).
@@ -699,6 +703,7 @@ impl Conversation {
             capabilities,
             activity: FullActivity::default(),
             owners: HashMap::new(),
+            direct: HashMap::new(),
             folders: None,
             allow_chat_rights: true,
             answers: Answers::default(),
@@ -1513,6 +1518,7 @@ impl Conversation {
     /// Notes, from a message or a request heard in `place`, whether it is the owner's two-person
     /// chat with the agent: a direct chat, of two accounts, that the owner writes in (D-136).
     fn note_place(&mut self, place: &Where, author: &PubKey) {
+        self.direct.insert(place.group.clone(), place.direct);
         let owners = place.direct && *author == self.rights.owner;
         self.set_owners(&place.group, owners);
     }
@@ -1524,6 +1530,7 @@ impl Conversation {
     /// after a restart too: a chat that is not sent the agent's full activity now has what is
     /// queued of it held back, and every item sent without its native message.
     pub fn members_now(&mut self, group: &GroupKey, two: Option<&[PubKey]>) {
+        self.direct.insert(group.clone(), two.is_some());
         let owners = activity::owners_chat(&self.agent, &self.rights.owner, two);
         self.set_owners(group, owners);
     }
@@ -3038,10 +3045,11 @@ impl Conversation {
         self.saved.chat_answers.get(chat).copied()
     }
 
-    /// Whether `group`'s session item shows the `answers` setting: not in a chat known to be of
-    /// two, where every message is the agent's anyway, the owner's included (D-075, D-204).
+    /// Whether `group`'s session item shows the `answers` setting: not in a chat MDK marks
+    /// direct, where every message is the agent's anyway (D-075, D-204). A named group of two is
+    /// a group.
     fn shows_answers(&self, group: &GroupKey) -> bool {
-        !self.is_owners_direct(group) && self.members.get(group).is_none_or(|m| m.len() > 2)
+        self.direct.get(group) != Some(&true)
     }
 
     /// Saved per-chat overrides for `group`, or empty defaults when none are set.

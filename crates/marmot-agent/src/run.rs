@@ -1178,6 +1178,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         for group in groups {
             match self.marmot.members(&group).await {
                 Ok(Some(members)) => {
+                    // Whether it is a direct chat decides what its session item offers (D-204).
+                    if let Ok(two) = self.marmot.two_people(&group) {
+                        self.conversation.members_now(&group, two.as_deref());
+                    }
                     let acts = self.conversation.chat_members(&group, members);
                     self.carry_out(acts).await?;
                     self.welcome(&group).await?;

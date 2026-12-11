@@ -4873,9 +4873,9 @@ each group's session item carries a setting the core owns, `answers` (label "Ans
 - **Kept and shown.** The core keeps the choice per chat in its saved state, across restarts and without resetting
   the chat's session; it takes effect for the next message, and a valid change edits the chat's session item at
   once, settling the `set` ([D-028](#d-028-an-answer-or-a-control-is-a-request-and-the-agents-reply-settles-it),
-  [D-046](#d-046-a-setting-change-is-an-edit-and-a-notice-only-when-nobody-asked-for-it)). The setting is shown only in a chat of more than two
-  members, where it changes something, and appears when a chat grows into a group; a direct chat answers every
-  message whatever it says. Other groups are untouched.
+  [D-046](#d-046-a-setting-change-is-an-edit-and-a-notice-only-when-nobody-asked-for-it)). The setting is shown in every chat but one MDK marks
+  direct (no name and two accounts), where every message is the agent's anyway; a named group of two is a group
+  and shows it. Other groups are untouched.
 - **The gateways.** The OpenClaw and Hermes plugins already hand their gateway every message the core lets through
   as one meant for the agent, and leave the choice to the core, so neither changes.
 
@@ -4887,4 +4887,4 @@ it; letting another agent's ordinary messages through would start two agents ans
 
 Decided 2026-12-11 by the project owner: the setting, its owner-only control and the silent rule. The setting's
 label and the labels of its options ([D-201](#d-201-session-settings-carry-optional-display-labels-alongside-raw-wire-option-values)),
-which apps show, and showing it only in chats of more than two members, are provisional, chosen by the builder.
+which apps show, and showing it in every chat but a direct one, are provisional, chosen by the builder.

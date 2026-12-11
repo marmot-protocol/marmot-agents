@@ -3399,16 +3399,14 @@ fn the_cores_session_item_offers_the_chats_folder_now() {
 fn the_rights_shown_are_cut_to_the_members_and_edited_when_they_change() {
     let mut talk = conversation(Saved::default());
     let g = GroupKey::from("g-group");
-    let (_, key, first) = the_item(&mut talk, |t| {
-        t.chat_members(&g, keys(&[FRIEND, AGENT, STRANGER]))
-    });
+    let (_, key, first) = the_item(&mut talk, |t| t.chat_members(&g, keys(&[FRIEND, AGENT])));
     assert_eq!(
         rights_shown(&first),
         (Some(members(&[FRIEND])), Some(Vec::new()))
     );
     talk.sent(&key, EventKey::from(ES));
     assert!(
-        talk.chat_members(&g, keys(&[AGENT, STRANGER, FRIEND, "another-key"]))
+        talk.chat_members(&g, keys(&[AGENT, STRANGER, FRIEND]))
             .is_empty()
     );
     let (_, again, edit) = the_item(&mut talk, |t| {
@@ -6745,33 +6743,53 @@ fn answers_survive_a_restart_and_default_follows_the_settings_file() {
     the_prompt(everyone.heard(heard(other, "m5", OWNER, "lunch?")));
 }
 
-// Contract (D-204): `answers` is shown only in a group, where it changes something: not in a
-// chat of two, the owner's with the agent included, and it appears when the chat grows into a
-// group, beside the per-chat rights (D-200).
-// Regression: a setting that does nothing offered in a two-person chat.
+// Contract (D-204): `answers` is shown in every chat but one MDK marks direct, where every
+// message is the agent's anyway, and appears when a direct chat becomes a group. A named group
+// of two is a group, and shows it.
+// Regression: a setting that does nothing offered in a direct chat, or one that matters hidden
+// in a named group of two.
 #[test]
-fn answers_is_shown_only_in_a_group() {
+fn answers_is_shown_in_every_chat_but_a_direct_one() {
     let mut talk = conversation(Saved::default());
     let dm = direct();
+    talk.members_now(&dm.group, Some(&keys(&[AGENT, OWNER])));
     let (_, k, item) = the_item(&mut talk, |t| {
         t.chat_members(&dm.group, keys(&[AGENT, OWNER]))
     });
     talk.sent(&k, EventKey::from("es-dm"));
     assert!(answers_shown(&item).is_none());
+    talk.members_now(&dm.group, None);
     let (_, _, grown) = the_item(&mut talk, |t| {
         t.chat_members(&dm.group, keys(&[AGENT, OWNER, FRIEND]))
     });
     assert_eq!(answers_shown(&grown).as_deref(), Some("default"));
-    assert!(chat_right_setting_shown(&grown, "prompt").is_some());
 
-    // A two-person chat with someone else shows no `answers` either; it still shows the rights.
+    // A direct chat with someone else shows none either, as a message there says too.
     let pair = Where {
         group: GroupKey::from("g-pair"),
         ..direct()
     };
+    the_prompt(talk.heard(heard(pair.clone(), "m1", FRIEND, "hello")));
     let (_, _, item) = the_item(&mut talk, |t| {
         t.chat_members(&pair.group, keys(&[AGENT, FRIEND]))
     });
     assert!(answers_shown(&item).is_none());
-    assert!(chat_right_setting_shown(&item, "prompt").is_some());
+
+    // A named group of two shows it, and its setting applies.
+    let named = Where {
+        group: GroupKey::from("g-named-pair"),
+        members: 2,
+        ..group()
+    };
+    talk.members_now(&named.group, None);
+    let (_, _, item) = the_item(&mut talk, |t| {
+        t.chat_members(&named.group, keys(&[AGENT, FRIEND]))
+    });
+    assert_eq!(answers_shown(&item).as_deref(), Some("default"));
+    assert!(
+        talk.heard(heard(named.clone(), "m2", FRIEND, "hi"))
+            .is_empty()
+    );
+    set_answers(&mut talk, &named, "r-every", "every_message");
+    the_prompt(talk.heard(heard(named, "m3", FRIEND, "hi")));
 }
