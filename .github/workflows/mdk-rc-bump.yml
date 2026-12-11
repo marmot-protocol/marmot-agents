@@ -258,10 +258,12 @@ jobs:
           COMMIT: ${{ needs.propose.outputs.commit }}
         run: |
           set -euo pipefail
+          # The oldest dispatched run on this commit is the full tier `propose` started on the new branch;
+          # a later one, a builder's pull-request tier say, never stands in for it.
           run=""
           for _ in $(seq 1 30); do
             run="$(gh run list --workflow ci.yml --branch "${BRANCH}" --event workflow_dispatch --commit "${COMMIT}" \
-              --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+              --limit 100 --json databaseId,createdAt --jq 'sort_by(.createdAt) | .[0].databaseId // empty')"
             [ -n "${run}" ] && break
             sleep 10
           done
