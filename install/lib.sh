@@ -1673,7 +1673,8 @@ staging_core_tag() {
     local work=$1 tag
     [ -n "$MA_RELEASES_API" ] || die "the staging channel needs the releases index: set MARMOT_AGENT_RELEASES_API"
     fetch_release_pages "$work" "$MA_RELEASES_API" || die "could not list the releases at $MA_RELEASES_API"
-    tag=$(list_release_tags v "" 1 "$work"/releases-*.json | head -n 1)
+    # awk reads the whole list: head would close the pipe early, which pipefail counts as a failure.
+    tag=$(list_release_tags v "" 1 "$work"/releases-*.json | awk 'NR == 1')
     [ -n "$tag" ] || die "$MA_RELEASES_API lists no marmot-agent release"
     printf '%s' "$tag"
 }
