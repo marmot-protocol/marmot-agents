@@ -1311,6 +1311,9 @@ harness stops, its session ends or the core restarts, every open `task` item is 
 
 Decided 2026-11-21.
 
+Kept by [D-208](#d-208-a-core-restart-still-ends-a-running-turn-and-reattaching-to-a-harness-is-not-built): a core
+that restarts does not reattach to a harness still running its turn.
+
 ## D-071 What may be logged
 
 **Decision.** A log, at any level, never holds message text, prompts, model output, a native message, a file's
@@ -5011,5 +5014,37 @@ The session item's plain text does not mark it: the core adds its settings to th
 the closest one. An app then offered them to anyone who may approve, and the core refused each of those people
 with `not_allowed`. One additive field lets an app hide them from everyone but the owner, and an item from an
 older core still reads, as false.
+
+Decided 2026-12-11 by the project owner.
+
+## D-208 A core restart still ends a running turn, and reattaching to a harness is not built
+
+**Decision.** [D-070](#d-070-a-restart-closes-the-turn-as-interrupted) stands. When the core restarts, an upgrade
+included, the running turn closes as interrupted and the next prompt resumes the session. No driver runs its
+harness detached from the core, and none reattaches to a turn that kept running while the core was away. The
+alternative raised in [issue 349](https://github.com/marmot-protocol/marmot-agents/issues/349), keeping each
+harness in a separate terminal multiplexer so a restart leaves its turn running, is rejected for now.
+
+**Why.** Codex's app-server and the ACP agents are the driver's children, and Claude Code runs inside its
+connector, so leaving a turn running needs a detached runner and a reattach step in every driver. Open approvals,
+questions and items would then have to survive the gap, which reopens what D-070 settles simply. A restart lands
+in a running turn rarely, mostly on an upgrade the owner starts. To revisit it, measure first how often that
+happens on owners' machines.
+
+Decided 2026-12-11 by the project owner.
+
+## D-209 The core offers no way to type a password for a harness's `sudo` in the chat
+
+**Decision.** No driver gives its harness a helper in `SUDO_ASKPASS`, or any other way, that asks for a password
+in the chat. A command the harness runs that needs `sudo` and has no terminal fails, as it does today. An owner
+who wants the agent to run some commands as root sets that up on the machine, for example with `sudo` rules that
+need no password for those commands alone. A secret question the harness itself asks is unchanged
+([D-041](#d-041-a-secret-answer-is-accepted-only-in-a-two-person-chat)). This answers
+[issue 353](https://github.com/marmot-protocol/marmot-agents/issues/353).
+
+**Why.** The agent can run the helper itself and read whatever is typed into it, so the password would reach the
+model. Nothing in the chat can tell a prompt from a real `sudo` apart from one the agent made up to ask for the
+password. A rule on the machine gives the agent no more than the owner chose, and never puts the password in
+front of it.
 
 Decided 2026-12-11 by the project owner.
