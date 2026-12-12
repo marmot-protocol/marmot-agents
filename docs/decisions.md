@@ -5102,3 +5102,17 @@ chosen by the builder, for apps to see: the setting's id `update_check`, its val
 its label "Check for updates" and its option labels "Default (off)" or "Default (on)", "On" and "Off", the
 `updates` field and its `name`, `running` and `newest`, and the text `· <tag> available`. The timing, two
 minutes, a day and an hour, is the builder's too.
+
+## D-211 Drivers can ask for a title during a turn
+
+Provisional, 2026-12-11. The owner asked for automatic titles in Codex and Claude Code and for OpenCode's
+own title. The builder chose how to get them.
+
+Codex and Claude Code can name an unnamed session with a tool during the user's turn. The driver asks
+for a short topic in the user's language. A tool call can add a model step. If the model skips the tool,
+the answer still goes through. OpenCode already names its sessions, so the driver looks up the current
+session after a reply. All three use the existing session item ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
+
+**Why.** A thread preview or a session summary can repeat a private prompt verbatim. A separate naming
+query would send the conversation to the model again. The harness can keep the name with the session
+and give it back when the chat resumes.

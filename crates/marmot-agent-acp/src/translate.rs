@@ -19,8 +19,8 @@
 //!   holds all of it, so nothing in the replay becomes an event.
 //!
 //! The native message of any other event is the whole `params` of the agent's message, or the whole
-//! `result` or `error` of a reply, as the exact text that arrived. An event the driver makes up
-//! carries none.
+//! `result` or `error` of a reply, as the exact text that arrived. For a session list, only the
+//! entry for this chat belongs to it. An event the driver makes up carries none.
 
 use agent_client_protocol_schema::MaybeUndefined;
 use agent_client_protocol_schema::v1::{
@@ -29,8 +29,9 @@ use agent_client_protocol_schema::v1::{
     LoadSessionResponse, NewSessionResponse, PlanEntryStatus, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
-    StopReason, ToolCallContent, ToolCallStatus, ToolKind as AcpKind,
+    SessionConfigSelectOptions, SessionInfo, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionResponse, StopReason, ToolCallContent, ToolCallStatus,
+    ToolKind as AcpKind,
 };
 use marmot_agent_driver::{Answer, Given, Reason, Refusal};
 use marmot_agent_events::body::{
@@ -246,6 +247,43 @@ impl Translator {
     /// The agent's session followed: the chat's session, once one is picked.
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
+    }
+
+    /// OpenCode lists the title without sending a session_info_update. Only the matching
+    /// SessionInfo is native to this chat. The rest of the page may name other chats.
+    /// None means there is no title yet. An unchanged title gives an empty event list.
+    pub(crate) fn listed_title(&mut self, line: &str) -> Option<Vec<AgentEvent>> {
+        #[derive(Deserialize)]
+        struct Page<'a> {
+            #[serde(borrow)]
+            sessions: Vec<&'a RawValue>,
+        }
+
+        let session = self.session()?;
+        let reply: Envelope<'_> = serde_json::from_str(line).ok()?;
+        let page: Page<'_> = serde_json::from_str(reply.result?.get()).ok()?;
+        for row in page.sessions {
+            let Ok(info) = serde_json::from_str::<SessionInfo>(row.get()) else {
+                continue;
+            };
+            if info.session_id.0.as_ref() != session {
+                continue;
+            }
+            let title = info.title?;
+            // While the title model runs, OpenCode supplies a timestamp in place of its answer.
+            let placeholder = "New session - 0000-00-00T00:00:00.000Z";
+            if title.trim().is_empty()
+                || (title.len() == placeholder.len()
+                    && title.replace(|c: char| c.is_ascii_digit(), "0") == placeholder)
+            {
+                return None;
+            }
+            self.title = Some(title);
+            let mut out = Vec::new();
+            self.announce("session/list [session]", row.get(), &mut out);
+            return Some(out);
+        }
+        None
     }
 
     /// Reads one message, which went the way `direction` says, and gives the events it makes.

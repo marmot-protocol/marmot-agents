@@ -831,7 +831,18 @@ with `success: false` and `agent_settled` (`retry_failed`).
 
 The `session` item carries the harness's own title for the session, when it gives one, and is edited when it
 changes ([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
-Checked on 2026-11-27, per harness:
+Checked again on 2026-12-11 with scripted replies for Codex, Claude Code and OpenCode
+([D-211](../decisions.md#d-211-drivers-can-ask-for-a-title-during-a-turn)).
+
+- Codex 0.171.0 and 0.177.1 accepted a dynamic tool on `thread/start` and context on `turn/start`.
+  Calling `thread/name/set` while the tool was running gave a name update. Both the name and the tool
+  survived resume. A thread created without the tool cannot acquire it on resume.
+- Claude Agent SDK 0.3.331 passed the naming instruction through `UserPromptSubmit`. The MCP tool saved
+  the name with `renameSession` and the hook received it on resume. A summary can be the last prompt.
+- OpenCode 1.19.5 exposed its generated title through `session/list`. It can appear after the prompt
+  reply. The driver skips the timestamp placeholder and checks once more after five seconds.
+
+The original checks on 2026-11-27 covered what each harness sent without a naming tool:
 
 | Harness | Where the title comes from | Names a session by itself? | How this was checked |
 | --- | --- | --- | --- |

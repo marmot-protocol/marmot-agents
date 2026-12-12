@@ -1,4 +1,4 @@
-use super::{Known, Sent, Translator, native, show};
+use super::{Known, Naming, Sent, Translator, native, show};
 use crate::messages::{self, Envelope, ErrorReply, ListReply, Policy, Sandbox};
 use marmot_agent_events::body::{Action, Error, Session, Setting};
 use marmot_agent_events::{AgentEvent, Body, State};
@@ -82,6 +82,9 @@ impl Translator {
                 };
                 if let Some(thread) = &settings.thread {
                     self.use_thread(thread.id.clone(), out);
+                    if started == "thread/start" {
+                        self.known.naming = Naming::FirstTurn;
+                    }
                     let kind = format!("response to {started}");
                     self.thread_settings(&settings, &kind, result, out);
                 }
@@ -142,6 +145,9 @@ impl Translator {
         let thread = src.thread.as_deref().unwrap_or(src);
         if let Some(name) = &thread.name {
             known.title.clone_from(name);
+            if name.is_some() {
+                known.naming = Naming::Closed;
+            }
         }
         for (slot, value) in [
             (&mut known.version, version),

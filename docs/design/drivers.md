@@ -123,6 +123,14 @@ It is decided ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability
 every request to return
 ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).
 
+## Getting a session title
+
+Codex gets a dynamic `set_session_title` tool on new threads and Claude Code gets an MCP tool on its
+query. Each tool takes just a title. The driver picks the session from the running turn. OpenCode's
+driver asks for the first page of sessions in the working folder after a turn, when the session was
+recently active. Only the matching session can supply the title. A missing row or a failed lookup
+leaves the session alone. See [the harness checks](../reference/harness-messages.md#a-sessions-title).
+
 ## Sending a file
 
 Decided ([D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)). What it builds on is the

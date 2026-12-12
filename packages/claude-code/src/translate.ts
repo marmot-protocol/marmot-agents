@@ -393,8 +393,8 @@ export class Translator {
   private readonly approvalIds = new Map<unknown, string>();
   private settings: Json = {};
   private commands: Json[] = [];
-  /** The session's title, once Claude Code has given one (D-177). */
-  private title: string | null = null;
+  /** Undefined until named. An explicit clear (null) also rules out automatic naming. */
+  private title?: { session: string | null; value: string | null };
   /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
   private contextUsed: number | null = null;
   /** Current model's context window size, from `result.modelUsage` (D-197). */
@@ -415,7 +415,20 @@ export class Translator {
     return this.sessionKey ?? this.session;
   }
 
+  needsTitle(session: string): boolean {
+    return this.title === undefined || (this.title.session !== null && this.title.session !== session);
+  }
+
+  /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
+  named(session: string, title: string): AgentEvent[] {
+    if (!this.needsTitle(session) || (this.currentSession !== null && this.currentSession !== session)) return [];
+    this.title = { session, value: title.trim() || null };
+    this.announce("(none: the session title from the SDK)", {});
+    return this.shaped();
+  }
+
   feed(line: Line): AgentEvent[] {
+    if (line.via === "message" && object(line.msg)["type"] === "conversation_reset") return this.closeSession();
     this.made = [];
     this.handle(line);
     return this.shaped();
@@ -434,7 +447,7 @@ export class Translator {
     this.session = this.sessionKey = this.version = null;
     this.settings = {};
     this.commands = [];
-    this.title = null;
+    this.title = undefined;
     this.contextUsed = this.contextSize = null;
     return this.shaped();
   }
@@ -518,7 +531,8 @@ export class Translator {
         if (method === "query" && !("resume" in object(m["options"]))) {
           // Claude Code sends nothing to say the earlier session is over.
           if (this.sessionKey) this.endSession(this.sessionKey, "a new session was started");
-          this.session = this.sessionKey = this.version = this.title = null;
+          this.session = this.sessionKey = this.version = null;
+          this.title = undefined;
           this.contextUsed = this.contextSize = null;
           this.settings = {};
           this.commands = [];
@@ -628,7 +642,7 @@ export class Translator {
     ];
     const item = `session:${this.sessionKey}`;
     const body: Json = { harness_version: this.version, settings, actions: [], commands: [...this.commands] };
-    if (this.title !== null) body["title"] = this.title;
+    if (this.title?.value) body["title"] = this.title.value;
     if (this.contextUsed !== null && this.contextSize !== null) {
       body["context"] = { used: this.contextUsed, size: this.contextSize };
     }
@@ -662,6 +676,7 @@ export class Translator {
    */
   private init(m: Json): void {
     this.session = idOrNull(m["session_id"]);
+    if (this.title?.session && this.title.session !== this.session) this.title = undefined;
     this.version = or(m["claude_code_version"], this.version) ?? null;
     const prevModel = this.settings["model"];
     const nextModel = m["model"] ?? null;
@@ -994,7 +1009,11 @@ export class Translator {
     if (NOT_SENT_SYSTEM.has(st)) return this.skip(`system / ${word(st)}`);
     if (st === "session_title_changed") {
       // D-177. One before the init goes out with it.
-      this.title = typeof m["title"] === "string" ? m["title"] : null;
+      if (this.session && m["session_id"] && m["session_id"] !== this.session) return this.skip("another session's title");
+      this.title = {
+        session: idOrNull(m["session_id"]) ?? this.session,
+        value: typeof m["title"] === "string" ? m["title"].trim() || null : null,
+      };
       return this.announce("system / session_title_changed", m);
     }
     if (st === "status") {

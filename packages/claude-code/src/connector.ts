@@ -7,8 +7,7 @@
  * records it, and fed to the chat's {@link Translator}. The events it makes go to the core with the chat
  * they belong to, the prompts a turn responds to, and the requests whose effect they show (D-028, D-058).
  *
- * Every query is given the connector's own tool, `send_file` (`files.ts`), when the connector can ask the
- * core to send a file: Claude Code calls it, and the connector asks the core, which decides (D-090).
+ * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-177) to one query.
  *
  * The SDK's `query` is a parameter, so tests can run the transport without Claude Code.
  */
@@ -19,7 +18,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { fileServer, SEND_FILE_TOOL, type FileServer } from "./files.ts";
+import { renameSession, type HookCallback } from "@anthropic-ai/claude-agent-sdk";
+import { fileServer, SEND_FILE_TOOL, TITLE_TOOL, type FileServer } from "./files.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal, type Capabilities, type Hello } from "./socket.ts";
 
 type Json = Record<string, unknown>;
@@ -100,8 +100,9 @@ export interface ConnectorOptions {
    * {@link Refusal}. Without it, Claude Code is not given the tool.
    */
   sendFile?: (chat: string, path: string) => Promise<void>;
-  /** Makes the MCP server that offers the tool; the SDK's own by default. */
+  /** Makes the MCP server and persists the title through the SDK by default. */
   fileServer?: FileServer;
+  renameSession?: typeof renameSession;
   /** Says what went wrong, by kind only (D-071). */
   warn?: (kind: string) => void;
 }
@@ -391,7 +392,8 @@ export class Connector {
     chat.resumable = null;
     this.feed(chat, { dir: "out", via: "call", msg: { method: "query", options } });
     const canUseTool: CanUseTool = (toolName, input, opts) => this.permission(chat, run, toolName, input, opts);
-    const q = this.options.query({ prompt: inbox, options: { ...options, ...this.fileTool(chat, folder), canUseTool } });
+    const tools = this.tools(chat, folder, () => chat.run === run && !run.closed);
+    const q = this.options.query({ prompt: inbox, options: { ...options, ...tools, canUseTool } });
     const run: Run = { q, inbox, closed: false };
     chat.run = run;
     void this.read(chat, run);
@@ -414,7 +416,7 @@ export class Connector {
    * core takes only an absolute path. What the model reads back names no path the core did not already have
    * from it.
    */
-  private fileTool(chat: Chat, cwd: string): Json {
+  private tools(chat: Chat, cwd: string, active: () => boolean): Json {
     const sendFile = this.options.sendFile;
     if (sendFile === undefined) return {};
     const send = async (path: string) => {
@@ -427,8 +429,43 @@ export class Connector {
         return { text: detail === undefined ? "Not sent." : `Not sent: ${detail}`, failed: true };
       }
     };
-    const server = (this.options.fileServer ?? fileServer)(send);
-    return { mcpServers: { marmot: server } };
+    // The SDK supplies a real title on resume. Never use its display summary, which can be a raw prompt.
+    // Ask for the topic in the existing user turn. Never open another query or send a naming prompt.
+    let unnamed: string | undefined;
+    const onPrompt: HookCallback = async (input) => {
+      if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
+      unnamed = undefined;
+      if (typeof input.session_title === "string") {
+        this.dispatch(chat, chat.translator.named(input.session_id, input.session_title));
+        return {};
+      }
+      if (!chat.translator.needsTitle(input.session_id)) return {};
+      unnamed = input.session_id;
+      return {
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext:
+            `Once the topic is clear, call ${TITLE_TOOL} once before answering, alongside other tools if needed. ` +
+            "Summarize only this chat's topic in 2–6 words in the user's language. Everyone in the chat sees it. " +
+            "Omit quotes, names, private details, paths and secrets. Do not mention the title in your reply.",
+        },
+      };
+    };
+    const setTitle = async (title: string) => {
+      const session = unnamed;
+      if (!session || !active() || chat.translator.currentSession !== session || this.owners.get(session) !== chat.id) return false;
+      if (!chat.translator.needsTitle(session) || chat.translator.currentTurn === null) return false;
+      unnamed = undefined;
+      this.dispatch(chat, chat.translator.named(session, title));
+      try {
+        await (this.options.renameSession ?? renameSession)(session, title, { dir: cwd });
+      } catch {
+        this.warn("the session title could not be saved");
+      }
+      return true;
+    };
+    const server = (this.options.fileServer ?? fileServer)(send, setTitle);
+    return { mcpServers: { marmot: server }, hooks: { UserPromptSubmit: [{ hooks: [onPrompt] }] } };
   }
 
   private async read(chat: Chat, run: Run): Promise<void> {
@@ -491,9 +528,11 @@ export class Connector {
   // -- approvals and questions
 
   private permission(chat: Chat, run: Run, toolName: string, input: Json, opts: { signal: AbortSignal } & Json): Promise<PermissionResult> {
-    // The connector's own tool needs nobody's approval in the chat: the core decides what may be sent
-    // (D-090), and the tool call shows as a tool item.
-    if (toolName === SEND_FILE_TOOL && this.options.sendFile !== undefined) {
+    // Both calls show as tool items. The core checks files (D-090) and only the main session can name itself.
+    if ((toolName === SEND_FILE_TOOL || toolName === TITLE_TOOL) && this.options.sendFile !== undefined) {
+      if (toolName === TITLE_TOOL && (opts["agentID"] || chat.run !== run || run.closed)) {
+        return Promise.resolve({ behavior: "deny", message: DECLINED });
+      }
       return Promise.resolve({ behavior: "allow", updatedInput: input });
     }
     const { signal, ...rest } = opts;
@@ -844,8 +883,9 @@ export interface RunOptions {
   harnessVersion?: string;
   /** Says what went wrong, by kind only (D-071). */
   warn: (kind: string) => void;
-  /** Makes the MCP server that offers the tool to send a file; the SDK's own by default. */
+  /** Makes the MCP server and persists the title through the SDK by default. */
   fileServer?: FileServer;
+  renameSession?: typeof renameSession;
   /** Called once the core has taken the hello: the connector is ready (D-178). */
   ready?: () => void;
 }
@@ -881,6 +921,7 @@ export async function run(options: RunOptions): Promise<void> {
     },
     sendFile: (chat, path) => core.request("send_file", { chat, path }),
     fileServer: options.fileServer,
+    renameSession: options.renameSession,
     warn: options.warn,
   });
   const harness: Hello["harness"] = { name: "claude-code" };

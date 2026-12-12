@@ -49,6 +49,10 @@ impl Stand {
 }
 
 async fn connected() -> (Acp, Stand) {
+    connected_agent("Stand In", json!({})).await
+}
+
+async fn connected_agent(name: &'static str, session_caps: Value) -> (Acp, Stand) {
     let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(stand_side);
     let mut stand = Stand {
@@ -63,8 +67,9 @@ async fn connected() -> (Acp, Stand) {
             hello["params"]["clientCapabilities"]["elicitation"],
             json!({"form": {}})
         );
-        let agent = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true},
-                           "agentInfo": {"name": "Stand In", "version": "1.0.0"}});
+        let agent = json!({"protocolVersion": 1,
+                           "agentCapabilities": {"loadSession": true, "sessionCapabilities": session_caps},
+                           "agentInfo": {"name": name, "version": "1.0.0"}});
         stand.reply(&hello, agent).await;
         stand
     });
@@ -288,6 +293,116 @@ fn prompt_in(chat: &str, message: &str, session: Option<&str>) -> Prompt {
         },
         session: session.map(Into::into),
         ..prompt("hello")
+    }
+}
+
+/// Finish a turn before answering any title lookup.
+async fn finished_turn(name: &'static str, caps: Value) -> (Acp, Stand) {
+    let (mut acp, mut stand) = connected_agent(name, caps).await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let asked = stand.next().await;
+        assert_eq!(asked["method"], "session/prompt");
+        stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
+        stand
+    });
+    let mut first = prompt("hello");
+    first.chat.folder = Some("/work/chat".into());
+    acp.prompt(first).await.unwrap();
+    assert!(matches!(
+        event(&mut acp).await.event.body(),
+        Body::Session(_)
+    ));
+    assert_eq!(event(&mut acp).await.event.header().state, State::Running);
+    assert_eq!(event(&mut acp).await.event.header().state, State::Done);
+    (acp, agent.await.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_can_finish_before_its_title_is_ready_and_lists_other_chats_too() {
+    let (mut acp, mut stand) = finished_turn("OpenCode", json!({"list": {}})).await;
+    let list = stand.next().await;
+    assert_eq!(list["method"], "session/list");
+    assert_eq!(list["params"], json!({"cwd": "/work/chat"}));
+    stand.reply(&list, json!({"sessions": [
+        {"sessionId": "s1", "cwd": "/work/chat", "title": "New session - 2026-12-11T00:00:00.000Z"}
+    ]})).await;
+    let row = r#"{ "sessionId": "s1", "cwd": "/work/chat", "title": "Fix the build" }"#;
+    let agent = tokio::spawn(async move {
+        let retry = stand.next().await;
+        assert_eq!(retry["method"], "session/list");
+        let other = r#"{"sessionId":"s2","cwd":"/work/chat","title":"Private"}"#;
+        stand
+            .send_text(&format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessions":[{other},{row}]}}}}"#,
+                retry["id"]
+            ))
+            .await;
+        stand
+    });
+    let edit = event(&mut acp).await;
+    assert_eq!(edit.chat, Some("c-1".into()));
+    assert_eq!(edit.event.header().session.as_ref().unwrap().as_str(), "s1");
+    assert!(
+        matches!(edit.event.body(), Body::Session(s) if s.title.as_deref() == Some("Fix the build"))
+    );
+    assert_eq!(edit.event.native().unwrap().payload.get(), row);
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_or_refused_title_lookup_does_not_affect_a_replacement_session() {
+    let (mut acp, mut stand) = finished_turn("OpenCode", json!({"list": {}})).await;
+    let list = stand.next().await;
+    let agent = tokio::spawn(async move {
+        let load = stand.next().await;
+        assert_eq!(load["method"], "session/load");
+        stand.reply(&load, json!({})).await;
+        stand
+            .reply(
+                &list,
+                json!({"sessions": [
+                    {"sessionId": "s1", "cwd": "/work/chat", "title": "Old"},
+                    {"sessionId": "s2", "cwd": "/work/chat", "title": "Stale"}
+                ]}),
+            )
+            .await;
+        let asked = stand.next().await;
+        assert_eq!(asked["method"], "session/prompt");
+        stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
+        let list = stand.next().await;
+        stand.send(json!({"jsonrpc": "2.0", "id": list["id"], "error": {"code": -32601, "message": "Private"}})).await;
+        stand
+            .update_in(
+                "s2",
+                json!({"sessionUpdate": "session_info_update", "title": "Current"}),
+            )
+            .await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-2", Some("s2")))
+        .await
+        .unwrap();
+    loop {
+        let next = event(&mut acp).await;
+        match next.event.body() {
+            Body::Error(_) => panic!("a lookup error reached the chat"),
+            Body::Session(s) if s.title.is_some() => {
+                assert_eq!(s.title.as_deref(), Some("Current"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    agent.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_opencode_that_offers_to_list_sessions_is_asked_for_a_title() {
+    for (name, caps) in [("OpenCode", json!({})), ("Goose", json!({"list": {}}))] {
+        let (_acp, mut stand) = finished_turn(name, caps).await;
+        stand.hears_nothing(20).await;
     }
 }
 
