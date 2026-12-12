@@ -41,6 +41,7 @@ Pi 17, described below: [Hermes](#hermes), [OpenClaw](#openclaw), [Pi](#pi).
 | `reasoning` | The agent's thinking | empty | yes |
 | `interrupt` | The user interrupts a running command | yes | yes |
 | `steer` | The user sends a message mid-turn | yes | yes |
+| `steer_next` | The same, with the `next` priority | not recorded | yes |
 | `two_turns` | Two turns in one session | yes | yes |
 | `resume` | A session resumed after a restart | yes | yes |
 | `compact` | The conversation is compacted between turns | yes | yes |
@@ -76,6 +77,8 @@ Things that did not go as scripted, and are useful for that reason:
 - **Claude thinking.** Thinking blocks are empty in every recording except `reasoning`, which switches
   summarised thinking on.
 - **Claude `steer`.** The message sent mid-turn ended the running turn and started a new one.
+- **Claude `steer_next`.** Recorded on 2026-12-12. The message, sent with the `next` priority, joined the running
+  turn: its `command_lifecycle` said `started` before the turn's result, and no new turn began.
 - **Claude `subagent`.** The subagent ran in the background. The turn finished while it was still working, and
   more messages and a second result arrived afterwards.
 - **Claude `interrupt` and `bad_model`.** The turn ends with an error result, and the SDK's `query()` throws.

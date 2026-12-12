@@ -355,6 +355,7 @@ From `approval_denied`:
 | --- | --- |
 | Interrupt | `interrupt()` returned `{still_queued: []}`. A `result / error_during_execution` followed, and `query()` threw |
 | Steer | A user message with `priority: "now"` was sent mid-turn. **The running turn ended with a result, and a new turn began** with a fresh `system / init` |
+| Steer with `next` | A user message with `priority: "next"` and a `uuid` was sent mid-turn (`steer_next`). The running tools finished, and `command_lifecycle` said it was `queued`, then `started` at the turn's next step and `completed` just before the turn's one result. No new `system / init` |
 | Second turn | Another user message on the same input stream |
 | Resume | A second `query()` with `resume: <session id>`; it remembered the earlier turn |
 | Compact | The user message `/compact`. `system / status` said `compacting`, then a `compact_boundary` with token counts, then a `user` message holding the summary written for the model, then a result |

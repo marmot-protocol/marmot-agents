@@ -434,8 +434,8 @@ session per chat:
   stays where it is. A new session ends the query, and the next prompt, which names the folder, starts the new
   one there. Claude Code keeps a session with its folder, so a resumed session is taken up in the same folder.
 
-Its capabilities: it can interrupt; a message sent during a turn ends the turn and starts another (`restart`,
-[D-040](../decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)); the core names the
+Its capabilities: it can interrupt; a message sent during a turn joins it at Claude Code's next step (`fold`,
+[D-212](../decisions.md#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)); the core names the
 sessions, and they can be resumed; approvals come to the chat; no approval commands. It takes no files yet
 (`files_in` is `none`, [D-083](../decisions.md#d-083-the-core-passes-no-files-to-a-harness-yet)): Claude Code reads images, and
 passing them on is a later step.

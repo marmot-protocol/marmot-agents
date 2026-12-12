@@ -18,6 +18,7 @@
  */
 
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { randomUUID } from "node:crypto";
 import { createWriteStream, mkdtempSync, openSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -179,6 +180,19 @@ const SCENARIOS: Record<string, Scenario> = {
       if (usesTool(m, "Bash") && !ctx.state.steered) {
         ctx.state.steered = true;
         const msg = userMessage("Also tell me how many lines greet.py has.", "now");
+        ctx.record("out", "prompt", msg);
+        ctx.inbox.push(msg);
+      }
+    },
+  },
+  steer_next: {
+    doc: "The user sends a message while a turn is running, with the `next` priority, so it joins the turn at its next step.",
+    prompts: ["Run `sleep 8`, then run `sleep 4`, then tell me the name of the function defined in greet.py."],
+    options: allowAll,
+    onMessage: (m, ctx) => {
+      if (usesTool(m, "Bash") && !ctx.state.steered) {
+        ctx.state.steered = true;
+        const msg = { ...userMessage("Also tell me how many lines greet.py has.", "next"), uuid: randomUUID() };
         ctx.record("out", "prompt", msg);
         ctx.inbox.push(msg);
       }

@@ -193,7 +193,7 @@ was seen in its scenario, where Hermes went on in the same session after a crash
 | Capability | Values | Codex | Claude Code | Hermes | OpenClaw |
 | --- | --- | --- | --- | --- | --- |
 | `interrupt` | yes or no | Yes | Yes | Yes | Yes |
-| `mid_turn`: what happens to a prompt during a turn | `fold`, `restart`, `queue` | `fold` | `restart` | `fold` | `queue` |
+| `mid_turn`: what happens to a prompt during a turn | `fold`, `restart`, `queue` | `fold` | `fold` | `fold` | `queue` |
 | `sessions`: who picks the session | `core` or `own` | `core` | `core` | `own` | `own` |
 | `resume`: a session survives a restart | yes or no | Yes | Yes | Yes | Yes, in its state folder |
 | `approvals` | yes or no | Yes | Yes | Yes | Yes, if the owner switched forwarding on |
@@ -290,7 +290,7 @@ token is `connector.token` there, which the core writes the first time ([D-038](
   "connector": {"name": "claude-code", "version": "0.1.0"},
   "harness": {"name": "claude-code", "version": "2.1.326"},
   "token": "…",
-  "capabilities": {"interrupt": true, "mid_turn": "restart", "sessions": "core", "resume": true,
+  "capabilities": {"interrupt": true, "mid_turn": "fold", "sessions": "core", "resume": true,
                    "approvals": true, "files_in": "images", "approval_commands": []}}}
 ```
 

@@ -637,6 +637,8 @@ the driver at once, and the harness does with it what it does natively:
 | Claude Code | Ends the turn and starts another |
 | OpenClaw | Holds the message until the turn ends |
 
+**Update.** Claude Code now folds the message in too ([D-212](#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)).
+
 Each connector states which of these its harness does, so an app can say what will happen before the message
 is sent.
 
@@ -5122,3 +5124,29 @@ session after a reply. All three use the existing session item ([D-177](#d-177-t
 **Why.** A thread preview or a session summary can repeat a private prompt verbatim. A separate naming
 query would send the conversation to the model again. The harness can keep the name with the session
 and give it back when the chat resumes.
+
+## D-212 Claude Code folds a message sent during a turn into it
+
+Decided 2026-12-12 by the project owner: a message sent during a turn steers the running work and does not
+interrupt it, in every harness that supports this. The builder chose how Claude Code does it.
+
+**Decision.** The Claude Code driver sends a message that arrives during a turn with the SDK's `next` priority
+in place of `now`. Claude Code adds it to the running turn at its next step, so tools and subagents already
+running finish. When the turn has no further step, Claude Code takes the message after the turn ends and starts
+a new turn for it. The driver reports `mid_turn: "fold"`.
+
+The driver gives each message an id. Claude Code's `command_lifecycle` message says when it `started` the
+message, and in a recording ([`steer_next`](../fixtures/recordings/claude/steer_next.jsonl)) that comes before
+the result of the turn the message joined. So a message started during the turn is added to that turn's prompts,
+and the turn's next event names them again. A message that has not started when its turn ends starts the next
+turn, a turn by the person who sent it and not by the agent, even when a background task's message opens that
+turn first. A new session drops the messages its query had not started.
+
+The `UserPromptSubmit` hook was the other way to learn this. It runs on no slash command, so one sent during a
+turn would leave every later message named against the wrong turn. `command_lifecycle` is not in the SDK's
+published types, so updating the pinned SDK means checking that it still comes.
+
+**Why.** With `now`, Claude Code ended the running turn: a second message in a group cut off the first person's
+work and stopped its tools and subagents, the cost [D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)
+accepted. `next` keeps the work and the conversation, which is what Codex already does.
+

@@ -268,7 +268,7 @@ test("the hello names the protocol, the token, Claude Code and its seven capabil
   assert.deepEqual(params["connector"], { name: "marmot-agent-claude-code", version: "0.0.0" });
   assert.deepEqual(params["capabilities"], {
     interrupt: true,
-    mid_turn: "restart",
+    mid_turn: "fold",
     sessions: "core",
     resume: true,
     approvals: true,
@@ -337,6 +337,99 @@ test("a prompt becomes a user message, and the turn it starts names it", async (
   assert.equal("prompts" in core.event((e) => e["type"] === "turn" && e["state"] === "done")!, false);
   await done();
 });
+
+const turnEvents = (core: FakeCore) => core.events.filter((e) => e["type"] === "turn");
+const running = (core: FakeCore) => turnEvents(core).filter((e) => e["state"] === "running");
+const finished = (core: FakeCore) => core.event((e) => e["type"] === "turn" && e["state"] === "done");
+/** Claude Code starts a user message it was sent, as its `command_lifecycle` message says. */
+const begins = (q: FakeQuery, n: number) => ({ type: "command_lifecycle", command_uuid: q.received[n]!.uuid, state: "started", session_id: "s1" });
+
+test("a message sent during a turn joins it at the next step, and the turn names it once started (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+  await until(() => q.received.length === 2, "the second user message");
+  // Not "now", which would end the running turn and cut off its tool calls and subagents.
+  assert.equal(q.received[1]!.priority, "next");
+  assert.equal(q.interrupts, 0);
+  q.say(begins(q, 1)); // Claude Code takes it at its next step, inside the turn
+  q.say(DONE);
+  await until(() => finished(core) !== undefined, "the turn's end");
+  assert.equal(running(core).length, 1);
+  assert.deepEqual(finished(core)!["prompts"], ["m1", "m2"]);
+  await done();
+});
+
+test("a message sent during a turn that Claude Code starts only after it ends starts the person's next turn (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+  await until(() => q.received.length === 2, "the second user message");
+  q.say(DONE);
+  await until(() => finished(core) !== undefined, "the first turn's end");
+  assert.equal("prompts" in finished(core)!, false);
+  // A message sent before Claude Code starts the waiting one comes after it.
+  await core.request("prompt", { ...PROMPT, message: "m3", text: "and the big ones" });
+  await until(() => q.received.length === 3, "the third user message");
+  q.say(begins(q, 1));
+  q.say(begins(q, 2));
+  q.say(init("u2"));
+  await until(() => running(core).length === 2, "the second turn");
+  assert.deepEqual(running(core)[1]!["prompts"], ["m2", "m3"]);
+  assert.equal((running(core)[1]!["body"] as Json)["started_by"], "user");
+  await done();
+});
+
+test("a message waiting when its turn ends makes the next turn the person's, even one a background task opens (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+  await until(() => q.received.length === 2, "the second user message");
+  q.say(DONE);
+  // A background task reports before Claude Code starts the waiting message: that opens the next turn.
+  q.say({ type: "system", subtype: "task_notification", task_id: "b1", status: "completed", session_id: "s1", uuid: "n1" });
+  q.say(begins(q, 1));
+  await until(() => running(core).length === 2, "the second turn");
+  assert.deepEqual(running(core)[1]!["prompts"], ["m2"]);
+  assert.equal((running(core)[1]!["body"] as Json)["started_by"], "user");
+  await done();
+});
+
+test("a command sent during a turn, which runs no hook, leaves the messages after it named rightly (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "/context", text: "/context" });
+  await core.request("prompt", { ...PROMPT, message: "m3", text: "and the big ones" });
+  await until(() => q.received.length === 3, "the later user messages");
+  q.say(begins(q, 2)); // m3 joins the running turn; the command waits for it to end
+  q.say(DONE);
+  await until(() => finished(core) !== undefined, "the turn's end");
+  assert.deepEqual(finished(core)!["prompts"], ["m1", "m3"]);
+  await done();
+});
+
+for (const ended of [false, true]) {
+  test(`a new session drops the messages its query had not started${ended ? ", after their turn ended" : ""} (D-212)`, async () => {
+    const { core, queries, done } = await start();
+    const { q } = await turn(core, queries);
+    await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+    await until(() => q.received.length === 2, "the second user message");
+    if (ended) {
+      q.say(DONE);
+      await until(() => finished(core) !== undefined, "the turn's end");
+    }
+    const action = { type: "new_session", chat: { id: "c1", group: true, name: null }, session: "s1" };
+    assert.deepEqual((await core.request("control", { request: "n1", by: { id: "p1", name: "Alice" }, action }))["result"], {});
+    await core.request("prompt", { ...PROMPT, message: "m3" });
+    const fresh = queries[1]!;
+    await until(() => fresh.received.length === 1, "the new query's message");
+    assert.equal(fresh.received[0]!.priority, undefined);
+    fresh.say({ ...init("u2"), session_id: "s2" });
+    await until(() => running(core).length === 2, "the new session's turn");
+    assert.deepEqual(running(core)[1]!["prompts"], ["m3"]);
+    await done();
+  });
+}
 
 /** What every query must be given, fresh or resumed. */
 function assertQueryOptions(q: FakeQuery): void {
