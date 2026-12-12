@@ -396,6 +396,7 @@ export class Translator {
   /** Undefined until named. An explicit clear (null) also rules out automatic naming. */
   private title?: { session: string | null; value: string | null; fromHook?: boolean };
   private pendingReset: Json | null = null;
+  private replacementTitle?: { session: string; value: string | null; fromHook: true };
   /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
   private contextUsed: number | null = null;
   /** Current model's context window size, from `result.modelUsage` (D-197). */
@@ -416,13 +417,25 @@ export class Translator {
     return this.sessionKey ?? this.session;
   }
 
+  acceptsPrompt(session: string): boolean {
+    if (this.pendingReset) return session !== this.currentSession;
+    return this.currentSession === null || this.currentSession === session;
+  }
+
   needsTitle(session: string): boolean {
+    if (this.pendingReset) return this.acceptsPrompt(session) && this.replacementTitle?.session !== session;
     return this.title === undefined || (this.title.session !== null && this.title.session !== session);
   }
 
   /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
   named(session: string, title: string): AgentEvent[] {
-    if (!this.needsTitle(session) || (this.currentSession !== null && this.currentSession !== session)) return [];
+    if (!this.acceptsPrompt(session) || !this.needsTitle(session)) return [];
+    // The prompt hook can precede both the old turn's result and the new session's init.
+    // Keep the title off the old session. Only a matching init can announce it.
+    if (this.pendingReset) {
+      this.replacementTitle = { session, value: title.trim() || null, fromHook: true };
+      return [];
+    }
     this.title = { session, value: title.trim() || null, fromHook: true };
     this.announce("(none: the session title from the SDK)", {});
     return this.shaped();
@@ -666,7 +679,8 @@ export class Translator {
     }
     this.session = this.sessionKey = this.version = null;
     this.pendingReset = null;
-    this.title = undefined;
+    this.title = reset ? this.replacementTitle : undefined;
+    this.replacementTitle = undefined;
     this.contextUsed = this.contextSize = null;
     this.settings = {};
     this.commands = [];
@@ -713,6 +727,7 @@ export class Translator {
   }
 
   private result(st: unknown, m: Json): void {
+    if (this.session && m["session_id"] && m["session_id"] !== this.session) return this.skip("another session's result");
     const ok = st === "success" && !truthy(m["is_error"]);
     const interrupted = st === "error_during_execution";
     this.closeOpenItems();

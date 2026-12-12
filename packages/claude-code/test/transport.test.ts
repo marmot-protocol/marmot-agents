@@ -436,6 +436,43 @@ test("a query failure after a reset cancels the turn without resuming the cleare
   await done();
 });
 
+test("a replacement session can restore a title or ask for one while the old turn resets", async () => {
+  for (const restored of ["Restored topic", undefined]) {
+    const { core, queries, done } = await start();
+    const { q } = await turn(core, queries);
+    q.say({ type: "conversation_reset", session_id: "s1", new_conversation_id: "new" });
+    await new Promise((resolve) => setImmediate(resolve));
+    const hook = await q.submit("s2", restored);
+    assert.equal(!!hook["hookSpecificOutput"], restored === undefined);
+    assert.equal(await q.setTitle("Too soon"), false);
+    q.say({ ...init("u2"), session_id: "s2" });
+    await until(() => !!core.event((e) => e["item"] === "turn:s2:u2"), "the replacement turn");
+    assert.deepEqual(sessionTitles(core), [undefined, restored]);
+    assert.equal(await q.setTitle("New topic"), restored === undefined);
+    await done();
+  }
+});
+
+test("late results from a reset session cannot finish a replacement turn or start another", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say({ type: "conversation_reset", session_id: "s1", new_conversation_id: "new" });
+  q.say({ ...init("u2"), session_id: "s2" });
+  q.say(DONE);
+  q.say({ ...DONE, session_id: "s2" });
+  q.say(DONE);
+  q.say({ type: "system", subtype: "session_title_changed", session_id: "s2", title: "Current topic" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await core.request("prompt", { ...PROMPT, message: "m2" });
+  const turns = core.events.filter((e) => e["type"] === "turn");
+  assert.deepEqual(turns.map((e) => [e["item"], e["state"]]), [
+    ["turn:s1:u1", "running"], ["turn:s1:u1", "cancelled"], ["turn:s2:u2", "running"], ["turn:s2:u2", "done"],
+  ]);
+  assert.equal((turns.at(-1)?.["native"] as { payload: Json }).payload["session_id"], "s2");
+  assert.equal(sessionTitles(core).at(-1), "Current topic");
+  await done();
+});
+
 test("a new session after a reset can start before the old turn returns a result", async () => {
   const { core, queries, done } = await start();
   const { q } = await turn(core, queries);

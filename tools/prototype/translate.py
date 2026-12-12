@@ -1041,6 +1041,8 @@ class Claude(Translator):
                   native_kind=native_kind, native=m)
 
     def result(self, st, m):
+        if self.session and m.get("session_id") and m["session_id"] != self.session:
+            return self.skip("another session's result")
         ok = st == "success" and not m.get("is_error")
         interrupted = st == "error_during_execution"
         self.close_open_items(f"the turn ended with result {st}")

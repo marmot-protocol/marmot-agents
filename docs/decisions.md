@@ -4138,6 +4138,9 @@ chat about the owner.
 
 ## D-177 The session item carries the session's title; its project comes later, to full-activity chats only
 
+**Update.** [D-211](#d-211-drivers-can-ask-for-a-title-during-a-turn) supersedes the OpenCode finding below.
+The driver can read the title from `session/list`.
+
 **Decision.** The `session` item gets a `title`, the harness's own title for the session, filled by the driver
 when the harness gives one, and edited when it changes, as a setting is
 ([D-046](#d-046-a-setting-change-is-an-edit-and-a-notice-only-when-nobody-asked-for-it)). Claude Code

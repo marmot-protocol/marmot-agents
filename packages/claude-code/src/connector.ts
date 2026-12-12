@@ -436,7 +436,7 @@ export class Connector {
       unnamed = undefined;
       const owner = this.owners.get(input.session_id);
       if (owner !== undefined && owner !== chat.id) return {};
-      if (chat.translator.currentSession !== null && chat.translator.currentSession !== input.session_id) return {};
+      if (!chat.translator.acceptsPrompt(input.session_id)) return {};
       if (typeof input.session_title === "string") {
         this.dispatch(chat, chat.translator.named(input.session_id, input.session_title));
         return {};
