@@ -5114,8 +5114,9 @@ minutes, a day and an hour, is the builder's too.
 
 ## D-211 Drivers can ask for a title during a turn
 
-Provisional, 2026-12-11. The owner asked for automatic titles in Codex and Claude Code and for OpenCode's
-own title. The builder chose how to get them.
+Provisional, 2026-12-11. The builder proposed automatic naming for Codex and Claude Code.
+The [question for the project owner](https://github.com/marmot-protocol/marmot-agents/issues/41#issuecomment-7659351133)
+is whether to keep that behavior. OpenCode supplies its own title.
 
 Codex and Claude Code can name an unnamed session with a tool during the user's turn. The driver asks
 for a short topic in the user's language. A tool call can add a model step. If the model skips the tool,

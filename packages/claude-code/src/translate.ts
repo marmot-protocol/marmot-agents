@@ -433,8 +433,8 @@ export class Translator {
   }
 
   /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
-  named(session: string, title: string): AgentEvent[] {
-    if (!this.acceptsPrompt(session) || !this.needsTitle(session)) return [];
+  named(session: string, title: string, restored = false): AgentEvent[] {
+    if (!this.acceptsPrompt(session) || (!restored && !this.needsTitle(session))) return [];
     // The prompt hook can precede both the old turn's result and the new session's init.
     // Keep the title off the old session. Only a matching init can announce it.
     if (this.pendingReset) {
@@ -577,6 +577,13 @@ export class Translator {
     if (via === "callback") return out ? this.permissionAnswer(m) : this.permissionRequest(m);
     const t = m["type"];
     const st = m["subtype"];
+    // A task notification or result after a reset must not open another turn in
+    // the ended session, even in the gap before the replacement's init.
+    const session = idOrNull(m["session_id"]);
+    if (session && session !== this.session && this.sessions.has(`session:${session}`) &&
+        !(t === "system" && st === "init")) {
+      return this.skip("message from an ended session");
+    }
     if (t === "conversation_reset") {
       if (!this.session || m["session_id"] !== this.session) return this.skip("another session's reset");
       // SDK 0.3.331 on the model double: /clear gives reset(old session), init(new session), result.
@@ -680,6 +687,13 @@ export class Translator {
 
   /** End the old item when Claude Code resets the conversation or the driver replaces the query. */
   private endSession(reset: Json | null = null): void {
+    // Background work survives a turn or a resumable query failure. It cannot
+    // outlive the session (D-124). Keep the original task's turn on the edit.
+    for (const [key, task] of this.open) {
+      if (task.type !== "task" || task.session !== this.session) continue;
+      this.emit(key, "task", "cancelled", TASK_TITLES.cancelled, task.text, task.body,
+        "(none: closed by the driver)", null, [task.session, task.turn]);
+    }
     const item = `session:${this.sessionKey}`;
     const prev = this.sessionKey && this.open.get(item);
     if (prev) {

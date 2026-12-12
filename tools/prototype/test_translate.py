@@ -312,6 +312,25 @@ class ClaudeSessionItem(unittest.TestCase):
         titles = [e["body"].get("title") for e in claude.events if e["type"] == "session"]
         self.assertEqual(titles, ["Fix the build", "Fix the tests"])
 
+    def test_reset_ends_background_work_and_late_results_cannot_restart_it(self):
+        claude = translate.Claude()
+
+        def send(sid, kind, **fields):
+            claude.feed({"dir": "in", "via": "message", "msg": {"session_id": sid, "type": kind, **fields}})
+
+        send("s1", "system", subtype="init", uuid="u1", claude_code_version="9.9.9")
+        send("s1", "system", subtype="task_started", task_type="local_bash", task_id="x")
+        send("s1", "result", subtype="success")
+        self.assertIn("task:x", claude.open)
+        send("s1", "conversation_reset")
+        send("s1", "system", subtype="task_notification", task_id="x", status="completed")
+        send("s1", "result", subtype="success")
+        send("s2", "system", subtype="init", uuid="u2", claude_code_version="9.9.9")
+        send("s1", "system", subtype="task_progress", task_id="x")
+        self.assertEqual([(e["turn"], e["state"]) for e in claude.events if e["type"] == "task"],
+                         [("s1:u1", "running"), ("s1:u1", "cancelled")])
+        self.assertEqual(set(claude.open), {"session:s2", "turn:s2:u2"})
+
     def test_a_new_session_takes_no_title_from_the_one_before(self):
         claude = translate.Claude()
         init = lambda sid: {"dir": "in", "via": "message", "msg": {

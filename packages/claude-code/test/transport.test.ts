@@ -180,7 +180,7 @@ class FakeCore {
   }
 }
 
-async function start(cwd = "/nowhere", holdHello = false, failRename = false): Promise<{
+async function start(cwd = "/nowhere", holdHello = false, rename?: () => Promise<void>): Promise<{
   core: FakeCore;
   queries: FakeQuery[];
   running: Promise<void>;
@@ -215,7 +215,7 @@ async function start(cwd = "/nowhere", holdHello = false, failRename = false): P
     // A stand-in for the SDK's MCP server: the test calls the tool's handler itself.
     fileServer: (send, setTitle) => ({ send, setTitle }),
     renameSession: async (...args) => {
-      if (failRename) throw new Error("private details");
+      await rename?.();
       titles.push(args);
     },
     ready: () => (readied += 1),
@@ -460,7 +460,7 @@ test("the MCP tool accepts only short, nonempty, single-line titles", async () =
   const named = await tool.handler(schema.parse({ title: " Fix widgets " }), {});
   const unchanged = await tool.handler(schema.parse({ title: "Other" }), {});
   assert.deepEqual(named.content, [{ type: "text", text: "Titled." }]);
-  assert.deepEqual(unchanged.content, [{ type: "text", text: "No change needed." }]);
+  assert.deepEqual(unchanged.content, [{ type: "text", text: "Title unchanged. Continue without retrying." }]);
 });
 
 test("PreToolUse protects title calls without canUseTool, even when no file tool is offered", async () => {
@@ -687,22 +687,110 @@ test("the SDK hook restores a title without using prompt text and cannot transfe
   await done();
 });
 
-test("only the current query can name a resumed unnamed session, even if persistence fails", async () => {
-  const { core, queries, warnings, done } = await start("/nowhere", false, true);
+test("a failed rename leaves the session unnamed and a resume can restore the saved title", async () => {
+  const { core, queries, warnings, done } = await start("/nowhere", false, async () => { throw new Error("private details"); });
   const { q } = await turn(core, queries);
   await q.submit("s1");
+  const tool = titleTool((title) => q.setTitle(title));
+  const reply = await tool.handler({ title: "Unsaved" }, {});
+  assert.deepEqual(reply.content, [{ type: "text", text: "Title unchanged. Continue without retrying." }]);
+  assert.equal(warnings.at(-1), "the session title could not be saved");
+  assert.equal(await q.setTitle("Second"), false);
   q.fail(new Error("stopped"));
   await until(() => !!core.event((e) => e["state"] === "cancelled"), "the failed query");
   await core.request("prompt", { ...PROMPT, message: "m2" });
   const next = queries[1]!;
-  assert.ok((await next.submit("s1"))["hookSpecificOutput"]);
+  assert.deepEqual(sessionTitles(core), [undefined]);
+  await next.submit("s1", "Check widgets");
   next.say(init("u2"));
   await until(() => !!core.event((e) => e["turn"] === "s1:u2"), "the resumed turn");
   assert.equal(await q.setTitle("Stale"), false);
-  assert.equal(await next.setTitle("Check widgets"), true);
+  assert.equal(await next.setTitle("Second"), false);
   await until(() => sessionTitles(core).length === 2, "the title");
   assert.deepEqual(sessionTitles(core), [undefined, "Check widgets"]);
-  assert.equal(warnings.at(-1), "the session title could not be saved");
+  await done();
+});
+
+test("a saved title on resume supersedes an earlier name for the same session", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await q.submit("s1");
+  assert.equal(await q.setTitle("First"), true);
+  q.fail(new Error("stopped"));
+  await until(() => !!core.event((e) => e["state"] === "cancelled"), "the failed query");
+  await core.request("prompt", { ...PROMPT, message: "m2" });
+  const next = queries[1]!;
+  await next.submit("s1", "Changed elsewhere");
+  next.say(init("u2"));
+  await until(() => !!core.event((e) => e["turn"] === "s1:u2"), "the resumed turn");
+  assert.deepEqual(sessionTitles(core), [undefined, "First", "Changed elsewhere"]);
+  await done();
+});
+
+test("a delayed save cannot name a replacement session or overwrite a native edit", async () => {
+  for (const reset of [true, false]) {
+    const hold = Promise.withResolvers<void>();
+    const { core, queries, done } = await start("/nowhere", false, () => hold.promise);
+    const { q } = await turn(core, queries);
+    await q.submit("s1");
+    const saving = q.setTitle("Old");
+    if (reset) {
+      q.say({ type: "conversation_reset", session_id: "s1", new_conversation_id: "new" });
+      q.say({ ...init("u2"), session_id: "s2" });
+      await until(() => !!core.event((e) => e["turn"] === "s2:u2"), "the replacement turn");
+    } else {
+      q.say({ type: "system", subtype: "session_title_changed", session_id: "s1", title: "Manual" });
+      await until(() => sessionTitles(core).includes("Manual"), "the native edit");
+    }
+    hold.resolve();
+    await saving;
+    await done();
+    assert.deepEqual(sessionTitles(core), [undefined, reset ? undefined : "Manual"]);
+  }
+});
+
+test("a background task can still finish after its turn and a resumable query failure", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  const task = { type: "system", session_id: "s1", task_type: "local_bash", task_id: "x", description: "Check" };
+  q.say({ ...task, subtype: "task_started", uuid: "start" });
+  q.say(DONE);
+  q.fail(new Error("stopped"));
+  await until(() => q.closed, "the failed query");
+  await core.request("prompt", { ...PROMPT, message: "m2" });
+  const next = queries[1]!;
+  next.say(init("u2"));
+  next.say({ ...task, subtype: "task_notification", status: "completed", uuid: "end" });
+  await until(() => !!core.event((e) => e["item"] === "task:x" && e["state"] === "done"), "the task result");
+  assert.deepEqual(core.events.filter((e) => e["type"] === "task").map((e) => e["state"]), ["running", "done"]);
+  await done();
+});
+
+test("a reset cancels the old session's tasks and ignores late replies around the next init", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  const task = { type: "system", session_id: "s1", task_type: "local_bash", task_id: "x", description: "Check" };
+  const late = { ...task, subtype: "task_notification", status: "completed", uuid: "late" };
+  q.say({ ...task, subtype: "task_started", uuid: "start" });
+  q.say(DONE);
+  q.say({ type: "conversation_reset", session_id: "s1", new_conversation_id: "new" });
+  q.say(late);
+  q.say(DONE);
+  q.say({ ...init("u2"), session_id: "s2" });
+  q.say(late);
+  q.say({ ...DONE, session_id: "s2" });
+  await until(() => !!core.event((e) => e["session"] === "s2" && e["type"] === "turn" && e["state"] === "done"), "result");
+  const tasks = core.events.filter((e) => e["type"] === "task");
+  const order = core.events.map((e) => `${e["item"]}:${e["state"]}`);
+  assert.ok(order.indexOf("turn:s1:u1:done") < order.indexOf("task:x:cancelled"));
+  assert.ok(order.indexOf("task:x:cancelled") < order.indexOf("session:s1:done"));
+  assert.deepEqual(tasks.map((e) => [e["session"], e["turn"], e["state"]]), [
+    ["s1", "s1:u1", "running"], ["s1", "s1:u1", "cancelled"],
+  ]);
+  assert.equal(tasks[1]?.["native"] ?? null, null);
+  assert.deepEqual(core.events.filter((e) => e["type"] === "turn").map((e) => e["item"]), [
+    "turn:s1:u1", "turn:s1:u1", "turn:s2:u2", "turn:s2:u2",
+  ]);
   await done();
 });
 

@@ -404,7 +404,7 @@ export class Connector {
     chat.resumable = null;
     this.feed(chat, { dir: "out", via: "call", msg: { method: "query", options } });
     const canUseTool: CanUseTool = (toolName, input, opts) => this.permission(chat, run, toolName, input, opts);
-    const tools = this.tools(chat, folder, () => chat.run === run && !run.closed);
+    const tools = this.tools(chat, folder, resume, () => chat.run === run && !run.closed);
     const q = this.options.query({ prompt: inbox, options: { ...options, ...tools, canUseTool } });
     const run: Run = { q, inbox, closed: false };
     chat.run = run;
@@ -428,7 +428,7 @@ export class Connector {
    * core takes only an absolute path. What the model reads back names no path the core did not already have
    * from it.
    */
-  private tools(chat: Chat, cwd: string, active: () => boolean): Json {
+  private tools(chat: Chat, cwd: string, resume: string | null, active: () => boolean): Json {
     const sendFile = this.options.sendFile;
     const send = sendFile && (async (path: string) => {
       const whole = isAbsolute(path) ? path : cwd.endsWith(sep) ? cwd + path : cwd + sep + path;
@@ -443,17 +443,22 @@ export class Connector {
     // The SDK supplies a real title on resume. Never use its display summary, which can be a raw prompt.
     // Ask for the topic in the existing user turn. Never open another query or send a naming prompt.
     let unnamed: string | undefined;
+    let saving: string | undefined;
     const onPrompt: HookCallback = async (input) => {
       if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
       unnamed = undefined;
       const owner = this.owners.get(input.session_id);
       if (owner !== undefined && owner !== chat.id) return {};
       if (!chat.translator.acceptsPrompt(input.session_id)) return {};
+      // Only the first prompt of a resumed query can refresh a previously known title.
+      // Later prompts must not undo an in-session rename or clear.
+      const restored = input.session_id === resume;
+      resume = null;
       if (typeof input.session_title === "string") {
-        this.dispatch(chat, chat.translator.named(input.session_id, input.session_title));
+        this.dispatch(chat, chat.translator.named(input.session_id, input.session_title, restored));
         return {};
       }
-      if (!chat.translator.needsTitle(input.session_id)) return {};
+      if (saving === input.session_id || !chat.translator.needsTitle(input.session_id)) return {};
       unnamed = input.session_id;
       return {
         hookSpecificOutput: {
@@ -484,11 +489,18 @@ export class Connector {
       const session = unnamed;
       if (!session || !canName(session)) return false;
       unnamed = undefined;
-      this.dispatch(chat, chat.translator.named(session, title));
+      saving = session;
       try {
         await (this.options.renameSession ?? renameSession)(session, title, { dir: cwd });
       } catch {
         this.warn("the session title could not be saved");
+        return false;
+      } finally {
+        if (saving === session) saving = undefined;
+      }
+      // A native edit, reset or query failure can arrive while the SDK saves the name.
+      if (active() && chat.translator.currentSession === session) {
+        this.dispatch(chat, chat.translator.named(session, title));
       }
       return true;
     };
