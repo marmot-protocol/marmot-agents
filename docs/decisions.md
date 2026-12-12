@@ -5135,13 +5135,12 @@ in place of `now`. Claude Code adds it to the running turn at its next step, so 
 running finish. When the turn has no further step, Claude Code takes the message after the turn ends and starts
 a new turn for it. The driver reports `mid_turn: "fold"`.
 
-The driver gives each message an id and learns which of the two happened from Claude Code's
-`command_lifecycle` message that says the message `started`. It comes in order with the turn's own messages:
-before the turn's result when the message joined the turn, after it when the message starts the next. A message
-that joined a turn is added to that turn's prompts, and the turn's next event names the prompts again. One that
-starts the next turn makes it a turn by the person who sent it, not one by the agent. Until a message sent during
-a turn has started, messages after it wait behind it, so a turn names its prompts in the order they were sent.
-A new session drops the messages its query had not started.
+The driver gives each message an id. Claude Code's `command_lifecycle` message says when it `started` the
+message, and in a recording ([`steer_next`](../fixtures/recordings/claude/steer_next.jsonl)) that comes before
+the result of the turn the message joined. So a message started during the turn is added to that turn's prompts,
+and the turn's next event names them again. A message that has not started when its turn ends starts the next
+turn, a turn by the person who sent it and not by the agent, even when a background task's message opens that
+turn first. A new session drops the messages its query had not started.
 
 The `UserPromptSubmit` hook was the other way to learn this. It runs on no slash command, so one sent during a
 turn would leave every later message named against the wrong turn. `command_lifecycle` is not in the SDK's

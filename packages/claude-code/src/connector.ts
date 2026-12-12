@@ -170,7 +170,7 @@ class Chat {
   resumable: string | null = null;
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
-  /** Messages Claude Code has not started yet, by uuid, because one was sent during a turn (D-212). */
+  /** Messages sent during the running turn that Claude Code has not started yet, by uuid (D-212). */
   readonly steered = new Map<string, string>();
   /** The prompts each running turn responds to, and how many of them its events have named so far. */
   readonly turnPrompts = new Map<string, { prompts: string[]; named: number }>();
@@ -296,10 +296,13 @@ export class Connector {
       uuid: randomUUID(),
     };
     // During a turn the message joins it at Claude Code's next step, or starts the next turn when this one
-    // ends first. Claude Code says which when it starts the message, and later messages wait behind it (D-212).
-    if (chat.translator.currentTurn !== null) msg.priority = "next";
-    if (chat.translator.currentTurn !== null || chat.steered.size > 0) chat.steered.set(msg.uuid, message);
-    else chat.prompts.push(message);
+    // ends first (D-212).
+    if (chat.translator.currentTurn !== null) {
+      msg.priority = "next";
+      chat.steered.set(msg.uuid, message);
+    } else {
+      chat.prompts.push(message);
+    }
     this.feed(chat, { dir: "out", via: "prompt", msg });
     run.inbox.push(msg);
   }
@@ -537,23 +540,15 @@ export class Connector {
   }
 
   /**
-   * Claude Code started a message that waited (D-212): in the running turn, or as the next turn's prompt
-   * when that turn ended first. Its `command_lifecycle` messages come in order with the turn's own.
+   * Claude Code started a message sent during the running turn: it joined that turn (D-212). Its
+   * `command_lifecycle` message comes before the turn's result; one that ends the turn first starts the next.
    */
   private started(chat: Chat, m: Json): void {
-    const id = text(m["command_uuid"]);
-    const message = chat.steered.get(id);
-    if (message === undefined || (m["state"] !== "started" && m["state"] !== "cancelled")) return;
-    chat.steered.delete(id);
-    if (m["state"] === "cancelled") return;
+    const message = chat.steered.get(text(m["command_uuid"]));
     const turn = chat.translator.currentTurn;
-    const running = turn === null ? undefined : chat.turnPrompts.get(`turn:${turn}`);
-    if (running !== undefined) {
-      running.prompts.push(message);
-    } else {
-      chat.prompts.push(message);
-      chat.translator.promptTaken();
-    }
+    if (message === undefined || m["state"] !== "started" || turn === null) return;
+    chat.steered.delete(text(m["command_uuid"]));
+    chat.turnPrompts.get(`turn:${turn}`)?.prompts.push(message);
   }
 
   /** Closes a query: its input first, then the process. */
@@ -843,6 +838,12 @@ export class Connector {
         if (taken.prompts.length > taken.named) prompts = [...taken.prompts];
         taken.named = taken.prompts.length;
         if (!open) chat.turnPrompts.delete(event.item);
+        // What was sent during the turn and not started in it starts the next, the person's (D-212).
+        if (!open && chat.run !== null && chat.steered.size > 0) {
+          chat.prompts.push(...chat.steered.values());
+          chat.steered.clear();
+          chat.translator.promptTaken();
+        }
       }
       const { harness: _h, seq: _s, ...rest } = event;
       const out: CoreEvent = { ...rest, chat: chat.id };

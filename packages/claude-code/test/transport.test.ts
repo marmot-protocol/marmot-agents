@@ -380,6 +380,21 @@ test("a message sent during a turn that Claude Code starts only after it ends st
   await done();
 });
 
+test("a message waiting when its turn ends makes the next turn the person's, even one a background task opens (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+  await until(() => q.received.length === 2, "the second user message");
+  q.say(DONE);
+  // A background task reports before Claude Code starts the waiting message: that opens the next turn.
+  q.say({ type: "system", subtype: "task_notification", task_id: "b1", status: "completed", session_id: "s1", uuid: "n1" });
+  q.say(begins(q, 1));
+  await until(() => running(core).length === 2, "the second turn");
+  assert.deepEqual(running(core)[1]!["prompts"], ["m2"]);
+  assert.equal((running(core)[1]!["body"] as Json)["started_by"], "user");
+  await done();
+});
+
 test("a command sent during a turn, which runs no hook, leaves the messages after it named rightly (D-212)", async () => {
   const { core, queries, done } = await start();
   const { q } = await turn(core, queries);

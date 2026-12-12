@@ -412,7 +412,7 @@ export class Translator {
     return this.turn;
   }
 
-  /** A message sent during a turn was taken after that turn ended: the turn it starts is the person's (D-212). */
+  /** A message sent during a turn was not started in it: the next turn is the person's (D-212). */
   promptTaken(): void {
     this.prompted = true;
   }
@@ -535,8 +535,8 @@ export class Translator {
     const out = line.dir === "out";
     if (via === "note") return this.skip("recorder note");
     if (via === "prompt") {
-      // A message folded into a running turn starts no turn of its own, unless Claude Code takes it only
-      // after that turn ended, which the connector says with `promptTaken` (D-212).
+      // A message sent during a turn starts no turn of its own, unless that turn ends before Claude Code
+      // starts it, which the connector says with `promptTaken` (D-212).
       if (m["priority"] !== "next" || this.turn === null) this.prompted = true;
       return this.skip("client: user message" + (truthy(m["priority"]) ? " (steer)" : ""));
     }
