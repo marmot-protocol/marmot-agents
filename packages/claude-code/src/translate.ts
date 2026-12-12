@@ -462,6 +462,8 @@ export class Translator {
     this.made = [];
     this.cancelTurn();
     this.endSession();
+    // A prompt the ended query never started marks no turn of the next one (D-212).
+    this.prompted = false;
     return this.shaped();
   }
 

@@ -574,6 +574,7 @@ export class Connector {
     else chat.nextSession.push(...settles);
     this.dispatch(chat, events);
     // The messages that query had not started go with it.
+    chat.prompts = [];
     chat.steered.clear();
     chat.turnPrompts.clear();
   }
