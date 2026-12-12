@@ -3,8 +3,8 @@
 //!
 //! One agent process serves every chat of one agent identity. ACP names the session in every
 //! notification and request from the agent, so each goes to the chat whose session it names, and a
-//! reply goes to the chat that made the request. Each message the driver sends is fed to that
-//! chat's translator as well, so the translator learns what was sent the same way whoever sent it.
+//! reply goes to the chat that made the request. The translator sees both directions, except
+//! for the driver's own title lookups, which give it only that session's metadata.
 //! An answer or a control is settled once, by the event that shows its effect, or by the agent
 //! refusing it.
 //!
@@ -57,6 +57,8 @@ enum Purpose {
     Control(RequestId),
     /// A setting changed: settled by the agent's reply, whatever it changed.
     Set(RequestId),
+    /// A best-effort lookup of OpenCode's session title, outside the turn.
+    Title { session: String, retry: bool },
 }
 
 /// What shows that a control has had its effect.
@@ -117,6 +119,10 @@ pub struct Acp {
     /// What the agent said it can do: take up a session again, with or without replaying it.
     load: bool,
     resume: bool,
+    /// OpenCode can list titles but does not push them. A short turn may finish before
+    /// its title is ready, so give each chat one delayed retry.
+    list_titles: bool,
+    title_retries: HashMap<ChatId, tokio::time::Instant>,
     /// Whether `agentCapabilities.promptCapabilities.image` is true (inline `image` blocks).
     prompt_image: bool,
     /// The folder a new session works in.
@@ -243,6 +249,8 @@ impl Acp {
             version: None,
             load: false,
             resume: false,
+            list_titles: false,
+            title_retries: HashMap::new(),
             prompt_image: false,
             cwd: cwd.to_string(),
             next_id: millis * 1000,
@@ -332,6 +340,8 @@ impl Acp {
             .unwrap_or(is_antigravity);
         if name.eq_ignore_ascii_case("opencode") {
             acp.scope = Scope::Folder;
+            acp.list_titles =
+                result["agentCapabilities"]["sessionCapabilities"]["list"].is_object();
         }
         acp.names_caller = is_antigravity
             || ["opencode", "goose"]
@@ -452,8 +462,54 @@ impl Acp {
         if self.gone {
             return false;
         }
-        let read = self.next_read().await;
+        let retry = self
+            .title_retries
+            .iter()
+            .min_by_key(|(_, due)| **due)
+            .map(|(chat, due)| (chat.clone(), *due));
+        let read = if let Some((chat, due)) = retry {
+            match tokio::time::timeout_at(due, self.next_read()).await {
+                Ok(read) => read,
+                Err(_) => {
+                    self.lookup_title(&chat, true).await;
+                    return true;
+                }
+            }
+        } else {
+            self.next_read().await
+        };
         self.handle(read).await
+    }
+
+    /// A new session, a newer lookup or a pushed title supersedes any outstanding request.
+    /// Even an agent that never answers costs at most one entry per chat.
+    fn forget_lookup(&mut self, chat: &ChatId) {
+        self.title_retries.remove(chat);
+        self.requests.retain(|_, (owner, purpose)| {
+            owner != chat || !matches!(purpose, Purpose::Title { .. })
+        });
+    }
+
+    /// Queue the request without waiting for the writer or the reply. The turn has already
+    /// ended. The most recently active session should be on the first page for its folder.
+    async fn lookup_title(&mut self, chat: &ChatId, retry: bool) {
+        self.forget_lookup(chat);
+        let Some(session) = self
+            .translator(chat)
+            .and_then(Translator::session)
+            .map(String::from)
+        else {
+            return;
+        };
+        let id = self.id();
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "session/list",
+            "params": {"cwd": self.folder_of(chat)}});
+        if self.write(&request.to_string()).await.is_ok() {
+            self.requests.insert(
+                id.to_string(),
+                (chat.clone(), Purpose::Title { session, retry }),
+            );
+        }
     }
 
     /// The next line from the agent, or call of its tool, whichever comes first. Safe to drop.
@@ -621,7 +677,17 @@ impl Acp {
                 }
             }
             match (&chat, &session) {
-                (Some(chat), _) => self.feed(chat, Direction::In, line, Vec::new()),
+                (Some(chat), _) => {
+                    let update = &message["params"]["update"];
+                    if self.list_titles
+                        && method == "session/update"
+                        && update["sessionUpdate"] == "session_info_update"
+                        && update.get("title").is_some()
+                    {
+                        self.forget_lookup(chat);
+                    }
+                    self.feed(chat, Direction::In, line, Vec::new());
+                }
                 // A session being picked can speak before the reply that picks it.
                 (None, Some(s)) if self.picking() => {
                     self.early.push((s.clone(), line.to_string()));
@@ -674,8 +740,26 @@ impl Acp {
         };
         let refused = message.get("error").is_some();
         let mut settles = Vec::new();
+        let lookup = self.list_titles && !refused && matches!(purpose, Purpose::Prompt(_));
         match purpose {
             Purpose::Plain => {}
+            Purpose::Title { session, retry } => {
+                // Never feed the entire page or a lookup error to the chat.
+                if !refused
+                    && let Some(c) = self.chats.get_mut(&chat)
+                    && c.translator.session() == Some(session.as_str())
+                {
+                    if let Some(events) = c.translator.listed_title(line) {
+                        for event in events {
+                            self.ready_event(&chat, event, Vec::new(), true, None);
+                        }
+                    } else if !retry {
+                        self.title_retries
+                            .insert(chat, tokio::time::Instant::now() + Duration::from_secs(5));
+                    }
+                }
+                return;
+            }
             Purpose::Prompt(_) => {
                 if refused && let Some(id) = &id {
                     self.starting.remove(id); // no turn will start
@@ -714,6 +798,9 @@ impl Acp {
             }
         }
         self.feed(&chat, Direction::In, line, settles);
+        if lookup {
+            self.lookup_title(&chat, false).await;
+        }
         // What a session said before it was picked goes to it now; what names a session still
         // unknown waits while a session is being picked.
         let (known, unknown): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early)
@@ -769,6 +856,9 @@ impl Acp {
             self.cancelling.remove(chat);
         }
         if before != after {
+            if self.list_titles {
+                self.forget_lookup(chat);
+            }
             if let Some(old) = before {
                 self.sessions.remove(&old);
             }

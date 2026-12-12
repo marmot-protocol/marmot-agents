@@ -1,4 +1,4 @@
-use super::{Known, Sent, Translator, native, show};
+use super::{Known, Naming, Sent, Translator, native, show};
 use crate::messages::{self, Envelope, ErrorReply, ListReply, Policy, Sandbox};
 use marmot_agent_events::body::{Action, Error, Session, Setting};
 use marmot_agent_events::{AgentEvent, Body, State};
@@ -11,6 +11,11 @@ impl Translator {
             Some(Sent { method, owner }) => (Some(method), owner),
             None => (None, (self.session.clone(), self.turn.clone())),
         };
+        // The driver answers the naming tool itself. A refusal must not turn
+        // a best-effort name into a chat error. Name changes arrive separately.
+        if method.as_deref() == Some("thread/name/set") {
+            return;
+        }
         // A change of settings Codex took holds from now, whether or not Codex reports it again.
         let asked = m.id.as_ref().and_then(|id| self.asked_settings.remove(id));
         if let (Some((model, effort)), None) = (asked, m.error) {
@@ -82,6 +87,9 @@ impl Translator {
                 };
                 if let Some(thread) = &settings.thread {
                     self.use_thread(thread.id.clone(), out);
+                    if started == "thread/start" {
+                        self.known.naming = Naming::FirstTurn;
+                    }
                     let kind = format!("response to {started}");
                     self.thread_settings(&settings, &kind, result, out);
                 }
@@ -142,6 +150,9 @@ impl Translator {
         let thread = src.thread.as_deref().unwrap_or(src);
         if let Some(name) = &thread.name {
             known.title.clone_from(name);
+            if name.is_some() {
+                known.naming = Naming::Closed;
+            }
         }
         for (slot, value) in [
             (&mut known.version, version),

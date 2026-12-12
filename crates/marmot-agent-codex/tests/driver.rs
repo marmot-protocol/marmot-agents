@@ -898,6 +898,107 @@ async fn a_prompt_naming_a_session_resumes_it() {
     driver.await.unwrap();
 }
 
+fn title_call(id: i64, thread: &str, turn: &str, title: &str) -> Value {
+    json!({"method":"item/tool/call","id":id,"params":{"threadId":thread,"turnId":turn,
+        "namespace":null,"tool":"set_session_title","arguments":{"title":title}}})
+}
+
+#[tokio::test]
+async fn a_title_call_names_only_the_live_root_thread_once() {
+    let (mut codex, mut fake) = running().await;
+    let events = tokio::spawn(async move { until(&mut codex, is_turn(State::Done)).await });
+    fake.say(
+        json!({"method":"thread/started","params":{"thread":{"id":"sub","parentThreadId":"th1"}}}),
+    )
+    .await;
+    fake.say(sub_turn("turn/started", "sub", "s1", "inProgress"))
+        .await;
+    let mut other = title_call(12, "th1", "t1", "Other");
+    other["params"]["arguments"]["threadId"] = json!("other");
+    for call in [
+        title_call(10, "sub", "s1", "Child"),
+        title_call(11, "th1", "stale", "Old"),
+        other,
+        title_call(13, "th1", "t1", "  "),
+        title_call(14, "th1", "t1", "Two\nlines"),
+        title_call(15, "th1", "t1", &"é".repeat(81)),
+    ] {
+        let id = call["id"].clone();
+        fake.say(call).await;
+        let reply = fake.hear().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["success"], false);
+    }
+    fake.say(title_call(16, "th1", "t1", "  Fix search  "))
+        .await;
+    // Both calls can be in the read buffer before the first write.
+    fake.say(title_call(17, "th1", "t1", "Again")).await;
+    let set = fake.hear().await;
+    assert_eq!(set["method"], "thread/name/set");
+    assert_eq!(set["params"], json!({"threadId":"th1","name":"Fix search"}));
+    // A concurrent call must not send another name while Codex is saving this one.
+    assert_eq!(fake.hear().await["result"]["success"], false);
+    fake.say(json!({"id":set["id"],"result":{}})).await;
+    let reply = fake.hear().await;
+    assert_eq!(reply["id"], 16);
+    assert_eq!(reply["result"]["success"], true);
+    fake.say(json!({"method":"thread/name/updated","params":{"threadId":"th1","threadName":"Fix search"}})).await;
+    fake.say(turn("turn/completed", "completed")).await;
+    let events = events.await.unwrap();
+    let titles: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e.event.body() {
+            Body::Session(s) => s.title.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles, ["Fix search"]);
+}
+
+#[tokio::test]
+async fn a_saved_tool_can_name_an_unnamed_resume_but_respects_a_manual_name_and_clear() {
+    for (name, clear) in [(Some("Manual"), false), (None, true), (None, false)] {
+        let (mut codex, mut fake) = connect().await;
+        let events = tokio::spawn(async move {
+            let mut again = prompt("m-1", "Continue");
+            again.session = Some("th1".into());
+            codex.prompt(again).await.unwrap();
+            until(&mut codex, is_turn(State::Done)).await
+        });
+        fake.answer("thread/resume", json!({"thread":{"id":"th1","name":name}}))
+            .await;
+        fake.answer("turn/start", json!({"turn":{"id":"t1"}})).await;
+        fake.say(turn("turn/started", "inProgress")).await;
+        if clear {
+            fake.say(json!({"method":"thread/name/updated","params":{"threadId":"th1","threadName":null}})).await;
+        }
+        fake.say(title_call(10, "th1", "t1", "Suggestion")).await;
+        if name.is_none() && !clear {
+            let set = fake.hear().await;
+            assert_eq!(set["method"], "thread/name/set");
+            fake.say(json!({"id":set["id"],"error":{"code":-32602,"message":"Refused"}}))
+                .await;
+        }
+        let reply = fake.hear().await;
+        assert_eq!(reply["id"], 10);
+        assert_eq!(reply["result"]["success"], false);
+        fake.say(
+            json!({"method":"thread/name/updated","params":{"threadId":"th1","threadName":null}}),
+        )
+        .await;
+        fake.say(title_call(11, "th1", "t1", "Again")).await;
+        assert_eq!(fake.hear().await["result"]["success"], false);
+        fake.say(turn("turn/completed", "completed")).await;
+        let emitted = events.await.unwrap();
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| matches!(e.event.body(), Body::Error(_))),
+            "a rejected title should reach only the tool caller"
+        );
+    }
+}
+
 // While two chats pick sessions at once, what one session's thread said before its reply reaches
 // it before what it said after.
 #[tokio::test]

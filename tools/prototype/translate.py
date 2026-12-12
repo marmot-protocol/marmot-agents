@@ -705,6 +705,8 @@ class Codex(Translator):
 
     def response(self, m):
         method, owner = self.pending.pop(("c", m.get("id")), (None, None))
+        if method == "thread/name/set":
+            return self.skip("the driver answers the naming tool")
         if "error" in m:
             self.starts = [s for s in self.starts if s[0] != m.get("id")]  # that request starts no turn
             err = m["error"] or {}
@@ -894,6 +896,7 @@ class Claude(Translator):
         self.settings: dict = {}
         self.commands: list = []
         self.title = None  # the session's title, once Claude Code has given one (D-177)
+        self.title_session = self.pending_reset = None
         self.context_used = None  # live context tokens (D-197)
         self.context_size = None  # current model's context window (D-197)
         self.context_windows: dict[str, int] = {}  # model id -> contextWindow
@@ -926,9 +929,7 @@ class Claude(Translator):
                         # Claude Code sends nothing to say the earlier session is over.
                         if self.session_key:
                             self.end_session(self.session_key, "a new session was started")
-                        self.session = self.session_key = self.version = self.title = None
-                        self.context_used = self.context_size = None
-                        self.settings, self.commands = {}, []
+                        self.clear_session()
                 elif method == "setPermissionMode":
                     self.control("set permission mode", "setPermissionMode()")
                 elif method in ("interrupt", "abort"):
@@ -950,6 +951,13 @@ class Claude(Translator):
         if via == "callback":
             return self.permission_answer(m) if out else self.permission_request(m)
         t, st = m.get("type"), m.get("subtype")
+        if t == "conversation_reset":
+            if not self.session or m.get("session_id") != self.session:
+                return self.skip("another session's reset")
+            if self.turn is not None:
+                self.pending_reset = m
+                return
+            return self.reset_session(m)
         if t == "system":
             return self.system(st, m)
         if t == "assistant":
@@ -963,6 +971,19 @@ class Claude(Translator):
         self.unknown(f"{t}/{st}" if st else str(t))
 
     # -- turns
+
+    def reset_session(self, m):
+        item = f"session:{self.session_key}"
+        prev = self.open.get(item)
+        if prev is not None:
+            self.emit(item, "session", "done", "Session ended", prev["text"], prev["body"], "conversation_reset", m)
+        self.clear_session()
+
+    def clear_session(self):
+        self.session = self.session_key = self.version = self.title = None
+        self.title_session = self.pending_reset = None
+        self.context_used = self.context_size = None
+        self.settings, self.commands = {}, []
 
     def announce(self, native_kind, native):
         """Send the session item, or an edit of it. A session item carries the session's id and Claude
@@ -985,7 +1006,19 @@ class Claude(Translator):
     def init(self, m):
         """Claude Code repeats this at the start of every turn. It is the only place the model, the
         permission mode and the names of the slash commands are stated."""
+        if self.pending_reset and m.get("session_id") and m["session_id"] != self.session:
+            self.close_open_items("the conversation was reset")
+            item = f"turn:{self.turn}"
+            if item in self.open:
+                self.emit(item, "turn", "cancelled", "Interrupted", "", self.open[item]["body"],
+                          "(none: closed by the driver)", None)
+            self.todo_rev.clear()
+            self.turn = None
+            self.reset_session(self.pending_reset)
         self.session = m.get("session_id")
+        if self.title_session is not None and self.title_session != self.session:
+            self.title = None
+        self.title_session = self.session
         self.version = m.get("claude_code_version") or self.version
         prev_model = self.settings.get("model")
         next_model = m.get("model")
@@ -1008,6 +1041,8 @@ class Claude(Translator):
                   native_kind=native_kind, native=m)
 
     def result(self, st, m):
+        if self.session and m.get("session_id") and m["session_id"] != self.session:
+            return self.skip("another session's result")
         ok = st == "success" and not m.get("is_error")
         interrupted = st == "error_during_execution"
         self.close_open_items(f"the turn ended with result {st}")
@@ -1050,6 +1085,8 @@ class Claude(Translator):
         self.emit(f"turn:{self.turn}", "turn", state, title, text, body, f"result / {st}", m)
         self.todo_rev.clear()
         self.turn = None
+        if self.pending_reset is not None:
+            self.reset_session(self.pending_reset)
 
     # -- content
 
@@ -1234,7 +1271,10 @@ class Claude(Translator):
         if st in self.NOT_SENT_SYSTEM:
             return self.skip(f"system / {st}")
         if st == "session_title_changed":  # D-177; one before the init goes out with it
-            self.title = m.get("title") if isinstance(m.get("title"), str) else None
+            if self.session and m.get("session_id") and m["session_id"] != self.session:
+                return self.skip("another session's title")
+            self.title_session = m.get("session_id") or self.session
+            self.title = (m["title"].strip() or None) if isinstance(m.get("title"), str) else None
             return self.announce("system / session_title_changed", m)
         if st == "status":
             status = m.get("status")

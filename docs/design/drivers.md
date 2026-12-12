@@ -1,6 +1,7 @@
 # Drivers
 
-Status: draft. Which driver each harness gets is decided
+Status: draft. [Getting a session title](#getting-a-session-title) is provisional
+([D-211](../decisions.md#d-211-drivers-can-ask-for-a-title-during-a-turn)). Which driver each harness gets is decided
 ([D-005](../decisions.md#d-005-which-driver-each-harness-gets)), and so is the preference for official
 libraries ([D-006](../decisions.md#d-006-prefer-official-interfaces-and-libraries)), and so are the trait and
 the capability flags ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), and so is how
@@ -122,6 +123,14 @@ effect only once it has read everything that reached it by the control's deadlin
 It is decided ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)). The core waits for
 every request to return
 ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).
+
+## Getting a session title
+
+Codex gets a dynamic `set_session_title` tool on new threads and Claude Code gets an MCP tool on its
+query. Each tool takes just a title. The driver picks the session from the running turn. OpenCode's
+driver asks for the first page of sessions in the working folder after a turn, when the session was
+recently active. Only the matching session can supply the title. A missing row or a failed lookup
+leaves the session alone. See [the harness checks](../reference/harness-messages.md#a-sessions-title).
 
 ## Sending a file
 

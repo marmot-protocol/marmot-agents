@@ -4138,6 +4138,9 @@ chat about the owner.
 
 ## D-177 The session item carries the session's title; its project comes later, to full-activity chats only
 
+**Update.** [D-211](#d-211-drivers-can-ask-for-a-title-during-a-turn) supersedes the OpenCode finding below.
+The driver can read the title from `session/list`.
+
 **Decision.** The `session` item gets a `title`, the harness's own title for the session, filled by the driver
 when the harness gives one, and edited when it changes, as a setting is
 ([D-046](#d-046-a-setting-change-is-an-edit-and-a-notice-only-when-nobody-asked-for-it)). Claude Code
@@ -5102,3 +5105,20 @@ chosen by the builder, for apps to see: the setting's id `update_check`, its val
 its label "Check for updates" and its option labels "Default (off)" or "Default (on)", "On" and "Off", the
 `updates` field and its `name`, `running` and `newest`, and the text `· <tag> available`. The timing, two
 minutes, a day and an hour, is the builder's too.
+
+## D-211 Drivers can ask for a title during a turn
+
+Provisional, 2026-12-11. The owner asked for automatic titles in Codex and Claude Code and for OpenCode's
+own title. The builder chose how to get them.
+
+Codex and Claude Code can name an unnamed session with a tool during the user's turn. The driver asks
+for a short topic in the user's language. A tool call can add a model step. If the model skips the tool,
+the answer still goes through. A driver that sees a name cleared leaves it clear. After a restart a
+cleared name can look like one that was never set, so the model may name that session again.
+
+OpenCode already names its sessions, so the driver looks up the current
+session after a reply. All three use the existing session item ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
+
+**Why.** A thread preview or a session summary can repeat a private prompt verbatim. A separate naming
+query would send the conversation to the model again. The harness can keep the name with the session
+and give it back when the chat resumes.

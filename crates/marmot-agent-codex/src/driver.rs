@@ -11,9 +11,9 @@
 //! anyone in the chat doing anything: Codex has yet to answer a request before it. Otherwise the
 //! request is refused as busy, so the core can go on, for instance to answer an approval.
 //!
-//! Every session the driver starts is given one tool of the driver's own, `send_file`, so the
-//! agent can send a file to the chat (D-090). When Codex calls it, the driver hands the core the
-//! file to send, and replies to Codex once the core says how it went.
+//! The driver gives new sessions two tools. `send_file` hands the core a file to send to the
+//! chat (D-090). `set_session_title` asks Codex to name its thread. Both get a reply once the
+//! driver knows how the request went.
 //!
 //! Codex's subagents are shown flat in the chat of the turn that started them (D-117). Each is a
 //! thread of its own on the connection, which the item that starts it names; the driver gives each
@@ -33,7 +33,7 @@
 
 use crate::{
     Direction, SEND_FILE, Setup, Translator, collaboration_mode_list, initialize, initialized,
-    model_list, tool_reply,
+    model_list, send, tool_reply,
 };
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MessageId,
@@ -62,6 +62,8 @@ enum Purpose {
     /// Nothing follows from it: a list of models or modes, or picking a session, which the
     /// chat's translator follows.
     Plain,
+    /// Codex is waiting on this tool call while it sets the thread's name.
+    Title(Value),
     /// A prompt: a new turn, or, with the turn, one joined to a running turn.
     Prompt(MessageId, Option<String>),
     /// A control, settled by its effect or by Codex refusing it; with the effect, until the
@@ -632,6 +634,15 @@ impl Codex {
         let mut refused_stop = None;
         match purpose {
             Purpose::Plain => {}
+            Purpose::Title(call) => {
+                let success = !refused && message["result"].is_object();
+                let text = if success {
+                    "Session named."
+                } else {
+                    "Could not name this session. Continue without retrying."
+                };
+                self.queue(&send::dynamic_reply(&call, success, text), None);
+            }
             Purpose::Prompt(_, None) if refused => {
                 self.starting.remove(&id.expect("a numbered reply")); // no turn will start
             }
@@ -872,11 +883,29 @@ impl Codex {
         }
     }
 
-    /// Codex calls the driver's own tool. A call to send a file goes to the core; any other is
-    /// refused at once, since Codex waits for the reply.
+    /// Codex waits for each tool reply. Route the call to Codex or the core, or refuse it here.
     fn tool_call(&mut self, chat: &ChatId, who: Option<&str>, message: &Value) {
         let id = message["id"].clone();
         let params = &message["params"];
+        if params["tool"] == send::SET_TITLE && params["namespace"].is_null() {
+            let request = self.id();
+            if who.is_none()
+                && let Some(text) = self.chats[chat].translator.set_title(request, params)
+            {
+                let then = Written {
+                    chat: chat.clone(),
+                    who: None,
+                    text: text.clone(),
+                    request: Some((request, Purpose::Title(id))),
+                    settles: Vec::new(),
+                };
+                self.queue(&text, Some(then));
+            } else {
+                let text = "Title unchanged. Continue without retrying.";
+                self.queue(&send::dynamic_reply(&id, false, text), None);
+            }
+            return;
+        }
         let path = params["arguments"]["path"]
             .as_str()
             .filter(|p| !p.is_empty());

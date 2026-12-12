@@ -129,6 +129,24 @@ pub fn send_file_tool() -> Value {
     })
 }
 
+pub(crate) const SET_TITLE: &str = "set_session_title";
+pub(crate) const TITLE_LIMIT: usize = 80;
+
+/// Codex saves dynamic tools with the thread. A resumed thread may predate this tool.
+fn title_tool() -> Value {
+    json!({
+        "type": "function",
+        "name": SET_TITLE,
+        "description": "Name this unnamed session once, when its topic is clear. Only the main agent may call this. Summarize this chat’s task in a few words in the user’s language. Everyone in the chat can see the title. Never quote a prompt or include private details, paths, secrets or information from other chats.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"title": {"type": "string", "minLength": 1, "maxLength": TITLE_LIMIT}},
+            "required": ["title"],
+            "additionalProperties": false,
+        },
+    })
+}
+
 /// The driver's reply to Codex's call of its own tool: whether the file was sent, and if not, why,
 /// in words the model reads.
 pub fn tool_reply(id: &Value, result: &Result<(), Refusal>) -> String {
@@ -139,6 +157,10 @@ pub fn tool_reply(id: &Value, result: &Result<(), Refusal>) -> String {
             None => ("Not sent.".to_string(), false),
         },
     };
+    dynamic_reply(id, success, &text)
+}
+
+pub(crate) fn dynamic_reply(id: &Value, success: bool, text: &str) -> String {
     let content = json!([{"type": "inputText", "text": text}]);
     json!({"id": id, "result": {"contentItems": content, "success": success}}).to_string()
 }
@@ -147,7 +169,10 @@ pub fn tool_reply(id: &Value, result: &Result<(), Refusal>) -> String {
 pub(crate) fn thread_start(id: i64, setup: &Setup) -> String {
     let mut params = setup.params();
     params.insert("ephemeral".into(), false.into());
-    params.insert("dynamicTools".into(), json!([send_file_tool()]));
+    params.insert(
+        "dynamicTools".into(),
+        json!([send_file_tool(), title_tool()]),
+    );
     request(id, "thread/start", params.into())
 }
 
