@@ -687,8 +687,7 @@ export class Translator {
 
   /** End the old item when Claude Code resets the conversation or the driver replaces the query. */
   private endSession(reset: Json | null = null): void {
-    // Background work survives a turn or a resumable query failure. It cannot
-    // outlive the session (D-124). Keep the original task's turn on the edit.
+    // The session has ended. Cancel its tasks under D-124, keeping each task's original turn.
     for (const [key, task] of this.open) {
       if (task.type !== "task" || task.session !== this.session) continue;
       this.emit(key, "task", "cancelled", TASK_TITLES.cancelled, task.text, task.body,

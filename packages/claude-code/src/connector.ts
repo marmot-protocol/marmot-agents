@@ -499,9 +499,10 @@ export class Connector {
         if (saving === session) saving = undefined;
       }
       // A native edit, reset or query failure can arrive while the SDK saves the name.
-      if (active() && chat.translator.currentSession === session) {
-        this.dispatch(chat, chat.translator.named(session, title));
-      }
+      if (!active() || chat.translator.currentSession !== session) return false;
+      const events = chat.translator.named(session, title);
+      if (events.length === 0) return false;
+      this.dispatch(chat, events);
       return true;
     };
     const server = (this.options.fileServer ?? fileServer)(send, setTitle);
