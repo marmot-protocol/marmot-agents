@@ -7,7 +7,7 @@
  * records it, and fed to the chat's {@link Translator}. The events it makes go to the core with the chat
  * they belong to, the prompts a turn responds to, and the requests whose effect they show (D-028, D-058).
  *
- * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-211) to one query.
+ * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-212) to one query.
  *
  * The SDK's `query` is a parameter, so tests can run the transport without Claude Code.
  */
@@ -168,6 +168,10 @@ class Chat {
   resumable: string | null = null;
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
+  /** Messages sent during a turn that Claude Code has not taken yet, oldest first (D-212). */
+  steered: string[] = [];
+  /** The prompts each running turn responds to, and how many of them its events have named so far. */
+  readonly turnPrompts = new Map<string, { prompts: string[]; named: number }>();
   readonly waiting = new Map<string, Waiting>();
   readonly answered = new Set<string>();
   /** Approval and question items this chat's events have named. */
@@ -288,9 +292,14 @@ export class Connector {
       message: { role: "user", content },
       parent_tool_use_id: null,
     };
-    // During a turn Claude Code ends it and starts another with the new message (D-040).
-    if (chat.translator.currentTurn !== null) msg.priority = "now";
-    chat.prompts.push(message);
+    // During a turn the message joins it at Claude Code's next step, or starts the next turn when this one
+    // ends first. Which of the two is known when Claude Code takes it (D-212).
+    if (chat.translator.currentTurn !== null) {
+      msg.priority = "next";
+      chat.steered.push(message);
+    } else {
+      chat.prompts.push(message);
+    }
     this.feed(chat, { dir: "out", via: "prompt", msg });
     run.inbox.push(msg);
   }
@@ -433,6 +442,7 @@ export class Connector {
     let unnamed: string | undefined;
     const onPrompt: HookCallback = async (input) => {
       if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
+      if (chat.steered.length > 0) await this.taken(chat);
       unnamed = undefined;
       const owner = this.owners.get(input.session_id);
       if (owner !== undefined && owner !== chat.id) return {};
@@ -519,9 +529,30 @@ export class Connector {
     // Nothing that run would have shown can come now: what still waits for it never settles, and the
     // prompts it took belong to no turn.
     chat.prompts = [];
+    chat.steered = [];
+    chat.turnPrompts.clear();
     chat.byItem.clear();
     chat.byTurn.clear();
     chat.sets = [];
+  }
+
+  /**
+   * Claude Code took the oldest message sent during a turn: into the running turn, or as the start of the next
+   * when that turn ended first (D-212). Its hook can run before the read loop has handled the result that ended
+   * the turn, so the loop goes first.
+   */
+  private async taken(chat: Chat): Promise<void> {
+    await new Promise((resolve) => setImmediate(resolve));
+    const message = chat.steered.shift();
+    if (message === undefined) return;
+    const turn = chat.translator.currentTurn;
+    const running = turn === null ? undefined : chat.turnPrompts.get(`turn:${turn}`);
+    if (running !== undefined) {
+      running.prompts.push(message);
+    } else {
+      chat.prompts.push(message);
+      chat.translator.promptTaken();
+    }
   }
 
   /** Closes a query: its input first, then the process. */
@@ -795,10 +826,19 @@ export class Connector {
       }
       if (event.type === "approval" || event.type === "question") chat.seen.add(event.item);
       let prompts: string[] = [];
-      if (event.type === "turn" && !chat.turns.has(event.item) && event.body["started_by"] !== "agent") {
-        chat.turns.add(event.item);
-        prompts = chat.prompts;
-        chat.prompts = [];
+      if (event.type === "turn") {
+        if (!chat.turnPrompts.has(event.item)) {
+          // A turn Claude Code starts on its own responds to no prompt, until one sent during it is taken.
+          const byUser = !chat.turns.has(event.item) && event.body["started_by"] !== "agent";
+          if (byUser) chat.turns.add(event.item);
+          chat.turnPrompts.set(event.item, { prompts: byUser ? chat.prompts : [], named: 0 });
+          if (byUser) chat.prompts = [];
+        }
+        // An event names the turn's prompts again only when one sent during it has joined them.
+        const taken = chat.turnPrompts.get(event.item)!;
+        if (taken.prompts.length > taken.named) prompts = [...taken.prompts];
+        taken.named = taken.prompts.length;
+        if (!open) chat.turnPrompts.delete(event.item);
       }
       const { harness: _h, seq: _s, ...rest } = event;
       const out: CoreEvent = { ...rest, chat: chat.id };
@@ -885,8 +925,8 @@ export function fitEvent(event: CoreEvent, size: (e: CoreEvent) => number, limit
 /** What Claude Code can do, as the core and the apps read it (D-058). */
 export const CAPABILITIES: Capabilities = {
   interrupt: true,
-  // A message sent during a turn ends it, and Claude Code starts another (D-040).
-  mid_turn: "restart",
+  // A message sent during a turn joins it at Claude Code's next step (D-212).
+  mid_turn: "fold",
   sessions: "core",
   resume: true,
   approvals: true,

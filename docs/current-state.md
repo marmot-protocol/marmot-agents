@@ -219,7 +219,8 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
   It holds the message's first 2,000 characters ([D-187](decisions.md#d-187-a-quote-holds-the-first-2000-characters-of-a-message)), and
   names its files ([D-188](decisions.md#d-188-a-quote-names-the-files-of-the-message-it-quotes)).
 - A message sent during a turn goes straight to the harness, which folds it in, restarts or queues it
-  ([D-040](decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). OpenCode folds it in,
+  ([D-040](decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). Claude Code folds it in
+  at its next step ([D-212](decisions.md#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)). OpenCode folds it in,
   through its steering extension to ACP; the other ACP agents restart
   ([D-186](decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)).
 - A secret answer is accepted only in a two-person chat. The membership check is not bound to the MLS epoch the

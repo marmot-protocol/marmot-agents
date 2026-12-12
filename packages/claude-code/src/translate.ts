@@ -412,6 +412,11 @@ export class Translator {
     return this.turn;
   }
 
+  /** A message sent during a turn was taken after that turn ended: the turn it starts is the person's (D-212). */
+  promptTaken(): void {
+    this.prompted = true;
+  }
+
   /** The session the events name, once Claude Code has named it. */
   get currentSession(): string | null {
     return this.sessionKey ?? this.session;
@@ -530,7 +535,9 @@ export class Translator {
     const out = line.dir === "out";
     if (via === "note") return this.skip("recorder note");
     if (via === "prompt") {
-      this.prompted = true;
+      // A message folded into a running turn starts no turn of its own, unless Claude Code takes it only
+      // after that turn ended, which the connector says with `promptTaken` (D-212).
+      if (m["priority"] !== "next" || this.turn === null) this.prompted = true;
       return this.skip("client: user message" + (truthy(m["priority"]) ? " (steer)" : ""));
     }
     if (via === "call") {

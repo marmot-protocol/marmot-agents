@@ -268,7 +268,7 @@ test("the hello names the protocol, the token, Claude Code and its seven capabil
   assert.deepEqual(params["connector"], { name: "marmot-agent-claude-code", version: "0.0.0" });
   assert.deepEqual(params["capabilities"], {
     interrupt: true,
-    mid_turn: "restart",
+    mid_turn: "fold",
     sessions: "core",
     resume: true,
     approvals: true,
@@ -335,6 +335,41 @@ test("a prompt becomes a user message, and the turn it starts names it", async (
   q.say(DONE);
   await until(() => core.event((e) => e["type"] === "turn" && e["state"] === "done") !== undefined, "the turn's end");
   assert.equal("prompts" in core.event((e) => e["type"] === "turn" && e["state"] === "done")!, false);
+  await done();
+});
+
+const turnEvents = (core: FakeCore) => core.events.filter((e) => e["type"] === "turn");
+
+test("a message sent during a turn joins it at the next step, and the turn names it once taken (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+  await until(() => q.received.length === 2, "the second user message");
+  // Not "now", which would end the running turn and cut off its tool calls and subagents.
+  assert.equal(q.received[1]!.priority, "next");
+  assert.equal(q.interrupts, 0);
+  await q.submit("s1"); // Claude Code takes it at its next step, inside the turn
+  q.say(DONE);
+  await until(() => core.event((e) => e["type"] === "turn" && e["state"] === "done") !== undefined, "the turn's end");
+  assert.equal(turnEvents(core).filter((e) => e["state"] === "running").length, 1);
+  assert.deepEqual(core.event((e) => e["type"] === "turn" && e["state"] === "done")!["prompts"], ["m1", "m2"]);
+  await done();
+});
+
+test("a message sent during a turn that Claude Code takes only after it ends starts the person's next turn (D-212)", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  await core.request("prompt", { ...PROMPT, message: "m2", text: "and the hidden ones" });
+  await until(() => q.received.length === 2, "the second user message");
+  q.say(DONE);
+  await until(() => core.event((e) => e["type"] === "turn" && e["state"] === "done") !== undefined, "the first turn's end");
+  assert.equal("prompts" in core.event((e) => e["type"] === "turn" && e["state"] === "done")!, false);
+  await q.submit("s1"); // taken between turns: it opens the next one
+  q.say(init("u2"));
+  await until(() => turnEvents(core).filter((e) => e["state"] === "running").length === 2, "the second turn");
+  const second = turnEvents(core).filter((e) => e["state"] === "running")[1]!;
+  assert.deepEqual(second["prompts"], ["m2"]);
+  assert.equal((second["body"] as Json)["started_by"], "user");
   await done();
 });
 
