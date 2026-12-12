@@ -446,7 +446,7 @@ impl Protocol for Acp {
             "initialize" => {
                 let result = match self.flavor {
                     Flavor::OpenCode => json!({"protocolVersion": 1,
-                        "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}},
+                        "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}, "list": {}},
                             "mcpCapabilities": {"http": true, "sse": false},
                             "promptCapabilities": {"embeddedContext": true, "image": true}},
                         "_meta": {"steering": {"supported": true}},
@@ -467,6 +467,12 @@ impl Protocol for Acp {
                         "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.18-fake"}}),
                 };
                 Self::reply(id, result, out);
+            }
+            "session/list" if matches!(self.flavor, Flavor::OpenCode) => {
+                let sessions: Vec<_> = self.sessions.keys().map(|session| {
+                    json!({"sessionId":session, "cwd":params["cwd"], "title":format!("Topic {session}")})
+                }).collect();
+                Self::reply(id, json!({"sessions":sessions}), out);
             }
             "session/new" => {
                 let session = self.new_session();

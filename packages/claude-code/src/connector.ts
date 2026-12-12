@@ -7,7 +7,7 @@
  * records it, and fed to the chat's {@link Translator}. The events it makes go to the core with the chat
  * they belong to, the prompts a turn responds to, and the requests whose effect they show (D-028, D-058).
  *
- * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-177) to one query.
+ * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-211) to one query.
  *
  * The SDK's `query` is a parameter, so tests can run the transport without Claude Code.
  */
@@ -277,7 +277,7 @@ export class Connector {
     if (session !== null && (this.owners.get(session) ?? chatId) !== chatId) throw new Refusal("invalid");
     const content = await this.promptContent(params);
     // A prompt names a session only to take it up again (D-065).
-    if (session !== null && chat.run !== null && chat.translator.currentSession !== session) {
+    if (session !== null && chat.translator.currentSession !== session && (chat.run !== null || chat.resumable !== null)) {
       this.endRun(chat, []);
     }
     // A session starts in the chat's folder, and a running one stays where it is (D-101).
@@ -410,7 +410,7 @@ export class Connector {
   }
 
   /**
-   * The options that give a query the tool to send a file, when the core can be asked. A relative path is
+   * Each query can name its session and, when the core can be asked, send a file. A relative path is
    * made whole by putting the query's folder, whole since the start, in front of it, and nothing more: a
    * `..` in it is left for the core to follow, since only following it on disk says where it leads. The
    * core takes only an absolute path. What the model reads back names no path the core did not already have
@@ -418,8 +418,7 @@ export class Connector {
    */
   private tools(chat: Chat, cwd: string, active: () => boolean): Json {
     const sendFile = this.options.sendFile;
-    if (sendFile === undefined) return {};
-    const send = async (path: string) => {
+    const send = sendFile && (async (path: string) => {
       const whole = isAbsolute(path) ? path : cwd.endsWith(sep) ? cwd + path : cwd + sep + path;
       try {
         await sendFile(chat.id, whole);
@@ -428,13 +427,16 @@ export class Connector {
         const detail = e instanceof Refusal ? e.detail : undefined;
         return { text: detail === undefined ? "Not sent." : `Not sent: ${detail}`, failed: true };
       }
-    };
+    });
     // The SDK supplies a real title on resume. Never use its display summary, which can be a raw prompt.
     // Ask for the topic in the existing user turn. Never open another query or send a naming prompt.
     let unnamed: string | undefined;
     const onPrompt: HookCallback = async (input) => {
       if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
       unnamed = undefined;
+      const owner = this.owners.get(input.session_id);
+      if (owner !== undefined && owner !== chat.id) return {};
+      if (chat.translator.currentSession !== null && chat.translator.currentSession !== input.session_id) return {};
       if (typeof input.session_title === "string") {
         this.dispatch(chat, chat.translator.named(input.session_id, input.session_title));
         return {};
@@ -451,10 +453,24 @@ export class Connector {
         },
       };
     };
+    const canName = (session: string) =>
+      active() && session === unnamed && chat.translator.currentSession === session && this.owners.get(session) === chat.id &&
+      chat.translator.needsTitle(session) && chat.translator.currentTurn !== null;
+    // Permission modes and allow rules can skip canUseTool. PreToolUse runs even on pre-approved calls.
+    const beforeTitle: HookCallback = async (input) => {
+      if (input.hook_event_name !== "PreToolUse" || input.tool_name !== TITLE_TOOL) return {};
+      if (input.agent_id === undefined && canName(input.session_id)) return {};
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: "Only the current unnamed main session can set its title.",
+        },
+      };
+    };
     const setTitle = async (title: string) => {
       const session = unnamed;
-      if (!session || !active() || chat.translator.currentSession !== session || this.owners.get(session) !== chat.id) return false;
-      if (!chat.translator.needsTitle(session) || chat.translator.currentTurn === null) return false;
+      if (!session || !canName(session)) return false;
       unnamed = undefined;
       this.dispatch(chat, chat.translator.named(session, title));
       try {
@@ -465,7 +481,13 @@ export class Connector {
       return true;
     };
     const server = (this.options.fileServer ?? fileServer)(send, setTitle);
-    return { mcpServers: { marmot: server }, hooks: { UserPromptSubmit: [{ hooks: [onPrompt] }] } };
+    return {
+      mcpServers: { marmot: server },
+      hooks: {
+        UserPromptSubmit: [{ hooks: [onPrompt] }],
+        PreToolUse: [{ matcher: `^${TITLE_TOOL}$`, hooks: [beforeTitle] }],
+      },
+    };
   }
 
   private async read(chat: Chat, run: Run): Promise<void> {
@@ -529,7 +551,7 @@ export class Connector {
 
   private permission(chat: Chat, run: Run, toolName: string, input: Json, opts: { signal: AbortSignal } & Json): Promise<PermissionResult> {
     // Both calls show as tool items. The core checks files (D-090) and only the main session can name itself.
-    if ((toolName === SEND_FILE_TOOL || toolName === TITLE_TOOL) && this.options.sendFile !== undefined) {
+    if ((toolName === SEND_FILE_TOOL && this.options.sendFile !== undefined) || toolName === TITLE_TOOL) {
       if (toolName === TITLE_TOOL && (opts["agentID"] || chat.run !== run || run.closed)) {
         return Promise.resolve({ behavior: "deny", message: DECLINED });
       }

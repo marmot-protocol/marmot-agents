@@ -839,17 +839,21 @@ Checked again on 2026-12-11 with scripted replies for Codex, Claude Code and Ope
   survived resume. A thread created without the tool cannot acquire it on resume.
 - Claude Agent SDK 0.3.331 passed the naming instruction through `UserPromptSubmit`. The MCP tool saved
   the name with `renameSession` and the hook received it on resume. A summary can be the last prompt.
+  In `bypassPermissions` mode `PreToolUse` still ran for the title tool even when `canUseTool` did
+  not run. After a completed turn, `/clear` gave a `conversation_reset` with the old session id,
+  then `system / init` and `result` with a new one.
 - OpenCode 1.19.5 exposed its generated title through `session/list`. It can appear after the prompt
   reply. The driver skips the timestamp placeholder and checks once more after five seconds.
 
-The original checks on 2026-11-27 covered what each harness sent without a naming tool:
+These checks used scripted sessions outside the recordings. The recordings contain no naming hook,
+`thread/name/set` or `session/list`. The table records the original checks from 2026-11-27.
 
 | Harness | Where the title comes from | Names a session by itself? | How this was checked |
 | --- | --- | --- | --- |
 | Claude Code | `system / session_title_changed`, with `title` | Yes in real use (309 times over 1,327 turns, through T3 Code); not in a scripted session | The real-use sample's structures. Two scripted SDK sessions (SDK 0.3.321, `haiku`, two turns, one with 15 seconds between them) sent none. No recording holds one, so the driver's test is written by hand from the structure. Why T3 Code's sessions get titles and a scripted one does not was not found (inferred: something in how the host starts the session) |
 | Codex | The thread's `name`, in the reply to `thread/start` or `thread/resume` and in `thread/started`; `thread/name/updated`, with `threadName`, null for none | No | Every recording has `name: null`. A thread started by hand on codex-cli 0.171.0, not ephemeral, had none 60 seconds after its turn, and no `thread/name/updated` came. A thread is named with `thread/name/set`, or before it is resumed, as by Codex's own client |
 | Goose, Cursor, Antigravity | ACP's `session_info_update`, with `title`, null to clear it | Yes | The recordings: Goose sends one after a session's first reply, Cursor once per session, Antigravity once or twice with the same title |
-| OpenCode | None | No | No recording holds a `session_info_update` |
+| OpenCode | `session/list` | Yes | The 2.3.2 recordings advertise session lists but contain no `session_info_update`. The later check above exercised a list request on 1.19.5 |
 | Pi | `sessionName` in the reply to `get_state`; `session_info_changed`, with `name`, absent when cleared | No: `set_session_name`, `--name`, or an extension names it | Pi 1.6.0's `docs/rpc-commands.md` and `docs/json.md`. No recording holds one |
 | Hermes | None a channel plugin is given | Yes, but only Hermes's own Telegram and Discord lanes are told | Hermes `40d1e95f`: `agent/title_generator.py` writes the title to Hermes's session database, and `gateway/run_turn_progress.py` hands it only to the built-in Telegram topic and Discord thread renames. No hook or adapter call carries it to a plugin's platform, so the session item has none |
 | OpenClaw | None a channel plugin is given | Yes, in its Control UI | OpenClaw 2026.11.5's documentation. Its session names live in the Control UI and the transcript catalog, whose reader, `plugin-sdk/session-transcript-runtime`, is private to OpenClaw's own plugins after July 2026. No hook gives a channel plugin a title, so the session item has none |

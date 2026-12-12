@@ -395,6 +395,7 @@ export class Translator {
   private commands: Json[] = [];
   /** Undefined until named. An explicit clear (null) also rules out automatic naming. */
   private title?: { session: string | null; value: string | null };
+  private pendingReset: Json | null = null;
   /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
   private contextUsed: number | null = null;
   /** Current model's context window size, from `result.modelUsage` (D-197). */
@@ -428,7 +429,6 @@ export class Translator {
   }
 
   feed(line: Line): AgentEvent[] {
-    if (line.via === "message" && object(line.msg)["type"] === "conversation_reset") return this.closeSession();
     this.made = [];
     this.handle(line);
     return this.shaped();
@@ -443,12 +443,7 @@ export class Translator {
   closeSession(): AgentEvent[] {
     this.made = [];
     this.cancelTurn();
-    if (this.sessionKey) this.endSession(this.sessionKey, "the session was closed by the driver");
-    this.session = this.sessionKey = this.version = null;
-    this.settings = {};
-    this.commands = [];
-    this.title = undefined;
-    this.contextUsed = this.contextSize = null;
+    this.endSession();
     return this.shaped();
   }
 
@@ -530,12 +525,7 @@ export class Translator {
       if (out) {
         if (method === "query" && !("resume" in object(m["options"]))) {
           // Claude Code sends nothing to say the earlier session is over.
-          if (this.sessionKey) this.endSession(this.sessionKey, "a new session was started");
-          this.session = this.sessionKey = this.version = null;
-          this.title = undefined;
-          this.contextUsed = this.contextSize = null;
-          this.settings = {};
-          this.commands = [];
+          this.endSession();
         }
       } else if (
         (method === "supportedCommands" || method === "supportedModels") &&
@@ -564,6 +554,14 @@ export class Translator {
     if (via === "callback") return out ? this.permissionAnswer(m) : this.permissionRequest(m);
     const t = m["type"];
     const st = m["subtype"];
+    if (t === "conversation_reset") {
+      if (!this.session || m["session_id"] !== this.session) return this.skip("another session's reset");
+      // SDK 0.3.331 on the model double: /clear gives reset(old session), init(new session), result.
+      // new_conversation_id is not the next session_id. A turn in progress must still get its result.
+      if (this.turn !== null) this.pendingReset = m;
+      else this.endSession(m);
+      return;
+    }
     if (t === "system") return this.system(st, m);
     if (t === "assistant") return this.assistant(m);
     if (t === "user") return this.user(m);
@@ -657,15 +655,20 @@ export class Translator {
     this.emit(item, "session", "running", "Session", text, body, nativeKind, native, [this.session, null]);
   }
 
-  /** Nothing Claude Code sends says a session is over. The driver ends the item when a new one starts. */
-  private endSession(sid: string, _reason: string): void {
-    const item = `session:${sid}`;
-    const prev = this.open.get(item);
-    if (prev === undefined) return;
-    this.emit(item, "session", "done", "Session ended", prev.text, prev.body, "(none: closed by the driver)", null, [
-      this.session,
-      null,
-    ]);
+  /** End the old item when Claude Code resets the conversation or the driver replaces the query. */
+  private endSession(reset: Json | null = null): void {
+    const item = `session:${this.sessionKey}`;
+    const prev = this.sessionKey && this.open.get(item);
+    if (prev) {
+      const kind = reset ? "conversation_reset" : "(none: closed by the driver)";
+      this.emit(item, "session", "done", "Session ended", prev.text, prev.body, kind, reset, [this.session, null]);
+    }
+    this.session = this.sessionKey = this.version = null;
+    this.pendingReset = null;
+    this.title = undefined;
+    this.contextUsed = this.contextSize = null;
+    this.settings = {};
+    this.commands = [];
   }
 
   // -- turns
@@ -676,7 +679,10 @@ export class Translator {
    */
   private init(m: Json): void {
     this.session = idOrNull(m["session_id"]);
-    if (this.title?.session && this.title.session !== this.session) this.title = undefined;
+    if (this.title) {
+      this.title.session ??= this.session;
+      if (this.title.session !== this.session) this.title = undefined;
+    }
     this.version = or(m["claude_code_version"], this.version) ?? null;
     const prevModel = this.settings["model"];
     const nextModel = m["model"] ?? null;
@@ -750,6 +756,7 @@ export class Translator {
     this.emit(`turn:${this.turn}`, "turn", state, title, text, body, `result / ${word(st)}`, m);
     this.todoRev.clear();
     this.turn = null;
+    if (this.pendingReset) this.endSession(this.pendingReset);
   }
 
   /** Messages that arrive after a result, from background work, start a turn the driver makes up. */

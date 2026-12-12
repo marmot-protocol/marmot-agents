@@ -931,11 +931,12 @@ async fn a_title_call_names_only_the_live_root_thread_once() {
     }
     fake.say(title_call(16, "th1", "t1", "  Fix search  "))
         .await;
+    // Both calls can be in the read buffer before the first write.
+    fake.say(title_call(17, "th1", "t1", "Again")).await;
     let set = fake.hear().await;
     assert_eq!(set["method"], "thread/name/set");
     assert_eq!(set["params"], json!({"threadId":"th1","name":"Fix search"}));
     // A concurrent call must not send another name while Codex is saving this one.
-    fake.say(title_call(17, "th1", "t1", "Again")).await;
     assert_eq!(fake.hear().await["result"]["success"], false);
     fake.say(json!({"id":set["id"],"result":{}})).await;
     let reply = fake.hear().await;
@@ -988,7 +989,13 @@ async fn a_saved_tool_can_name_an_unnamed_resume_but_respects_a_manual_name_and_
         fake.say(title_call(11, "th1", "t1", "Again")).await;
         assert_eq!(fake.hear().await["result"]["success"], false);
         fake.say(turn("turn/completed", "completed")).await;
-        events.await.unwrap();
+        let emitted = events.await.unwrap();
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| matches!(e.event.body(), Body::Error(_))),
+            "a rejected title should reach only the tool caller"
+        );
     }
 }
 

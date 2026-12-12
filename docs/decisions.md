@@ -5110,7 +5110,10 @@ own title. The builder chose how to get them.
 
 Codex and Claude Code can name an unnamed session with a tool during the user's turn. The driver asks
 for a short topic in the user's language. A tool call can add a model step. If the model skips the tool,
-the answer still goes through. OpenCode already names its sessions, so the driver looks up the current
+the answer still goes through. A driver that sees a name cleared leaves it clear. After a restart a
+cleared name can look like one that was never set, so the model may name that session again.
+
+OpenCode already names its sessions, so the driver looks up the current
 session after a reply. All three use the existing session item ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
 
 **Why.** A thread preview or a session summary can repeat a private prompt verbatim. A separate naming

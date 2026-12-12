@@ -7,8 +7,9 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { CAPABILITIES, run, type PermissionResult, type QueryLike, type UserMessage } from "../src/connector.ts";
-import { TITLE_TOOL, type SendFile, type SetTitle } from "../src/files.ts";
+import { z } from "zod";
+import { CAPABILITIES, Connector, run, type PermissionResult, type QueryLike, type UserMessage } from "../src/connector.ts";
+import { TITLE_TOOL, titleTool, type SendFile, type SetTitle } from "../src/files.ts";
 import { problems } from "./protocol.ts";
 
 type Json = Record<string, unknown>;
@@ -59,6 +60,12 @@ class FakeQuery implements QueryLike {
   }
   setTitle(title: string): Promise<boolean> {
     return (this.options["mcpServers"] as Record<string, { setTitle: SetTitle }>)["marmot"]!.setTitle(title);
+  }
+  async beforeTitle(session: string, agent_id?: string): Promise<unknown> {
+    const hooks = this.options["hooks"] as { PreToolUse: { matcher: string; hooks: ((input: Json) => Promise<Json>)[] }[] };
+    const hook = hooks.PreToolUse.find((h) => new RegExp(h.matcher).test(TITLE_TOOL))!;
+    const response = await hook.hooks[0]!({ hook_event_name: "PreToolUse", tool_name: TITLE_TOOL, session_id: session, agent_id });
+    return (response["hookSpecificOutput"] as Json | undefined)?.["permissionDecision"];
   }
   /** Claude Code stops: the SDK's iterator throws. */
   fail(error: Error): void {
@@ -350,6 +357,88 @@ function sessionTitles(core: FakeCore): unknown[] {
   return core.events.filter((e) => e["type"] === "session" && e["state"] === "running").map((e) => (e["body"] as Json)["title"]);
 }
 
+test("the MCP tool accepts only short, nonempty, single-line titles", async () => {
+  const tool = titleTool(async (title) => title === "Fix widgets");
+  assert.equal("mcp__marmot__" + tool.name, TITLE_TOOL);
+  const schema = z.object(tool.inputSchema);
+  for (const title of [" ", "x".repeat(81), "a\nb", "a\u2028b", "a\u2029b"]) {
+    assert.equal(schema.safeParse({ title }).success, false);
+  }
+  const named = await tool.handler(schema.parse({ title: " Fix widgets " }), {});
+  const unchanged = await tool.handler(schema.parse({ title: "Other" }), {});
+  assert.deepEqual(named.content, [{ type: "text", text: "Titled." }]);
+  assert.deepEqual(unchanged.content, [{ type: "text", text: "No change needed." }]);
+});
+
+test("PreToolUse protects title calls without canUseTool, even when no file tool is offered", async () => {
+  let q!: FakeQuery;
+  const connector = new Connector({
+    cwd: "/nowhere",
+    permissionMode: "bypassPermissions",
+    query: ({ options, prompt }) => (q = new FakeQuery(options, prompt)),
+    send: () => {},
+    fileServer: (send, setTitle) => {
+      assert.equal(send, undefined);
+      return { setTitle };
+    },
+    renameSession: async () => {},
+  });
+  try {
+    await connector.serve("prompt", PROMPT);
+    assert.equal(q.options["permissionMode"], "bypassPermissions");
+    await q.submit("s1");
+    assert.equal(await q.beforeTitle("s1"), "deny", "no active turn yet");
+    q.say(init("u1"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(await q.beforeTitle("s1", "subagent"), "deny");
+    assert.equal(await q.beforeTitle("s2"), "deny");
+    assert.equal(await q.beforeTitle("s1"), undefined);
+    assert.equal(await q.setTitle("Check widgets"), true);
+    assert.equal(await q.beforeTitle("s1"), "deny");
+  } finally {
+    connector.close();
+  }
+  assert.equal(await q.beforeTitle("s1"), "deny");
+});
+
+test("resuming a different session after a query fails restores its own title before init", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.fail(new Error("stopped"));
+  await until(() => !!core.event((e) => e["state"] === "cancelled"), "the failed query");
+  await core.request("prompt", { ...PROMPT, message: "m2", session: "s2" });
+  const next = queries[1]!;
+  assert.equal(next.options["resume"], "s2");
+  await next.submit("s2", "Restored title");
+  next.say({ ...init("u2"), session_id: "s2" });
+  await until(() => sessionTitles(core).length >= 2, "the restored session");
+  const sessions = core.events.filter((e) => e["type"] === "session");
+  assert.deepEqual(sessions.map((e) => [e["item"], e["state"]]), [
+    ["session:s1", "running"], ["session:s1", "done"], ["session:s2", "running"],
+  ]);
+  assert.deepEqual(sessionTitles(core), [undefined, "Restored title"]);
+  await done();
+});
+
+test("a stale reset has no effect and a reset during a turn preserves its single result", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  const reset = { type: "conversation_reset", session_id: "s1", trigger: "clear", new_conversation_id: "new" };
+  q.say({ ...reset, session_id: "older" });
+  q.say(reset);
+  q.say(DONE);
+  q.say({ ...init("u2"), session_id: "s2" });
+  q.say({ ...DONE, session_id: "s2" });
+  await until(() => !!core.event((e) => e["item"] === "turn:s2:u2" && e["state"] === "done"), "both results");
+  const events = core.events.filter((e) => ["turn", "session"].includes(String(e["type"])));
+  assert.deepEqual(events.map((e) => [e["item"], e["state"]]), [
+    ["session:s1", "running"], ["turn:s1:u1", "running"], ["turn:s1:u1", "done"], ["session:s1", "done"],
+    ["session:s2", "running"], ["turn:s2:u2", "running"], ["turn:s2:u2", "done"],
+  ]);
+  assert.deepEqual(events[3]?.["native"], { kind: "conversation_reset", payload: reset });
+  await done();
+});
+
 test("one topic per session, saved in the chat's folder, with native edits and clears taking precedence", async () => {
   const { core, queries, titles, done } = await start();
   await core.request("prompt", { ...PROMPT, chat: { ...PROMPT.chat, folder: "/project" } });
@@ -413,7 +502,8 @@ test("the SDK hook restores a title without using prompt text and cannot transfe
   await until(() => sessionTitles(core).length === 1, "the restored title");
   await core.request("prompt", { ...PROMPT, message: "m2", chat: { ...PROMPT.chat, id: "c2" } });
   const second = queries[1]!;
-  await second.submit("s1");
+  assert.deepEqual(await second.submit("s1", "Another chat"), {});
+  assert.deepEqual(await second.submit("s1"), {});
   second.say({ ...init("u2"), session_id: "s2" });
   await until(() => sessionTitles(core).length === 2, "the second session");
   assert.equal(await second.setTitle("Wrong session"), false);

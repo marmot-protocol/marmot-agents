@@ -11,6 +11,11 @@ impl Translator {
             Some(Sent { method, owner }) => (Some(method), owner),
             None => (None, (self.session.clone(), self.turn.clone())),
         };
+        // The driver answers the naming tool itself. A refusal must not turn
+        // a best-effort name into a chat error. Name changes arrive separately.
+        if method.as_deref() == Some("thread/name/set") {
+            return;
+        }
         // A change of settings Codex took holds from now, whether or not Codex reports it again.
         let asked = m.id.as_ref().and_then(|id| self.asked_settings.remove(id));
         if let (Some((model, effort)), None) = (asked, m.error) {

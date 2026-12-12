@@ -1,6 +1,7 @@
 # Drivers
 
-Status: draft. Which driver each harness gets is decided
+Status: draft. [Getting a session title](#getting-a-session-title) is provisional
+([D-211](../decisions.md#d-211-drivers-can-ask-for-a-title-during-a-turn)). Which driver each harness gets is decided
 ([D-005](../decisions.md#d-005-which-driver-each-harness-gets)), and so is the preference for official
 libraries ([D-006](../decisions.md#d-006-prefer-official-interfaces-and-libraries)), and so are the trait and
 the capability flags ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), and so is how
