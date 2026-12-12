@@ -53,6 +53,8 @@ enum Purpose {
     Prompt(MessageId),
     /// A prompt sent into this running turn with the agent's steering extension.
     Steer(MessageId, String),
+    /// A prompt sent into this running turn while the first still runs (Antigravity).
+    Fold(MessageId, String),
     /// A control, settled by its effect or by the agent refusing it.
     Control(RequestId),
     /// A setting changed: settled by the agent's reply, whatever it changed.
@@ -145,6 +147,9 @@ pub struct Acp {
     /// OpenCode announces in `initialize`), and the ids of those it said it took.
     steers: bool,
     steered: HashSet<String>,
+    /// Whether the agent takes a second `session/prompt` into the running turn (Antigravity from
+    /// 1.5.28, D-213).
+    folds: bool,
     /// Messages for a session no chat has yet, each with that session, as it was found by its
     /// name or its tool call, kept while a session is being picked.
     early: Vec<(String, String)>,
@@ -263,6 +268,7 @@ impl Acp {
             prompts: HashMap::new(),
             steers: false,
             steered: HashSet::new(),
+            folds: false,
             early: Vec::new(),
             ready: Ready::default(),
             gone: false,
@@ -338,6 +344,7 @@ impl Acp {
         acp.takes_http = result["agentCapabilities"]["mcpCapabilities"]["http"]
             .as_bool()
             .unwrap_or(is_antigravity);
+        acp.folds = is_antigravity && acp.version.as_deref().is_some_and(folds_prompts);
         if name.eq_ignore_ascii_case("opencode") {
             acp.scope = Scope::Folder;
             acp.list_titles =
@@ -777,6 +784,13 @@ impl Acp {
                     }
                 }
             }
+            // A prompt the agent takes while a turn runs is answered only when its own work is
+            // done, so only a refusal is news: the turn goes on without it.
+            Purpose::Fold(prompt, turn) => {
+                if refused && let Some(prompts) = self.prompts.get_mut(&(chat.clone(), turn)) {
+                    prompts.retain(|p| *p != prompt);
+                }
+            }
             // The agent refused a control: the event the refusal makes settles it, unless its
             // effect already did.
             Purpose::Control(request) => {
@@ -961,6 +975,14 @@ impl Acp {
         self.steered.clear();
         self.early.clear();
     }
+}
+
+/// Whether an Antigravity of this version takes a second `session/prompt` into a running turn:
+/// 1.5.28 and after (D-213).
+fn folds_prompts(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>());
+    matches!((parts.next(), parts.next(), parts.next()),
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) if (a, b, c) >= (1, 5, 28))
 }
 
 /// The error for a request of the agent's that the driver cannot take: invalid params, as the
@@ -1161,6 +1183,25 @@ impl Acp {
         Ok(())
     }
 
+    /// The chat's running turn and its session, when a message may join it instead of restarting
+    /// it. None when no turn is running, for a slash command, which OpenCode reads as plain text
+    /// when steered, for a message for a turn being stopped, which would end with the turn, and
+    /// for a message for another session.
+    fn running_turn(&self, chat: &ChatId, prompt: &Prompt) -> Option<(String, Option<String>)> {
+        if prompt.text.starts_with('/') || self.cancelling.contains(chat) {
+            return None;
+        }
+        let translator = self.translator(chat)?;
+        let turn = translator.turn().map(String::from)?;
+        let session = translator.session().map(String::from);
+        if prompt.session.is_some()
+            && prompt.session.as_ref().map(|s| s.as_str()) != session.as_deref()
+        {
+            return None;
+        }
+        Some((turn, session))
+    }
+
     /// Sends a prompt into the chat's running turn (`mid_turn: fold`), and waits for the agent's
     /// word on it. False when no turn is running, or the agent did not take it: its turn had just
     /// ended, or it refused. The prompt then goes as any other. So does a slash command, which
@@ -1172,19 +1213,9 @@ impl Acp {
         prompt: &Prompt,
         blocks: &[acp::ContentBlock],
     ) -> Result<bool, Refusal> {
-        if prompt.text.starts_with('/') || self.cancelling.contains(chat) {
-            return Ok(false);
-        }
-        let translator = self.translator(chat);
-        let Some(turn) = translator.and_then(Translator::turn).map(String::from) else {
+        let Some((turn, session)) = self.running_turn(chat, prompt) else {
             return Ok(false);
         };
-        let session = translator.and_then(Translator::session).map(String::from);
-        if prompt.session.is_some()
-            && prompt.session.as_ref().map(|s| s.as_str()) != session.as_deref()
-        {
-            return Ok(false);
-        }
         let params = json!({"sessionId": session, "prompt": blocks});
         let purpose = Purpose::Steer(prompt.message.clone(), turn);
         let id = (self.request(chat, "_session/steering", params, purpose)).await?;
@@ -1198,6 +1229,34 @@ impl Acp {
             }
         }
         Ok(self.steered.remove(&id))
+    }
+
+    /// Sends the prompt to Antigravity while its turn runs, as a second `session/prompt`: the agent
+    /// takes the turn over to it and its tool calls and background tasks go on (D-213). The agent's
+    /// word on it comes with the end of its work, so none is waited for. False when the prompt must
+    /// go the old way, cancelling the turn first: it is a command, the turn is being stopped, or
+    /// the agent waits on a permission or a question, which it refuses a prompt over. A refusal
+    /// that crosses a request the driver has not yet read is an error event, and the turn goes on.
+    async fn fold(
+        &mut self,
+        chat: &ChatId,
+        prompt: &Prompt,
+        blocks: &[acp::ContentBlock],
+    ) -> Result<bool, Refusal> {
+        let Some((turn, session)) = self.running_turn(chat, prompt) else {
+            return Ok(false);
+        };
+        if self.translator(chat).is_some_and(Translator::asking) {
+            return Ok(false);
+        }
+        let params = json!({"sessionId": session, "prompt": blocks});
+        let purpose = Purpose::Fold(prompt.message.clone(), turn.clone());
+        self.request(chat, "session/prompt", params, purpose)
+            .await?;
+        if let Some(prompts) = self.prompts.get_mut(&(chat.clone(), turn)) {
+            prompts.push(prompt.message.clone());
+        }
+        Ok(true)
     }
 
     /// Cancels the chat's turn: tells the agent nobody will answer what it is waiting on, then
@@ -1244,7 +1303,7 @@ impl Driver for Acp {
             interrupt: true,
             // ACP v1 has no message during a turn: the driver cancels the turn, then prompts,
             // unless the agent takes one with its steering extension.
-            mid_turn: if self.steers {
+            mid_turn: if self.steers || self.folds {
                 MidTurn::Fold
             } else {
                 MidTurn::Restart
@@ -1282,6 +1341,9 @@ impl Driver for Acp {
         self.chat(&chat);
         self.picked(&chat).await?;
         if self.steers && self.steer(&chat, &prompt, &blocks).await? {
+            return Ok(());
+        }
+        if self.folds && self.fold(&chat, &prompt, &blocks).await? {
             return Ok(());
         }
         // A message during a turn restarts it (`mid_turn: restart`). A turn waiting on the core's

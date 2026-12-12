@@ -687,8 +687,9 @@ is written here.
   (category `model`), `thought_level` (category `thought_level`: `low`, `medium`, `high`, `xhigh`), and `mode`
   (category `mode`: `default`, `accept-edits`, `auto`, `plan`). `session/set_config_option` updates them and
   replies with the new `configOptions`.
-- **Chunks have no `messageId`.** `agent_thought_chunk` and `agent_message_chunk` carry no `messageId`;
-  consecutive chunks of one kind become one item.
+- **Chunks have no `messageId` in 1.5.18.** `agent_thought_chunk` and `agent_message_chunk` carry no
+  `messageId` there; consecutive chunks of one kind become one item. The 1.5.30 recordings (`fold`,
+  `fold_refused`, 2026-12-12) do carry one (`step-1`, `step-4`, ...), and the translators use it as the item id.
 - **Commands.** Shell commands run through `run_command` (`kind: "execute"`) with the command line in
   `rawInput.CommandLine` (instead of `rawInput.command`), output in `content` and `rawOutput.output`, and
   `rawOutput.exit_code`. The translators read `rawInput.CommandLine` as a fallback so `tool.command` and the
@@ -701,6 +702,14 @@ is written here.
   string JSON-RPC `id` (e.g. `"1"`), naming each question's free-text twin `<name>_other` (e.g. `q1_other`)
   instead of OpenCode's `<name>_custom`. The translators suppress the `ask_question` tool item and merge
   `<name>_other` into its question as `allow_text: true` (rule 4).
+- **A second prompt during a turn.** Recorded on `agy` 1.5.30 (`fold`, `fold_refused`; the other recordings are
+  1.5.18). A second `session/prompt` sent while the first runs a command resolves the first at once with
+  `stopReason: "end_turn"`, within 100 ms, with no event for the turn. The command goes on, and its
+  `tool_call_update` with `status: "completed"` and the answer to both prompts arrive before the second prompt
+  resolves with `end_turn`. The turn is the second request's from then on. While a `session/request_permission`
+  is unanswered the second prompt is refused at once, with error -32603 ("the running prompt is waiting for a
+  permission or question answer; answer it or send session/cancel, then send this prompt again"), and the first
+  prompt is untouched; `session/cancel` then resolves it with `stopReason: "cancelled"`.
 - **Edits.** `edit_file` (`kind: "edit"`) sends `locations` and a standard ACP `diff` content entry (`path`,
   `oldText`, `newText`).
 - **Sessions and usage.** Both `session/resume` (no replay) and `session/load` (replays `user_message_chunk`

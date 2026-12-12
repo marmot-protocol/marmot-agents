@@ -637,7 +637,11 @@ the driver at once, and the harness does with it what it does natively:
 | Claude Code | Ends the turn and starts another |
 | OpenClaw | Holds the message until the turn ends |
 
-**Update.** Claude Code now folds the message in too ([D-212](#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)).
+**Update.** Claude Code now folds the message in too ([D-212](#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)),
+as does OpenCode through its steering extension
+([D-186](#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one))
+and Antigravity through a second `session/prompt`
+([D-213](#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)).
 
 Each connector states which of these its harness does, so an app can say what will happen before the message
 is sent.
@@ -5150,3 +5154,39 @@ published types, so updating the pinned SDK means checking that it still comes.
 work and stopped its tools and subagents, the cost [D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)
 accepted. `next` keeps the work and the conversation, which is what Codex already does.
 
+## D-213 The ACP driver sends Antigravity a message during a turn as a second prompt, and does not cancel
+
+**Decision.** For Antigravity (`agy acp`) from 1.5.28, a message that arrives during a turn is sent as a second
+`session/prompt` on the same session while the first is still running, and the driver reports `mid_turn: fold`.
+Antigravity takes it into the running turn: it answers the first prompt with `end_turn` at once and goes on with
+the work, tool calls and background tasks included, until it has answered the second. The translator treats that
+first reply as a handoff, not an end: the turn and its open items stay open, and the turn closes with the reply to
+the last prompt sent. The turn names every message folded in. An older Antigravity, or one whose version is not
+read, keeps `restart`.
+
+`session/cancel` stays for a Stop, a slash command, a message for another session, a message that comes while
+the turn is being stopped, and a turn waiting on a permission or a question. Antigravity refuses a prompt in that
+last state, so the driver, which knows of the request it has shown, does not send one: it answers the request as
+cancelled, cancels the turn and prompts, as before. A request the driver has not yet read can still make
+Antigravity refuse the second prompt. The refusal is shown as an error, the first turn goes on and does not name
+that message.
+
+**Why.** Antigravity treats `session/cancel` as a force cancellation and stops every background task and subagent
+(`All your subagents and background tasks have been stopped due to user force cancellation`), and since 1.5.28 it
+keeps a turn open across background wake-ups. Any follow-up in the chat, even "what's the status?", therefore
+killed work in flight. The project owner decided that every harness that can must fold a message sent during a
+turn and not interrupt it ([D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). The wire
+behaviour was recorded on 1.5.30 (`fold`, `fold_refused`) and first seen on 1.5.28
+([#377](https://github.com/marmot-protocol/marmot-agents/issues/377)).
+
+**Two designs.** Chosen: send the prompt without waiting for the agent's word, and decide beforehand from what
+the driver knows whether the agent will take it. The other: wait for the agent's word on the second prompt, as
+for OpenCode's steering, and fall back to cancel-then-prompt on a refusal. It cannot work: Antigravity answers a
+taken prompt only when its work is done, which can be minutes, and holding the core's prompt call that long would
+stop the chat. A rare refusal, shown as an error the sender can see, costs less than that.
+
+**The cost.** The handoff rests on Antigravity answering the first prompt with `end_turn` as it takes the second,
+as it did on 1.5.28 and 1.5.30. A first reply that is not `end_turn`, or an error, ends the turn. ACP v2 lets a
+prompt be sent in any state; when the driver moves to it, this entry is replaced.
+
+Decided 2026-12-12 by the project owner, who asked for it as the rule for every harness that supports it.

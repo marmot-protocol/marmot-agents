@@ -141,6 +141,94 @@ fn a_prompt_during_a_turn_and_its_refusal_leave_the_turn_running() {
     );
 }
 
+const SECOND: &str =
+    r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}"#;
+const THIRD: &str =
+    r#"{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}"#;
+
+fn replied(id: u32, stop: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop}"}}}}"#)
+}
+
+/// Antigravity takes a second prompt into the running turn and answers the first with `end_turn` at
+/// once (#377). That reply hands the turn to the second request: it does not end the turn or close
+/// what is open in it, and the second's reply does.
+#[test]
+fn a_prompt_the_agent_takes_during_a_turn_takes_the_turn_over_from_the_first() {
+    let (mut acp, mut events) = started();
+    events.extend(acp.feed(Direction::Out, SECOND));
+    events.extend(acp.feed(
+        Direction::In,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"sleep","kind":"execute","status":"in_progress"}}}"#,
+    ));
+    let handed = acp.feed(Direction::In, &replied(2, "end_turn"));
+    assert!(handed.is_empty(), "the handoff reply ends nothing");
+    assert_eq!(acp.turn(), Some("s1:2"));
+    assert_eq!(acp.turn_request(), Some("3"));
+    events.extend(acp.feed(
+        Direction::In,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}"#,
+    ));
+    events.extend(acp.feed(Direction::In, &replied(3, "end_turn")));
+    assert_eq!(acp.turn(), None);
+    assert_eq!(
+        turns(&events),
+        vec![
+            ("s1:2".to_string(), State::Running),
+            ("s1:2".to_string(), State::Done)
+        ]
+    );
+    let tool_states: Vec<State> = events
+        .iter()
+        .filter(|e| matches!(e.body(), Body::Tool(_)))
+        .map(|e| e.header().state)
+        .collect();
+    assert_eq!(tool_states, vec![State::Running, State::Done]);
+}
+
+/// Each prompt sent during the turn takes it over in its turn, in the order they were sent.
+#[test]
+fn prompts_taken_one_after_another_hand_the_turn_on_each_time() {
+    let (mut acp, mut events) = started();
+    events.extend(acp.feed(Direction::Out, SECOND));
+    events.extend(acp.feed(Direction::Out, THIRD));
+    assert!(acp.feed(Direction::In, &replied(2, "end_turn")).is_empty());
+    assert_eq!(acp.turn_request(), Some("3"));
+    assert!(acp.feed(Direction::In, &replied(3, "end_turn")).is_empty());
+    assert_eq!(acp.turn_request(), Some("4"));
+    events.extend(acp.feed(Direction::In, &replied(4, "end_turn")));
+    assert_eq!(turns(&events).len(), 2);
+    assert_eq!(acp.turn(), None);
+}
+
+/// A prompt the agent refuses leaves the first as the turn's: its reply still ends the turn.
+#[test]
+fn a_refused_prompt_is_not_handed_the_turn() {
+    let (mut acp, mut events) = started();
+    events.extend(acp.feed(Direction::Out, SECOND));
+    events.extend(acp.feed(
+        Direction::In,
+        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"waiting for a permission"}}"#,
+    ));
+    events.extend(acp.feed(Direction::In, &replied(2, "end_turn")));
+    assert_eq!(acp.turn(), None);
+    assert_eq!(turns(&events).len(), 2);
+}
+
+/// Only a reply that ends the turn by itself hands it on: a cancelled one, or an error, ends it.
+#[test]
+fn a_cancelled_first_prompt_ends_the_turn_even_with_another_sent() {
+    let (mut acp, mut events) = started();
+    events.extend(acp.feed(Direction::Out, SECOND));
+    events.extend(acp.feed(Direction::In, &replied(2, "cancelled")));
+    assert_eq!(
+        turns(&events).last(),
+        Some(&("s1:2".to_string(), State::Cancelled))
+    );
+    assert_eq!(acp.turn(), None);
+    assert!(acp.feed(Direction::In, &replied(3, "cancelled")).is_empty());
+}
+
 #[test]
 fn a_reply_with_a_stop_reason_nobody_knows_ends_the_turn_as_failed() {
     let (mut acp, mut events) = started();

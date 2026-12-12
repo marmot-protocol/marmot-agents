@@ -182,6 +182,10 @@ pub struct Translator {
     counted: HashMap<Option<String>, u64>,
     /// The id of the `session/prompt` that started the turn, by its key (`key`).
     turn_request: Option<String>,
+    /// The ids of the `session/prompt` requests sent during the turn that the agent has not yet
+    /// answered, in order. Antigravity takes one into the running turn and answers the one before
+    /// it with `end_turn` at once: that reply hands the turn to the next of these (D-213).
+    later_requests: Vec<String>,
     /// Cursor's to-do list in this turn, as it last stood.
     todos: Vec<Value>,
     unreadable: u64,
@@ -228,6 +232,7 @@ impl Translator {
             context: None,
             counted: HashMap::new(),
             turn_request: None,
+            later_requests: Vec::new(),
             todos: Vec::new(),
             unreadable: 0,
             unknown: Vec::new(),
@@ -351,6 +356,7 @@ impl Translator {
         self.todos.clear();
         self.turn = None;
         self.turn_request = None;
+        self.later_requests.clear();
         self.cancelled = false;
     }
 
@@ -475,8 +481,11 @@ impl Translator {
             );
         }
         match method {
-            // ACP v1 has no message during a turn; OpenCode refuses one. The turn stays the first's.
-            "session/prompt" if self.turn.is_some() => {}
+            // ACP v1 has no message during a turn, and OpenCode refuses one. Antigravity takes it
+            // and hands the turn over to it. Until the agent answers, the turn stays the first's.
+            "session/prompt" if self.turn.is_some() => {
+                self.later_requests.extend(id.map(key));
+            }
             "session/prompt" => {
                 self.turn = Some(format!("{}:{}", show(session.as_deref()), id_text(id)));
                 self.turn_request = id.map(key);
@@ -1393,6 +1402,7 @@ impl Translator {
                 &message,
                 Some(native(&kind, error.get())),
             );
+            self.later_requests.retain(|r| *r != id);
             if method.as_deref() == Some("session/prompt") && self.turn_request == Some(id) {
                 let native = native(&kind, error.get());
                 self.end_turn(State::Failed, &message, None, Some(native), out);
@@ -1477,7 +1487,18 @@ impl Translator {
                 }
             }
             // The reply to a prompt sent during a turn ends nothing.
-            Some("session/prompt") if self.turn_request.as_deref() != Some(id.as_str()) => {}
+            Some("session/prompt") if self.turn_request.as_deref() != Some(id.as_str()) => {
+                self.later_requests.retain(|r| *r != id);
+            }
+            // The agent took a prompt sent during the turn and answers the one before it: the turn
+            // goes on, as the next prompt's, with its tool calls open.
+            Some("session/prompt")
+                if !self.later_requests.is_empty()
+                    && serde_json::from_str::<PromptResponse>(result)
+                        .is_ok_and(|r| r.stop_reason == StopReason::EndTurn) =>
+            {
+                self.turn_request = Some(self.later_requests.remove(0));
+            }
             Some("session/prompt") => match serde_json::from_str::<PromptResponse>(result) {
                 Ok(r) => {
                     let state = match r.stop_reason {
@@ -1905,6 +1926,11 @@ impl Translator {
     /// could read and show. The id is its JSON text as `serde_json` writes a parsed value.
     pub fn waits_on(&self, id: &str) -> bool {
         self.asked.contains_key(id)
+    }
+
+    /// Whether the agent waits on an answer to a permission or a question.
+    pub fn asking(&self) -> bool {
+        !self.asked.is_empty()
     }
 
     /// The replies that tell the agent nobody will answer the requests still waiting: what ACP

@@ -349,6 +349,40 @@ def steer(a: Agent, cwd: str):
     time.sleep(5)
 
 
+def fold(a: Agent, cwd: str):
+    """A second `session/prompt` is sent while the first is still running a command, for an agent that takes one
+    into the running turn (Antigravity), and then answers both."""
+    a.initialize()
+    s = a.new_session(cwd)
+    rid, mark = a.start_prompt(s, "Run `sleep 20` and then tell me it finished.")
+    a.wait_for(lambda m: update_of(m, "tool_call") is not None
+               or (update_of(m, "tool_call_update") or {}).get("status") == "in_progress",
+               timeout=120, start=mark)
+    time.sleep(2)
+    second, _ = a.start_prompt(s, "When it has finished, also tell me what 2 + 2 is.")
+    a.wait_response(rid, timeout=TURN_TIMEOUT)
+    a.wait_response(second, timeout=TURN_TIMEOUT)
+
+
+def fold_refused(a: Agent, cwd: str):
+    """A second `session/prompt` is sent while the first waits on a permission nobody has answered, which
+    Antigravity refuses; then the turn is cancelled."""
+    a.initialize()
+    s = a.new_session(cwd)
+    rid, mark = a.start_prompt(s, "Run `python3 greet.py` and tell me what it printed.")
+    i, ask = a.wait_for(lambda m: m.get("method") == "session/request_permission", timeout=120, start=mark)
+    second, _ = a.start_prompt(s, "Also tell me what 2 + 2 is.")
+    refused = a.wait_response(second, timeout=60)
+    if "error" not in refused:
+        raise RuntimeError("the agent took a prompt while a permission was waiting")
+    a._send({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+    a.notify("session/cancel", {"sessionId": s})
+    a.wait_response(rid, timeout=60)
+
+
+fold_refused.ask = True
+
+
 def question(a: Agent, cwd: str):
     """The agent is asked to put a multiple-choice question to the user with its question tool. The client
     says it can show forms, which OpenCode needs before it asks."""
@@ -436,6 +470,8 @@ SCENARIOS = {
         approval_denied,
         interrupt,
         steer,
+        fold,
+        fold_refused,
         question,
         failing_command,
         new_session,
