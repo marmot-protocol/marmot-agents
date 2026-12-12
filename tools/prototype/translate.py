@@ -1393,6 +1393,10 @@ class Acp(Translator):
         self.n = collections.Counter()  # how many items a turn has made with no id of the agent's
         self.todos: list = []  # Cursor's to-do list in this turn, as it last stood
         self.turn_request = None  # the id of the `session/prompt` that started the turn
+        # `session/prompt` requests sent during the turn that the agent has not answered, in order.
+        # Antigravity takes one into the running turn and answers the one before it with `end_turn`
+        # at once: that reply hands the turn to the next of these (D-213).
+        self.later_requests = []
 
     def forget_turn(self):
         """What only a turn needs. A session that is resumed needs none of it."""
@@ -1403,6 +1407,7 @@ class Acp(Translator):
         self.pending = {k: v for k, v in self.pending.items() if k[0] != "s"}
         self.todos = []
         self.turn, self.turn_request, self.cancelled = None, None, False
+        self.later_requests = []
 
     # -- the wire
 
@@ -1454,7 +1459,9 @@ class Acp(Translator):
         if "id" in m:
             self.pending[("c", rid)] = (method, p, (self.session, self.turn))
         if method == "session/prompt" and self.turn is not None:
-            # ACP v1 has no message during a turn; OpenCode refuses one. The turn stays the first's.
+            # ACP v1 has no message during a turn, and OpenCode refuses one. Antigravity takes it and
+            # hands the turn over to it. Until the agent answers, the turn stays the first's.
+            self.later_requests.append(rid)
             self.control("(message during a turn)", "session/prompt")
             return self.skip("client: session/prompt during a turn")
         if method == "session/prompt":
@@ -1756,6 +1763,7 @@ class Acp(Translator):
             ev = self.emit(f"error:{owner[0]}:{m.get('id')}", "error", "failed", "The agent refused a request",
                            err.get("message", ""), {"request": method, "code": err.get("code")},
                            f"error response to {method}", err, owner=owner)
+            self.later_requests = [r for r in self.later_requests if r != m.get("id")]
             if method == "session/prompt" and m.get("id") == self.turn_request:
                 self.end_turn("failed", err.get("message", ""), {}, f"error response to {method}", err)
             return ev
@@ -1779,7 +1787,12 @@ class Acp(Translator):
             self.sessions.pop(f"session:{self.session}", None)
             return self.announce(f"response to {method}", result)
         if method == "session/prompt" and m.get("id") != self.turn_request:
+            self.later_requests = [r for r in self.later_requests if r != m.get("id")]
             return self.skip("response to a session/prompt sent during a turn")
+        if method == "session/prompt" and self.later_requests and result.get("stopReason") == "end_turn":
+            # The agent took a prompt sent during the turn: the turn goes on, as that prompt's.
+            self.turn_request = self.later_requests.pop(0)
+            return self.skip("response to a session/prompt that handed its turn to a later one")
         if method == "session/prompt":
             stop = result.get("stopReason")
             state = self.STOPS.get(stop, "failed")

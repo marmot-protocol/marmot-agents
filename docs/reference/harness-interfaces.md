@@ -190,6 +190,11 @@ documentation in its npm package and the source of `pi-codes` 1.6.0. The recordi
   folder moves (`cwd`), session recovery across restarts (`session/resume`, and `session/load` is also offered),
   two-chat session isolation in one process, slash commands (`available_commands_update`), and `send_file` over
   the driver's loopback HTTP MCP server.
+- **A message during a turn (checked on `agy` 1.5.30, 2026-12-12):** a second `session/prompt` on the session
+  while the first runs is taken into the running turn, so the driver sends it instead of `session/cancel`, which
+  would stop every background task and subagent. The first prompt is answered `end_turn` at once and the second
+  at the end of the work; a prompt sent while the agent waits on a permission or a question is refused with
+  error -32603. The driver uses this from 1.5.28 ([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)).
 - **Differences from OpenCode/Goose/Cursor confirmed on the wire:** `initialize` omits `mcpCapabilities`, yet
   `agy acp` connects to client-given HTTP MCP servers per session and names the caller in
   `_meta["antigravity.google/conversation_id"]`; shell commands arrive in `rawInput.CommandLine`; its question

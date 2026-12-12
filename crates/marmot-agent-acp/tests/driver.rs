@@ -1055,6 +1055,220 @@ async fn a_steer_never_answered_ends_the_connection() {
     assert_eq!(refused.unwrap_err(), Refusal::ended());
 }
 
+/// A stand-in that names itself as Antigravity at `version`.
+async fn connected_antigravity(version: &'static str) -> (Acp, Stand) {
+    let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(stand_side);
+    let mut stand = Stand {
+        lines: BufReader::new(read).lines(),
+        out: write,
+    };
+    let (driver_read, driver_write) = tokio::io::split(driver_side);
+    let greeting = tokio::spawn(async move {
+        let hello = stand.next().await;
+        let agent = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true},
+                           "agentInfo": {"name": "Antigravity ACP Server", "version": version}});
+        stand.reply(&hello, agent).await;
+        stand
+    });
+    let acp = Acp::connect(driver_read, driver_write, "/work/demo", "antigravity")
+        .await
+        .unwrap();
+    (acp, greeting.await.unwrap())
+}
+
+fn command_update(status: &str) -> Value {
+    json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "title": "sleep 20",
+           "kind": "execute", "status": status})
+}
+
+/// #377. Antigravity from 1.5.28 takes a second `session/prompt` into the running turn, so a message
+/// during a turn is sent as one, and nothing is cancelled: the command runs on, and the turn stays
+/// open, with both messages, until the agent has answered the second.
+#[tokio::test]
+async fn antigravity_takes_a_message_during_a_turn_as_a_second_prompt() {
+    let (old, _stand) = connected_antigravity("1.5.18").await;
+    assert_eq!(old.capabilities().mid_turn, MidTurn::Restart);
+    let (mut acp, mut stand) = connected_antigravity("1.5.30").await;
+    assert_eq!(acp.capabilities().mid_turn, MidTurn::Fold);
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        stand.update(command_update("in_progress")).await;
+        let second = stand.next().await;
+        assert_eq!(second["method"], "session/prompt");
+        assert_eq!(second["params"]["sessionId"], "s1");
+        assert_eq!(second["params"]["prompt"][0]["text"], "again");
+        // As agy 1.5.30 does: the first is answered at once, and its work goes on.
+        stand.reply(&first, json!({"stopReason": "end_turn"})).await;
+        stand.update(command_update("completed")).await;
+        stand
+            .reply(&second, json!({"stopReason": "end_turn"}))
+            .await;
+        stand.hears_nothing(200).await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    loop {
+        let e = event(&mut acp).await;
+        if matches!(e.event.body(), Body::Tool(_)) {
+            break;
+        }
+    }
+    let again = Prompt {
+        text: "again".into(),
+        ..prompt_in("c-1", "m-2", None)
+    };
+    acp.prompt(again).await.unwrap();
+    let mut seen = Vec::new();
+    let ended = loop {
+        let e = event(&mut acp).await;
+        if matches!(e.event.body(), Body::Turn(_)) && e.event.header().state != State::Running {
+            break e;
+        }
+        seen.push(e);
+    };
+    assert_eq!(ended.event.header().state, State::Done);
+    assert_eq!(ended.prompts, vec!["m-1".into(), "m-2".into()]);
+    let tools: Vec<State> = seen
+        .iter()
+        .filter(|e| matches!(e.event.body(), Body::Tool(_)))
+        .map(|e| e.event.header().state)
+        .collect();
+    assert_eq!(tools, vec![State::Done], "the command was not closed early");
+    agent.await.unwrap();
+}
+
+/// A Stop still cancels, and ends the turn that the second prompt took over, naming both messages.
+#[tokio::test]
+async fn a_stop_after_a_second_prompt_cancels_the_turn_it_took_over() {
+    let (mut acp, mut stand) = connected_antigravity("1.5.30").await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        let second = stand.next().await;
+        assert_eq!(second["method"], "session/prompt");
+        stand.reply(&first, json!({"stopReason": "end_turn"})).await;
+        let cancel = stand.next().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        stand
+            .reply(&second, json!({"stopReason": "cancelled"}))
+            .await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    let turn = loop {
+        let e = event(&mut acp).await;
+        if let Some(turn) = e.event.header().turn.clone() {
+            break turn;
+        }
+    };
+    acp.prompt(prompt_in("c-1", "m-2", None)).await.unwrap();
+    let stop = Control {
+        request: RequestId::from("r-1"),
+        by: person(),
+        action: Action::Interrupt {
+            turn,
+            subagent: None,
+        },
+    };
+    acp.control(stop).await.unwrap();
+    let ended = loop {
+        let e = event(&mut acp).await;
+        if matches!(e.event.body(), Body::Turn(_)) && e.event.header().state != State::Running {
+            break e;
+        }
+    };
+    assert_eq!(ended.event.header().state, State::Cancelled);
+    assert_eq!(ended.prompts, vec!["m-1".into(), "m-2".into()]);
+    assert_eq!(ended.settles, vec![RequestId::from("r-1")]);
+    agent.await.unwrap();
+}
+
+/// Antigravity refuses a second prompt while the first waits on a permission. The driver knows of
+/// the permission, so it does not send one: the permission is answered as cancelled, the turn is
+/// cancelled, and the message starts the next turn, as for an agent that cannot take one.
+#[tokio::test]
+async fn a_message_while_antigravity_waits_on_a_permission_cancels_first() {
+    let (mut acp, mut stand) = connected_antigravity("1.5.30").await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        stand.update(json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "kind": "execute", "status": "pending", "rawInput": {"command": "ls"}})).await;
+        stand
+            .send(json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": {"toolCallId": "t1", "title": "ls", "kind": "execute", "rawInput": {"command": "ls"}},
+                "options": [{"optionId": "once", "name": "Allow once", "kind": "allow_once"}]}}))
+            .await;
+        let answered = stand.next().await;
+        assert_eq!(answered["id"], 7);
+        assert_eq!(
+            answered["result"],
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+        let cancel = stand.next().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        stand
+            .reply(&first, json!({"stopReason": "cancelled"}))
+            .await;
+        let second = stand.next().await;
+        assert_eq!(second["method"], "session/prompt");
+        assert_eq!(second["params"]["prompt"][0]["text"], "again");
+        stand
+            .reply(&second, json!({"stopReason": "end_turn"}))
+            .await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    loop {
+        if matches!(event(&mut acp).await.event.body(), Body::Approval(_)) {
+            break;
+        }
+    }
+    let again = Prompt {
+        text: "again".into(),
+        ..prompt_in("c-1", "m-2", None)
+    };
+    acp.prompt(again).await.unwrap();
+    agent.await.unwrap();
+}
+
+/// A permission the driver has not yet read can still make the agent refuse the second prompt. The
+/// refusal is shown, the first turn goes on, and it does not name the refused message.
+#[tokio::test]
+async fn a_second_prompt_antigravity_refuses_leaves_the_turn_running() {
+    let (mut acp, mut stand) = connected_antigravity("1.5.30").await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        let second = stand.next().await;
+        assert_eq!(second["method"], "session/prompt");
+        let refusal = json!({"jsonrpc": "2.0", "id": second["id"],
+            "error": {"code": -32603, "message": "the running prompt is waiting for a permission or question answer"}});
+        stand.send(refusal).await;
+        stand.reply(&first, json!({"stopReason": "end_turn"})).await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    acp.prompt(prompt_in("c-1", "m-2", None)).await.unwrap();
+    let mut errors = 0;
+    let ended = loop {
+        let e = event(&mut acp).await;
+        errors += usize::from(matches!(e.event.body(), Body::Error(_)));
+        if matches!(e.event.body(), Body::Turn(_)) && e.event.header().state != State::Running {
+            break e;
+        }
+    };
+    assert_eq!(errors, 1);
+    assert_eq!(ended.event.header().state, State::Done);
+    assert_eq!(ended.prompts, vec!["m-1".into()]);
+    agent.await.unwrap();
+}
+
 async fn connected_with_prompt_caps(prompt_caps: Value) -> (Acp, Stand) {
     let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(stand_side);

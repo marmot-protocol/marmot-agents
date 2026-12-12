@@ -421,7 +421,8 @@ is in [`docs/reference/harness-messages.md`](../../docs/reference/harness-messag
 
 ## ACP: Antigravity
 
-Eleven of the same scenarios with `agy acp`, on the machine's own Google sign-in. What they show is in
+Eleven of the same scenarios with `agy acp`, on the machine's own Google sign-in, and two more of a second prompt
+sent during a turn (`fold`, `fold_refused`, recorded on 1.5.30 on 2026-12-12). What they show is in
 [`docs/reference/harness-messages.md`](../../docs/reference/harness-messages.md#acp-antigravity).
 
 | | |
@@ -442,6 +443,10 @@ Eleven of the same scenarios with `agy acp`, on the machine's own Google sign-in
 - **`approval_denied`**: denying the command fails the tool call and the turn finishes with `stopReason: "end_turn"`.
 - **`resume` and `load`**: both recover the session after a restart (`session/resume` without replay; `session/load`
   with replay).
+- **`fold`**: a second `session/prompt` during a running command is taken into the turn; the first prompt is
+  answered `end_turn` at once and the command finishes before the second is answered.
+- **`fold_refused`**: the same while a permission is unanswered, which the agent refuses (error -32603); the
+  turn is then cancelled. Recorded with a default permission mode, so `agy acp` asks.
 
 `acp/antigravity/expected/` holds the expected events.
 

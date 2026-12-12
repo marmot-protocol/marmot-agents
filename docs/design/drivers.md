@@ -492,8 +492,11 @@ cwd = "/home/me/work"
 - **Interrupt** answers the requests still waiting as cancelled, as ACP asks, then sends `session/cancel`;
   until the turn ends, a request the agent makes is answered as cancelled at once. A message sent during a
   turn does the same, waits up to a minute for the turn to end, then prompts (`restart`); to an agent that
-  announces steering it is sent with `_session/steering` and the turn goes on (`fold`), and it goes the first
-  way only if the agent did not take it, if it is a slash command, or if the turn is being stopped. **New
+  announces steering it is sent with `_session/steering` and the turn goes on (`fold`); to Antigravity 1.5.28
+  or later it is sent as a second `session/prompt`, without waiting for the reply, and the turn goes on under
+  the new request (D-213). It goes the first way only if the agent did not take it, if it is a slash command,
+  if the turn is being stopped, or, for Antigravity, if a permission or question is open (it refuses a prompt
+  then). **New
   session** sends `session/new`, only when no turn is running. **`set`** sends `session/set_config_option`, and is settled by its reply, even one that changed nothing.
 - **Item ids** of tools, approvals and questions name the session as well as the agent's tool-call id, which
   is the agent's own for one session; so an answer can only reach the chat whose request it names.
@@ -541,7 +544,9 @@ cwd = "/home/me/work"
 
 Its capabilities: it can interrupt; a message during a turn restarts it, or joins it (`fold`) when the agent
 announces steering, as OpenCode does
-([D-186](../decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)); the core names the sessions, which
+([D-186](../decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)),
+or is Antigravity 1.5.28 or later, which takes a second `session/prompt` into the running turn
+([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)); the core names the sessions, which
 can be resumed when the agent can load or resume them; approvals come to the chat; no approval commands; no
 files passed to the agent ([D-083](../decisions.md#d-083-the-core-passes-no-files-to-a-harness-yet)).
 

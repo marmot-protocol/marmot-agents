@@ -568,6 +568,29 @@ class AcpTurns(unittest.TestCase):
         acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}})
         self.assertEqual(self.turns(acp), [("s1:2", "running"), ("s1:2", "done")])
 
+    def test_a_prompt_the_agent_takes_during_a_turn_takes_the_turn_over_from_the_first(self):
+        """#377. Antigravity answers the first prompt with `end_turn` at once, and works on for the
+        second: the first's reply hands the turn over, and only the last reply ends it."""
+        acp = self.started()
+        for rid in (3, 4):
+            acp.feed({"dir": "out", "msg": {"jsonrpc": "2.0", "id": rid, "method": "session/prompt", "params": {"sessionId": "s1", "prompt": []}}})
+        for rid in (2, 3):
+            acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}})
+            self.assertEqual(self.turns(acp), [("s1:2", "running")])
+        acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}}})
+        self.assertEqual(self.turns(acp), [("s1:2", "running"), ("s1:2", "done")])
+
+    def test_a_refused_or_cancelled_prompt_hands_the_turn_to_no_one(self):
+        acp = self.started()
+        acp.feed({"dir": "out", "msg": {"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "s1", "prompt": []}}})
+        acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": 3, "error": {"code": -32603, "message": "waiting"}}})
+        acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}})
+        self.assertEqual(self.turns(acp), [("s1:2", "running"), ("s1:2", "done")])
+        acp = self.started()
+        acp.feed({"dir": "out", "msg": {"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "s1", "prompt": []}}})
+        acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "cancelled"}}})
+        self.assertEqual(self.turns(acp), [("s1:2", "running"), ("s1:2", "cancelled")])
+
     def test_a_reply_with_a_stop_reason_nobody_knows_ends_the_turn_as_failed(self):
         acp = self.started()
         acp.feed({"dir": "in", "msg": {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "something_new"}}})

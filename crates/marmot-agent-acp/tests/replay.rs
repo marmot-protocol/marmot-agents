@@ -31,7 +31,7 @@ const AGENTS: &[(&str, usize)] = &[
     ("opencode", 13),
     ("goose", 13),
     ("cursor", 11),
-    ("antigravity", 11),
+    ("antigravity", 13),
 ];
 
 fn folder(agent: &str) -> PathBuf {

@@ -221,8 +221,11 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
 - A message sent during a turn goes straight to the harness, which folds it in, restarts or queues it
   ([D-040](decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). Claude Code folds it in
   at its next step ([D-212](decisions.md#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)). OpenCode folds it in,
-  through its steering extension to ACP; the other ACP agents restart
-  ([D-186](decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)).
+  through its steering extension to ACP
+  ([D-186](decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)),
+  and Antigravity from 1.5.28 through a second `session/prompt`, which keeps its running commands and background
+  tasks alive ([D-213](decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel));
+  the other ACP agents restart.
 - A secret answer is accepted only in a two-person chat. The membership check is not bound to the MLS epoch the
   answer is sent under, an accepted risk ([D-041](decisions.md#d-041-a-secret-answer-is-accepted-only-in-a-two-person-chat), [D-137](decisions.md#d-137-a-secret-answers-membership-check-is-not-bound-to-the-epoch-it-is-sent-under)).
   An app should not offer to answer a secret question in a chat of more than two members ([D-181](decisions.md#d-181-an-app-should-not-offer-to-answer-a-secret-question-in-a-chat-of-more-than-two-members)).
