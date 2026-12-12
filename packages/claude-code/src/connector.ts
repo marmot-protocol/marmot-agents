@@ -507,14 +507,15 @@ export class Connector {
 
   /**
    * Claude Code went without being asked to: it crashed, or was killed. Its running turn ends cancelled,
-   * and the next prompt takes the session up again, in a turn of its own.
+   * and the next prompt resumes the session unless Claude Code already reset it.
    */
   private failed(chat: Chat, run: Run): void {
     this.stop(run);
     chat.run = null;
-    chat.resumable = chat.translator.currentSession;
     this.dropWaiting(chat);
-    this.dispatch(chat, chat.translator.stopped());
+    const events = chat.translator.stopped();
+    chat.resumable = chat.translator.currentSession;
+    this.dispatch(chat, events);
     // Nothing that run would have shown can come now: what still waits for it never settles, and the
     // prompts it took belong to no turn.
     chat.prompts = [];

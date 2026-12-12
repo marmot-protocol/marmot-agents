@@ -394,7 +394,7 @@ export class Translator {
   private settings: Json = {};
   private commands: Json[] = [];
   /** Undefined until named. An explicit clear (null) also rules out automatic naming. */
-  private title?: { session: string | null; value: string | null };
+  private title?: { session: string | null; value: string | null; fromHook?: boolean };
   private pendingReset: Json | null = null;
   /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
   private contextUsed: number | null = null;
@@ -423,7 +423,7 @@ export class Translator {
   /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
   named(session: string, title: string): AgentEvent[] {
     if (!this.needsTitle(session) || (this.currentSession !== null && this.currentSession !== session)) return [];
-    this.title = { session, value: title.trim() || null };
+    this.title = { session, value: title.trim() || null, fromHook: true };
     this.announce("(none: the session title from the SDK)", {});
     return this.shaped();
   }
@@ -450,11 +450,12 @@ export class Translator {
   /**
    * Claude Code stopped without ending its turn: the SDK's `query()` threw, or ended, with no result.
    * Nothing more will come for that turn, so the driver closes the turn's open items and the turn as
-   * cancelled. The session stays, to be resumed by the next `query()`. Replays never call this.
+   * cancelled. Unless Claude Code reset it, the session stays for the next `query()` to resume.
    */
   stopped(): AgentEvent[] {
     this.made = [];
     this.cancelTurn();
+    if (this.pendingReset) this.endSession(this.pendingReset);
     this.prompted = false;
     return this.shaped();
   }
@@ -678,6 +679,10 @@ export class Translator {
    * permission mode and the names of the slash commands are stated.
    */
   private init(m: Json): void {
+    if (this.pendingReset && m["session_id"] && m["session_id"] !== this.session) {
+      this.cancelTurn();
+      this.endSession(this.pendingReset);
+    }
     this.session = idOrNull(m["session_id"]);
     if (this.title) {
       this.title.session ??= this.session;
@@ -1016,9 +1021,11 @@ export class Translator {
     if (NOT_SENT_SYSTEM.has(st)) return this.skip(`system / ${word(st)}`);
     if (st === "session_title_changed") {
       // D-177. One before the init goes out with it.
-      if (this.session && m["session_id"] && m["session_id"] !== this.session) return this.skip("another session's title");
+      const session = this.session ?? (this.title?.fromHook ? this.title.session : null);
+      if (session && m["session_id"] && m["session_id"] !== session) return this.skip("another session's title");
       this.title = {
-        session: idOrNull(m["session_id"]) ?? this.session,
+        session: idOrNull(m["session_id"]) ?? session,
+        fromHook: this.title?.fromHook ?? false,
         value: typeof m["title"] === "string" ? m["title"].trim() || null : null,
       };
       return this.announce("system / session_title_changed", m);

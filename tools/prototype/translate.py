@@ -929,10 +929,7 @@ class Claude(Translator):
                         # Claude Code sends nothing to say the earlier session is over.
                         if self.session_key:
                             self.end_session(self.session_key, "a new session was started")
-                        self.session = self.session_key = self.version = self.title = None
-                        self.title_session = self.pending_reset = None
-                        self.context_used = self.context_size = None
-                        self.settings, self.commands = {}, []
+                        self.clear_session()
                 elif method == "setPermissionMode":
                     self.control("set permission mode", "setPermissionMode()")
                 elif method in ("interrupt", "abort"):
@@ -980,6 +977,9 @@ class Claude(Translator):
         prev = self.open.get(item)
         if prev is not None:
             self.emit(item, "session", "done", "Session ended", prev["text"], prev["body"], "conversation_reset", m)
+        self.clear_session()
+
+    def clear_session(self):
         self.session = self.session_key = self.version = self.title = None
         self.title_session = self.pending_reset = None
         self.context_used = self.context_size = None
@@ -1006,6 +1006,15 @@ class Claude(Translator):
     def init(self, m):
         """Claude Code repeats this at the start of every turn. It is the only place the model, the
         permission mode and the names of the slash commands are stated."""
+        if self.pending_reset and m.get("session_id") and m["session_id"] != self.session:
+            self.close_open_items("the conversation was reset")
+            item = f"turn:{self.turn}"
+            if item in self.open:
+                self.emit(item, "turn", "cancelled", "Interrupted", "", self.open[item]["body"],
+                          "(none: closed by the driver)", None)
+            self.todo_rev.clear()
+            self.turn = None
+            self.reset_session(self.pending_reset)
         self.session = m.get("session_id")
         if self.title_session is not None and self.title_session != self.session:
             self.title = None

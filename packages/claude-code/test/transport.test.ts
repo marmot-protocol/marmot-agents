@@ -420,6 +420,51 @@ test("resuming a different session after a query fails restores its own title be
   await done();
 });
 
+test("a query failure after a reset cancels the turn without resuming the cleared session", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say({ type: "conversation_reset", session_id: "s1", trigger: "clear", new_conversation_id: "new" });
+  await new Promise((resolve) => setImmediate(resolve));
+  q.fail(new Error("stopped"));
+  await until(() => !!core.event((e) => e["state"] === "cancelled"), "the failed query");
+  await core.request("prompt", { ...PROMPT, message: "m2" });
+  assert.equal(queries[1]!.options["resume"], undefined);
+  const items = core.events.filter((e) => ["turn", "session"].includes(String(e["type"])));
+  assert.deepEqual(items.map((e) => [e["item"], e["state"]]), [
+    ["session:s1", "running"], ["turn:s1:u1", "running"], ["turn:s1:u1", "cancelled"], ["session:s1", "done"],
+  ]);
+  await done();
+});
+
+test("a new session after a reset can start before the old turn returns a result", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say({ type: "conversation_reset", session_id: "s1", trigger: "clear", new_conversation_id: "new" });
+  q.say({ ...init("u2"), session_id: "s2" });
+  q.say({ ...DONE, session_id: "s2" });
+  await until(() => !!core.event((e) => e["type"] === "turn" && e["state"] === "done"), "the result");
+  const items = core.events.filter((e) => ["turn", "session"].includes(String(e["type"])));
+  assert.deepEqual(items.map((e) => [e["item"], e["state"]]), [
+    ["session:s1", "running"], ["turn:s1:u1", "running"], ["turn:s1:u1", "cancelled"], ["session:s1", "done"],
+    ["session:s2", "running"], ["turn:s2:u2", "running"], ["turn:s2:u2", "done"],
+  ]);
+  await done();
+});
+
+test("a late title from the cleared session cannot replace a restored title before init", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(DONE);
+  q.say({ type: "conversation_reset", session_id: "s1", new_conversation_id: "new" });
+  await until(() => !!core.event((e) => e["type"] === "session" && e["state"] === "done"), "the reset");
+  await q.submit("s2", "Restored title");
+  q.say({ type: "system", subtype: "session_title_changed", session_id: "s1", title: "Late" });
+  q.say({ ...init("u2"), session_id: "s2" });
+  await until(() => sessionTitles(core).length >= 2, "the restored session");
+  assert.deepEqual(sessionTitles(core), [undefined, "Restored title"]);
+  await done();
+});
+
 test("a stale reset has no effect and a reset during a turn preserves its single result", async () => {
   const { core, queries, done } = await start();
   const { q } = await turn(core, queries);
