@@ -7,7 +7,7 @@
  * records it, and fed to the chat's {@link Translator}. The events it makes go to the core with the chat
  * they belong to, the prompts a turn responds to, and the requests whose effect they show (D-028, D-058).
  *
- * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-212) to one query.
+ * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-211) to one query.
  *
  * The SDK's `query` is a parameter, so tests can run the transport without Claude Code.
  */
@@ -45,6 +45,8 @@ export interface UserMessage {
   message: { role: "user"; content: string | UserContentBlock[] };
   parent_tool_use_id: null;
   priority?: "now" | "next" | "later";
+  /** Names the message in Claude Code's `command_lifecycle` messages (D-212). */
+  uuid: string;
 }
 
 const INLINE_IMAGE_TYPES: ReadonlySet<string> = new Set<InlineImageMediaType>([
@@ -168,8 +170,8 @@ class Chat {
   resumable: string | null = null;
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
-  /** Messages sent during a turn that Claude Code has not taken yet, oldest first (D-212). */
-  steered: string[] = [];
+  /** Messages Claude Code has not started yet, by uuid, because one was sent during a turn (D-212). */
+  readonly steered = new Map<string, string>();
   /** The prompts each running turn responds to, and how many of them its events have named so far. */
   readonly turnPrompts = new Map<string, { prompts: string[]; named: number }>();
   readonly waiting = new Map<string, Waiting>();
@@ -291,15 +293,13 @@ export class Connector {
       type: "user",
       message: { role: "user", content },
       parent_tool_use_id: null,
+      uuid: randomUUID(),
     };
     // During a turn the message joins it at Claude Code's next step, or starts the next turn when this one
-    // ends first. Which of the two is known when Claude Code takes it (D-212).
-    if (chat.translator.currentTurn !== null) {
-      msg.priority = "next";
-      chat.steered.push(message);
-    } else {
-      chat.prompts.push(message);
-    }
+    // ends first. Claude Code says which when it starts the message, and later messages wait behind it (D-212).
+    if (chat.translator.currentTurn !== null) msg.priority = "next";
+    if (chat.translator.currentTurn !== null || chat.steered.size > 0) chat.steered.set(msg.uuid, message);
+    else chat.prompts.push(message);
     this.feed(chat, { dir: "out", via: "prompt", msg });
     run.inbox.push(msg);
   }
@@ -442,7 +442,6 @@ export class Connector {
     let unnamed: string | undefined;
     const onPrompt: HookCallback = async (input) => {
       if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
-      if (chat.steered.length > 0) await this.taken(chat);
       unnamed = undefined;
       const owner = this.owners.get(input.session_id);
       if (owner !== undefined && owner !== chat.id) return {};
@@ -504,6 +503,7 @@ export class Connector {
     try {
       for await (const m of run.q) {
         if (run.closed) break;
+        if (object(m)["type"] === "command_lifecycle") this.started(chat, object(m));
         this.feed(chat, { dir: "in", via: "message", msg: m });
       }
     } catch (e) {
@@ -529,7 +529,7 @@ export class Connector {
     // Nothing that run would have shown can come now: what still waits for it never settles, and the
     // prompts it took belong to no turn.
     chat.prompts = [];
-    chat.steered = [];
+    chat.steered.clear();
     chat.turnPrompts.clear();
     chat.byItem.clear();
     chat.byTurn.clear();
@@ -537,14 +537,15 @@ export class Connector {
   }
 
   /**
-   * Claude Code took the oldest message sent during a turn: into the running turn, or as the start of the next
-   * when that turn ended first (D-212). Its hook can run before the read loop has handled the result that ended
-   * the turn, so the loop goes first.
+   * Claude Code started a message that waited (D-212): in the running turn, or as the next turn's prompt
+   * when that turn ended first. Its `command_lifecycle` messages come in order with the turn's own.
    */
-  private async taken(chat: Chat): Promise<void> {
-    await new Promise((resolve) => setImmediate(resolve));
-    const message = chat.steered.shift();
-    if (message === undefined) return;
+  private started(chat: Chat, m: Json): void {
+    const id = text(m["command_uuid"]);
+    const message = chat.steered.get(id);
+    if (message === undefined || (m["state"] !== "started" && m["state"] !== "cancelled")) return;
+    chat.steered.delete(id);
+    if (m["state"] === "cancelled") return;
     const turn = chat.translator.currentTurn;
     const running = turn === null ? undefined : chat.turnPrompts.get(`turn:${turn}`);
     if (running !== undefined) {
@@ -577,6 +578,9 @@ export class Connector {
     if (ends !== undefined) for (const r of settles) push(chat.byItem, ends.item, r);
     else chat.nextSession.push(...settles);
     this.dispatch(chat, events);
+    // The messages that query had not started go with it.
+    chat.steered.clear();
+    chat.turnPrompts.clear();
   }
 
   // -- approvals and questions

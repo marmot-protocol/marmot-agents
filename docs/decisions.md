@@ -5135,10 +5135,17 @@ in place of `now`. Claude Code adds it to the running turn at its next step, so 
 running finish. When the turn has no further step, Claude Code takes the message after the turn ends and starts
 a new turn for it. The driver reports `mid_turn: "fold"`.
 
-The driver learns which of the two happened from Claude Code's `UserPromptSubmit` hook, which runs when Claude
-Code takes the message. A message taken during a turn is added to that turn's prompts, and the turn's next event
-names the prompts again. A message taken after the turn ended starts a turn by the person who sent it, not one
-by the agent.
+The driver gives each message an id and learns which of the two happened from Claude Code's
+`command_lifecycle` message that says the message `started`. It comes in order with the turn's own messages:
+before the turn's result when the message joined the turn, after it when the message starts the next. A message
+that joined a turn is added to that turn's prompts, and the turn's next event names the prompts again. One that
+starts the next turn makes it a turn by the person who sent it, not one by the agent. Until a message sent during
+a turn has started, messages after it wait behind it, so a turn names its prompts in the order they were sent.
+A new session drops the messages its query had not started.
+
+The `UserPromptSubmit` hook was the other way to learn this. It runs on no slash command, so one sent during a
+turn would leave every later message named against the wrong turn. `command_lifecycle` is not in the SDK's
+published types, so updating the pinned SDK means checking that it still comes.
 
 **Why.** With `now`, Claude Code ended the running turn: a second message in a group cut off the first person's
 work and stopped its tools and subagents, the cost [D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)
