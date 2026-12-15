@@ -1389,7 +1389,9 @@ impl Side for Marmot {
                 .strip_prefix("size ")
                 .and_then(|v| v.trim().parse::<u64>().ok())
         });
-        if declared_size.is_some_and(|n| n > crate::files::MAX_FILE.saturating_add(64 * 1024)) {
+        if declared_size
+            .is_some_and(|n| n > (crate::files::MAX_INBOUND_FILE as u64).saturating_add(64 * 1024))
+        {
             return Err(MediaDownloadFailed::TooLarge);
         }
         let Some(id) = group_id(group) else {

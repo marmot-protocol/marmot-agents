@@ -32,10 +32,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// The largest file the agent may send: 64 MiB. MDK uploads a file it is handed in one piece,
-/// held in memory, up to 512 MiB; this keeps well below that, and matches what today's Codex
-/// connector takes in one batch.
-pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// The largest file the agent may send: 128 MiB, room for a signed app build. MDK uploads a file
+/// it is handed in one piece, held in memory, up to 512 MiB; this keeps well below that.
+pub const MAX_FILE: u64 = 128 * 1024 * 1024;
 
 /// The most links one path may pass through, as the system allows.
 const MAX_LINKS: usize = 40;
@@ -377,7 +376,7 @@ fn finish(mut file: File, path: &Path) -> Result<Outgoing, Refusal> {
     let too_big = || {
         refused(
             Reason::NotSupported,
-            "The file is larger than the agent may send (64 MiB).",
+            "The file is larger than the agent may send (128 MiB).",
         )
     };
     if meta.len() > MAX_FILE {
@@ -444,11 +443,11 @@ fn media_type(name: &str) -> &'static str {
 
 // ------------------------------------------------------------------------ inbound attachments
 
-/// The largest inbound attachment the core will stage: 64 MiB, matching [`MAX_FILE`].
-pub const MAX_INBOUND_FILE: usize = MAX_FILE as usize;
+/// The largest inbound attachment the core will stage: 64 MiB.
+pub const MAX_INBOUND_FILE: usize = 64 * 1024 * 1024;
 
 /// The largest total bytes of inbound attachments staged for one message: 64 MiB.
-pub const MAX_INBOUND_MESSAGE: usize = MAX_FILE as usize;
+pub const MAX_INBOUND_MESSAGE: usize = MAX_INBOUND_FILE;
 
 /// The most attachments staged for one message.
 pub const MAX_INBOUND_FILES_PER_MESSAGE: usize = 16;
@@ -950,6 +949,19 @@ mod tests {
             return;
         }
         assert_eq!(reason(folders(dir.path()).read(&pipe)), Reason::Invalid);
+    }
+
+    #[test]
+    fn a_file_over_64_mib_is_read() {
+        // Signed app builds passed 64 MiB, the old limit; the agent must still be able to send one.
+        let size = 64 * 1024 * 1024 + 1;
+        let dir = tempfile::tempdir().unwrap();
+        let big = std::fs::File::create(dir.path().join("app.apk")).unwrap();
+        big.set_len(size).unwrap();
+        let out = folders(dir.path())
+            .read(&dir.path().join("app.apk"))
+            .unwrap();
+        assert_eq!(out.bytes.len() as u64, size);
     }
 
     #[test]
