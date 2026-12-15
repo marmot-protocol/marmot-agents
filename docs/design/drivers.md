@@ -148,7 +148,7 @@ sequenceDiagram
     participant M as MDK
     H->>D: calls send_file(path)
     D->>C: SendFile { chat, absolute path }
-    C->>C: in an allowed folder? an ordinary file? under 64 MiB?
+    C->>C: in an allowed folder? an ordinary file? under 128 MiB?
     C->>M: upload and send, tagged with the turn
     C->>D: file_sent: sent, or refused and why
     D->>H: the tool's result
@@ -181,7 +181,7 @@ sequenceDiagram
   the way is read and followed by its words by the same rule, so it may lead elsewhere inside but never out,
   and a `..` never climbs above the folder. A folder on the way swapped for a link meanwhile cannot lead out
   either. It also refuses a file with a second name (a hard link, which could be outside), anything but an
-  ordinary file, an empty file, and one over 64 MiB, well under the 512 MiB MDK uploads in one piece.
+  ordinary file, an empty file, and one over 128 MiB, well under the 512 MiB MDK uploads in one piece.
 - **Never the agent's own home.** Whatever the folders, the core refuses a file inside the account home, which
   holds the agent's keys ([D-099](../decisions.md#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them)):
   one whose way from the allowed folder passes through the home, known by its device and inode however it is
