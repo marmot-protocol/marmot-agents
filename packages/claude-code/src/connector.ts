@@ -453,13 +453,14 @@ export class Connector {
       if (!chat.translator.acceptsPrompt(input.session_id)) return {};
       // Only the first prompt of a resumed query can refresh a previously known title.
       // Later prompts must not undo an in-session rename or clear.
-      const restored = input.session_id === resume;
+      const saving = chat.savingTitles.has(input.session_id);
+      const restored = input.session_id === resume && !saving;
       resume = null;
       if (typeof input.session_title === "string") {
         this.dispatch(chat, chat.translator.named(input.session_id, input.session_title, restored));
         return {};
       }
-      if (chat.savingTitles.has(input.session_id) || !chat.translator.needsTitle(input.session_id)) return {};
+      if (saving || !chat.translator.needsTitle(input.session_id)) return {};
       unnamed = input.session_id;
       return {
         hookSpecificOutput: {
@@ -492,7 +493,13 @@ export class Connector {
       unnamed = undefined;
       chat.savingTitles.add(session);
       try {
-        await (this.options.renameSession ?? renameSession)(session, title, { dir: cwd });
+        const save = this.options.renameSession ?? renameSession;
+        // Keep writes in order even if the user edits the name again during the second save.
+        let pending: string | null = title;
+        while (pending !== null) {
+          await save(session, pending, { dir: cwd });
+          pending = chat.translator.titleToRestore(session, pending);
+        }
       } catch {
         this.warn("the session title could not be saved");
         return false;

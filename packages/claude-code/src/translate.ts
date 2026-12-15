@@ -394,7 +394,7 @@ export class Translator {
   private settings: Json = {};
   private commands: Json[] = [];
   /** Undefined until named. An explicit clear (null) also rules out automatic naming. */
-  private title?: { session: string | null; value: string | null; fromHook?: boolean };
+  private title?: { session: string | null; value: string | null; fromHook?: boolean; superseded?: string };
   private pendingReset: Json | null = null;
   private replacementTitle?: { session: string; value: string | null; fromHook: true };
   /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
@@ -432,9 +432,19 @@ export class Translator {
     return this.title === undefined || (this.title.session !== null && this.title.session !== session);
   }
 
+  /** A native edit can reach the chat before an earlier SDK write finishes. */
+  titleToRestore(session: string, saved: string): string | null {
+    if (this.pendingReset || this.currentSession !== session || this.title?.session !== session) return null;
+    if (this.title.value === saved) return null;
+    // The SDK can't save a clear, and a corrective write can fail. Ignore that stale name on resume.
+    this.title.superseded = saved;
+    return this.title.value;
+  }
+
   /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
   named(session: string, title: string, restored = false): AgentEvent[] {
     if (!this.acceptsPrompt(session) || (!restored && !this.needsTitle(session))) return [];
+    if (this.title?.session === session && this.title.superseded === title.trim()) return [];
     // The prompt hook can precede both the old turn's result and the new session's init.
     // Keep the title off the old session. Only a matching init can announce it.
     if (this.pendingReset) {
@@ -1063,6 +1073,8 @@ export class Translator {
       this.title = {
         session: idOrNull(m["session_id"]) ?? session,
         fromHook: this.title?.fromHook ?? false,
+        // A second edit can arrive while the driver is still saving the first.
+        superseded: this.title?.superseded,
         value: typeof m["title"] === "string" ? m["title"].trim() || null : null,
       };
       return this.announce("system / session_title_changed", m);

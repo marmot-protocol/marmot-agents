@@ -5126,6 +5126,10 @@ for a short topic in the user's language. A tool call can add a model step. If t
 the answer still goes through. A driver that sees a name cleared leaves it clear. After a restart a
 cleared name can look like one that was never set, so the model may name that session again.
 
+Claude Code can finish saving an automatic title after someone renames the session. When the driver
+sees this happen, it saves the manual name again. The SDK rejects empty names, so the driver can
+only remember a clear until the session ends or the driver restarts. A stale title can then return.
+
 OpenCode already names its sessions, so the driver looks up the current
 session after a reply. All three use the existing session item ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
 

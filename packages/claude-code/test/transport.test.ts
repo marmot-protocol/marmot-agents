@@ -779,6 +779,59 @@ test("a delayed save reports no change after a reset, native edit or query failu
   }
 });
 
+test("a late save cannot undo a native rename or clear on resume", async () => {
+  for (const outcome of ["rename", "clear", "save failed", "clear during repair", "clear during failed repair"]) {
+    const hold = Promise.withResolvers<void>();
+    const repair = Promise.withResolvers<void>();
+    let attempts = 0;
+    const { core, queries, titles, warnings, done } = await start("/nowhere", false, async () => {
+      if (++attempts === 1) return hold.promise;
+      if (outcome === "save failed") throw new Error("rename failed");
+      if (outcome.startsWith("clear during")) return repair.promise;
+    });
+    const { q } = await turn(core, queries);
+    await q.submit("s1");
+    const saving = q.setTitle("Old");
+    const edit = { type: "system", subtype: "session_title_changed", session_id: "s1", title: "Manual" };
+    q.say(edit);
+    await until(() => sessionTitles(core).includes("Manual"), "the native edit");
+    if (outcome === "clear") {
+      q.say({ ...edit, title: "" });
+      await until(() => sessionTitles(core).length === 3, "the native clear");
+    }
+    q.fail(new Error("stopped"));
+    await until(() => q.closed, "the failed query");
+    await core.request("prompt", { ...PROMPT, message: "m2" });
+    const next = queries[1]!;
+    await next.submit("s1", "Old");
+    next.say(init("u2"));
+    await until(() => !!core.event((e) => e["turn"] === "s1:u2"), "the resumed turn");
+    hold.resolve();
+    if (outcome.startsWith("clear during")) {
+      await until(() => attempts === 2, "the second save");
+      next.say({ ...edit, title: "" });
+      await until(() => sessionTitles(core).length === 3, "the later clear");
+      if (outcome === "clear during failed repair") repair.reject(new Error("rename failed"));
+      else repair.resolve();
+    }
+    assert.equal(await saving, false);
+    if (outcome.includes("failed")) assert.equal(warnings.at(-1), "the session title could not be saved");
+    next.fail(new Error("stopped again"));
+    await until(() => next.closed, "the second failed query");
+    await core.request("prompt", { ...PROMPT, message: "m3" });
+    const third = queries[2]!;
+    await third.submit("s1", String(titles.at(-1)![1]));
+    third.say(init("u3"));
+    await until(() => !!core.event((e) => e["turn"] === "s1:u3"), "the next resume");
+    assert.deepEqual(await third.submit("s1"), {});
+    await done();
+    const cleared = outcome.startsWith("clear");
+    assert.deepEqual(sessionTitles(core), cleared ? [undefined, "Manual", undefined] : [undefined, "Manual"], outcome);
+    const repaired = outcome === "rename" || outcome === "clear during repair";
+    assert.deepEqual(titles.map((args) => args[1]), repaired ? ["Old", "Manual"] : ["Old"], outcome);
+  }
+});
+
 test("resuming while a title save is pending keeps the chat and transcript in sync", async () => {
   for (const succeeds of [true, false]) {
     const hold = Promise.withResolvers<void>();
