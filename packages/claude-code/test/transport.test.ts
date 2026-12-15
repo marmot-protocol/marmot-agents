@@ -746,8 +746,23 @@ test("a saved title on resume supersedes an earlier name but not a later clear",
   next.say({ type: "system", subtype: "session_title_changed", session_id: "s1", title: "" });
   await until(() => sessionTitles(core).length === 4, "the native clear");
   await next.submit("s1", "Changed elsewhere");
-  await done();
+  next.fail(new Error("stopped again"));
+  await until(() => next.closed, "the failed query after a clear");
+  await core.request("prompt", { ...PROMPT, message: "m3" });
+  const third = queries[2]!;
+  await third.submit("s1", "Changed elsewhere");
+  third.say(init("u3"));
+  await until(() => !!core.event((e) => e["turn"] === "s1:u3"), "the resume after a clear");
   assert.deepEqual(sessionTitles(core), [undefined, "First", "Changed elsewhere", undefined]);
+  third.fail(new Error("stopped again"));
+  await until(() => third.closed, "the next failed query");
+  await core.request("prompt", { ...PROMPT, message: "m4" });
+  const fourth = queries[3]!;
+  await fourth.submit("s1", "New topic");
+  fourth.say(init("u4"));
+  await until(() => !!core.event((e) => e["turn"] === "s1:u4"), "the resume with a different title");
+  await done();
+  assert.deepEqual(sessionTitles(core), [undefined, "First", "Changed elsewhere", undefined, "New topic"]);
 });
 
 test("a delayed save reports no change after a reset, native edit or query failure", async () => {
@@ -780,14 +795,23 @@ test("a delayed save reports no change after a reset, native edit or query failu
 });
 
 test("a late save cannot undo a native rename or clear on resume", async () => {
-  for (const outcome of ["rename", "clear", "save failed", "clear during repair", "clear during failed repair"]) {
+  const cases = [
+    { outcome: "rename", saved: ["Old", "Manual"] },
+    { outcome: "clear after repair", saved: ["Old", "Manual"] },
+    { outcome: "clear", saved: ["Old"] },
+    { outcome: "save failed", saved: ["Old"] },
+    { outcome: "clear during repair", editDuringSave: "", saved: ["Old", "Manual"] },
+    { outcome: "clear during failed repair", editDuringSave: "", saved: ["Old"] },
+    { outcome: "rename during repair", editDuringSave: "Manual 2", saved: ["Old", "Manual", "Manual 2"] },
+  ];
+  for (const { outcome, editDuringSave, saved } of cases) {
     const hold = Promise.withResolvers<void>();
     const repair = Promise.withResolvers<void>();
     let attempts = 0;
     const { core, queries, titles, warnings, done } = await start("/nowhere", false, async () => {
       if (++attempts === 1) return hold.promise;
       if (outcome === "save failed") throw new Error("rename failed");
-      if (outcome.startsWith("clear during")) return repair.promise;
+      if (attempts === 2 && editDuringSave !== undefined) return repair.promise;
     });
     const { q } = await turn(core, queries);
     await q.submit("s1");
@@ -807,15 +831,19 @@ test("a late save cannot undo a native rename or clear on resume", async () => {
     next.say(init("u2"));
     await until(() => !!core.event((e) => e["turn"] === "s1:u2"), "the resumed turn");
     hold.resolve();
-    if (outcome.startsWith("clear during")) {
+    if (editDuringSave !== undefined) {
       await until(() => attempts === 2, "the second save");
-      next.say({ ...edit, title: "" });
-      await until(() => sessionTitles(core).length === 3, "the later clear");
+      next.say({ ...edit, title: editDuringSave });
+      await until(() => sessionTitles(core).length === 3, "the second native edit");
       if (outcome === "clear during failed repair") repair.reject(new Error("rename failed"));
       else repair.resolve();
     }
     assert.equal(await saving, false);
     if (outcome.includes("failed")) assert.equal(warnings.at(-1), "the session title could not be saved");
+    if (outcome === "clear after repair") {
+      next.say({ ...edit, title: "" });
+      await until(() => sessionTitles(core).length === 3, "the clear after both writes");
+    }
     next.fail(new Error("stopped again"));
     await until(() => next.closed, "the second failed query");
     await core.request("prompt", { ...PROMPT, message: "m3" });
@@ -825,10 +853,10 @@ test("a late save cannot undo a native rename or clear on resume", async () => {
     await until(() => !!core.event((e) => e["turn"] === "s1:u3"), "the next resume");
     assert.deepEqual(await third.submit("s1"), {});
     await done();
-    const cleared = outcome.startsWith("clear");
-    assert.deepEqual(sessionTitles(core), cleared ? [undefined, "Manual", undefined] : [undefined, "Manual"], outcome);
-    const repaired = outcome === "rename" || outcome === "clear during repair";
-    assert.deepEqual(titles.map((args) => args[1]), repaired ? ["Old", "Manual"] : ["Old"], outcome);
+    const expected: (string | undefined)[] = [undefined, "Manual"];
+    if (outcome.startsWith("clear") || editDuringSave !== undefined) expected.push(editDuringSave || undefined);
+    assert.deepEqual(sessionTitles(core), expected, outcome);
+    assert.deepEqual(titles.map((args) => args[1]), saved, outcome);
   }
 });
 

@@ -435,10 +435,10 @@ export class Translator {
   /** A native edit can reach the chat before an earlier SDK write finishes. */
   titleToRestore(session: string, saved: string): string | null {
     if (this.pendingReset || this.currentSession !== session || this.title?.session !== session) return null;
-    if (this.title.value === saved) return null;
-    // The SDK can't save a clear, and a corrective write can fail. Ignore that stale name on resume.
-    this.title.superseded = saved;
-    return this.title.value;
+    // Until the corrective write succeeds, the transcript still holds the earlier name.
+    const current = this.title.value;
+    this.title.superseded = current === saved ? undefined : saved;
+    return current === saved ? null : current;
   }
 
   /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
@@ -1070,12 +1070,18 @@ export class Translator {
       // D-177. One before the init goes out with it.
       const session = this.session ?? (this.title?.fromHook ? this.title.session : null);
       if (session && m["session_id"] && m["session_id"] !== session) return this.skip("another session's title");
+      const value = typeof m["title"] === "string" ? m["title"].trim() || null : null;
+      // The SDK cannot save a clear. Ignore the name left on disk, including a late write
+      // that still needs correcting. A different name on resume is a new edit.
+      const previous = this.title;
+      let superseded = previous?.superseded;
+      if (value === null) superseded ??= previous?.value ?? undefined;
+      else if (previous?.value === null) superseded = undefined;
       this.title = {
         session: idOrNull(m["session_id"]) ?? session,
-        fromHook: this.title?.fromHook ?? false,
-        // A second edit can arrive while the driver is still saving the first.
-        superseded: this.title?.superseded,
-        value: typeof m["title"] === "string" ? m["title"].trim() || null : null,
+        fromHook: previous?.fromHook ?? false,
+        superseded,
+        value,
       };
       return this.announce("system / session_title_changed", m);
     }
