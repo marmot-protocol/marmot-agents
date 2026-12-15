@@ -39,6 +39,8 @@ You can also change it from the chat: the session item's "Activity sent" setting
 requests" or "Default", which follows the settings file. Only you can change it, in any chat, your two-person chat
 included, which is how to send less on a metered connection
 ([D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)).
+For older clients that show every agent item as a plain chat row, set `send_agent_items = false` in the settings:
+the core then sends only the agent's words and files.
 
 ## Files and folders
 

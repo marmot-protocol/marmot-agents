@@ -293,6 +293,23 @@ fn allow_chat_rights_defaults_to_true_and_can_be_disabled() {
     );
 }
 
+// Agent items are on by default, and can be left off the wire for older clients that show each
+// one as a plain chat row.
+#[test]
+fn send_agent_items_defaults_to_true_and_can_be_disabled() {
+    let base =
+        format!("home = \"/tmp/agent\"\nrelays = [\"wss://relay.example\"]\nowner = \"{HEX}\"\n");
+    let parse = |extra: &str| Config::parse(&format!("{base}{extra}[connector]\n"));
+    assert!(parse("").unwrap().send_agent_items, "on by default");
+    assert!(parse("send_agent_items = true\n").unwrap().send_agent_items);
+    assert!(
+        !parse("send_agent_items = false\n")
+            .unwrap()
+            .send_agent_items
+    );
+    assert!(parse("send_agent_items = \"no\"\n").is_err());
+}
+
 // D-204: which group messages the agent answers is `mentions` unless the settings file says
 // `every_message`, and no other value is taken.
 #[test]

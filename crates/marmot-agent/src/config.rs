@@ -13,6 +13,8 @@
 //! invite = ["<hex>"]                   # besides the owner, who may add the agent to a group
 //! white_noise = true                   # false: only the relays above, for a local try
 //! allow_loopback_relays = false        # true: relays on this machine may be used
+//! send_agent_items = true              # false: only the agent's words and files, not agent items;
+//!                                      # for older clients that show each item as a chat row
 //! files_from = ["/home/me/work/out"]   # where the agent may send files from; by default the
 //!                                      # chat's folder, and none for a harness with no folder
 //! send_files_from_agent_home = false   # true: files inside the account home may be sent too
@@ -102,6 +104,11 @@ pub struct Config {
     /// default; off, the core uses only the relays listed, as a try against a local relay should.
     #[serde(default = "yes")]
     pub white_noise: bool,
+    /// Whether agent items (kind 1201 and their edits) are sent. On by default; set `false` to
+    /// send only the agent's words and the files it sends, for older clients that show each item
+    /// as a plain chat row.
+    #[serde(default = "yes")]
+    pub send_agent_items: bool,
     /// The folders the agent may send files from (D-090). By default the chat's folder (D-101),
     /// and none for a harness that states no folder. A folder listed here may not be the account home, hold it or lie inside it: the
     /// core refuses to start on one, unless `send_files_from_agent_home` is set.

@@ -671,6 +671,9 @@ pub struct Conversation {
     capabilities: Capabilities,
     /// Which chats, besides the owner's two-person chat, are sent the full activity (D-136).
     activity: FullActivity,
+    /// Whether agent items are sent; off, only the agent's words and files go out, for older
+    /// clients that show each item as a plain chat row.
+    send_agent_items: bool,
     /// Whether each group is the owner's two-person chat with the agent, as MDK last said: read
     /// before each send, and from each message heard. Never saved: a group not yet read is sent
     /// only what every chat is sent (D-136).
@@ -728,6 +731,7 @@ impl Conversation {
             members: HashMap::new(),
             capabilities,
             activity: FullActivity::default(),
+            send_agent_items: true,
             owners: HashMap::new(),
             direct: HashMap::new(),
             folders: None,
@@ -750,6 +754,19 @@ impl Conversation {
     /// two-person chat with it (D-136).
     pub fn with_activity(mut self, activity: FullActivity) -> Self {
         self.activity = activity;
+        self
+    }
+
+    /// Sets whether agent items are sent (on by default). Off, only the agent's words and the
+    /// files it sends go out, for older clients that show each item as a plain chat row. Items
+    /// left queued by an earlier run are dropped.
+    pub fn with_agent_items(mut self, send: bool) -> Self {
+        self.send_agent_items = send;
+        if !send {
+            self.saved
+                .outbox
+                .retain(|queued| !matches!(queued.what, Sending::Item { .. }));
+        }
         self
     }
 
@@ -907,12 +924,7 @@ impl Conversation {
                 return Vec::new();
             }
             let notice = self.notice(&heard.chat.group, &chat, "not_allowed", not_allowed(right));
-            return vec![self.send_notice(
-                &heard.chat.group,
-                notice,
-                Some(heard.event),
-                Vec::new(),
-            )];
+            return self.send_notice(&heard.chat.group, notice, Some(heard.event), Vec::new());
         }
         let message = self.make_id("m");
         self.messages.insert(message.clone(), heard.event.clone());
@@ -958,7 +970,7 @@ impl Conversation {
         chat: &Chat,
         about: Option<EventKey>,
         detail: &str,
-    ) -> Act {
+    ) -> Vec<Act> {
         let notice = self.notice(group, chat, "failed", detail.into());
         self.send_notice(group, notice, about, Vec::new())
     }
@@ -982,7 +994,7 @@ impl Conversation {
                     reason_word(refusal.reason),
                     not_delivered(&refusal),
                 );
-                vec![self.send_notice(&group, notice, about, Vec::new())]
+                self.send_notice(&group, notice, about, Vec::new())
             }
         }
     }
@@ -1469,8 +1481,10 @@ impl Conversation {
             }
         }
         let mut acts: Vec<Act> = Vec::new();
-        if let Some(words) = words {
-            acts.push(self.queue(&group, words, None));
+        if let Some(words) = words
+            && let Some(act) = self.queue(&group, words, None)
+        {
+            acts.push(act);
         }
         if matches!(emitted.event.body(), Body::Message(_)) {
             if !by_turn.is_empty() {
@@ -1855,7 +1869,7 @@ impl Conversation {
             folder: None,
         };
         let notice = self.notice(&group, &chat, reason_word(refusal.reason), text);
-        vec![self.send_notice(&group, notice, None, Vec::new())]
+        self.send_notice(&group, notice, None, Vec::new())
     }
 
     /// Settles `requests` that the agent's words named and could not carry: by the next version of
@@ -1898,6 +1912,9 @@ impl Conversation {
         settles: Vec<EventKey>,
         shown_by: Option<String>,
     ) -> Vec<Act> {
+        if !self.send_agent_items {
+            return Vec::new();
+        }
         let mut chunks: Vec<Vec<EventKey>> =
             settles.chunks(SETTLES_MAX).map(<[_]>::to_vec).collect();
         if chunks.is_empty() {
@@ -1922,7 +1939,9 @@ impl Conversation {
                     thread: None,
                 }),
             };
-            acts.push(self.queue(group, what, shown_by.clone()));
+            if let Some(act) = self.queue(group, what, shown_by.clone()) {
+                acts.push(act);
+            }
         }
         acts
     }
@@ -2073,8 +2092,9 @@ impl Conversation {
                 .expect("a notice repeats no secret");
             let what = notice_item(event, None, settles);
             // In place of a notice, the last resort; in place of anything else, a notice like any.
-            self.queue_as(&queued.group, what, None, notice);
-            if let Some(queued) = self.saved.outbox.back_mut() {
+            if self.queue_as(&queued.group, what, None, notice).is_some()
+                && let Some(queued) = self.saved.outbox.back_mut()
+            {
                 queued.tells = true;
             }
         }
@@ -2087,6 +2107,9 @@ impl Conversation {
     /// settling nothing. When its session or turn id, which the driver chose, would make even
     /// that too large, they are left out: the item's id, first event, version and state stay.
     fn close_undelivered(&mut self, key: &str, group: &GroupKey) {
+        if !self.send_agent_items {
+            return;
+        }
         let Some(record) = self.saved.items.get(key) else {
             return;
         };
@@ -2138,7 +2161,7 @@ impl Conversation {
             key: key.to_string(),
             item: Box::new(item),
         };
-        self.queue_as(group, what, None, true);
+        let _ = self.queue_as(group, what, None, true);
     }
 
     /// The send named `token` is about to be handed to MDK, `now` (seconds since 1970). Whether
@@ -2385,19 +2408,23 @@ impl Conversation {
 
     /// Queues something to send, and says so. `shown_by` names the send that shows the effect of
     /// what it settles, when that is another.
-    fn queue(&mut self, group: &GroupKey, what: Sending, shown_by: Option<String>) -> Act {
+    fn queue(&mut self, group: &GroupKey, what: Sending, shown_by: Option<String>) -> Option<Act> {
         self.queue_as(group, what, shown_by, false)
     }
 
     /// Queues something to send, as [`Conversation::queue`], and as a last resort when
-    /// `last_resort`: nothing stands in for it if it is dropped.
+    /// `last_resort`: nothing stands in for it if it is dropped. Agent items are not queued
+    /// when `send_agent_items` is off.
     fn queue_as(
         &mut self,
         group: &GroupKey,
         what: Sending,
         shown_by: Option<String>,
         last_resort: bool,
-    ) -> Act {
+    ) -> Option<Act> {
+        if !self.send_agent_items && matches!(what, Sending::Item { .. }) {
+            return None;
+        }
         let token = match &what {
             Sending::Item { key, item } => format!("{key}@{}", item.version),
             Sending::Words { key, .. } => format!("{key}@{}", self.make_id("w")),
@@ -2416,9 +2443,9 @@ impl Conversation {
             placed: None,
             event: None,
         });
-        Act::Send {
+        Some(Act::Send {
             group: group.clone(),
-        }
+        })
     }
 
     // --------------------------------------------------------------------------------- helpers
@@ -2772,12 +2799,7 @@ impl Conversation {
                 CoreSetting::UpdateCheck => "Only the owner can turn the update check on or off.",
             };
             let notice = self.notice(&heard.chat.group, chat, "not_allowed", text.into());
-            return vec![self.send_notice(
-                &heard.chat.group,
-                notice,
-                None,
-                vec![heard.event.clone()],
-            )];
+            return self.send_notice(&heard.chat.group, notice, None, vec![heard.event.clone()]);
         }
         let refusal = |reason, detail: &str| Refusal {
             reason,
@@ -2967,7 +2989,7 @@ impl Conversation {
             settles: Vec::new(),
             thread: None,
         };
-        vec![self.queue_as(group, what, None, true)]
+        self.queue_as(group, what, None, true).into_iter().collect()
     }
 
     /// Whether `group` already has a persisted liveness status item (D-197).
@@ -3057,7 +3079,7 @@ impl Conversation {
     ) -> Vec<Act> {
         // Deliberate second layer behind the caller's check: liveness never leaves the owner's
         // two-person chat.
-        if self.owners.get(group) != Some(&true) {
+        if self.owners.get(group) != Some(&true) || !self.send_agent_items {
             return Vec::new();
         }
         let chat = self.chat_id(group);
@@ -3139,7 +3161,7 @@ impl Conversation {
             }),
         };
         self.saved.status.insert(chat, key);
-        vec![self.queue_as(group, what, None, true)]
+        self.queue_as(group, what, None, true).into_iter().collect()
     }
 
     /// The chat's session item now: the one the core noted, or, in a state from before it noted
@@ -3359,14 +3381,14 @@ impl Conversation {
             folder: None,
         };
         let notice = self.notice(&pending.group, &chat, reason, text);
-        vec![self.send_notice(&pending.group, notice, None, vec![pending.event])]
+        self.send_notice(&pending.group, notice, None, vec![pending.event])
     }
 
     /// Settles a request from someone without `right` with the `not_allowed` notice, which says
     /// nothing else (S6).
     fn not_allowed(&mut self, heard: &HeardRequest, chat: &Chat, right: Right) -> Vec<Act> {
         let notice = self.notice(&heard.chat.group, chat, "not_allowed", not_allowed(right));
-        vec![self.send_notice(&heard.chat.group, notice, None, vec![heard.event.clone()])]
+        self.send_notice(&heard.chat.group, notice, None, vec![heard.event.clone()])
     }
 
     fn refuse_now(&mut self, heard: &HeardRequest, chat: &Chat, refusal: Refusal) -> Vec<Act> {
@@ -3376,7 +3398,7 @@ impl Conversation {
             reason_word(refusal.reason),
             not_acted_on(&refusal),
         );
-        vec![self.send_notice(&heard.chat.group, notice, None, vec![heard.event.clone()])]
+        self.send_notice(&heard.chat.group, notice, None, vec![heard.event.clone()])
     }
 
     /// A notice the core makes up: why something was not acted on.
@@ -3415,9 +3437,9 @@ impl Conversation {
         event: AgentEvent,
         about: Option<EventKey>,
         settles: Vec<EventKey>,
-    ) -> Act {
+    ) -> Vec<Act> {
         let what = notice_item(event, about, settles);
-        self.queue(group, what, None)
+        self.queue(group, what, None).into_iter().collect()
     }
 }
 

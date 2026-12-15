@@ -652,6 +652,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             kept.conversation,
         )
         .with_activity(config.full_activity.clone())
+        .with_agent_items(config.send_agent_items)
         .with_chat_rights(config.allow_chat_rights)
         .with_answers(config.answers)
         .with_update_check(
@@ -1287,8 +1288,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
             return Ok(());
         }
-        self.next_heartbeat
-            .insert(group.clone(), Instant::now() + START_GRACE);
+        if self.config.send_agent_items {
+            self.next_heartbeat
+                .insert(group.clone(), Instant::now() + START_GRACE);
+        }
         Ok(())
     }
 
@@ -1326,6 +1329,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         };
         self.conversation.members_now(group, two.as_deref());
         if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
+            self.next_heartbeat.remove(group);
+            return Ok(());
+        }
+        if !self.config.send_agent_items {
             self.next_heartbeat.remove(group);
             return Ok(());
         }
@@ -1968,7 +1975,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation
                     .attachment_notice(&group, &prompt.chat, Some(event), detail);
             self.read.insert(group.clone(), order);
-            self.carry_out(vec![notice]).await?;
+            self.carry_out(notice).await?;
         } else {
             // Save the advanced read mark BEFORE handing the prompt to the driver so a crash or
             // save failure never delivers the same prompt twice (D-037, S4). Restore it only when
@@ -1986,7 +1993,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             let mut acts = Vec::new();
             if let Some(detail) = failure {
-                acts.push(self.conversation.attachment_notice(
+                acts.extend(self.conversation.attachment_notice(
                     &group,
                     &prompt.chat,
                     Some(event),

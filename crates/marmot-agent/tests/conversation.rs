@@ -4982,6 +4982,41 @@ fn only_the_owners_two_person_chat_is_sent_everything_by_default() {
     assert!(!goes_out(&mut talk, &prompt.chat.id.0, reasoning));
 }
 
+// A core can leave every agent item off the wire for older clients that show each item as a
+// plain chat row: the agent's words still go out, and items queued before are dropped.
+#[test]
+fn agent_items_can_be_kept_off_the_wire_for_older_clients() {
+    let mut talk = conversation(Saved::default()).with_agent_items(false);
+    let prompt = the_prompt(talk.heard(heard(direct(), "e1", OWNER, "hello")));
+    let chat = prompt.chat.id.0.clone();
+    for (event, _) in every_type() {
+        let name = event.header().item.as_str().to_string();
+        let words = matches!(event.body(), Body::Message(_));
+        let acts = talk.emitted(emitted(&chat, event));
+        let queued = sends(&talk, acts);
+        assert_eq!(!queued.is_empty(), words, "{name}: {queued:?}");
+        assert!(
+            queued
+                .iter()
+                .all(|(_, what)| matches!(what, Sending::Words { .. })),
+            "{name}: {queued:?}"
+        );
+    }
+
+    let mut talk = conversation(Saved::default());
+    let prompt = the_prompt(talk.heard(heard(direct(), "e1", OWNER, "hello")));
+    let chat = prompt.chat.id.0.clone();
+    talk.emitted(emitted(&chat, event("t1", State::Running, turn())));
+    talk.emitted(emitted(
+        &chat,
+        event("w1", State::Done, Body::Message(Message::default())),
+    ));
+    let talk = talk.with_agent_items(false);
+    let queued = talk.queued(&direct().group);
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(matches!(queued[0].1, Sending::Words { .. }), "{queued:?}");
+}
+
 // What an item a group is not sent would have settled is settled by the turn's next version, so
 // the person who asked is not told that nothing came of it (D-028, D-136).
 #[test]
