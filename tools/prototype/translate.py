@@ -909,7 +909,10 @@ class Claude(Translator):
         if via == "note":
             return self.skip("recorder note")
         if via == "prompt":
-            self.prompted = True
+            # A message sent during a turn with `next` priority joins it and starts no turn of its own
+            # (D-212), as in the driver. Only the driver's connector can tell when it starts the next.
+            if m.get("priority") != "next" or self.turn is None:
+                self.prompted = True
             content = (m.get("message") or {}).get("content")
             if isinstance(content, str) and content.startswith("/"):
                 self.control("(slash command, as a message)", content.split()[0])
@@ -1164,7 +1167,10 @@ class Claude(Translator):
     def user(self, m):
         content = (m.get("message") or {}).get("content")
         if isinstance(content, str) and content.startswith("<local-command-stdout>"):
-            self.ensure_turn(m)
+            # With no turn running and no prompt sent, it answers a control such as setModel(). No
+            # result follows it, so it opens no turn: the notice belongs to none.
+            if self.turn is not None or self.prompted:
+                self.ensure_turn(m)
             text = content.replace("<local-command-stdout>", "").replace("</local-command-stdout>", "").strip()
             return self.emit(f"command-output:{m.get('uuid')}", "notice", "done", "Command output", text,
                              {"kind": "command_output"}, "user [local command output]", m)

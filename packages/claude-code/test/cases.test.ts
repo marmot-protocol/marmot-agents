@@ -549,3 +549,56 @@ test("synthetic assistant messages do not overwrite real context usage", () => {
   );
   assert.deepEqual(synth.filter((e) => e.type === "session"), []);
 });
+
+test("command output with no turn running and no prompt sent, as for setModel(), opens no turn", () => {
+  const translator = new Translator();
+  const stdout = (uuid: string): Line => ({
+    dir: "in",
+    via: "message",
+    msg: { type: "user", message: { role: "user", content: `<local-command-stdout>Set model to \`b\`</local-command-stdout>` }, session_id: "s1", uuid },
+  });
+  feed(
+    translator,
+    { dir: "out", via: "prompt", msg: { type: "user" } },
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u1", model: "a", slash_commands: [] } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u2", usage: {} } },
+  );
+  const alone = feed(translator, { dir: "out", via: "call", msg: { method: "setModel", model: "b" } }, stdout("u3"));
+  assert.deepEqual(
+    alone.map((e) => [e.type, e.item, e.turn]),
+    [["notice", "command-output:u3", undefined]],
+  );
+  // Sent after a prompt, as when the prompt follows the switch at once, it opens the person's turn.
+  const prompted = feed(translator, { dir: "out", via: "prompt", msg: { type: "user" } }, stdout("u4"));
+  assert.deepEqual(
+    prompted.map((e) => [e.type, e.state, e.body["started_by"] ?? null]),
+    [
+      ["turn", "running", "user"],
+      ["notice", "done", null],
+    ],
+  );
+  for (const { harness: _h, seq: _s, ...rest } of [...alone, ...prompted]) {
+    assertValid("EventParams", JSON.parse(JSON.stringify({ ...rest, chat: "c-1" })), `command output ${rest.item}`);
+  }
+});
+
+test("a message that joined the turn leaves no prompt for the command output after it", () => {
+  const translator = new Translator();
+  feed(
+    translator,
+    { dir: "out", via: "prompt", msg: { type: "user" } },
+    { dir: "in", via: "message", msg: { type: "system", subtype: "init", session_id: "s1", uuid: "u1", model: "a", slash_commands: [] } },
+    // Sent during the turn with `next` priority, it joins that turn (D-212).
+    { dir: "out", via: "prompt", msg: { type: "user", priority: "next" } },
+    { dir: "in", via: "message", msg: { type: "result", subtype: "success", is_error: false, session_id: "s1", uuid: "u2", usage: {} } },
+  );
+  const after = feed(translator, {
+    dir: "in",
+    via: "message",
+    msg: { type: "user", message: { role: "user", content: "<local-command-stdout>Set model to `b`</local-command-stdout>" }, session_id: "s1", uuid: "u3" },
+  });
+  assert.deepEqual(
+    after.map((e) => [e.type, e.turn]),
+    [["notice", undefined]],
+  );
+});
