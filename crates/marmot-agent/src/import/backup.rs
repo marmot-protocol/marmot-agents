@@ -147,14 +147,33 @@ pub fn partials_of(home: &Path) -> Vec<PathBuf> {
 /// Renames `from`, a folder when `folder` is set and a file otherwise, to `to`, failing if `to`
 /// is there.
 fn rename_new(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        // A file system, or a system, that cannot refuse to replace.
-        Err(e) if e == rustix::io::Errno::INVAL || e == rustix::io::Errno::NOSYS => {
-            put_in_place_without_rename(from, to, folder)
+    // rustix exposes `renameat_with` on Linux, Android, Apple systems and Redox. On other
+    // Unix systems use the same fallback as a file system that cannot refuse to replace.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            // A file system, or a system, that cannot refuse to replace.
+            Err(e) if e == rustix::io::Errno::INVAL || e == rustix::io::Errno::NOSYS => {
+                put_in_place_without_rename(from, to, folder)
+            }
+            Err(e) => Err(e.into()),
         }
-        Err(e) => Err(e.into()),
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )))]
+    {
+        put_in_place_without_rename(from, to, folder)
     }
 }
 
