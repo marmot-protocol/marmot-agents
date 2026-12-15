@@ -779,6 +779,43 @@ test("a delayed save reports no change after a reset, native edit or query failu
   }
 });
 
+test("resuming while a title save is pending keeps the chat and transcript in sync", async () => {
+  for (const succeeds of [true, false]) {
+    const hold = Promise.withResolvers<void>();
+    let writes = 0;
+    const { core, queries, titles, done } = await start("/nowhere", false, async () => {
+      if (++writes === 1) await hold.promise;
+    });
+    const { q } = await turn(core, queries);
+    await q.submit("s1");
+    const saving = q.setTitle("Old");
+    q.fail(new Error("stopped"));
+    await until(() => q.closed, "the failed query");
+    await core.request("prompt", { ...PROMPT, message: "m2" });
+    const next = queries[1]!;
+    const prompt = await next.submit("s1");
+    next.say(init("u2"));
+    await until(() => !!core.event((e) => e["turn"] === "s1:u2"), "the resumed turn");
+    const second = await next.setTitle("New");
+    if (succeeds) hold.resolve();
+    else hold.reject(new Error("save failed"));
+    assert.equal(await saving, false, "the old query is closed");
+    assert.equal(writes, 1);
+    assert.deepEqual(prompt, {});
+    assert.equal(second, false);
+    if (!succeeds) {
+      assert.deepEqual(sessionTitles(core), [undefined]);
+      assert.ok((await next.submit("s1"))["hookSpecificOutput"]);
+      assert.equal(await next.setTitle("Retry"), true);
+    }
+    await until(() => sessionTitles(core).length === 2, "the saved title");
+    await done();
+    assert.equal(titles.length, 1);
+    assert.deepEqual(sessionTitles(core), [undefined, succeeds ? "Old" : "Retry"]);
+    assert.equal(titles[0]![1], sessionTitles(core).at(-1));
+  }
+});
+
 test("a background task can still finish after its turn and a resumable query failure", async () => {
   const { core, queries, done } = await start();
   const { q } = await turn(core, queries);

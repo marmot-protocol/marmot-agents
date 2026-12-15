@@ -168,6 +168,8 @@ class Chat {
   run: Run | null = null;
   /** The session to resume when the next prompt starts a query: one that ended without being asked to. */
   resumable: string | null = null;
+  /** SDK transcript writes can outlive the query that started them. */
+  readonly savingTitles = new Set<string>();
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
   /** Messages sent during the running turn that Claude Code has not started yet, by uuid (D-212). */
@@ -443,7 +445,6 @@ export class Connector {
     // The SDK supplies a real title on resume. Never use its display summary, which can be a raw prompt.
     // Ask for the topic in the existing user turn. Never open another query or send a naming prompt.
     let unnamed: string | undefined;
-    let saving: string | undefined;
     const onPrompt: HookCallback = async (input) => {
       if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
       unnamed = undefined;
@@ -458,7 +459,7 @@ export class Connector {
         this.dispatch(chat, chat.translator.named(input.session_id, input.session_title, restored));
         return {};
       }
-      if (saving === input.session_id || !chat.translator.needsTitle(input.session_id)) return {};
+      if (chat.savingTitles.has(input.session_id) || !chat.translator.needsTitle(input.session_id)) return {};
       unnamed = input.session_id;
       return {
         hookSpecificOutput: {
@@ -489,21 +490,22 @@ export class Connector {
       const session = unnamed;
       if (!session || !canName(session)) return false;
       unnamed = undefined;
-      saving = session;
+      chat.savingTitles.add(session);
       try {
         await (this.options.renameSession ?? renameSession)(session, title, { dir: cwd });
       } catch {
         this.warn("the session title could not be saved");
         return false;
       } finally {
-        if (saving === session) saving = undefined;
+        chat.savingTitles.delete(session);
       }
-      // A native edit, reset or query failure can arrive while the SDK saves the name.
-      if (!active() || chat.translator.currentSession !== session) return false;
+      // A resumed query shares the transcript. Show the saved name there unless a native edit
+      // or reset won, but never report success to a query that has already closed.
+      if (chat.run === null || chat.translator.currentSession !== session) return false;
       const events = chat.translator.named(session, title);
       if (events.length === 0) return false;
       this.dispatch(chat, events);
-      return true;
+      return active();
     };
     const server = (this.options.fileServer ?? fileServer)(send, setTitle);
     return {
