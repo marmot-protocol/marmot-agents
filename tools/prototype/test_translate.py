@@ -325,6 +325,50 @@ class ClaudeSessionItem(unittest.TestCase):
                          [None])
 
 
+class ClaudeCommandOutput(unittest.TestCase):
+    """Command output with no turn running and no prompt sent answers a control such as setModel().
+    Claude Code sends no result for it, so it opens no turn that would never end."""
+
+    @staticmethod
+    def stdout(uuid):
+        return {"dir": "in", "via": "message", "msg": {
+            "type": "user", "message": {"role": "user", "content": "<local-command-stdout>Set model to `b`</local-command-stdout>"},
+            "session_id": "s1", "uuid": uuid}}
+
+    def test_output_between_turns_opens_no_turn_and_after_a_prompt_opens_the_persons(self):
+        claude = translate.Claude()
+        claude.feed({"dir": "out", "via": "prompt", "msg": {"type": "user"}})
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "system", "subtype": "init", "session_id": "s1", "uuid": "u1", "model": "a", "slash_commands": []}})
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "result", "subtype": "success", "is_error": False, "session_id": "s1", "uuid": "u2", "usage": {}}})
+        n = len(claude.events)
+        claude.feed({"dir": "out", "via": "call", "msg": {"method": "setModel", "model": "b"}})
+        claude.feed(self.stdout("u3"))
+        alone = [translate.crate_shape(e) for e in claude.events[n:]]
+        self.assertEqual([(e["type"], e["item"], e.get("turn")) for e in alone], [("notice", "command-output:u3", None)])
+        n = len(claude.events)
+        claude.feed({"dir": "out", "via": "prompt", "msg": {"type": "user"}})
+        claude.feed(self.stdout("u4"))
+        prompted = [translate.crate_shape(e) for e in claude.events[n:]]
+        self.assertEqual([(e["type"], e["state"], e.get("body", {}).get("started_by")) for e in prompted],
+                         [("turn", "running", "user"), ("notice", "done", None)])
+
+    def test_a_message_that_joined_the_turn_leaves_no_prompt_for_the_output_after_it(self):
+        claude = translate.Claude()
+        claude.feed({"dir": "out", "via": "prompt", "msg": {"type": "user"}})
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "system", "subtype": "init", "session_id": "s1", "uuid": "u1", "model": "a", "slash_commands": []}})
+        # Sent during the turn with `next` priority, it joins that turn (D-212).
+        claude.feed({"dir": "out", "via": "prompt", "msg": {"type": "user", "priority": "next"}})
+        claude.feed({"dir": "in", "via": "message", "msg": {
+            "type": "result", "subtype": "success", "is_error": False, "session_id": "s1", "uuid": "u2", "usage": {}}})
+        n = len(claude.events)
+        claude.feed(self.stdout("u3"))
+        alone = [translate.crate_shape(e) for e in claude.events[n:]]
+        self.assertEqual([(e["type"], e.get("turn")) for e in alone], [("notice", None)])
+
+
 class ClaudeApprovals(unittest.TestCase):
     """A reply settles the approval it answers, by the callback's request id when the driver recorded
     it, and records the choice the person made."""

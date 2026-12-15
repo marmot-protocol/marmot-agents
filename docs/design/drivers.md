@@ -418,7 +418,8 @@ session per chat:
 - Interrupt calls `interrupt()`, and is taken once Claude Code has it: Claude Code may reply only once the
   turn has stopped, later than the core waits. A reply within two seconds that refuses it refuses the request.
   New session closes the chat's SDK session, and the next prompt starts a fresh one. `set` changes the
-  permission mode or the model.
+  permission mode or the model. Claude Code confirms a model switch as command output and sends no result for
+  it, so output that comes with no turn running and no prompt sent is a notice in no turn.
 - The event that shows an answer's or a control's effect names it
   ([D-028](../decisions.md#d-028-an-answer-or-a-control-is-a-request-and-the-agents-reply-settles-it)): the
   approval's next edit, the end of the turn as interrupted (a turn that finished on its own first settles

@@ -865,7 +865,11 @@ export class Translator {
   private user(m: Json): void {
     const content = object(m["message"])["content"];
     if (typeof content === "string" && content.startsWith("<local-command-stdout>")) {
-      this.ensureTurn(m);
+      // A command's output with no turn running and no prompt sent answers a control, such as
+      // `setModel()`. Claude Code sends no result for it, so a turn opened here would never end:
+      // the notice belongs to no turn.
+      const control = this.turn === null && !this.prompted;
+      if (!control) this.ensureTurn(m);
       const text = content.replaceAll("<local-command-stdout>", "").replaceAll("</local-command-stdout>", "").trim();
       return this.emit(
         `command-output:${word(m["uuid"])}`,

@@ -1021,6 +1021,33 @@ test("a model switch between turns shows and settles at once", async () => {
   await done();
 });
 
+test("a model switch's confirmation between turns opens no turn, and the next prompt starts the person's", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(DONE);
+  await until(() => core.event((e) => e["type"] === "turn" && e["state"] === "done") !== undefined, "the turn's end");
+  const action = { type: "set", session: "s1", setting: "model", value: "model-b" };
+  assert.deepEqual((await core.request("control", { request: "x3", by: ALICE, action }))["result"], {});
+  // Claude Code confirms the switch as local command output, and sends no result for it.
+  const stdout = "<local-command-stdout>Set model to `model-b`</local-command-stdout>";
+  q.say({ type: "user", message: { role: "user", content: stdout }, session_id: "s1", uuid: "u5", parent_tool_use_id: null });
+  const notice = (e: Json) => e["item"] === "command-output:u5";
+  await until(() => core.event(notice) !== undefined, "the confirmation");
+  assert.equal(core.event(notice)!["turn"], undefined);
+  const turns = () => core.events.filter((e) => e["type"] === "turn");
+  assert.deepEqual(
+    turns().map((e) => e["state"]),
+    ["running", "done"],
+    "no turn is left running",
+  );
+  assert.deepEqual(await core.request("prompt", { ...PROMPT, message: "m-2" }), { jsonrpc: "2.0", id: 103, result: {} });
+  q.say(init("u6"));
+  await until(() => turns().length === 3, "the next turn");
+  assert.equal((turns()[2]!["body"] as Json)["started_by"], "user");
+  assert.deepEqual(turns()[2]!["prompts"], ["m-2"]);
+  await done();
+});
+
 const LIMIT = 4 * 1024 * 1024;
 
 test("an approval too large for the socket goes without its native message, cut to fit, and can still be answered", async () => {
