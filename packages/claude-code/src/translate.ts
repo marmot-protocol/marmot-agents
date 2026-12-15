@@ -1074,9 +1074,7 @@ export class Translator {
       // The SDK cannot save a clear. Ignore the name left on disk, including a late write
       // that still needs correcting. A different name on resume is a new edit.
       const previous = this.title;
-      let superseded = previous?.superseded;
-      if (value === null) superseded ??= previous?.value ?? undefined;
-      else if (previous?.value === null) superseded = undefined;
+      const superseded = value === null ? previous?.superseded ?? previous?.value ?? undefined : undefined;
       this.title = {
         session: idOrNull(m["session_id"]) ?? session,
         fromHook: previous?.fromHook ?? false,
