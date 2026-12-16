@@ -148,8 +148,9 @@ sequenceDiagram
     participant M as MDK
     H->>D: calls send_file(path)
     D->>C: SendFile { chat, absolute path }
-    C->>C: in an allowed folder? an ordinary file? under 128 MiB?
-    C->>M: upload and send, tagged with the turn
+    C->>C: in an allowed folder? an ordinary file? under 512 MiB?
+    C->>C: copy it into a private file of its own
+    C->>M: upload and send the copy, tagged with the turn
     C->>D: file_sent: sent, or refused and why
     D->>H: the tool's result
 ```
@@ -181,7 +182,13 @@ sequenceDiagram
   the way is read and followed by its words by the same rule, so it may lead elsewhere inside but never out,
   and a `..` never climbs above the folder. A folder on the way swapped for a link meanwhile cannot lead out
   either. It also refuses a file with a second name (a hard link, which could be outside), anything but an
-  ordinary file, an empty file, and one over 128 MiB, well under the 512 MiB MDK uploads in one piece.
+  ordinary file, an empty file, and one over 512 MiB, the largest attachment the White Noise Android app opens.
+  It copies the file it opened into a private file of its own, in `outgoing-files` in the account home, and
+  hands MDK that copy's path and size. MDK reads the copy and encrypts it a piece at a time, so the file is
+  never held in memory whole; it takes up to 900 MiB this way. MDK opens a file by its path, and would follow
+  a link on the way, so it is never given a path in an allowed folder, which the agent could change under it.
+  The copy is removed once the send is over; one a crash left behind is removed as the core starts, once it is a
+  day old.
 - **Never the agent's own home.** Whatever the folders, the core refuses a file inside the account home, which
   holds the agent's keys ([D-099](../decisions.md#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them)):
   one whose way from the allowed folder passes through the home, known by its device and inode however it is
@@ -198,12 +205,13 @@ sequenceDiagram
   reported as `failed` and not tried again, since MDK may have sent the file anyway, and a post cannot be
   taken back. Known limit: a file is sent without a token, because MDK's token form of an upload carries no
   tags, so the file would lose its turn ([MDK issue 3610](https://github.com/marmot-protocol/mdk/issues/3610)).
-  The core keeps nothing of a file on disk while it sends it. A core that stops or crashes during an upload
+  The core keeps no record of a file's send on disk, only its private copy until the send ends (a crash can
+  leave it until the next start removes it once it is a day old). A core that stops or crashes during an upload
   sends nothing again when it starts, so a file goes out at most once, but nobody learns whether it went: the
   harness's call gets no answer, and its turn is closed as interrupted
   ([D-070](../decisions.md#d-070-a-restart-closes-the-turn-as-interrupted)). If the harness, or a person, asks
-  for the file again, it may go out twice. Once MDK's token form takes tags, the core can keep a file's send on
-  disk under a token, as it does every other send, and finish it after a restart.
+  for the file again, it may go out twice. Once MDK's token form takes tags, the core can keep a record of a file's
+  send on disk under a token, as it does every other send, and finish it after a restart.
 - **What people see.** The file arrives as a chat message carrying the attachment and the turn's tag, as the
   agent's words do ([D-022](../decisions.md#d-022-the-agents-words-are-ordinary-chat-messages)), and alerts
   like an answer. The tool call shows as a `tool` item. A refused file shows as the core's refused notice

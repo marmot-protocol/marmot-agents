@@ -18,7 +18,8 @@ use marmot_agent_driver::Refusal;
 use marmot_agent_events::TurnId;
 use marmot_app::{
     AppError, AppMessageQuery, AppMessageRecord, LocalSendStatus, MarmotApp, MarmotAppConfig,
-    MarmotAppEvent, MarmotAppRuntime, MediaUploadAttachmentRequest, MediaUploadRequest,
+    MarmotAppEvent, MarmotAppRuntime, MediaFileTransferControl, MediaFileUploadAttachmentRequest,
+    MediaFileUploadRequest,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -680,7 +681,9 @@ impl Marmot {
     }
 
     /// Sends a file to a group as an encrypted attachment, tagged with its turn like the agent's
-    /// words (D-022, D-090), and gives back the id of the chat message it became.
+    /// words (D-022, D-090), and gives back the id of the chat message it became. MDK reads the
+    /// file from the core's private copy and encrypts it a piece at a time, so it is never held
+    /// in memory whole.
     pub async fn send_file(
         &self,
         group: &GroupKey,
@@ -688,20 +691,11 @@ impl Marmot {
         turn: Option<&TurnId>,
     ) -> Result<EventKey, AppError> {
         let id = group_id(group).ok_or_else(|| AppError::UnknownGroup(String::new()))?;
-        let request = MediaUploadRequest {
-            attachments: vec![MediaUploadAttachmentRequest {
-                file_name: file.name.clone(),
-                media_type: file.media_type.clone(),
-                plaintext: file.bytes.clone(),
-                dim: None,
-                thumbhash: None,
-            }],
-            caption: None,
-            send: true,
-            blossom_server: None,
-            message_tags: carrier::words_tags(turn, false, &[]),
-        };
-        let uploaded = self.runtime.upload_media(&self.label, &id, request).await?;
+        let request = upload_request(file, turn)?;
+        let control = Arc::new(MediaFileTransferControl::default());
+        let uploaded = (self.runtime)
+            .upload_media_files(&self.label, &id, request, control)
+            .await?;
         uploaded
             .sent
             .and_then(|sent| sent.message_ids.into_iter().next())
@@ -1412,9 +1406,68 @@ impl Side for Marmot {
     }
 }
 
+/// What MDK is asked to upload and send for `file`: the core's private copy, read from its path,
+/// which must be exactly the size the core copied. MDK takes a path only as words.
+fn upload_request(
+    file: &Outgoing,
+    turn: Option<&TurnId>,
+) -> Result<MediaFileUploadRequest, AppError> {
+    let source_path = (file.path().to_str())
+        .ok_or_else(|| AppError::InvalidEncryptedMedia("media source unavailable".into()))?
+        .to_owned();
+    Ok(MediaFileUploadRequest {
+        attachments: vec![MediaFileUploadAttachmentRequest {
+            source_path,
+            expected_size: Some(file.size),
+            file_name: file.name.clone(),
+            media_type: file.media_type.clone(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: true,
+        blossom_server: None,
+        message_tags: carrier::words_tags(turn, false, &[]),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #429. A file past the old 128 MiB limit goes to MDK as the core's private copy, by its path
+    // and exact size, for MDK to read a piece at a time; its bytes are never in the request.
+    #[test]
+    fn a_file_over_128_mib_is_handed_to_mdk_as_its_private_copy() {
+        let size = 128 * 1024 * 1024 + 1;
+        let dir = tempfile::tempdir().unwrap();
+        let copies = tempfile::tempdir().unwrap();
+        let big = std::fs::File::create(dir.path().join("app.apk")).unwrap();
+        big.set_len(size).unwrap();
+        let file = Folders::new(&[dir.path().to_path_buf()], None)
+            .copied_to(copies.path().to_path_buf())
+            .read(&dir.path().join("app.apk"))
+            .unwrap();
+        let turn = TurnId::from("t1");
+        let request = upload_request(&file, Some(&turn)).unwrap();
+        let [attachment] = request.attachments.as_slice() else {
+            panic!("one attachment");
+        };
+        assert_eq!(Path::new(&attachment.source_path), file.path());
+        assert!(
+            file.path().starts_with(copies.path()),
+            "not the agent's own file"
+        );
+        assert_eq!(attachment.expected_size, Some(size));
+        assert_eq!(attachment.file_name, "app.apk");
+        assert_eq!(attachment.media_type, "application/octet-stream");
+        assert!(request.send);
+        assert_eq!(
+            request.message_tags,
+            carrier::words_tags(Some(&turn), false, &[])
+        );
+        const { assert!(crate::files::MAX_FILE + 16 <= marmot_app::MAX_FILE_MEDIA_CIPHERTEXT_BYTES) };
+    }
 
     // #267. A long message is quoted by its first 2,000 characters, cut between characters and
     // marked as cut; one that fits is quoted whole, with no mark.

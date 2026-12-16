@@ -3322,9 +3322,11 @@ mod tests {
             std::fs::write(folder.path().join("notes.txt"), "hello").unwrap();
             let state = tempfile::tempdir().unwrap();
             let owner = "ab".repeat(32);
+            // The home is real, as the core copies each file it sends into it.
             let settings = format!(
-                "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
+                "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
                  files_from = [\"{}\"]\n[connector]\n",
+                state.path().join("home").display(),
                 folder.path().display()
             );
             let config = Config::parse(&settings).unwrap();

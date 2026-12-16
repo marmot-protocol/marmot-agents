@@ -11,6 +11,12 @@
 //! refused. Only an ordinary file is read, never a folder, a device or a pipe, and only up to
 //! [`MAX_FILE`].
 //!
+//! The file is copied, from the file the core opened and checked, into a private file of the
+//! core's own, outside the allowed folders, and MDK reads that copy to encrypt and send it a piece
+//! at a time. MDK opens what it sends by its path, and would follow a link on the way, so it is
+//! never handed a path in an allowed folder, which the agent could change under it. The copy is
+//! removed once the send is over. A whole file is never held in memory.
+//!
 //! No file inside the account home, which holds the agent's keys, is sent, whichever allowed folder
 //! leads to it, unless the owner allows it in the settings (D-099). A file is inside the home when
 //! the home is one of the folders on its way, known by its device and inode, or when the allowed
@@ -32,9 +38,20 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// The largest file the agent may send: 128 MiB, room for a signed app build. MDK uploads a file
-/// it is handed in one piece, held in memory, up to 512 MiB; this keeps well below that.
-pub const MAX_FILE: u64 = 128 * 1024 * 1024;
+/// The largest file the agent may send: 512 MiB, the largest attachment the White Noise Android
+/// app opens. MDK encrypts a file it reads from disk a piece at a time, up to 900 MiB.
+pub const MAX_FILE: u64 = 512 * 1024 * 1024;
+
+/// The folder in the account home where the core keeps its private copy of each file it sends,
+/// while MDK reads it.
+pub const OUTGOING_DIR: &str = "outgoing-files";
+
+/// How each private copy's name starts, so one left behind by a crash can be found.
+const COPY_PREFIX: &str = ".marmot-agent-send-";
+
+/// How old a copy left behind must be before the core removes it as it starts. A send that is
+/// under way keeps its copy far less long than this.
+const STALE_COPY_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// The most links one path may pass through, as the system allows.
 const MAX_LINKS: usize = 40;
@@ -43,22 +60,88 @@ const MAX_LINKS: usize = 40;
 /// inside the home.
 const MAX_DEPTH: usize = 4096;
 
-/// A file read for sending.
+/// A file read for sending: a private copy of what it held when it was read, removed when this
+/// is dropped.
 pub struct Outgoing {
     /// The name people see: the last part of the path the agent gave.
     pub name: String,
     /// Its media type, from the name's extension; `application/octet-stream` when unknown.
     pub media_type: String,
-    /// What it holds.
-    pub bytes: Vec<u8>,
+    /// How many bytes it holds.
+    pub size: u64,
+    copy: Copied,
 }
 
-/// Shows the size, and not the name or what it holds (D-071).
+impl Outgoing {
+    /// Where the private copy is, for MDK to read it from.
+    pub fn path(&self) -> &Path {
+        &self.copy.0
+    }
+
+    /// What the copy holds.
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
+        std::fs::read(self.path()).unwrap()
+    }
+}
+
+/// Shows the size, and not the name, the copy's path or what it holds (D-071).
 impl std::fmt::Debug for Outgoing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Outgoing")
-            .field("size", &self.bytes.len())
+            .field("size", &self.size)
             .finish_non_exhaustive()
+    }
+}
+
+/// A private copy of a file being sent, removed when this is dropped.
+struct Copied(PathBuf);
+
+impl Copied {
+    /// Makes a new, empty copy in `dir`, which is made, private, if it is not there. The copy is
+    /// only for this process: a name no file has, never through a link, and readable by its
+    /// owner alone.
+    fn new(dir: &Path) -> std::io::Result<(Self, File)> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).recursive(true);
+        builder.create(dir)?;
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(|_| std::io::Error::other("no randomness"))?;
+        let path = dir.join(format!("{COPY_PREFIX}{}", hex::encode(salt)));
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(&path, flags, Mode::from_raw_mode(0o600))?;
+        Ok((Self(path), File::from(fd)))
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Removes the copies a crash left in `dir` that are older than a day. Anything else there, and
+/// a link, is left.
+fn remove_stale_copies(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(COPY_PREFIX));
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let stale = (meta.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_COPY_AGE);
+        if ours && meta.is_file() && stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -73,11 +156,20 @@ struct Root {
 type Id = (u64, u64);
 
 /// The folders the agent may send files from.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Folders {
     allowed: Arc<Vec<Root>>,
     /// The account home, when no file inside it may be sent.
     home: Option<Id>,
+    /// Where a file is copied to be sent, outside the allowed folders.
+    copies: Arc<PathBuf>,
+}
+
+/// No folder, so nothing is sent.
+impl Default for Folders {
+    fn default() -> Self {
+        Self::open(&[], None)
+    }
 }
 
 /// Shows how many folders there are, and no path (D-071).
@@ -148,7 +240,9 @@ impl Folders {
         if let (Some(home), Some(listed)) = (home, &config.files_from) {
             apart_from_home(listed, home)?;
         }
-        Ok(Self::new(&config.file_folders(), home))
+        let copies = config.home.join(OUTGOING_DIR);
+        remove_stale_copies(&copies);
+        Ok(Self::new(&config.file_folders(), home).copied_to(copies))
     }
 
     /// The folders, each opened now. One that does not exist, or cannot be opened, allows
@@ -161,7 +255,20 @@ impl Folders {
     /// Other folders, each opened now, under the same rule for the account home as these: a
     /// chat's own folder (D-101) keeps files inside the home out as the settings' folders do.
     pub fn others(&self, folders: &[PathBuf]) -> Self {
-        Self::open(folders, self.home)
+        Self {
+            copies: self.copies.clone(),
+            ..Self::open(folders, self.home)
+        }
+    }
+
+    /// These folders, with each file sent copied first into `dir`, a folder only the core
+    /// writes in, outside the allowed folders. Without it, the copies go to the system's
+    /// temporary folder.
+    pub fn copied_to(self, dir: PathBuf) -> Self {
+        Self {
+            copies: Arc::new(dir),
+            ..self
+        }
     }
 
     fn open(folders: &[PathBuf], home: Option<Id>) -> Self {
@@ -183,10 +290,11 @@ impl Folders {
         Self {
             allowed: Arc::new(allowed),
             home,
+            copies: Arc::new(std::env::temp_dir()),
         }
     }
 
-    /// Reads the file at `path` for sending, or says why it may not be sent.
+    /// Reads the file at `path` for sending, into a private copy, or says why it may not be sent.
     pub fn read(&self, path: &Path) -> Result<Outgoing, Refusal> {
         if self.allowed.is_empty() {
             return Err(refused(
@@ -206,7 +314,7 @@ impl Folders {
                 continue;
             };
             match root.open(rest, self.home) {
-                Ok(file) => return finish(file, path),
+                Ok(file) => return finish(file, path, &self.copies),
                 Err(refusal) => {
                     first.get_or_insert(refusal);
                 }
@@ -358,8 +466,10 @@ fn push_front(parts: &mut VecDeque<OsString>, path: &Path) {
     }
 }
 
-/// Reads a file opened inside a folder, if it is one that may be sent.
-fn finish(mut file: File, path: &Path) -> Result<Outgoing, Refusal> {
+/// Copies a file opened inside a folder into a private copy in `copies`, if it is one that may be
+/// sent. What is copied is read from the file opened, up to one byte past the limit, whatever its
+/// size said.
+fn finish(file: File, path: &Path, copies: &Path) -> Result<Outgoing, Refusal> {
     let meta = file.metadata().map_err(|_| unreadable())?;
     if !meta.is_file() {
         return Err(refused(
@@ -376,21 +486,28 @@ fn finish(mut file: File, path: &Path) -> Result<Outgoing, Refusal> {
     let too_big = || {
         refused(
             Reason::NotSupported,
-            "The file is larger than the agent may send (128 MiB).",
+            &format!(
+                "The file is larger than the agent may send ({} MiB).",
+                MAX_FILE / (1024 * 1024)
+            ),
         )
     };
     if meta.len() > MAX_FILE {
         return Err(too_big());
     }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| unreadable())?;
-    if bytes.len() as u64 > MAX_FILE {
+    let uncopied = || {
+        refused(
+            Reason::Failed,
+            "The file could not be copied to be sent; the disk may be full.",
+        )
+    };
+    let (copy, mut out) = Copied::new(copies).map_err(|_| uncopied())?;
+    let size = std::io::copy(&mut (&file).take(MAX_FILE + 1), &mut out).map_err(|_| uncopied())?;
+    drop(out);
+    if size > MAX_FILE {
         return Err(too_big());
     }
-    if bytes.is_empty() {
+    if size == 0 {
         return Err(refused(Reason::Invalid, "The file is empty."));
     }
     let name = path
@@ -402,7 +519,8 @@ fn finish(mut file: File, path: &Path) -> Result<Outgoing, Refusal> {
     Ok(Outgoing {
         name,
         media_type,
-        bytes,
+        size,
+        copy,
     })
 }
 
@@ -746,7 +864,7 @@ mod tests {
             .unwrap();
         assert_eq!(file.name, "notes.txt");
         assert_eq!(file.media_type, "text/plain");
-        assert_eq!(file.bytes, b"hello");
+        assert_eq!(file.bytes(), b"hello");
     }
 
     #[test]
@@ -797,7 +915,7 @@ mod tests {
             .unwrap();
         let file = f.read(&dir.path().join("alias.md")).unwrap();
         assert_eq!(file.name, "alias.md", "the name the agent gave");
-        assert_eq!(file.bytes, b"fine");
+        assert_eq!(file.bytes(), b"fine");
     }
 
     #[test]
@@ -814,7 +932,7 @@ mod tests {
         std::os::unix::fs::symlink(&away, dir.path().join("sub/out.txt")).unwrap();
         let f = folders(dir.path());
         assert_eq!(
-            f.read(&dir.path().join("sub/up.txt")).unwrap().bytes,
+            f.read(&dir.path().join("sub/up.txt")).unwrap().bytes(),
             b"fine"
         );
         assert_eq!(
@@ -870,7 +988,7 @@ mod tests {
         for _ in 0..20_000 {
             match f.read(&dir.path().join("sub/file.txt")) {
                 Ok(file) => {
-                    assert_eq!(file.bytes, b"inside", "a file from outside was read");
+                    assert_eq!(file.bytes(), b"inside", "a file from outside was read");
                     sent += 1;
                 }
                 Err(_) => refused += 1,
@@ -952,25 +1070,84 @@ mod tests {
     }
 
     #[test]
-    fn a_file_over_64_mib_is_read() {
-        // Signed app builds passed 64 MiB, the old limit; the agent must still be able to send one.
-        let size = 64 * 1024 * 1024 + 1;
+    fn a_file_over_128_mib_is_copied_to_be_sent_and_the_copy_removed_after() {
+        // 128 MiB was the old limit, when the file was held in memory to be sent. A file past it
+        // is copied into the core's own folder, readable by the core alone, for MDK to read.
+        let size = 128 * 1024 * 1024 + 1;
         let dir = tempfile::tempdir().unwrap();
+        let copies = tempfile::tempdir().unwrap();
         let big = std::fs::File::create(dir.path().join("app.apk")).unwrap();
         big.set_len(size).unwrap();
         let out = folders(dir.path())
+            .copied_to(copies.path().join("outgoing"))
             .read(&dir.path().join("app.apk"))
             .unwrap();
-        assert_eq!(out.bytes.len() as u64, size);
+        assert_eq!(out.size, size);
+        assert_eq!(
+            out.path().parent(),
+            Some(copies.path().join("outgoing").as_path())
+        );
+        let meta = std::fs::symlink_metadata(out.path()).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.len(), size);
+        assert_eq!(meta.mode() & 0o777, 0o600, "the copy is the core's alone");
+        let folder = std::fs::metadata(copies.path().join("outgoing")).unwrap();
+        assert_eq!(folder.mode() & 0o777, 0o700);
+        assert!(!format!("{out:?}").contains("outgoing"), "no path is shown");
+        let copy = out.path().to_path_buf();
+        drop(out);
+        assert!(!copy.exists(), "the copy is removed once the send is over");
     }
 
     #[test]
     fn a_file_over_the_limit_is_refused() {
         let dir = tempfile::tempdir().unwrap();
+        let copies = tempfile::tempdir().unwrap();
         let big = std::fs::File::create(dir.path().join("big.bin")).unwrap();
         big.set_len(MAX_FILE + 1).unwrap();
-        let out = folders(dir.path()).read(&dir.path().join("big.bin"));
-        assert_eq!(reason(out), Reason::NotSupported);
+        let out = folders(dir.path())
+            .copied_to(copies.path().to_path_buf())
+            .read(&dir.path().join("big.bin"));
+        let refusal = out.expect_err("refused");
+        assert_eq!(refusal.reason, Reason::NotSupported);
+        assert_eq!(
+            refusal.detail.as_deref(),
+            Some("The file is larger than the agent may send (512 MiB).")
+        );
+        assert_eq!(std::fs::read_dir(copies.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_empty_file_is_refused_and_leaves_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let copies = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let out = folders(dir.path())
+            .copied_to(copies.path().to_path_buf())
+            .read(&dir.path().join("empty.txt"));
+        assert_eq!(reason(out), Reason::Invalid);
+        assert_eq!(std::fs::read_dir(copies.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn copies_a_crash_left_behind_are_removed_and_nothing_else() {
+        let copies = tempfile::tempdir().unwrap();
+        let day_ago = std::time::SystemTime::now() - STALE_COPY_AGE;
+        let make = |name: &str, old: bool| {
+            let path = copies.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            if old {
+                file.set_modified(day_ago).unwrap();
+            }
+            path
+        };
+        let stale = make(&format!("{COPY_PREFIX}old"), true);
+        let current = make(&format!("{COPY_PREFIX}new"), false);
+        let other = make("notes.txt", true);
+        remove_stale_copies(copies.path());
+        assert!(!stale.exists());
+        assert!(current.exists(), "a send under way keeps its copy");
+        assert!(other.exists());
     }
 
     #[test]
@@ -1032,10 +1209,10 @@ mod tests {
                 "{detail}"
             );
         }
-        assert_eq!(f.read(&w.join("notes.txt")).unwrap().bytes, b"work");
+        assert_eq!(f.read(&w.join("notes.txt")).unwrap().bytes(), b"work");
         // A path that passes through the home and leaves it ends outside it.
         let back = f.read(&home.join("../notes.txt")).unwrap();
-        assert_eq!(back.bytes, b"work");
+        assert_eq!(back.bytes(), b"work");
     }
 
     // A chat's own folder (D-101) keeps the home's files out as the settings' folders do, and
@@ -1049,10 +1226,10 @@ mod tests {
             reason(kept.read(&home.join("keys.json"))),
             Reason::NotAllowed
         );
-        assert_eq!(kept.read(&w.join("notes.txt")).unwrap().bytes, b"work");
+        assert_eq!(kept.read(&w.join("notes.txt")).unwrap().bytes(), b"work");
         let allowed = Folders::new(&[], None).others(std::slice::from_ref(&w));
         assert_eq!(
-            allowed.read(&home.join("keys.json")).unwrap().bytes,
+            allowed.read(&home.join("keys.json")).unwrap().bytes(),
             b"keys"
         );
     }
@@ -1079,7 +1256,7 @@ mod tests {
         std::fs::create_dir(&out).unwrap();
         std::fs::write(out.join("report.txt"), "report").unwrap();
         let f = Folders::new(std::slice::from_ref(&out), Some(&home));
-        assert_eq!(f.read(&out.join("report.txt")).unwrap().bytes, b"report");
+        assert_eq!(f.read(&out.join("report.txt")).unwrap().bytes(), b"report");
         std::fs::rename(&out, home.join("out")).unwrap();
         assert_eq!(reason(f.read(&out.join("report.txt"))), Reason::NotAllowed);
     }
@@ -1134,7 +1311,7 @@ mod tests {
 
         for lines in [format!("{allow}{pi}"), format!("{allow}{listed}")] {
             let allowed = Folders::from_config(&settings(&home, &lines)).unwrap();
-            assert_eq!(allowed.read(&keys).unwrap().bytes, b"keys", "{lines}");
+            assert_eq!(allowed.read(&keys).unwrap().bytes(), b"keys", "{lines}");
         }
     }
 
