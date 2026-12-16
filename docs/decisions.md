@@ -5114,6 +5114,10 @@ minutes, a day and an hour, is the builder's too.
 
 ## D-211 Drivers can ask for a title during a turn
 
+**Clarification, 2026-12-12.** The request below came from an operator. The project owner has
+[been asked whether to keep automatic naming](https://github.com/marmot-protocol/marmot-agents/issues/41#issuecomment-7659351133).
+That choice remains provisional.
+
 Provisional, 2026-12-11. The owner asked for automatic titles in Codex and Claude Code and for OpenCode's
 own title. The builder chose how to get them.
 
@@ -5121,6 +5125,11 @@ Codex and Claude Code can name an unnamed session with a tool during the user's 
 for a short topic in the user's language. A tool call can add a model step. If the model skips the tool,
 the answer still goes through. A driver that sees a name cleared leaves it clear. After a restart a
 cleared name can look like one that was never set, so the model may name that session again.
+
+If the driver finishes saving an automatic title after it sees a manual rename, it saves the
+manual name again. The SDK rejects empty names. If someone clears the title or the second write
+fails, the driver ignores the stale name on resume. That name can return after the session ends
+or the driver restarts.
 
 OpenCode already names its sessions, so the driver looks up the current
 session after a reply. All three use the existing session item ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).

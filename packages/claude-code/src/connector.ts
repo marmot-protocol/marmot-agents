@@ -168,6 +168,8 @@ class Chat {
   run: Run | null = null;
   /** The session to resume when the next prompt starts a query: one that ended without being asked to. */
   resumable: string | null = null;
+  /** SDK transcript writes can outlive the query that started them. */
+  readonly savingTitles = new Set<string>();
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
   /** Messages sent during the running turn that Claude Code has not started yet, by uuid (D-212). */
@@ -404,7 +406,7 @@ export class Connector {
     chat.resumable = null;
     this.feed(chat, { dir: "out", via: "call", msg: { method: "query", options } });
     const canUseTool: CanUseTool = (toolName, input, opts) => this.permission(chat, run, toolName, input, opts);
-    const tools = this.tools(chat, folder, () => chat.run === run && !run.closed);
+    const tools = this.tools(chat, folder, resume, () => chat.run === run && !run.closed);
     const q = this.options.query({ prompt: inbox, options: { ...options, ...tools, canUseTool } });
     const run: Run = { q, inbox, closed: false };
     chat.run = run;
@@ -428,7 +430,7 @@ export class Connector {
    * core takes only an absolute path. What the model reads back names no path the core did not already have
    * from it.
    */
-  private tools(chat: Chat, cwd: string, active: () => boolean): Json {
+  private tools(chat: Chat, cwd: string, resume: string | null, active: () => boolean): Json {
     const sendFile = this.options.sendFile;
     const send = sendFile && (async (path: string) => {
       const whole = isAbsolute(path) ? path : cwd.endsWith(sep) ? cwd + path : cwd + sep + path;
@@ -449,11 +451,16 @@ export class Connector {
       const owner = this.owners.get(input.session_id);
       if (owner !== undefined && owner !== chat.id) return {};
       if (!chat.translator.acceptsPrompt(input.session_id)) return {};
+      // Only the first prompt of a resumed query can refresh a previously known title.
+      // Later prompts must not undo an in-session rename or clear.
+      const saving = chat.savingTitles.has(input.session_id);
+      const restored = input.session_id === resume && !saving;
+      resume = null;
       if (typeof input.session_title === "string") {
-        this.dispatch(chat, chat.translator.named(input.session_id, input.session_title));
+        this.dispatch(chat, chat.translator.named(input.session_id, input.session_title, restored));
         return {};
       }
-      if (!chat.translator.needsTitle(input.session_id)) return {};
+      if (saving || !chat.translator.needsTitle(input.session_id)) return {};
       unnamed = input.session_id;
       return {
         hookSpecificOutput: {
@@ -484,13 +491,28 @@ export class Connector {
       const session = unnamed;
       if (!session || !canName(session)) return false;
       unnamed = undefined;
-      this.dispatch(chat, chat.translator.named(session, title));
+      chat.savingTitles.add(session);
       try {
-        await (this.options.renameSession ?? renameSession)(session, title, { dir: cwd });
+        const save = this.options.renameSession ?? renameSession;
+        // Keep writes in order even if the user edits the name again during the second save.
+        let pending: string | null = title;
+        while (pending !== null) {
+          await save(session, pending, { dir: cwd });
+          pending = chat.translator.titleToRestore(session, pending);
+        }
       } catch {
         this.warn("the session title could not be saved");
+        return false;
+      } finally {
+        chat.savingTitles.delete(session);
       }
-      return true;
+      // A resumed query shares the transcript. Show the saved name there unless a native edit
+      // or reset won, but never report success to a query that has already closed.
+      if (chat.run === null || chat.translator.currentSession !== session) return false;
+      const events = chat.translator.named(session, title);
+      if (events.length === 0) return false;
+      this.dispatch(chat, events);
+      return active();
     };
     const server = (this.options.fileServer ?? fileServer)(send, setTitle);
     return {

@@ -35,7 +35,7 @@ export function titleTool(setTitle: SetTitle) {
     { title: z.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u) },
     async ({ title }) => {
       const named = await setTitle(title);
-      return { content: [{ type: "text", text: named ? "Titled." : "No change needed." }] };
+      return { content: [{ type: "text", text: named ? "Titled." : "Title unchanged. Continue without retrying." }] };
     },
     { alwaysLoad: true },
   );

@@ -930,6 +930,7 @@ class Claude(Translator):
                                  "query() with resume" if resumed else "query()")
                     if not resumed:
                         # Claude Code sends nothing to say the earlier session is over.
+                        self.close_tasks()
                         if self.session_key:
                             self.end_session(self.session_key, "a new session was started")
                         self.clear_session()
@@ -954,6 +955,9 @@ class Claude(Translator):
         if via == "callback":
             return self.permission_answer(m) if out else self.permission_request(m)
         t, st = m.get("type"), m.get("subtype")
+        sid = m.get("session_id")
+        if sid and sid != self.session and f"session:{sid}" in self.sessions and (t, st) != ("system", "init"):
+            return self.skip("message from an ended session")
         if t == "conversation_reset":
             if not self.session or m.get("session_id") != self.session:
                 return self.skip("another session's reset")
@@ -975,7 +979,15 @@ class Claude(Translator):
 
     # -- turns
 
+    def close_tasks(self):
+        """D-124. Tasks can outlive a turn but end with their session."""
+        for item, task in list(self.open.items()):
+            if task["type"] == "task" and task["session"] == self.session:
+                self.emit(item, "task", "cancelled", "Background task stopped", task["text"], task["body"],
+                          "(none: closed by the driver)", None, owner=(task["session"], task["turn"]))
+
     def reset_session(self, m):
+        self.close_tasks()
         item = f"session:{self.session_key}"
         prev = self.open.get(item)
         if prev is not None:
