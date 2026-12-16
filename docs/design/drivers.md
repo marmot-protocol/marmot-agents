@@ -148,8 +148,9 @@ sequenceDiagram
     participant M as MDK
     H->>D: calls send_file(path)
     D->>C: SendFile { chat, absolute path }
-    C->>C: in an allowed folder? an ordinary file? under 128 MiB?
-    C->>M: upload and send, tagged with the turn
+    C->>C: in an allowed folder? an ordinary file? under 512 MiB?
+    C->>C: copy it into a private file of its own
+    C->>M: upload and send the copy, tagged with the turn
     C->>D: file_sent: sent, or refused and why
     D->>H: the tool's result
 ```
@@ -181,7 +182,13 @@ sequenceDiagram
   the way is read and followed by its words by the same rule, so it may lead elsewhere inside but never out,
   and a `..` never climbs above the folder. A folder on the way swapped for a link meanwhile cannot lead out
   either. It also refuses a file with a second name (a hard link, which could be outside), anything but an
-  ordinary file, an empty file, and one over 128 MiB, well under the 512 MiB MDK uploads in one piece.
+  ordinary file, an empty file, and one over 512 MiB, the largest attachment the White Noise Android app opens.
+  It copies the file it opened into a private file of its own, in `outgoing-files` in the account home, and
+  hands MDK that copy's path and size. MDK reads the copy and encrypts it a piece at a time, so the file is
+  never held in memory whole; it takes up to 900 MiB this way. MDK opens a file by its path, and would follow
+  a link on the way, so it is never given a path in an allowed folder, which the agent could change under it.
+  The copy is removed once the send is over; one a crash left behind is removed as the core starts, once it is a
+  day old.
 - **Never the agent's own home.** Whatever the folders, the core refuses a file inside the account home, which
   holds the agent's keys ([D-099](../decisions.md#d-099-files-from-the-agents-own-home-are-refused-by-default-and-the-owner-may-allow-them)):
   one whose way from the allowed folder passes through the home, known by its device and inode however it is
