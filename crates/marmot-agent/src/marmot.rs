@@ -1466,7 +1466,7 @@ mod tests {
             request.message_tags,
             carrier::words_tags(Some(&turn), false, &[])
         );
-        assert!(crate::files::MAX_FILE + 16 <= marmot_app::MAX_FILE_MEDIA_CIPHERTEXT_BYTES);
+        const { assert!(crate::files::MAX_FILE + 16 <= marmot_app::MAX_FILE_MEDIA_CIPHERTEXT_BYTES) };
     }
 
     // #267. A long message is quoted by its first 2,000 characters, cut between characters and

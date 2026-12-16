@@ -219,8 +219,10 @@ impl World {
             .unwrap();
         let person = runtime.create_identity(setup).await.unwrap();
         let person_key = person.account.account_id_hex.clone();
+        // The account home, as in use, where the core copies each file it sends.
         let settings = format!(
-            "home = \"/unused\"\nrelays = [\"{url}\"]\nowner = \"{person_key}\"\n{settings}"
+            "home = \"{}\"\nrelays = [\"{url}\"]\nowner = \"{person_key}\"\n{settings}",
+            home.path().display()
         );
         let marmot = Marmot {
             runtime: runtime.clone(),
