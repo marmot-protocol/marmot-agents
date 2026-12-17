@@ -2476,9 +2476,11 @@ async fn new_session_names_itself_via_isolated_codex_exec() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (program, record) = fake_codex_exec(&dir, "\"Rust Lifetime Basics.\"\nExtra line");
+    let src_home = dir.join("src-home");
+    std::fs::create_dir_all(&src_home).unwrap();
 
     let (mut codex, mut fake) = connect().await;
-    codex.set_title_program(&program);
+    codex.set_title_program(&program, src_home);
 
     let driver = tokio::spawn(async move {
         codex
@@ -2618,8 +2620,10 @@ async fn custom_provider_manual_rename_and_resumed_session_are_handled_safely() 
     let (program, record) = fake_codex_exec(&dir, "Generated Title");
 
     // 1. Custom `modelProvider` ("azure") fails closed and spawns no naming call.
+    let src_home = dir.join("src-home");
+    std::fs::create_dir_all(&src_home).unwrap();
     let (mut codex, mut fake) = connect().await;
-    codex.set_title_program(&program);
+    codex.set_title_program(&program, src_home.clone());
     let driver = tokio::spawn(async move {
         codex.prompt(prompt("m0", "Private query")).await.unwrap();
         codex
@@ -2650,7 +2654,7 @@ async fn custom_provider_manual_rename_and_resumed_session_are_handled_safely() 
     // 2. Manual rename arriving before the isolated naming call finishes wins, and resuming an
     // existing session spawns no naming call.
     let (mut codex, mut fake) = connect().await;
-    codex.set_title_program(&program);
+    codex.set_title_program(&program, src_home);
 
     let driver = tokio::spawn(async move {
         codex.prompt(prompt("m1", "Fix the parser")).await.unwrap();
@@ -2715,5 +2719,89 @@ async fn custom_provider_manual_rename_and_resumed_session_are_handled_safely() 
         !log.contains("Continue old work"),
         "resumed session must not spawn a naming call: {log}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// D-215: A session started by `Action::NewSession` (a `Purpose::Control` `thread/start`) still
+// records `modelProvider` and names itself on its first prompt.
+#[tokio::test]
+async fn new_session_control_records_provider_and_names_itself() {
+    let dir = std::env::temp_dir().join(format!("marmot-codex-test3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_home = dir.join("src-home");
+    std::fs::create_dir_all(&src_home).unwrap();
+    let (program, _) = fake_codex_exec(&dir, "Fresh Control Title");
+
+    let (mut codex, mut fake) = connect().await;
+    codex.set_title_program(&program, src_home);
+
+    let driver = tokio::spawn(async move {
+        codex
+            .control(Control {
+                request: "r1".into(),
+                by: alice(),
+                action: Action::NewSession {
+                    chat: prompt("m0", "").chat,
+                    session: None,
+                },
+            })
+            .await
+            .unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    assert_eq!(ts["method"], "thread/start");
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th-new"}, "model": "gpt-6-luna", "modelProvider": "openai"
+    }}))
+    .await;
+
+    let mut codex = driver.await.unwrap();
+    let _ = read_so_far(&mut codex, &mut fake).await;
+
+    let driver = tokio::spawn(async move {
+        codex
+            .prompt(prompt("m1", "Start fresh work"))
+            .await
+            .unwrap();
+        codex
+    });
+    let turn = fake.hear().await;
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], "th-new");
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+    let mut codex = driver.await.unwrap();
+
+    let set_task = tokio::spawn(async move {
+        loop {
+            let m = fake.receive().await;
+            if m["method"] == "thread/name/set" {
+                return (fake, m);
+            }
+        }
+    });
+    let mut set_task = std::pin::pin!(set_task);
+    let (_fake, set) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                res = &mut set_task => return res.unwrap(),
+                _ = codex.next_event() => {}
+            }
+        }
+    })
+    .await
+    .expect("thread/name/set for NewSession thread");
+    assert_eq!(set["params"]["threadId"], "th-new");
+    assert_eq!(set["params"]["name"], "Fresh Control Title");
     let _ = std::fs::remove_dir_all(&dir);
 }

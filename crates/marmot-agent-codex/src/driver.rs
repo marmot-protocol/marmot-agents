@@ -288,6 +288,8 @@ pub struct Codex {
     unrouted: u64,
     /// Executable used to spawn isolated one-shot `codex exec` title calls (`None` in `connect`).
     program: Option<String>,
+    /// Optional override for the source `CODEX_HOME` checked before spawning (tests only).
+    title_source_home: Option<PathBuf>,
     /// Cheapest fast model from `model/list`, used for one-shot session naming (D-215).
     title_model: Option<String>,
     /// Whether `model/list` has returned at least once.
@@ -335,10 +337,11 @@ impl Codex {
         Ok(codex)
     }
 
-    /// Sets the executable used for isolated `codex exec` one-shot session naming (for tests).
+    /// Sets the executable and source `CODEX_HOME` used for isolated `codex exec` naming (tests).
     #[doc(hidden)]
-    pub fn set_title_program(&mut self, program: impl Into<String>) {
+    pub fn set_title_program(&mut self, program: impl Into<String>, source_home: PathBuf) {
         self.program = Some(program.into());
+        self.title_source_home = Some(source_home);
     }
 
     /// Greets a Codex app server that is already running, over its output and input.
@@ -378,6 +381,7 @@ impl Codex {
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
             program: None,
+            title_source_home: None,
             title_model: None,
             models_listed: false,
             pending_titles: Vec::new(),
@@ -689,20 +693,19 @@ impl Codex {
             return;
         };
         let refused = message.get("error").is_some();
+        if !refused
+            && let Some(tid) = message["result"]["thread"]["id"].as_str()
+            && let Some(provider) = message["result"]["modelProvider"]
+                .as_str()
+                .or_else(|| message["result"]["thread"]["modelProvider"].as_str())
+        {
+            self.thread_providers
+                .insert(tid.to_string(), provider.to_string());
+        }
         let mut settles = Vec::new();
         let mut refused_stop = None;
         match purpose {
-            Purpose::Plain => {
-                if !refused
-                    && let Some(tid) = message["result"]["thread"]["id"].as_str()
-                    && let Some(provider) = message["result"]["modelProvider"]
-                        .as_str()
-                        .or_else(|| message["result"]["thread"]["modelProvider"].as_str())
-                {
-                    self.thread_providers
-                        .insert(tid.to_string(), provider.to_string());
-                }
-            }
+            Purpose::Plain => {}
             Purpose::ModelList => {
                 self.models_listed = true;
                 if !refused
@@ -1674,8 +1677,11 @@ impl Codex {
         let tx = self.title_tx.clone();
         let chat = chat.clone();
         let prompt = crate::send::title_prompt(prompt_text);
+        let source_home = self.title_source_home.clone();
         self.title_tasks.push(tokio::spawn(async move {
-            if let Some(title) = run_isolated_codex_title(&program, &model, &prompt).await {
+            if let Some(title) =
+                run_isolated_codex_title(&program, &model, &prompt, source_home).await
+            {
                 let _ = tx.send((chat, target, title));
             }
         }));
@@ -2052,7 +2058,12 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 /// Runs an isolated, non-persisted `codex exec` call in a clean temporary `CODEX_HOME` (carrying
 /// only `auth.json` and a minimal `config.toml` with no MCP servers, shell, apps, plugins, or web
 /// search) and an empty working directory (D-215).
-async fn run_isolated_codex_title(program: &str, model: &str, prompt: &str) -> Option<String> {
+async fn run_isolated_codex_title(
+    program: &str,
+    model: &str,
+    prompt: &str,
+    source_home_override: Option<PathBuf>,
+) -> Option<String> {
     let dir = TempDir::create().ok()?;
     let home = dir.0.join("home");
     let cwd = dir.0.join("cwd");
@@ -2061,11 +2072,11 @@ async fn run_isolated_codex_title(program: &str, model: &str, prompt: &str) -> O
 
     // Fail closed if host env or `config.toml` routes OpenAI traffic to a custom provider or base
     // URL: the isolated config intentionally omits host settings and must not fall back to OpenAI.
-    if std::env::var_os("OPENAI_BASE_URL").is_some() {
+    if source_home_override.is_none() && std::env::var_os("OPENAI_BASE_URL").is_some() {
         return None;
     }
-    let src_home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
+    let src_home = source_home_override
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
     if let Some(cfg_path) = src_home.as_ref().map(|h| h.join("config.toml"))
         && cfg_path.exists()
