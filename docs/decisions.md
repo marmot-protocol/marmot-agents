@@ -5235,6 +5235,9 @@ a short 2–6 word topic in the user's language with no quotes, punctuation, pat
   directory, and a temporary `0700` `CODEX_HOME` containing only a symlink to `auth.json` and a minimal
   `config.toml` (`sandbox_mode = "read-only"`, `web_search = "disabled"`, `shell_tool = false`,
   `unified_exec = false`, `apps = false`, `plugins = false`, and no inherited `mcp_servers` or `AGENTS.md`).
+  To fail closed on custom providers, the driver skips naming unless `thread/start` reports
+  `modelProvider == "openai"` and neither `OPENAI_BASE_URL` nor the host `config.toml` sets a custom
+  `model_provider` or `base_url`.
   If the user's thread is still current and unnamed when the call finishes, the driver sends `thread/name/set`
   on `app-server`, and Codex's `thread/name/updated` updates the session item
   ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).

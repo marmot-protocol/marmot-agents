@@ -2497,9 +2497,11 @@ async fn new_session_names_itself_via_isolated_codex_exec() {
         .await;
     let ts = fake.hear().await;
     assert_eq!(ts["method"], "thread/start");
-    fake.say(
-        json!({"id": ts["id"], "result": {"thread": {"id": "th1"}, "model": "gpt-6.3-astra"}}),
-    )
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th1"},
+        "model": "gpt-6.3-astra",
+        "modelProvider": "openai"
+    }}))
     .await;
     let turn = fake.hear().await;
     assert_eq!(turn["method"], "turn/start");
@@ -2552,12 +2554,19 @@ async fn new_session_names_itself_via_isolated_codex_exec() {
 
     // Verify isolation of the spawned `codex exec` call.
     let log = std::fs::read_to_string(&record).unwrap();
-    assert!(log.contains(
-        "ARGS=exec --ephemeral --skip-git-repo-check --sandbox read-only --model gpt-6-luna"
-    ));
+    let args_line = log
+        .lines()
+        .find(|l| l.starts_with("ARGS="))
+        .expect("ARGS line");
     assert!(
-        !log.contains("ARGS=.*Explain Rust lifetimes"),
-        "prompt must not be in argv"
+        args_line.contains(
+            "ARGS=exec --ephemeral --skip-git-repo-check --sandbox read-only --model gpt-6-luna"
+        ),
+        "{args_line}"
+    );
+    assert!(
+        !args_line.contains("Explain Rust lifetimes"),
+        "prompt must not be in argv: {args_line}"
     );
     assert!(log.contains("CWD_COUNT=0"), "empty cwd: {log}");
     assert!(log.contains("STDIN=Write a short 2 to 6 word title"));
@@ -2599,15 +2608,47 @@ async fn new_session_names_itself_via_isolated_codex_exec() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// D-215: A manual rename that arrives before the isolated naming call finishes wins, and a resumed
-// session is never auto-named.
+// D-215: A custom `modelProvider` fails closed (spawns no `codex exec`), a manual rename arriving
+// while naming is in flight wins, and a resumed session is never auto-named.
 #[tokio::test]
-async fn manual_rename_wins_and_resumed_session_is_not_auto_named() {
+async fn custom_provider_manual_rename_and_resumed_session_are_handled_safely() {
     let dir = std::env::temp_dir().join(format!("marmot-codex-test2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (program, record) = fake_codex_exec(&dir, "Generated Title");
 
+    // 1. Custom `modelProvider` ("azure") fails closed and spawns no naming call.
+    let (mut codex, mut fake) = connect().await;
+    codex.set_title_program(&program);
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m0", "Private query")).await.unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th0"}, "model": "gpt-6-luna", "modelProvider": "azure"
+    }}))
+    .await;
+    let turn = fake.hear().await;
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t0"}}}))
+        .await;
+    let _codex = driver.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !record.exists(),
+        "custom modelProvider must fail closed and spawn no naming call"
+    );
+
+    // 2. Manual rename arriving before the isolated naming call finishes wins, and resuming an
+    // existing session spawns no naming call.
     let (mut codex, mut fake) = connect().await;
     codex.set_title_program(&program);
 
@@ -2624,9 +2665,11 @@ async fn manual_rename_wins_and_resumed_session_is_not_auto_named() {
     fake.say(json!({"id": cm["id"], "result": {"data": []}}))
         .await;
     let ts = fake.hear().await;
-    fake.say(json!({"id": ts["id"], "result": {"thread": {"id": "th1"}, "model": "gpt-6-luna"}}))
-        .await;
-    // Manual rename arrives before the prompt finishes / naming call returns.
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th1"}, "model": "gpt-6-luna", "modelProvider": "openai"
+    }}))
+    .await;
+    // Manual rename arrives before the naming call's result is processed.
     fake.say(json!({"method": "thread/name/updated", "params": {
         "threadId": "th1", "threadName": "Manual Title"
     }}))
@@ -2657,9 +2700,9 @@ async fn manual_rename_wins_and_resumed_session_is_not_auto_named() {
     });
     let tr = fake.hear().await;
     assert_eq!(tr["method"], "thread/resume");
-    fake.say(
-        json!({"id": tr["id"], "result": {"thread": {"id": "old-th"}, "model": "gpt-6-luna"}}),
-    )
+    fake.say(json!({"id": tr["id"], "result": {
+        "thread": {"id": "old-th"}, "model": "gpt-6-luna", "modelProvider": "openai"
+    }}))
     .await;
     let turn2 = fake.hear().await;
     assert_eq!(turn2["method"], "turn/start");
@@ -2667,12 +2710,10 @@ async fn manual_rename_wins_and_resumed_session_is_not_auto_named() {
         .await;
     let _codex = driver.await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let invocations = std::fs::read_to_string(&record)
-        .map(|s| s.matches("\n---\n").count())
-        .unwrap_or(0);
+    let log = std::fs::read_to_string(&record).unwrap_or_default();
     assert!(
-        invocations <= 1,
-        "resumed session must not spawn a naming call: {invocations}"
+        !log.contains("Continue old work"),
+        "resumed session must not spawn a naming call: {log}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

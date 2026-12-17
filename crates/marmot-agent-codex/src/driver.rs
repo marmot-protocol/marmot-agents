@@ -301,6 +301,8 @@ pub struct Codex {
     title_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Real threads that should not be auto-named (already attempted or opened via `thread/resume`).
     title_attempted: HashSet<String>,
+    /// `modelProvider` reported by Codex for each thread, used to fail closed on custom providers.
+    thread_providers: HashMap<String, String>,
 }
 
 impl Drop for Codex {
@@ -383,6 +385,7 @@ impl Codex {
             title_rx,
             title_tasks: Vec::new(),
             title_attempted: HashSet::new(),
+            thread_providers: HashMap::new(),
         };
         let id = codex.id();
         codex.queue(&initialize(id), None);
@@ -689,7 +692,17 @@ impl Codex {
         let mut settles = Vec::new();
         let mut refused_stop = None;
         match purpose {
-            Purpose::Plain => {}
+            Purpose::Plain => {
+                if !refused
+                    && let Some(tid) = message["result"]["thread"]["id"].as_str()
+                    && let Some(provider) = message["result"]["modelProvider"]
+                        .as_str()
+                        .or_else(|| message["result"]["thread"]["modelProvider"].as_str())
+                {
+                    self.thread_providers
+                        .insert(tid.to_string(), provider.to_string());
+                }
+            }
             Purpose::ModelList => {
                 self.models_listed = true;
                 if !refused
@@ -1634,6 +1647,11 @@ impl Codex {
         let Some(target) = c.translator.session().map(String::from) else {
             return;
         };
+        // Fail closed: only run isolated `codex exec` when the thread uses Codex's built-in
+        // `openai` provider, so a custom provider/gateway's messages never fall back to OpenAI.
+        if self.thread_providers.get(&target).map(String::as_str) != Some("openai") {
+            return;
+        }
         if c.translator.has_title() || !self.title_attempted.insert(target.clone()) {
             return;
         }
@@ -1887,9 +1905,6 @@ impl Driver for Codex {
         self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
             .await?;
         self.maybe_name_session(&chat, &prompt.text);
-        if !self.unwritten.is_empty() && self.flush_in_time().await.is_err() {
-            self.stopped();
-        }
         Ok(())
     }
 
@@ -2044,10 +2059,24 @@ async fn run_isolated_codex_title(program: &str, model: &str, prompt: &str) -> O
     create_private_dir(&home).ok()?;
     create_private_dir(&cwd).ok()?;
 
-    // Carry over only Codex's auth file (never host `config.toml`, MCP servers, or `AGENTS.md`).
+    // Fail closed if host env or `config.toml` routes OpenAI traffic to a custom provider or base
+    // URL: the isolated config intentionally omits host settings and must not fall back to OpenAI.
+    if std::env::var_os("OPENAI_BASE_URL").is_some() {
+        return None;
+    }
     let src_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+    if let Some(cfg_path) = src_home.as_ref().map(|h| h.join("config.toml"))
+        && cfg_path.exists()
+    {
+        let Ok(cfg) = std::fs::read_to_string(&cfg_path) else {
+            return None;
+        };
+        if cfg.contains("model_provider") || cfg.contains("base_url") {
+            return None;
+        }
+    }
     if let Some(auth) = src_home.map(|h| h.join("auth.json"))
         && auth.is_file()
     {
