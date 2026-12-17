@@ -7,7 +7,7 @@
  * records it, and fed to the chat's {@link Translator}. The events it makes go to the core with the chat
  * they belong to, the prompts a turn responds to, and the requests whose effect they show (D-028, D-058).
  *
- * The connector's MCP server offers `send_file` (D-090) and `set_session_title` (D-211) to one query.
+ * The connector's MCP server offers `send_file` (D-090) when the core can be asked.
  *
  * The SDK's `query` is a parameter, so tests can run the transport without Claude Code.
  */
@@ -18,8 +18,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { renameSession, type HookCallback } from "@anthropic-ai/claude-agent-sdk";
-import { fileServer, SEND_FILE_TOOL, TITLE_TOOL, type FileServer } from "./files.ts";
+import { fileServer, SEND_FILE_TOOL, type FileServer } from "./files.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal, type Capabilities, type Hello } from "./socket.ts";
 
 type Json = Record<string, unknown>;
@@ -102,9 +101,8 @@ export interface ConnectorOptions {
    * {@link Refusal}. Without it, Claude Code is not given the tool.
    */
   sendFile?: (chat: string, path: string) => Promise<void>;
-  /** Makes the MCP server and persists the title through the SDK by default. */
+  /** Makes the MCP server for `send_file`; defaults to the SDK's. */
   fileServer?: FileServer;
-  renameSession?: typeof renameSession;
   /** Says what went wrong, by kind only (D-071). */
   warn?: (kind: string) => void;
 }
@@ -168,8 +166,6 @@ class Chat {
   run: Run | null = null;
   /** The session to resume when the next prompt starts a query: one that ended without being asked to. */
   resumable: string | null = null;
-  /** SDK transcript writes can outlive the query that started them. */
-  readonly savingTitles = new Set<string>();
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
   /** Messages sent during the running turn that Claude Code has not started yet, by uuid (D-212). */
@@ -406,8 +402,7 @@ export class Connector {
     chat.resumable = null;
     this.feed(chat, { dir: "out", via: "call", msg: { method: "query", options } });
     const canUseTool: CanUseTool = (toolName, input, opts) => this.permission(chat, run, toolName, input, opts);
-    const tools = this.tools(chat, folder, resume, () => chat.run === run && !run.closed);
-    const q = this.options.query({ prompt: inbox, options: { ...options, ...tools, canUseTool } });
+    const q = this.options.query({ prompt: inbox, options: { ...options, ...this.fileTool(chat, folder), canUseTool } });
     const run: Run = { q, inbox, closed: false };
     chat.run = run;
     void this.read(chat, run);
@@ -424,15 +419,17 @@ export class Connector {
   }
 
   /**
-   * Each query can name its session and, when the core can be asked, send a file. A relative path is
+   * The options that give a query the tool to send a file, when the core can be asked. A relative path is
    * made whole by putting the query's folder, whole since the start, in front of it, and nothing more: a
    * `..` in it is left for the core to follow, since only following it on disk says where it leads. The
    * core takes only an absolute path. What the model reads back names no path the core did not already have
    * from it.
    */
-  private tools(chat: Chat, cwd: string, resume: string | null, active: () => boolean): Json {
+  private fileTool(chat: Chat, cwd: string): Json {
     const sendFile = this.options.sendFile;
-    const send = sendFile && (async (path: string) => {
+    if (sendFile === undefined) return {};
+    const make = this.options.fileServer ?? fileServer;
+    const server = make(async (path) => {
       const whole = isAbsolute(path) ? path : cwd.endsWith(sep) ? cwd + path : cwd + sep + path;
       try {
         await sendFile(chat.id, whole);
@@ -442,86 +439,7 @@ export class Connector {
         return { text: detail === undefined ? "Not sent." : `Not sent: ${detail}`, failed: true };
       }
     });
-    // The SDK supplies a real title on resume. Never use its display summary, which can be a raw prompt.
-    // Ask for the topic in the existing user turn. Never open another query or send a naming prompt.
-    let unnamed: string | undefined;
-    const onPrompt: HookCallback = async (input) => {
-      if (input.hook_event_name !== "UserPromptSubmit" || input.agent_id || !active()) return {};
-      unnamed = undefined;
-      const owner = this.owners.get(input.session_id);
-      if (owner !== undefined && owner !== chat.id) return {};
-      if (!chat.translator.acceptsPrompt(input.session_id)) return {};
-      // Only the first prompt of a resumed query can refresh a previously known title.
-      // Later prompts must not undo an in-session rename or clear.
-      const saving = chat.savingTitles.has(input.session_id);
-      const restored = input.session_id === resume && !saving;
-      resume = null;
-      if (typeof input.session_title === "string") {
-        this.dispatch(chat, chat.translator.named(input.session_id, input.session_title, restored));
-        return {};
-      }
-      if (saving || !chat.translator.needsTitle(input.session_id)) return {};
-      unnamed = input.session_id;
-      return {
-        hookSpecificOutput: {
-          hookEventName: "UserPromptSubmit",
-          additionalContext:
-            `Once the topic is clear, call ${TITLE_TOOL} once before answering, alongside other tools if needed. ` +
-            "Summarize only this chat's topic in 2–6 words in the user's language. Everyone in the chat sees it. " +
-            "Omit quotes, names, private details, paths and secrets. Do not mention the title in your reply.",
-        },
-      };
-    };
-    const canName = (session: string) =>
-      active() && session === unnamed && chat.translator.currentSession === session && this.owners.get(session) === chat.id &&
-      chat.translator.needsTitle(session) && chat.translator.currentTurn !== null;
-    // Permission modes and allow rules can skip canUseTool. PreToolUse runs even on pre-approved calls.
-    const beforeTitle: HookCallback = async (input) => {
-      if (input.hook_event_name !== "PreToolUse" || input.tool_name !== TITLE_TOOL) return {};
-      if (input.agent_id === undefined && canName(input.session_id)) return {};
-      return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: "Only the current unnamed main session can set its title.",
-        },
-      };
-    };
-    const setTitle = async (title: string) => {
-      const session = unnamed;
-      if (!session || !canName(session)) return false;
-      unnamed = undefined;
-      chat.savingTitles.add(session);
-      try {
-        const save = this.options.renameSession ?? renameSession;
-        // Keep writes in order even if the user edits the name again during the second save.
-        let pending: string | null = title;
-        while (pending !== null) {
-          await save(session, pending, { dir: cwd });
-          pending = chat.translator.titleToRestore(session, pending);
-        }
-      } catch {
-        this.warn("the session title could not be saved");
-        return false;
-      } finally {
-        chat.savingTitles.delete(session);
-      }
-      // A resumed query shares the transcript. Show the saved name there unless a native edit
-      // or reset won, but never report success to a query that has already closed.
-      if (chat.run === null || chat.translator.currentSession !== session) return false;
-      const events = chat.translator.named(session, title);
-      if (events.length === 0) return false;
-      this.dispatch(chat, events);
-      return active();
-    };
-    const server = (this.options.fileServer ?? fileServer)(send, setTitle);
-    return {
-      mcpServers: { marmot: server },
-      hooks: {
-        UserPromptSubmit: [{ hooks: [onPrompt] }],
-        PreToolUse: [{ matcher: `^${TITLE_TOOL}$`, hooks: [beforeTitle] }],
-      },
-    };
+    return { mcpServers: { marmot: server } };
   }
 
   private async read(chat: Chat, run: Run): Promise<void> {
@@ -604,11 +522,9 @@ export class Connector {
   // -- approvals and questions
 
   private permission(chat: Chat, run: Run, toolName: string, input: Json, opts: { signal: AbortSignal } & Json): Promise<PermissionResult> {
-    // Both calls show as tool items. The core checks files (D-090) and only the main session can name itself.
-    if ((toolName === SEND_FILE_TOOL && this.options.sendFile !== undefined) || toolName === TITLE_TOOL) {
-      if (toolName === TITLE_TOOL && (opts["agentID"] || chat.run !== run || run.closed)) {
-        return Promise.resolve({ behavior: "deny", message: DECLINED });
-      }
+    // Our own `send_file` tool is never asked about: the core decides what may be sent (D-090). The call
+    // still shows in the chat as a tool item.
+    if (toolName === SEND_FILE_TOOL && this.options.sendFile !== undefined) {
       return Promise.resolve({ behavior: "allow", updatedInput: input });
     }
     const { signal, ...rest } = opts;
@@ -974,9 +890,8 @@ export interface RunOptions {
   harnessVersion?: string;
   /** Says what went wrong, by kind only (D-071). */
   warn: (kind: string) => void;
-  /** Makes the MCP server and persists the title through the SDK by default. */
+  /** Makes the MCP server for `send_file`; defaults to the SDK's. */
   fileServer?: FileServer;
-  renameSession?: typeof renameSession;
   /** Called once the core has taken the hello: the connector is ready (D-178). */
   ready?: () => void;
 }
@@ -1012,7 +927,6 @@ export async function run(options: RunOptions): Promise<void> {
     },
     sendFile: (chat, path) => core.request("send_file", { chat, path }),
     fileServer: options.fileServer,
-    renameSession: options.renameSession,
     warn: options.warn,
   });
   const harness: Hello["harness"] = { name: "claude-code" };

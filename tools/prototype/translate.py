@@ -705,8 +705,6 @@ class Codex(Translator):
 
     def response(self, m):
         method, owner = self.pending.pop(("c", m.get("id")), (None, None))
-        if method == "thread/name/set":
-            return self.skip("the driver answers the naming tool")
         if "error" in m:
             self.starts = [s for s in self.starts if s[0] != m.get("id")]  # that request starts no turn
             err = m["error"] or {}
