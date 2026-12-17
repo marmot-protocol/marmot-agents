@@ -556,23 +556,21 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
     let world = World::new("[connector]\n").await;
     world.runtime.start().await.unwrap();
 
-    // Stand-in Blossom server that accepts PUT immediately and holds GET until released.
-    let release = Arc::new(tokio::sync::Notify::new());
-    let get_started = Arc::new(tokio::sync::Notify::new());
+    // Stand-in Blossom server that accepts PUT immediately and holds GET while the gate is closed.
+    let (allow_gets_tx, allow_gets_rx) = tokio::sync::watch::channel(false);
+    let (get_started_tx, mut get_started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let slow_blossom = {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let serve_base = base.clone();
         let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let release = release.clone();
-        let get_started = get_started.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let serve_base = serve_base.clone();
                 let blobs = blobs.clone();
-                let release = release.clone();
-                let get_started = get_started.clone();
+                let mut allow_gets_rx = allow_gets_rx.clone();
+                let get_started_tx = get_started_tx.clone();
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -619,10 +617,8 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
                             (201, "application/json", desc.to_string().into_bytes())
                         }
                         "GET" => {
-                            // The test can release this GET as soon as it hears it started.
-                            let released = release.notified();
-                            get_started.notify_one();
-                            released.await;
+                            let _ = get_started_tx.send(path.to_string());
+                            let _ = allow_gets_rx.wait_for(|&open| open).await;
                             let hash = path.trim_start_matches('/').split('.').next().unwrap_or("");
                             match blobs.lock().unwrap().get(hash) {
                                 Some(b) => (200, "application/octet-stream", b.clone()),
@@ -689,9 +685,10 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(15), get_started.notified())
+    let slow_path = tokio::time::timeout(std::time::Duration::from_secs(15), get_started_rx.recv())
         .await
-        .expect("download started");
+        .expect("download started")
+        .expect("server still running");
 
     // While chat_a's download is stalled, a mentioned prompt in chat_b still arrives immediately.
     let agent_npub = marmot_app::npub_for_account_id(&world.agent).unwrap();
@@ -716,8 +713,8 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
     })
     .await;
 
-    // Now release chat_a's download and verify it arrives with its bytes intact.
-    release.notify_waiters();
+    // Now open the Blossom gate and verify chat_a's download arrives with its bytes intact.
+    allow_gets_tx.send_replace(true);
     eventually(|| {
         received
             .lock()
@@ -732,8 +729,10 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
 
     core.stop().await;
 
-    // Stopping the core while a download is stalled leaves the group's read mark before that
-    // message so the next core delivers it once started (D-180, D-197).
+    // Close the gate again so the next upload stalls under core2. Stopping the core while a
+    // download is stalled leaves the group's read mark before that message so the next core
+    // delivers it once started (D-180, D-197).
+    allow_gets_tx.send_replace(false);
     let received_after = Arc::new(Mutex::new(Vec::new()));
     let core2 = world.start(Receiver {
         received: received_after.clone(),
@@ -759,24 +758,29 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(15), get_started.notified())
-        .await
-        .expect("second download started");
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while let Some(path) = get_started_rx.recv().await {
+            if path != slow_path {
+                return Some(path);
+            }
+        }
+        None
+    })
+    .await
+    .expect("second download started")
+    .expect("server still running");
     core2.stop().await;
     assert!(
         received_after.lock().unwrap().is_empty(),
         "stalled download was aborted on stop without delivering"
     );
 
-    // Start core3 and release the Blossom server: the unread message is delivered cleanly.
+    // Start core3 and open the Blossom gate: the unread message is delivered cleanly.
     let received_third = Arc::new(Mutex::new(Vec::new()));
     let core3 = world.start(Receiver {
         received: received_third.clone(),
     });
-    tokio::time::timeout(std::time::Duration::from_secs(15), get_started.notified())
-        .await
-        .expect("restarted core retried download");
-    release.notify_waiters();
+    allow_gets_tx.send_replace(true);
     eventually(|| {
         received_third
             .lock()
