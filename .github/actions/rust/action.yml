@@ -78,12 +78,8 @@ runs:
           [ -d "${profile}" ] || continue
           for crate in crates/*/; do
             name="$(basename "${crate}")"
-            lib="${name//-/_}"
-            rm -rf "${profile}/.fingerprint/${name}-"* "${profile}/build/${name}-"*
-            rm -f "${profile}/deps/lib${lib}-"* "${profile}/deps/${lib}-"*
+            rm -rf "${profile}/build/${name}"
           done
-          # Test programs: executables with no extension. The libraries have one.
-          find "${profile}/deps" -maxdepth 1 -type f -perm -u+x ! -name '*.*' -delete
           # The workspace's programs, and what the tests left.
           find "${profile}" -maxdepth 1 -type f -delete
           rm -rf "${profile}/incremental" "${profile}/examples"
