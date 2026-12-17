@@ -619,8 +619,10 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
                             (201, "application/json", desc.to_string().into_bytes())
                         }
                         "GET" => {
+                            // The test can release this GET as soon as it hears it started.
+                            let released = release.notified();
                             get_started.notify_one();
-                            release.notified().await;
+                            released.await;
                             let hash = path.trim_start_matches('/').split('.').next().unwrap_or("");
                             match blobs.lock().unwrap().get(hash) {
                                 Some(b) => (200, "application/octet-stream", b.clone()),
