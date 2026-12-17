@@ -173,9 +173,8 @@ class Chat {
   cwd = "";
   /** First non-slash prompt waiting for a one-shot title call once session and model are known (D-215). */
   pendingTitle: { prompt: string; cwd: string } | null = null;
-  /** Sessions that already had a one-shot naming attempt, and sessions opened via `resume` (D-215). */
+  /** Sessions that should not be auto-named (already attempted or opened via `resume`, D-215). */
   readonly titleAttempted = new Set<string>();
-  readonly resumedSessions = new Set<string>();
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
   /** Messages sent during the running turn that Claude Code has not started yet, by uuid (D-212). */
@@ -352,7 +351,7 @@ export class Connector {
       const sid = chat.translator.currentSession;
       if (
         startingFresh ||
-        (sid !== null && !chat.translator.hasTitle && !chat.titleAttempted.has(sid) && !chat.resumedSessions.has(sid))
+        (sid !== null && !chat.translator.hasTitle && !chat.titleAttempted.has(sid))
       ) {
         chat.pendingTitle = { prompt: rawText, cwd: chat.cwd };
       }
@@ -472,7 +471,7 @@ export class Connector {
     chat.resumable = null;
     chat.cwd = folder;
     if (resume !== null) {
-      chat.resumedSessions.add(resume);
+      chat.titleAttempted.add(resume);
       chat.pendingTitle = null;
     }
     this.feed(chat, { dir: "out", via: "call", msg: { method: "query", options } });
@@ -606,7 +605,7 @@ export class Connector {
     const sid = chat.translator.currentSession;
     if (pending === null || model === null || chat.run === null || sid === null) return;
     chat.pendingTitle = null;
-    if (chat.translator.hasTitle || chat.resumedSessions.has(sid) || chat.titleAttempted.has(sid)) return;
+    if (chat.translator.hasTitle || chat.titleAttempted.has(sid)) return;
     chat.titleAttempted.add(sid);
     void this.runTitleQuery(chat, sid, pending.prompt, pending.cwd, model);
   }
@@ -669,6 +668,7 @@ export class Connector {
       await (this.options.renameSession ?? renameSession)(sessionId, title, { dir: cwd });
     } catch {
       this.warn("the session title could not be saved");
+      return;
     }
     if (chat.run === null || chat.translator.currentSession !== sessionId || chat.translator.hasTitle) return;
     this.dispatch(chat, chat.translator.setTitle(sessionId, title));

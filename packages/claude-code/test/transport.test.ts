@@ -164,11 +164,6 @@ class FakeCore {
   event(where: (e: Json) => boolean): Json | undefined {
     return this.events.find(where);
   }
-  /** Optional `supportedModels()` result, when a test wants to advertise models (D-215). */
-  models: unknown[] | undefined;
-  supportedModels(): Promise<unknown> {
-    return Promise.resolve(this.models ?? []);
-  }
   close(): void {
     this.socket?.destroy();
     this.server.close();
@@ -1146,6 +1141,30 @@ test("native session_title_changed wins over one-shot naming and resumed session
     resumed.say({ ...init("u2"), session_id: "s-old" });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(queries.length, 3, "resumed session must not launch a title query");
+  } finally {
+    await done();
+  }
+});
+
+test("a failed renameSession discards the one-shot title without editing the session item (D-215)", async () => {
+  const { core, queries, warnings, done } = await start("/project", false, {
+    models: [{ value: "haiku", resolvedModel: "claude-haiku-5-5", supportsThinkingOff: false }],
+    renameSession: async () => {
+      throw new Error("disk full");
+    },
+  });
+  try {
+    await core.request("prompt", { ...PROMPT, text: "Check the logs" });
+    const main = queries[0]!;
+    main.say(init("u1"));
+    await until(() => queries.length === 2, "one-shot title query");
+
+    const titleQ = queries[1]!;
+    titleQ.say({ type: "assistant", message: { content: [{ type: "text", text: "Log Check" }] } });
+    titleQ.close();
+
+    await until(() => warnings.includes("the session title could not be saved"), "warning logged");
+    assert.deepEqual(sessionTitles(core), [undefined], "failed rename must not publish a title edit");
   } finally {
     await done();
   }

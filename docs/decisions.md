@@ -5230,9 +5230,12 @@ that harness (`luna`/`mini`/`spark`/`nano` from Codex's `model/list`; `haiku` fr
 `supportedModels()`), passing only an excerpt of that first message (at most 800 characters) and asking for
 a short 2–6 word topic in the user's language with no quotes, punctuation, paths, or private details.
 
-- **Codex** runs an `ephemeral: true`, tool-less `thread/start` and low-effort `turn/start` on its existing
-  `codex app-server` process. If the user's thread is still current and unnamed when the call finishes, the
-  driver calls `thread/name/set`, and Codex's `thread/name/updated` updates the session item ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
+- **Codex** runs an `ephemeral: true` `thread/start` with `sandbox: "read-only"`, `approvalPolicy: "untrusted"`,
+  overridden `baseInstructions`, `config` disabling `mcp_servers` and shell tools, and a low-effort
+  `turn/start` (20-second timeout; immediately interrupted and discarded if any tool item starts) on its
+  existing `codex app-server` process. If the user's thread is still current and unnamed when the call
+  finishes, the driver calls `thread/name/set`, and Codex's `thread/name/updated` updates the session item
+  ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
 - **Claude Code** runs a separate `query()` with `persistSession: false`, `tools: []`, `maxTurns: 1`, and
   `settingSources: []` (disabling thinking when the chosen model supports `supportsThinkingOff`), with a
   20-second timeout. If the session is still current and unnamed when it finishes, the driver calls

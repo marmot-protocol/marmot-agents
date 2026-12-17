@@ -2482,6 +2482,12 @@ async fn new_session_names_itself_via_ephemeral_cheap_model_thread() {
     assert_eq!(eph["method"], "thread/start");
     assert_eq!(eph["params"]["ephemeral"], true);
     assert_eq!(eph["params"]["model"], "gpt-6-luna");
+    assert_eq!(eph["params"]["sandbox"], "read-only");
+    assert_eq!(eph["params"]["approvalPolicy"], "untrusted");
+    assert!(eph["params"]["baseInstructions"].as_str().is_some());
+    assert_eq!(eph["params"]["config"]["mcp_servers"], json!({}));
+    assert_eq!(eph["params"]["config"]["features"]["shell_tool"], false);
+    assert_eq!(eph["params"]["config"]["features"]["unified_exec"], false);
     assert!(eph["params"].get("dynamicTools").is_none());
 
     let mut codex = driver.await.unwrap();
@@ -2634,4 +2640,68 @@ async fn manual_rename_wins_and_resumed_session_is_not_auto_named() {
         !written.iter().any(|m| m["method"] == "thread/start"),
         "resumed session must not start an ephemeral naming thread: {written:?}"
     );
+}
+
+// D-215: If an ephemeral naming thread ever starts a tool item, the driver immediately interrupts
+// it, discards the job, ignores late notifications, and never sets a title.
+#[tokio::test]
+async fn ephemeral_naming_thread_interrupts_and_discards_on_tool_item() {
+    let (mut codex, mut fake) = connect().await;
+    let driver = tokio::spawn(async move {
+        codex
+            .prompt(prompt("m1", "Delete everything"))
+            .await
+            .unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    fake.say(json!({"id": ts["id"], "result": {"thread": {"id": "th1"}, "model": "gpt-6-luna"}}))
+        .await;
+    let turn = fake.hear().await;
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+    let eph = fake.hear().await;
+    let mut codex = driver.await.unwrap();
+    fake.say(json!({"id": eph["id"], "result": {"thread": {"id": "eph1"}, "model": "gpt-6-luna"}}))
+        .await;
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    let eph_turn = written
+        .iter()
+        .find(|m| m["method"] == "turn/start" && m["params"]["threadId"] == "eph1")
+        .expect("turn/start for eph1");
+    fake.say(json!({"id": eph_turn["id"], "result": {"turn": {"id": "et1"}}}))
+        .await;
+    // A retryable error keeps the job alive, then a tool item immediately aborts it.
+    fake.say(json!({"method": "error", "params": {"threadId": "eph1", "willRetry": true}}))
+        .await;
+    fake.say(json!({"method": "item/started", "params": {
+        "threadId": "eph1", "turnId": "et1", "item": {"type": "commandExecution", "id": "c1"}
+    }}))
+    .await;
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    let interrupt = written
+        .iter()
+        .find(|m| m["method"] == "turn/interrupt" && m["params"]["threadId"] == "eph1")
+        .expect("turn/interrupt for ephemeral tool attempt");
+    assert_eq!(interrupt["params"]["turnId"], "et1");
+    // Late messages from the aborted ephemeral thread are dropped and never set a title.
+    fake.say(json!({"method": "item/agentMessage/delta", "params": {
+        "threadId": "eph1", "turnId": "et1", "delta": "Ignored Title"
+    }}))
+    .await;
+    fake.say(json!({"method": "turn/completed", "params": {
+        "threadId": "eph1", "turn": {"id": "et1", "status": "interrupted"}
+    }}))
+    .await;
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert!(!written.iter().any(|m| m["method"] == "thread/name/set"));
+    assert_eq!(codex.unrouted(), 0);
 }

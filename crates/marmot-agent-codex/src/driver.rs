@@ -215,17 +215,26 @@ struct TitleJob {
     target: String,
     prompt: String,
     text: String,
+    turn_id: Option<String>,
+    deadline: tokio::time::Instant,
 }
 
 /// A driver-internal JSON-RPC request for out-of-band session naming (D-215).
 enum TitleRequest {
     Start(TitleJob),
     Turn(String),
+    Interrupt,
     SetName,
 }
 
 /// Cap on bytes accumulated from an ephemeral naming thread's reply.
 const TITLE_TEXT_CAP: usize = 512;
+
+/// How long an ephemeral naming turn may run before being interrupted and dropped (D-215).
+const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Cap on finished ephemeral thread ids retained to drop late notifications.
+const TITLE_FINISHED_CAP: usize = 64;
 
 /// A message for a thread no chat has had, held until something names the thread.
 struct Held {
@@ -301,14 +310,18 @@ pub struct Codex {
     unrouted: u64,
     /// Cheapest fast model from `model/list`, used for one-shot session naming (D-215).
     title_model: Option<String>,
+    /// Whether `model/list` has returned at least once.
+    models_listed: bool,
+    /// First prompts waiting for `model/list` before starting a naming job (D-215).
+    pending_titles: Vec<(ChatId, String, String)>,
     /// Out-of-band naming requests waiting for a JSON-RPC reply (D-215).
     title_requests: HashMap<i64, TitleRequest>,
     /// Active ephemeral naming threads, keyed by ephemeral thread id (D-215).
     title_threads: HashMap<String, TitleJob>,
-    /// Real threads that already had a one-shot naming attempt (D-215).
+    /// Finished/aborted ephemeral thread ids whose late notifications should be ignored.
+    title_finished: VecDeque<String>,
+    /// Real threads that should not be auto-named (already attempted or opened via `thread/resume`).
     title_attempted: HashSet<String>,
-    /// Real threads opened via `thread/resume`, which are never auto-named (D-215).
-    resumed_sessions: HashSet<String>,
 }
 
 impl Codex {
@@ -368,10 +381,12 @@ impl Codex {
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
             title_model: None,
+            models_listed: false,
+            pending_titles: Vec::new(),
             title_requests: HashMap::new(),
             title_threads: HashMap::new(),
+            title_finished: VecDeque::new(),
             title_attempted: HashSet::new(),
-            resumed_sessions: HashSet::new(),
         };
         let id = codex.id();
         codex.queue(&initialize(id), None);
@@ -598,10 +613,12 @@ impl Codex {
     fn route(&mut self, line: &str) {
         let message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if message.get("method").is_some() {
+            self.expire_title_jobs();
             let thread = thread_of(line);
             let thread = thread.as_deref();
             if let Some(t) = thread
-                && self.title_threads.contains_key(t)
+                && (self.title_threads.contains_key(t)
+                    || self.title_finished.iter().any(|f| f == t))
             {
                 self.handle_title_notification(t, &message);
                 return;
@@ -678,11 +695,16 @@ impl Codex {
         match purpose {
             Purpose::Plain => {}
             Purpose::ModelList => {
+                self.models_listed = true;
                 if !refused
                     && self.title_model.is_none()
                     && let Some(data) = message["result"]["data"].as_array()
                 {
                     self.title_model = crate::send::pick_title_model(data);
+                }
+                let pending = std::mem::take(&mut self.pending_titles);
+                for (chat, target, prompt_text) in pending {
+                    self.start_title_job(&chat, target, &prompt_text);
                 }
             }
             Purpose::Prompt(_, None) if refused => {
@@ -1353,8 +1375,10 @@ impl Codex {
             return;
         }
         self.gone = true;
+        self.pending_titles.clear();
         self.title_requests.clear();
         self.title_threads.clear();
+        self.title_finished.clear();
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
             let c = self.chats.get_mut(&chat).expect("a chat");
@@ -1595,41 +1619,46 @@ impl Codex {
         {
             c.folder = folder.map(Path::to_path_buf);
             if let Some(wanted) = session {
-                self.resumed_sessions.insert(wanted.to_string());
+                self.title_attempted.insert(wanted.to_string());
             }
         }
         picked
     }
 
-    /// Starts an out-of-band ephemeral thread to name a brand-new unnamed session from its first
-    /// non-slash prompt (D-215). Never touches the user's thread or blocks the prompt.
+    /// Starts (or queues until `model/list` replies) an out-of-band ephemeral thread to name a
+    /// brand-new unnamed session from its first non-slash prompt (D-215).
     fn maybe_name_session(&mut self, chat: &ChatId, prompt_text: &str) {
         if prompt_text.trim().is_empty() || prompt_text.starts_with('/') {
             return;
         }
-        let Some(model) = self.title_model.clone() else {
-            return;
-        };
         let Some(c) = self.chats.get(chat) else {
             return;
         };
         let Some(target) = c.translator.session().map(String::from) else {
             return;
         };
-        if c.translator.has_title()
-            || self.resumed_sessions.contains(&target)
-            || !self.title_attempted.insert(target.clone())
-        {
+        if c.translator.has_title() || !self.title_attempted.insert(target.clone()) {
             return;
         }
-        let cwd = c
-            .folder
-            .as_deref()
-            .and_then(Path::to_str)
-            .or_else(|| (!self.setup.cwd.is_empty()).then_some(self.setup.cwd.as_str()))
-            .map(str::to_string);
+        if !self.models_listed {
+            self.pending_titles
+                .push((chat.clone(), target, prompt_text.to_string()));
+            return;
+        }
+        self.start_title_job(chat, target, prompt_text);
+    }
+
+    fn start_title_job(&mut self, chat: &ChatId, target: String, prompt_text: &str) {
+        let Some(model) = self.title_model.clone() else {
+            return;
+        };
+        if !self.still_unnamed(chat, &target) {
+            return;
+        }
+        let folder = self.chats.get(chat).and_then(|c| c.folder.clone());
+        let setup = self.setup_in(folder.as_deref());
         let id = self.id();
-        let frame = crate::send::ephemeral_thread_start(id, cwd.as_deref(), &model);
+        let frame = crate::send::ephemeral_thread_start(id, &setup, &model);
         self.title_requests.insert(
             id,
             TitleRequest::Start(TitleJob {
@@ -1637,9 +1666,43 @@ impl Codex {
                 target,
                 prompt: prompt_text.to_string(),
                 text: String::new(),
+                turn_id: None,
+                deadline: tokio::time::Instant::now() + TITLE_TIMEOUT,
             }),
         );
         self.queue(&frame, None);
+    }
+
+    /// Records an ephemeral thread id as finished so late notifications are ignored.
+    fn finish_title_thread(&mut self, ephemeral: &str) {
+        if !self.title_finished.iter().any(|t| t == ephemeral) {
+            self.title_finished.push_back(ephemeral.to_string());
+            while self.title_finished.len() > TITLE_FINISHED_CAP {
+                self.title_finished.pop_front();
+            }
+        }
+    }
+
+    /// Interrupts and drops any ephemeral naming job that exceeded `TITLE_TIMEOUT`.
+    fn expire_title_jobs(&mut self) {
+        let now = tokio::time::Instant::now();
+        let expired: Vec<String> = self
+            .title_threads
+            .iter()
+            .filter(|(_, job)| now >= job.deadline)
+            .map(|(ephemeral, _)| ephemeral.clone())
+            .collect();
+        for ephemeral in expired {
+            if let Some(job) = self.title_threads.remove(&ephemeral) {
+                if let Some(turn_id) = job.turn_id {
+                    let id = self.id();
+                    let frame = crate::send::title_turn_interrupt(id, &ephemeral, &turn_id);
+                    self.title_requests.insert(id, TitleRequest::Interrupt);
+                    self.queue(&frame, None);
+                }
+                self.finish_title_thread(&ephemeral);
+            }
+        }
     }
 
     /// Whether `target` is still `chat`'s active session and still has no title.
@@ -1663,6 +1726,7 @@ impl Codex {
                 // Discard any notification (such as `thread/started`) held before this reply.
                 self.held.retain(|h| h.thread != ephemeral);
                 if !self.still_unnamed(&job.chat, &job.target) {
+                    self.finish_title_thread(ephemeral);
                     return;
                 }
                 let turn_id = self.id();
@@ -1675,9 +1739,14 @@ impl Codex {
             TitleRequest::Turn(ephemeral) => {
                 if refused {
                     self.title_threads.remove(&ephemeral);
+                    self.finish_title_thread(&ephemeral);
+                } else if let Some(turn_id) = message["result"]["turn"]["id"].as_str()
+                    && let Some(job) = self.title_threads.get_mut(&ephemeral)
+                {
+                    job.turn_id = Some(turn_id.to_string());
                 }
             }
-            TitleRequest::SetName => {}
+            TitleRequest::Interrupt | TitleRequest::SetName => {}
         }
     }
 
@@ -1687,7 +1756,39 @@ impl Codex {
             self.refuse_unrouted(&message["id"], Some(ephemeral));
             return;
         }
+        if !self.title_threads.contains_key(ephemeral) {
+            return; // late notification from a finished/aborted ephemeral thread
+        }
         match message["method"].as_str() {
+            Some("turn/started") => {
+                if let Some(turn_id) = message["params"]["turn"]["id"].as_str()
+                    && let Some(job) = self.title_threads.get_mut(ephemeral)
+                {
+                    job.turn_id = Some(turn_id.to_string());
+                }
+            }
+            Some("item/started") => {
+                let kind = message["params"]["item"]["type"].as_str().unwrap_or("");
+                if !matches!(kind, "agentMessage" | "userMessage" | "reasoning") {
+                    // Naming threads must never run tools; interrupt and discard immediately.
+                    let turn_id = message["params"]["turnId"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            self.title_threads
+                                .get(ephemeral)
+                                .and_then(|j| j.turn_id.clone())
+                        });
+                    self.title_threads.remove(ephemeral);
+                    self.finish_title_thread(ephemeral);
+                    if let Some(turn_id) = turn_id {
+                        let id = self.id();
+                        let frame = crate::send::title_turn_interrupt(id, ephemeral, &turn_id);
+                        self.title_requests.insert(id, TitleRequest::Interrupt);
+                        self.queue(&frame, None);
+                    }
+                }
+            }
             Some("item/agentMessage/delta") => {
                 if let Some(delta) = message["params"]["delta"].as_str()
                     && let Some(job) = self.title_threads.get_mut(ephemeral)
@@ -1716,6 +1817,7 @@ impl Codex {
                 let Some(job) = self.title_threads.remove(ephemeral) else {
                     return;
                 };
+                self.finish_title_thread(ephemeral);
                 if !self.still_unnamed(&job.chat, &job.target) {
                     return;
                 }
@@ -1726,8 +1828,9 @@ impl Codex {
                     self.queue(&frame, None);
                 }
             }
-            Some("error") => {
+            Some("error") if message["params"]["willRetry"].as_bool() != Some(true) => {
                 self.title_threads.remove(ephemeral);
+                self.finish_title_thread(ephemeral);
             }
             _ => {}
         }
