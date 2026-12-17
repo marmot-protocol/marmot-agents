@@ -549,6 +549,7 @@ export class Connector {
     this.dispatch(chat, events);
     // Nothing that run would have shown can come now: what still waits for it never settles, and the
     // prompts it took belong to no turn.
+    chat.pendingTitle = null;
     chat.prompts = [];
     chat.steered.clear();
     chat.turnPrompts.clear();

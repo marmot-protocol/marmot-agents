@@ -134,9 +134,10 @@ Drivers forward the harness's own session title when it supplies one
 Code, which do not emit automatic titles in headless mode, the driver names a brand-new unnamed session once
 with a separate, non-persisted one-shot call to the harness's cheapest fast model outside the user's thread
 ([D-215](../decisions.md#d-215-codex-and-claude-code-name-new-sessions-with-a-separate-ephemeral-call-to-a-cheap-model)):
-Codex runs an `ephemeral: true` thread on its existing `app-server` and saves the title with
-`thread/name/set`; Claude Code runs a `persistSession: false` Haiku `query()` and saves the title with
-`renameSession()`. OpenCode's driver asks for the first page of sessions in the working folder after a turn,
+Codex runs an isolated `codex exec --ephemeral` subprocess with a clean temporary `CODEX_HOME` (carrying
+only auth, with no inherited MCP servers, shell tools, apps, plugins, web search, or `AGENTS.md`) and saves
+the title with `thread/name/set`; Claude Code runs a `persistSession: false` Haiku `query()` and saves the
+title with `renameSession()`. OpenCode's driver asks for the first page of sessions in the working folder after a turn,
 when the session was recently active. Only the matching session can supply the title. A missing row or a
 failed lookup leaves the session alone. See
 [the harness checks](../reference/harness-messages.md#a-sessions-title).

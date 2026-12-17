@@ -132,6 +132,15 @@ async fn claude_code_replays_a_recorded_turn() {
     let double = Double::replay(&cassette()).await;
     let work = demo();
     let said = one_turn(&Model::double(&double), work.path()).await;
+    // The one-shot Haiku naming query runs in the background (D-215); wait briefly for its
+    // side request to hit the double so `all_used` does not race on a loaded runner.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if double.log().await.iter().any(|e| e["kind"] == "side") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let asked = double.all_answered().await;
     double.all_used(&cassette()).await;
     // The chat shows what the recorded model said last.

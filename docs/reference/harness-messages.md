@@ -854,8 +854,8 @@ Checked again on 2026-12-11 with scripted replies for OpenCode and Claude Code:
   `CLAUDE_CODE_SESSION_ATTENDED=1`, and `CLAUDE_CODE_ENTRYPOINT` (`sdk-ts`, `cli`, `claude-vscode`,
   `local-agent`, `claude-desktop`) produced no automatic `system / session_title_changed` (only
   `claude-desktop` emitted `system / post_turn_summary`). An isolated one-shot `query()` with
-  `persistSession: false`, `tools: []`, `maxTurns: 1` on Haiku and an `ephemeral: true` `thread/start` on
-  `codex app-server` with `gpt-6-luna` each returned a clean title in 2–3 seconds.
+  `persistSession: false`, `tools: []`, `maxTurns: 1` on Haiku and an isolated `codex exec --ephemeral`
+  subprocess with a clean temporary `CODEX_HOME` on `gpt-6-luna` each returned a clean title in 2–4 seconds.
 
 These checks used scripted sessions outside the recordings. The recordings contain no `session/list`. The
 table records the original checks from 2026-11-27.

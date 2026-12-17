@@ -64,6 +64,8 @@ enum Purpose {
     Plain,
     /// The model list, from which the driver also picks a cheap model for session naming (D-215).
     ModelList,
+    /// A `thread/name/set` sent from a completed one-shot title call; replies are ignored (D-215).
+    SetName,
     /// A prompt: a new turn, or, with the turn, one joined to a running turn.
     Prompt(MessageId, Option<String>),
     /// A control, settled by its effect or by Codex refusing it; with the effect, until the
@@ -209,32 +211,8 @@ impl Chat {
     }
 }
 
-/// An out-of-band ephemeral thread generating a short title for a new session (D-215).
-struct TitleJob {
-    chat: ChatId,
-    target: String,
-    prompt: String,
-    text: String,
-    turn_id: Option<String>,
-    deadline: tokio::time::Instant,
-}
-
-/// A driver-internal JSON-RPC request for out-of-band session naming (D-215).
-enum TitleRequest {
-    Start(TitleJob),
-    Turn(String),
-    Interrupt,
-    SetName,
-}
-
-/// Cap on bytes accumulated from an ephemeral naming thread's reply.
-const TITLE_TEXT_CAP: usize = 512;
-
-/// How long an ephemeral naming turn may run before being interrupted and dropped (D-215).
+/// How long an isolated `codex exec` naming call may run before being killed and dropped (D-215).
 const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Cap on finished ephemeral thread ids retained to drop late notifications.
-const TITLE_FINISHED_CAP: usize = 64;
 
 /// A message for a thread no chat has had, held until something names the thread.
 struct Held {
@@ -308,20 +286,29 @@ pub struct Codex {
     deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
+    /// Executable used to spawn isolated one-shot `codex exec` title calls (`None` in `connect`).
+    program: Option<String>,
     /// Cheapest fast model from `model/list`, used for one-shot session naming (D-215).
     title_model: Option<String>,
     /// Whether `model/list` has returned at least once.
     models_listed: bool,
     /// First prompts waiting for `model/list` before starting a naming job (D-215).
     pending_titles: Vec<(ChatId, String, String)>,
-    /// Out-of-band naming requests waiting for a JSON-RPC reply (D-215).
-    title_requests: HashMap<i64, TitleRequest>,
-    /// Active ephemeral naming threads, keyed by ephemeral thread id (D-215).
-    title_threads: HashMap<String, TitleJob>,
-    /// Finished/aborted ephemeral thread ids whose late notifications should be ignored.
-    title_finished: VecDeque<String>,
+    /// Channel carrying completed titles from isolated background `codex exec` tasks (D-215).
+    title_tx: tokio::sync::mpsc::UnboundedSender<(ChatId, String, String)>,
+    title_rx: tokio::sync::mpsc::UnboundedReceiver<(ChatId, String, String)>,
+    /// In-flight isolated title tasks, aborted on `stopped()` / `Drop`.
+    title_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Real threads that should not be auto-named (already attempted or opened via `thread/resume`).
     title_attempted: HashSet<String>,
+}
+
+impl Drop for Codex {
+    fn drop(&mut self) {
+        for task in self.title_tasks.drain(..) {
+            task.abort();
+        }
+    }
 }
 
 impl Codex {
@@ -342,7 +329,14 @@ impl Codex {
         };
         let mut codex = Self::connect(stdout, stdin, setup).await?;
         codex.child = Some(child);
+        codex.program = Some(program.to_string());
         Ok(codex)
+    }
+
+    /// Sets the executable used for isolated `codex exec` one-shot session naming (for tests).
+    #[doc(hidden)]
+    pub fn set_title_program(&mut self, program: impl Into<String>) {
+        self.program = Some(program.into());
     }
 
     /// Greets a Codex app server that is already running, over its output and input.
@@ -352,6 +346,7 @@ impl Codex {
         setup: Setup,
     ) -> io::Result<Self> {
         let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(output);
+        let (title_tx, title_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut codex = Self {
             reader: BufReader::new(output).lines(),
             writer: Box::new(input),
@@ -380,12 +375,13 @@ impl Codex {
             patience: PATIENCE,
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
+            program: None,
             title_model: None,
             models_listed: false,
             pending_titles: Vec::new(),
-            title_requests: HashMap::new(),
-            title_threads: HashMap::new(),
-            title_finished: VecDeque::new(),
+            title_tx,
+            title_rx,
+            title_tasks: Vec::new(),
             title_attempted: HashSet::new(),
         };
         let id = codex.id();
@@ -559,18 +555,30 @@ impl Codex {
         if self.gone {
             return false;
         }
-        if self.flush().await.is_err() {
-            self.stopped();
-            return false;
-        }
-        match self.reader.next_line().await {
-            Ok(Some(line)) => {
-                self.route(&line);
-                true
+        loop {
+            while let Ok((chat, target, title)) = self.title_rx.try_recv() {
+                self.apply_generated_title(&chat, &target, &title);
             }
-            Ok(None) | Err(_) => {
+            if self.flush().await.is_err() {
                 self.stopped();
-                false
+                return false;
+            }
+            tokio::select! {
+                line = self.reader.next_line() => {
+                    match line {
+                        Ok(Some(line)) => {
+                            self.route(&line);
+                            return true;
+                        }
+                        Ok(None) | Err(_) => {
+                            self.stopped();
+                            return false;
+                        }
+                    }
+                }
+                Some((chat, target, title)) = self.title_rx.recv() => {
+                    self.apply_generated_title(&chat, &target, &title);
+                }
             }
         }
     }
@@ -613,16 +621,8 @@ impl Codex {
     fn route(&mut self, line: &str) {
         let message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if message.get("method").is_some() {
-            self.expire_title_jobs();
             let thread = thread_of(line);
             let thread = thread.as_deref();
-            if let Some(t) = thread
-                && (self.title_threads.contains_key(t)
-                    || self.title_finished.iter().any(|f| f == t))
-            {
-                self.handle_title_notification(t, &message);
-                return;
-            }
             let calls_tool = message["method"] == "item/tool/call" && message.get("id").is_some();
             let to = thread.and_then(|t| self.whose(t));
             let to = to.or_else(|| thread.and_then(|t| self.started_under(&message, t)));
@@ -681,10 +681,6 @@ impl Codex {
             return;
         }
         let id = message["id"].as_i64();
-        if let Some(req) = id.and_then(|id| self.title_requests.remove(&id)) {
-            self.handle_title_reply(req, &message);
-            return;
-        }
         let Some((chat, who, purpose)) = id.and_then(|id| self.requests.remove(&id)) else {
             self.unrouted += 1;
             return;
@@ -707,6 +703,7 @@ impl Codex {
                     self.start_title_job(&chat, target, &prompt_text);
                 }
             }
+            Purpose::SetName => return,
             Purpose::Prompt(_, None) if refused => {
                 self.starting.remove(&id.expect("a numbered reply")); // no turn will start
             }
@@ -1376,9 +1373,9 @@ impl Codex {
         }
         self.gone = true;
         self.pending_titles.clear();
-        self.title_requests.clear();
-        self.title_threads.clear();
-        self.title_finished.clear();
+        for task in self.title_tasks.drain(..) {
+            task.abort();
+        }
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
             let c = self.chats.get_mut(&chat).expect("a chat");
@@ -1625,10 +1622,10 @@ impl Codex {
         picked
     }
 
-    /// Starts (or queues until `model/list` replies) an out-of-band ephemeral thread to name a
+    /// Starts (or queues until `model/list` replies) an isolated `codex exec` task to name a
     /// brand-new unnamed session from its first non-slash prompt (D-215).
     fn maybe_name_session(&mut self, chat: &ChatId, prompt_text: &str) {
-        if prompt_text.trim().is_empty() || prompt_text.starts_with('/') {
+        if self.program.is_none() || prompt_text.trim().is_empty() || prompt_text.starts_with('/') {
             return;
         }
         let Some(c) = self.chats.get(chat) else {
@@ -1649,60 +1646,34 @@ impl Codex {
     }
 
     fn start_title_job(&mut self, chat: &ChatId, target: String, prompt_text: &str) {
-        let Some(model) = self.title_model.clone() else {
+        let (Some(program), Some(model)) = (self.program.clone(), self.title_model.clone()) else {
             return;
         };
         if !self.still_unnamed(chat, &target) {
             return;
         }
-        let folder = self.chats.get(chat).and_then(|c| c.folder.clone());
-        let setup = self.setup_in(folder.as_deref());
+        self.title_tasks.retain(|t| !t.is_finished());
+        let tx = self.title_tx.clone();
+        let chat = chat.clone();
+        let prompt = crate::send::title_prompt(prompt_text);
+        self.title_tasks.push(tokio::spawn(async move {
+            if let Some(title) = run_isolated_codex_title(&program, &model, &prompt).await {
+                let _ = tx.send((chat, target, title));
+            }
+        }));
+    }
+
+    /// Persists a generated title via `thread/name/set` if `target` is still `chat`'s active
+    /// unnamed session (D-215).
+    fn apply_generated_title(&mut self, chat: &ChatId, target: &str, title: &str) {
+        if !self.still_unnamed(chat, target) {
+            return;
+        }
         let id = self.id();
-        let frame = crate::send::ephemeral_thread_start(id, &setup, &model);
-        self.title_requests.insert(
-            id,
-            TitleRequest::Start(TitleJob {
-                chat: chat.clone(),
-                target,
-                prompt: prompt_text.to_string(),
-                text: String::new(),
-                turn_id: None,
-                deadline: tokio::time::Instant::now() + TITLE_TIMEOUT,
-            }),
-        );
+        let frame = crate::send::thread_name_set(id, target, title);
+        self.requests
+            .insert(id, (chat.clone(), None, Purpose::SetName));
         self.queue(&frame, None);
-    }
-
-    /// Records an ephemeral thread id as finished so late notifications are ignored.
-    fn finish_title_thread(&mut self, ephemeral: &str) {
-        if !self.title_finished.iter().any(|t| t == ephemeral) {
-            self.title_finished.push_back(ephemeral.to_string());
-            while self.title_finished.len() > TITLE_FINISHED_CAP {
-                self.title_finished.pop_front();
-            }
-        }
-    }
-
-    /// Interrupts and drops any ephemeral naming job that exceeded `TITLE_TIMEOUT`.
-    fn expire_title_jobs(&mut self) {
-        let now = tokio::time::Instant::now();
-        let expired: Vec<String> = self
-            .title_threads
-            .iter()
-            .filter(|(_, job)| now >= job.deadline)
-            .map(|(ephemeral, _)| ephemeral.clone())
-            .collect();
-        for ephemeral in expired {
-            if let Some(job) = self.title_threads.remove(&ephemeral) {
-                if let Some(turn_id) = job.turn_id {
-                    let id = self.id();
-                    let frame = crate::send::title_turn_interrupt(id, &ephemeral, &turn_id);
-                    self.title_requests.insert(id, TitleRequest::Interrupt);
-                    self.queue(&frame, None);
-                }
-                self.finish_title_thread(&ephemeral);
-            }
-        }
     }
 
     /// Whether `target` is still `chat`'s active session and still has no title.
@@ -1710,130 +1681,6 @@ impl Codex {
         self.chats
             .get(chat)
             .is_some_and(|c| c.translator.session() == Some(target) && !c.translator.has_title())
-    }
-
-    /// Handles a JSON-RPC reply to an out-of-band naming request (D-215).
-    fn handle_title_reply(&mut self, req: TitleRequest, message: &Value) {
-        let refused = message.get("error").is_some();
-        match req {
-            TitleRequest::Start(job) => {
-                if refused {
-                    return;
-                }
-                let Some(ephemeral) = message["result"]["thread"]["id"].as_str() else {
-                    return;
-                };
-                // Discard any notification (such as `thread/started`) held before this reply.
-                self.held.retain(|h| h.thread != ephemeral);
-                if !self.still_unnamed(&job.chat, &job.target) {
-                    self.finish_title_thread(ephemeral);
-                    return;
-                }
-                let turn_id = self.id();
-                let frame = crate::send::title_turn_start(turn_id, ephemeral, &job.prompt);
-                self.title_threads.insert(ephemeral.to_string(), job);
-                self.title_requests
-                    .insert(turn_id, TitleRequest::Turn(ephemeral.to_string()));
-                self.queue(&frame, None);
-            }
-            TitleRequest::Turn(ephemeral) => {
-                if refused {
-                    self.title_threads.remove(&ephemeral);
-                    self.finish_title_thread(&ephemeral);
-                } else if let Some(turn_id) = message["result"]["turn"]["id"].as_str()
-                    && let Some(job) = self.title_threads.get_mut(&ephemeral)
-                {
-                    job.turn_id = Some(turn_id.to_string());
-                }
-            }
-            TitleRequest::Interrupt | TitleRequest::SetName => {}
-        }
-    }
-
-    /// Handles a notification or server request from an ephemeral naming thread (D-215).
-    fn handle_title_notification(&mut self, ephemeral: &str, message: &Value) {
-        if message.get("id").is_some() {
-            self.refuse_unrouted(&message["id"], Some(ephemeral));
-            return;
-        }
-        if !self.title_threads.contains_key(ephemeral) {
-            return; // late notification from a finished/aborted ephemeral thread
-        }
-        match message["method"].as_str() {
-            Some("turn/started") => {
-                if let Some(turn_id) = message["params"]["turn"]["id"].as_str()
-                    && let Some(job) = self.title_threads.get_mut(ephemeral)
-                {
-                    job.turn_id = Some(turn_id.to_string());
-                }
-            }
-            Some("item/started") => {
-                let kind = message["params"]["item"]["type"].as_str().unwrap_or("");
-                if !matches!(kind, "agentMessage" | "userMessage" | "reasoning") {
-                    // Naming threads must never run tools; interrupt and discard immediately.
-                    let turn_id = message["params"]["turnId"]
-                        .as_str()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            self.title_threads
-                                .get(ephemeral)
-                                .and_then(|j| j.turn_id.clone())
-                        });
-                    self.title_threads.remove(ephemeral);
-                    self.finish_title_thread(ephemeral);
-                    if let Some(turn_id) = turn_id {
-                        let id = self.id();
-                        let frame = crate::send::title_turn_interrupt(id, ephemeral, &turn_id);
-                        self.title_requests.insert(id, TitleRequest::Interrupt);
-                        self.queue(&frame, None);
-                    }
-                }
-            }
-            Some("item/agentMessage/delta") => {
-                if let Some(delta) = message["params"]["delta"].as_str()
-                    && let Some(job) = self.title_threads.get_mut(ephemeral)
-                    && job.text.len() < TITLE_TEXT_CAP
-                {
-                    let remaining = TITLE_TEXT_CAP - job.text.len();
-                    let take = delta
-                        .char_indices()
-                        .take_while(|(i, c)| i + c.len_utf8() <= remaining)
-                        .last()
-                        .map_or(0, |(i, c)| i + c.len_utf8());
-                    job.text.push_str(&delta[..take]);
-                }
-            }
-            Some("item/completed") => {
-                let item = &message["params"]["item"];
-                if item["type"] == "agentMessage"
-                    && let Some(text) = item["text"].as_str()
-                    && let Some(job) = self.title_threads.get_mut(ephemeral)
-                    && job.text.is_empty()
-                {
-                    job.text = text.chars().take(TITLE_TEXT_CAP).collect();
-                }
-            }
-            Some("turn/completed") => {
-                let Some(job) = self.title_threads.remove(ephemeral) else {
-                    return;
-                };
-                self.finish_title_thread(ephemeral);
-                if !self.still_unnamed(&job.chat, &job.target) {
-                    return;
-                }
-                if let Some(title) = crate::send::clean_title(&job.text) {
-                    let id = self.id();
-                    let frame = crate::send::thread_name_set(id, &job.target, &title);
-                    self.title_requests.insert(id, TitleRequest::SetName);
-                    self.queue(&frame, None);
-                }
-            }
-            Some("error") if message["params"]["willRetry"].as_bool() != Some(true) => {
-                self.title_threads.remove(ephemeral);
-                self.finish_title_thread(ephemeral);
-            }
-            _ => {}
-        }
     }
 
     /// The chat that has the answer's item waiting, and the reply to send it, or else the most
@@ -2150,4 +1997,106 @@ impl Driver for Codex {
 /// Now, on the runtime's clock, as [`Driver::arrived`] gives it.
 fn now() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
+}
+
+/// Private temporary directory removed on drop, used to isolate `codex exec` naming calls.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create() -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("marmot-codex-title-{pid}-{nanos}-{seq}"));
+        create_private_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// Runs an isolated, non-persisted `codex exec` call in a clean temporary `CODEX_HOME` (carrying
+/// only `auth.json` and a minimal `config.toml` with no MCP servers, shell, apps, plugins, or web
+/// search) and an empty working directory (D-215).
+async fn run_isolated_codex_title(program: &str, model: &str, prompt: &str) -> Option<String> {
+    let dir = TempDir::create().ok()?;
+    let home = dir.0.join("home");
+    let cwd = dir.0.join("cwd");
+    create_private_dir(&home).ok()?;
+    create_private_dir(&cwd).ok()?;
+
+    // Carry over only Codex's auth file (never host `config.toml`, MCP servers, or `AGENTS.md`).
+    let src_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+    if let Some(auth) = src_home.map(|h| h.join("auth.json"))
+        && auth.is_file()
+    {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&auth, home.join("auth.json"));
+        #[cfg(not(unix))]
+        let _ = std::fs::copy(&auth, home.join("auth.json"));
+    }
+    std::fs::write(home.join("config.toml"), crate::send::ISOLATED_TITLE_CONFIG).ok()?;
+
+    let out = dir.0.join("title.txt");
+    let mut child = Command::new(program)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--model",
+            model,
+            "-c",
+            "model_reasoning_effort=\"low\"",
+            "-o",
+        ])
+        .arg(&out)
+        .arg("-")
+        .current_dir(&cwd)
+        .env("CODEX_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+
+    let run = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(prompt.as_bytes()).await.ok()?;
+            stdin.shutdown().await.ok()?;
+        }
+        let status = child.wait().await.ok()?;
+        if !status.success() {
+            return None;
+        }
+        let raw = std::fs::read_to_string(&out).ok()?;
+        crate::send::clean_title(&raw)
+    };
+    tokio::time::timeout(TITLE_TIMEOUT, run)
+        .await
+        .ok()
+        .flatten()
 }
