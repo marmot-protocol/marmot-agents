@@ -4,7 +4,7 @@ name: MDK release candidate bump
 # repositories that use it (`rc/latest.json` on MDK's `rc-meta` branch). When it names an MDK commit
 # newer than the one `master` pins, it opens a pull request that moves every pin and `Cargo.lock`
 # to it, and starts CI's full tier on it: a pull request the workflow's own token opens starts no
-# workflow by itself. When MDK's `[patch]` entries or its Odin release differ at the new revision,
+# workflow by itself. When MDK's `[patch]` entries differ at the new revision,
 # the pull request names them, for a builder to finish by hand (they move together with the pin).
 # Otherwise the workflow waits for that CI run and merges the commit it passed (D-205).
 #
@@ -104,9 +104,8 @@ jobs:
           out="${RUNNER_TEMP}/proposal"
           mkdir -p "${out}/files"
           gh api -H "Accept: application/vnd.github.raw" "repos/${MDK_REPO}/contents/Cargo.toml?ref=${REV}" > "${RUNNER_TEMP}/mdk-Cargo.toml"
-          gh api -H "Accept: application/vnd.github.raw" "repos/${MDK_REPO}/contents/scripts/install-odin.sh?ref=${REV}" > "${RUNNER_TEMP}/mdk-install-odin.sh"
           python3 tools/release/bump_mdk.py apply --rev "${REV}" \
-            --mdk-cargo "${RUNNER_TEMP}/mdk-Cargo.toml" --mdk-odin "${RUNNER_TEMP}/mdk-install-odin.sh" \
+            --mdk-cargo "${RUNNER_TEMP}/mdk-Cargo.toml" \
             --json > "${RUNNER_TEMP}/result.json"
           # Resolving the workspace rewrites Cargo.lock for the moved git source and nothing else.
           # When MDK's [patch] entries moved, Cargo may refuse; the pull request then says so.

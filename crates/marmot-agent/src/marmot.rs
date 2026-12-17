@@ -1399,7 +1399,7 @@ impl Side for Marmot {
         .map_err(|_| MediaDownloadFailed::Invalid)?;
         let downloaded = self
             .runtime
-            .download_media(&self.label, &id, reference)
+            .download_media(&self.label, &id, None, reference)
             .await
             .map_err(|_| MediaDownloadFailed::Failed)?;
         Ok(downloaded.plaintext)

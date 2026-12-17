@@ -341,10 +341,7 @@ The Claude Code and OpenClaw packages and the Hermes plugin check themselves aga
 tests, so a change on one side only fails one of them. A field a connector sends that the core's types do not
 hold fails too.
 
-The core links MDK, whose markdown parser is written in Odin and needs one exact Odin release to build. Install
-it once with `bash tools/odin/install.sh <absolute folder>`, which checks its checksum, and set `ODIN` to the
-`odin` program in that folder. The MDK revision, the `[patch]` entries in `Cargo.toml` and
-`tools/odin/install.sh` move together.
+The core links MDK as a library; the MDK revision and the `[patch]` entries in `Cargo.toml` move together.
 
 For any change to a Markdown file, or to a file a Markdown file links to:
 

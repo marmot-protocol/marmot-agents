@@ -126,14 +126,12 @@ test a release, leave out `--binary "$CORE"` below and the installers download t
 ```sh
 git clone https://github.com/marmot-protocol/marmot-agents.git ~/marmot-agents
 cd ~/marmot-agents && git checkout <commit>
-bash tools/odin/install.sh "$HOME/.local/share/marmot-odin"
-export ODIN="$HOME/.local/share/marmot-odin/odin"
 cargo build --locked --release -p marmot-agent
 npm ci --prefix packages/claude-code
 export CORE="$HOME/marmot-agents/target/release/marmot-agent"
 ```
 
-Put the two `export` lines in `~/.bashrc`. The installers below take `--binary "$CORE"`, so nothing is built
+Put the `export` line in `~/.bashrc`. The installers below take `--binary "$CORE"`, so nothing is built
 twice.
 
 Build it on the machine, not elsewhere: a build made on a newer distribution, such as Debian 13, will not run on

@@ -67,7 +67,7 @@ Install nothing yourself: if something is missing or too old, tell the user what
   `send_files_from_agent_home` is `true`, say so in the plan of step 5. Its `owner` must be the user's key,
   compared as a key: it may be written in hex, and the dry run of step 6 compares it with `--owner`. If it is
   another key, stop and tell the user. Never leave out `--owner` or give another key to get past it.
-- **Network.** The clone, the Odin download and the build reach GitHub and Rust's crate registry.
+- **Network.** The clone and the build reach GitHub and Rust's crate registry.
 
 ## 4. Explain
 
@@ -101,8 +101,8 @@ Then ask once, for one exact plan. Show:
 
 - each command you will run, in order, with SHA and the options filled in (step 6), marking any that needs
   admin rights or changes your own settings, with the reason;
-- where things go: the checkout, the pinned Odin in `~/.local/share/marmot-odin`, `marmot-agent` in
-  `~/.local/bin`, and the agent in AGENT, run as a service of their account;
+- where things go: the checkout, `marmot-agent` in `~/.local/bin`, and the agent in AGENT, run as a service of
+  their account;
 - that the first build takes a while: it compiles several hundred Rust packages, which can take from several
   minutes to over half an hour;
 - how to undo it: the script prints a command, `install/HARNESS.sh --uninstall --name NAME` from
@@ -119,14 +119,14 @@ with absolute paths. CHECKOUT is the checkout's absolute path, such as `/home/US
 Never run a script by a relative path: the folder you are in may hold another of the same name.
 
 ```sh
-git clone --no-checkout https://github.com/marmot-protocol/marmot-agents.git 'CHECKOUT' && git -C 'CHECKOUT' checkout --detach SHA && test "$(git -C 'CHECKOUT' rev-parse HEAD)" = SHA && bash 'CHECKOUT/tools/odin/install.sh' "$HOME/.local/share/marmot-odin"
+git clone --no-checkout https://github.com/marmot-protocol/marmot-agents.git 'CHECKOUT' && git -C 'CHECKOUT' checkout --detach SHA && test "$(git -C 'CHECKOUT' rev-parse HEAD)" = SHA
 ```
 
 If it fails, stop. Then run the harness's script with `--dry-run` first. It changes nothing and
 shows every file and command:
 
 ```sh
-ODIN="$HOME/.local/share/marmot-odin/odin" bash 'CHECKOUT/install/HARNESS.sh' --from-source --yes --owner NPUB --cwd 'FOLDER' [the row's options] --dry-run
+bash 'CHECKOUT/install/HARNESS.sh' --from-source --yes --owner NPUB --cwd 'FOLDER' [the row's options] --dry-run
 ```
 
 Put each path in single quotes, as shown, so the shell takes it as it is; if a path holds a single quote, ask

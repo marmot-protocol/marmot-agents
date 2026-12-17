@@ -1,14 +1,13 @@
 //! Moving one of today's gateway installs over (M4's "done when", D-089): Hermes and OpenClaw, each
-//! with the old connector's plugin in the real gateway, in the repository's gateway image. Today's
-//! connector itself, MDK's `agent-connector` that is `wn-agent`, at the revision the core uses,
-//! makes the home and serves its socket there; the old plugin is built from MDK's sources at that
-//! revision, as MDK's release workflow builds it, and put into the gateway and set up as MDK's
-//! installer does. A person invites the agent and has a message answered. Then the move, as
-//! `docs/move.md` says: `wn-agent` stopped as systemd stops it, the import, our installer with
-//! `--replace-plugin` against the same gateway, the core started with the launcher the installer
-//! wrote, and the gateway restarted. The person's next message, sent once, is answered in the
-//! same chat, by the same agent key, in the turn that message started, and no request the gateway
-//! makes to its model after the move holds anything said before it.
+//! starting from a synthetic legacy `wn-agent` home (created directly via `MarmotAppRuntime` with
+//! `wn-agent`'s welcomer allow-list, systemd unit, and a minimal legacy plugin stub, since MDK
+//! #4329 removed `wn-agent` and `integrations/`). A person invites the agent and sends a message
+//! before the move. Then the move, as `docs/move.md` says: the import, our installer with
+//! `--replace-plugin` against the real gateway in its container image, the core started with the
+//! launcher the installer wrote, and the gateway started with our plugin. The person's next
+//! message, sent once, is answered in the same chat, by the same agent key, in the turn that
+//! message started, and no request the gateway makes to its model after the move holds anything
+//! said before it.
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -19,8 +18,7 @@
 //! installer, on this machine, runs the gateway's own commands (`hermes`, `openclaw`) in that
 //! container, on the same files.
 //!
-//! It needs Docker, and the network to build the images and the old plugin's packages the first
-//! time. A gateway's home with its runtime takes some hundreds of megabytes in the temporary
+//! It needs Docker, and the network to build the images the first time. A gateway's home with its runtime takes some hundreds of megabytes in the temporary
 //! folder: set `TMPDIR` to another one where that is small, with a short path, since the agent's
 //! sockets are in it. The gateways run on this machine's network, and OpenClaw's on a port the test
 //! finds free and then lets go of, so run one scenario at a time. They run only when asked for:
@@ -36,7 +34,6 @@ mod common;
 mod model_double;
 mod old_connector;
 
-use agent_control::{AgentControlRequest, AgentControlResponse};
 use common::within;
 use marmot_account::AccountHome;
 use marmot_agent::EventKey;
@@ -47,7 +44,7 @@ use marmot_agent_driver::{ApprovalCommand, Position};
 use marmot_agent_events::body::{Body, NoticeKind};
 use marmot_app::{AppMessageQuery, MarmotAppRuntime};
 use model_double::Double;
-use old_connector::{BEFORE, Noted, Unanswered, ask, chat_messages, local_app, places, setup};
+use old_connector::{BEFORE, Invited, Noted, chat_messages, invited, places};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -69,13 +66,6 @@ const ASKED_ANSWER: &str = "colour taken";
 
 /// How long a gateway may take to answer, from its start: it loads its plugins and runtime first.
 const ANSWER: u64 = 300;
-
-/// Today's connector, as its own program: run by `Install::new`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run by the gateway import tests, as the old connector"]
-async fn old_connector() {
-    old_connector::serve().await;
-}
 
 /// The scripted model: the model double (`tools/model_double`), an OpenAI-compatible endpoint on
 /// the loopback address that answers every chat completion by what the person's prompt in it
@@ -118,29 +108,6 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// MDK's sources at the revision the core uses, where Cargo checked them out:
-/// `$CARGO_HOME/git/checkouts/mdk-<hash>/<the revision's first seven digits>`.
-fn mdk() -> PathBuf {
-    let manifest =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
-    let line = (manifest.lines())
-        .find(|l| l.starts_with("agent-connector"))
-        .expect("agent-connector is a dependency");
-    let rev = line.split("rev = \"").nth(1).unwrap();
-    let short = &rev[..7];
-    let cargo = std::env::var_os("CARGO_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cargo"),
-        PathBuf::from,
-    );
-    let checkouts = cargo.join("git/checkouts");
-    (std::fs::read_dir(&checkouts).unwrap())
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("mdk-"))
-        .map(|e| e.path().join(short))
-        .find(|p| p.join("crates/agent-connector/Cargo.toml").exists())
-        .expect("MDK's sources, checked out by Cargo")
-}
-
 /// Runs a program to its end, and stops the test if it fails, saying what it printed.
 fn run(command: &mut Std, what: &str) -> String {
     let out = command.output().unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -160,18 +127,7 @@ fn ids() -> (String, String) {
 }
 
 /// A gateway's container, removed when dropped.
-struct Container(String, Child);
-
-impl Container {
-    /// Stops the gateway as its service manager does, letting it end by itself, and removes it.
-    async fn stop(mut self) {
-        let _ = Std::new("docker")
-            .args(["stop", "-t", "60", &self.0])
-            .output();
-        let _ = self.1.wait().await;
-        let _ = Std::new("docker").args(["rm", "-f", &self.0]).output();
-    }
-}
+struct Container(String, #[allow(dead_code)] Child);
 
 impl Drop for Container {
     fn drop(&mut self) {
@@ -179,7 +135,7 @@ impl Drop for Container {
     }
 }
 
-/// Everything about one install of today's connector, and the person who uses it.
+/// Everything about one legacy install, and the person who uses it.
 struct Install {
     root: tempfile::TempDir,
     /// The old connector's account home.
@@ -189,65 +145,25 @@ struct Install {
     person_runtime: MarmotAppRuntime,
     person: String,
     agent: String,
-    connector: Child,
+    group: cgka_traits::GroupId,
+    group_hex: String,
 }
 
 impl Install {
-    /// Today's connector on a new home, `~/.marmot-agents/<name>`, with an identity made and the
-    /// person allowed to invite it, as the installer's bootstrap does over its socket.
-    async fn new(name: &str, label: &str) -> Self {
-        storage_sqlite::relax_storage_for_test_process();
-        marmot_agent::marmot::start_sqlite();
-        let relay = common::relay().await;
-        let url = relay.url().await.to_string();
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join(".marmot-agents").join(name);
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let person_runtime = MarmotAppRuntime::new(local_app(&root.path().join("person"), &url));
-        let person = person_runtime
-            .create_identity(setup(&url))
-            .await
-            .unwrap()
-            .account
-            .account_id_hex;
-        person_runtime.start().await.unwrap();
-
-        let connector = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "old_connector", "--ignored", "--nocapture"])
-            .env("OLD_CONNECTOR_HOME", &home)
-            .env("OLD_CONNECTOR_RELAY", &url)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let socket = home.join("dev/wn-agent.sock");
-        let create = || AgentControlRequest::AccountCreate {
-            label: Some(label.into()),
-            publish_key_package: true,
-        };
-        let mut agent = None;
-        for _ in 0..600 {
-            match ask(&socket, create()).await {
-                Ok(AgentControlResponse::AccountCreated { account }) => {
-                    agent = Some(account.account_id_hex);
-                    break;
-                }
-                Err(Unanswered::NotListening) => {}
-                // Asked again, a second identity could be made, which the core refuses.
-                other => panic!("the old connector did not make the identity: {other:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let agent = agent.expect("the old connector made its identity");
-        let allow = AgentControlRequest::AllowlistAdd {
-            account_id_hex: agent.clone(),
-            welcomer_account_id_hex: person.clone(),
-        };
-        assert!(matches!(
-            ask(&socket, allow).await,
-            Ok(AgentControlResponse::Allowlist { .. })
-        ));
+    /// A legacy home under `~/.marmot-agents/<name>` with an identity, an accepted direct chat
+    /// carrying [`BEFORE`], and `wn-agent`'s welcomer allow-list.
+    async fn new(name: &str) -> Self {
+        let Invited {
+            root,
+            home,
+            url,
+            person_runtime,
+            person,
+            agent,
+            group,
+            group_hex,
+            relay,
+        } = invited(&format!(".marmot-agents/{name}")).await;
         Self {
             root,
             home,
@@ -256,7 +172,8 @@ impl Install {
             person_runtime,
             person,
             agent,
-            connector,
+            group,
+            group_hex,
         }
     }
 
@@ -290,64 +207,12 @@ impl Install {
         .unwrap();
     }
 
-    /// The person starts a chat with the agent, which the old connector accepts, as the person may
-    /// invite it. Gives back the chat, and its id in hex.
-    async fn chat(&self) -> (cgka_traits::GroupId, String) {
-        let group = self
-            .person_runtime
-            .start_direct_conversation(&self.person, &self.agent)
-            .await
-            .unwrap();
-        let group_hex = hex::encode(group.as_slice());
-        let socket = self.home.join("dev/wn-agent.sock");
-        let mut ok = false;
-        for _ in 0..120 {
-            if old_connector::timeline(&socket, &self.agent, &group_hex)
-                .await
-                .is_some()
-            {
-                ok = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        assert!(ok, "the old connector joined the chat");
-        (group, group_hex)
-    }
-
     /// The agent's messages in the chat that say `text`.
     fn answers(&self, group_hex: &str, text: &str) -> usize {
         chat_messages(&self.person_runtime, &self.person, group_hex)
             .iter()
             .filter(|m| m.sender == self.agent && m.plaintext.contains(text))
             .count()
-    }
-
-    /// Through the old plugin: the person writes `text`, again every 30 seconds while no answer
-    /// came, until the agent answers with `answer`, from its own key. The old connector can miss a
-    /// message sent as it settles a new chat, and OpenClaw's old plugin first asks whether to
-    /// publish a name for the agent, and takes the next message as that name.
-    async fn exchange_before(
-        &self,
-        group: &cgka_traits::GroupId,
-        group_hex: &str,
-        text: &str,
-        answer: &str,
-    ) {
-        for _ in 0..(ANSWER / 30) {
-            self.person_runtime
-                .send_message(&self.person, group, text.as_bytes().to_vec())
-                .await
-                .unwrap();
-            for _ in 0..60 {
-                if self.answers(group_hex, answer) > 0 {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-        self.show_log();
-        panic!("the agent did not answer {text:?}");
     }
 
     /// Through our plugin: the person writes `text` once, and the agent answers it with `answer`,
@@ -719,19 +584,6 @@ impl Install {
         );
     }
 
-    /// Stops the old connector as systemd stops it, at once: with MDK at the revision the core
-    /// uses, a `wn-agent` stopped in the moment after a message reached it no longer leaves the
-    /// home deaf to that chat (MDK #3602).
-    async fn stop_connector(&mut self) {
-        let pid = self.connector.id().unwrap().to_string();
-        let killed = Std::new("kill").args(["-TERM", &pid]).status().unwrap();
-        assert!(killed.success());
-        tokio::time::timeout(Duration::from_secs(30), self.connector.wait())
-            .await
-            .expect("the old connector stopped")
-            .unwrap();
-    }
-
     /// The import, as `docs/move.md` says for a gateway: the settings go in the agent's folder,
     /// where the installer looks for them. Checks the plan and what was written, and gives back the
     /// settings' path.
@@ -914,8 +766,7 @@ impl Install {
         }
     }
 
-    async fn end(mut self) {
-        let _ = self.connector.kill().await;
+    async fn end(self) {
         self.person_runtime.shutdown().await;
         drop(self.relay);
     }
@@ -1061,32 +912,16 @@ impl Image {
     }
 }
 
-/// The Hermes plugin of today's connector, as MDK's release workflow bundles it
-/// (`.github/workflows/wn-agent-binaries.yml`, `hermes-marmot-plugin`: the same files, with the
-/// version in `plugin.yaml` left as the sources have it), put where MDK's installer puts it.
+/// Places a minimal legacy Hermes Marmot plugin stub where MDK's installer puts it, so
+/// `install/hermes.sh --replace-plugin` backs it up and installs ours in its place.
 fn old_hermes_plugin(plugin: &Path) {
-    let mdk = mdk();
-    let from = mdk.join("integrations/hermes/marmot");
     std::fs::create_dir_all(plugin).unwrap();
-    let manifest = std::fs::read_to_string(from.join("plugin.yaml")).unwrap();
-    std::fs::write(plugin.join("plugin.yaml"), manifest).unwrap();
-    for file in [
-        "__init__.py",
-        "adapter.py",
-        "agent_control.py",
-        "ambient_context.py",
-        "diagnostics.py",
-        "doctor.py",
-        "inbound_spool.py",
-        "README.md",
-    ] {
-        std::fs::copy(from.join(file), plugin.join(file)).unwrap();
-    }
-    std::fs::copy(
-        mdk.join("scripts/hermes_marmot_configure_gateway.py"),
-        plugin.join("configure_gateway.py"),
+    std::fs::write(
+        plugin.join("plugin.yaml"),
+        "name: marmot\ndescription: Legacy Marmot plugin using wn-agent control socket\n",
     )
     .unwrap();
+    std::fs::write(plugin.join("__init__.py"), "").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1094,7 +929,7 @@ fn old_hermes_plugin(plugin: &Path) {
 async fn a_hermes_install_moves_over() {
     let image = hermes_image();
     let model = Model::serve().await;
-    let mut install = Install::new("hermes", "hermes-agent").await;
+    let install = Install::new("hermes").await;
     let root = install.root().to_path_buf();
     let hermes_home = root.join(".hermes");
     std::fs::create_dir_all(&hermes_home).unwrap();
@@ -1110,20 +945,27 @@ async fn a_hermes_install_moves_over() {
     let hermes =
         |args: &[&str], what: &str| run(Std::new(root.join("bin/hermes")).args(args), what);
 
-    // The person's Hermes, set up with its model.
+    // The person's Hermes, set up with its model and the legacy wn-agent Marmot plugin config.
     std::fs::write(
         hermes_home.join("config.yaml"),
         format!(
             "model:\n  default: scripted\n  provider: custom\n  base_url: {}\n  \
-             key_env: SCRIPTED_MODEL_KEY\n  context_length: 128000\n",
-            model.url
+             key_env: SCRIPTED_MODEL_KEY\n  context_length: 128000\n\
+             platforms:\n  marmot:\n    enabled: true\n    home: {}\n    \
+             socket_path: {}/dev/wn-agent.sock\n    account_id_hex: {}\n",
+            model.url,
+            install.home.display(),
+            install.home.display(),
+            install.agent,
         ),
     )
     .unwrap();
+    std::fs::write(
+        hermes_home.join(".env"),
+        format!("MARMOT_ALLOWED_USERS={}\n", install.person),
+    )
+    .unwrap();
 
-    // Today's installer: wn-agent's service, the plugin, enabled with Hermes's own command, and
-    // the gateway set up by the plugin's configure_gateway.py with the installer's arguments. The
-    // person is let in to invite the agent (--allow-welcomer) and to write to it (--allow-user).
     install.write_unit("hermes");
     let plugin = hermes_home.join("plugins/marmot");
     old_hermes_plugin(&plugin);
@@ -1131,44 +973,10 @@ async fn a_hermes_install_moves_over() {
         &["plugins", "enable", "marmot"],
         "hermes plugins enable marmot",
     );
-    // MDK's configure_gateway.py needs PyYAML for a config.yaml that holds a list, as Hermes's
-    // plugins list is, and Hermes does not bring it: the installer runs it with the python3 of the
-    // machine, so here with one that has it.
-    let h = hermes_home.display();
-    let configure = format!(
-        "pip install -q --disable-pip-version-check --no-cache-dir --target {r}/pyyaml pyyaml==6.0.3 && \
-         PYTHONPATH={r}/pyyaml /usr/local/bin/python3 {p}/configure_gateway.py --home {h} \
-         --agent-home {a} --socket-path {a}/dev/wn-agent.sock --account-id-hex {agent} \
-         --tool-progress off --interim-messages 0 --long-running-notifications 0 \
-         --busy-ack-detail 0 --configure-env --welcomer-allowlist {person} --allow-user {person}",
-        r = root.display(),
-        p = plugin.display(),
-        a = install.home.display(),
-        agent = install.agent,
-        person = install.person,
-    );
-    println!(
-        "{}",
-        run(
-            Std::new("docker").args(gateway.run(&["--rm"], &["sh", "-c", &configure])),
-            "the old plugin's configure_gateway.py"
-        )
-    );
 
-    // The gateway runs with the old plugin, and the person has a message answered through it.
-    let old_gateway = gateway.start(&["hermes", "gateway", "run"], &root.join("plugin.log"));
-    let (group, group_hex) = install.chat().await;
-    install
-        .exchange_before(&group, &group_hex, BEFORE, BEFORE_ANSWER)
-        .await;
-    let answered_before = install.answers(&group_hex, BEFORE_ANSWER);
-    println!(
-        "answered through the old plugin, {} model requests",
-        model.requests().await
-    );
+    let (group, group_hex) = (install.group.clone(), install.group_hex.clone());
 
-    // The move. The gateway keeps running meanwhile, as it does on the person's machine.
-    install.stop_connector().await;
+    // The move.
     let settings = install.import(Connector::Hermes, "wn-agent-hermes.service");
     install.install("hermes");
     let kept = std::fs::read_dir(install.agent_folder("hermes").join("backups"))
@@ -1200,8 +1008,6 @@ async fn a_hermes_install_moves_over() {
     assert_eq!(pointed.trim(), install.home.display().to_string());
 
     let mut core = install.start_core("hermes", &settings).await;
-    // The person's gateway is restarted, as the installer says, and loads our plugin.
-    old_gateway.stop().await;
     let moved = model.requests().await;
     let _new_gateway = gateway.start(&["hermes", "gateway", "run"], &root.join("plugin.log"));
     install.marked(&group_hex).await;
@@ -1210,7 +1016,7 @@ async fn a_hermes_install_moves_over() {
         .exchange_after(&group, &group_hex, AFTER, AFTER_ANSWER)
         .await;
     install.nothing_from_before(&model, moved).await;
-    assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), answered_before);
+    assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), 0);
 
     // Two things the plugin reads from Hermes that Hermes does not publish for plugins, which this
     // is what fails when they change (D-118): its command registry, which the session's item lists,
@@ -1261,59 +1067,6 @@ fn openclaw_image() -> String {
     image
 }
 
-/// The OpenClaw plugin of today's connector, packed as MDK's release workflow packs it
-/// (`openclaw-marmot-plugin`: `pnpm install --frozen-lockfile`, built, `pnpm pack`), from MDK's
-/// sources at the revision the core uses, in a Node container. Kept in the build's temporary
-/// folder, by revision, for the next run.
-fn old_openclaw_plugin() -> PathBuf {
-    let mdk = mdk();
-    let revision = mdk.file_name().unwrap().to_string_lossy().into_owned();
-    let kept = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("openclaw-marmot-{revision}"));
-    let packed = kept.join("openclaw-marmot-plugin.tgz");
-    if packed.exists() {
-        return packed;
-    }
-    let work = tempfile::tempdir().unwrap();
-    let source = work.path().join("src");
-    run(
-        Std::new("cp")
-            .arg("-R")
-            .arg(mdk.join("integrations/openclaw/marmot"))
-            .arg(&source),
-        "copying the old plugin's sources",
-    );
-    let (uid, gid) = ids();
-    let build = "npm install -g --prefix /w/pnpm pnpm@10.13.1 >/dev/null && cd /w/src && \
-                 /w/pnpm/bin/pnpm install --frozen-lockfile >/dev/null && /w/pnpm/bin/pnpm build >/dev/null && \
-                 /w/pnpm/bin/pnpm pack --pack-destination /w >/dev/null";
-    run(
-        Std::new("docker")
-            .args(["run", "--rm", "--log-driver", "none", "--user"])
-            .arg(format!("{uid}:{gid}"))
-            .args([
-                "-e",
-                "HOME=/w/home",
-                "-e",
-                "npm_config_cache=/w/home/.npm",
-                "--mount",
-            ])
-            .arg(format!(
-                "type=bind,source={},target=/w",
-                work.path().display()
-            ))
-            .args(["node:24.22.1-bookworm-slim", "sh", "-c", build]),
-        "packing the old OpenClaw plugin",
-    );
-    let tgz = (std::fs::read_dir(work.path()).unwrap())
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|x| x == "tgz"))
-        .expect("pnpm pack made the plugin's archive");
-    std::fs::create_dir_all(&kept).unwrap();
-    std::fs::copy(tgz, &packed).unwrap();
-    packed
-}
-
 /// Changes OpenClaw's settings file as `change` says.
 fn edit_json(file: &Path, change: impl FnOnce(&mut Value)) {
     let mut value: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -1337,13 +1090,75 @@ fn free_port() -> u16 {
         .expect("a free port below the system's own range")
 }
 
+/// Packs a minimal valid legacy OpenClaw Marmot plugin archive (`@marmot-protocol/openclaw-marmot`)
+/// so `openclaw plugins install` records a real install that `install/openclaw.sh --replace-plugin`
+/// recognizes, backs up, and replaces.
+fn old_openclaw_plugin(dest: &Path) {
+    let work = tempfile::tempdir().unwrap();
+    let pkg = work.path().join("package");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@marmot-protocol/openclaw-marmot",
+            "version": "0.1.0",
+            "type": "module",
+            "openclaw": {
+                "extensions": ["./index.js"],
+                "channel": {
+                    "id": "marmot",
+                    "label": "Marmot",
+                    "blurb": "Legacy wn-agent Marmot channel."
+                }
+            }
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("openclaw.plugin.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "marmot",
+            "name": "Marmot",
+            "description": "Legacy wn-agent Marmot channel.",
+            "channels": ["marmot"],
+            "configSchema": { "type": "object", "additionalProperties": true, "properties": {} },
+            "channelConfigs": {
+                "marmot": {
+                    "label": "Marmot",
+                    "description": "Legacy wn-agent Marmot channel.",
+                    "schema": { "type": "object", "additionalProperties": true, "properties": {} }
+                }
+            }
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("index.js"),
+        "export default function register() {}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    run(
+        Std::new("tar")
+            .args(["-czf"])
+            .arg(dest)
+            .args(["-C"])
+            .arg(work.path())
+            .arg("package"),
+        "packing the legacy OpenClaw plugin stub",
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Docker, and the network to build the image and the old plugin the first time"]
+#[ignore = "needs Docker, and the network to build the image the first time"]
 async fn an_openclaw_install_moves_over() {
     let image = openclaw_image();
-    let old_plugin = old_openclaw_plugin();
     let model = Model::serve().await;
-    let mut install = Install::new("openclaw", "openclaw-agent").await;
+    let install = Install::new("openclaw").await;
     let root = install.root().to_path_buf();
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -1402,15 +1217,10 @@ async fn an_openclaw_install_moves_over() {
         c["gateway"]["port"] = json!(port);
     });
 
-    // Today's installer: wn-agent's service, the plugin installed and enabled with OpenClaw's own
-    // commands, and the channel pointed at the home, as the installer's own lines set it, with
-    // the person let in to invite the agent. The installer leaves who may write to the person,
-    // who sets the sender policy to themself.
+    // Legacy wn-agent service, installed legacy plugin stub, and old channels.marmot settings.
     install.write_unit("openclaw");
-    // Downloaded, as the installer downloads the release's archive, to a folder of its own.
     let download = root.join("download/openclaw-marmot-plugin.tgz");
-    std::fs::create_dir_all(download.parent().unwrap()).unwrap();
-    std::fs::copy(&old_plugin, &download).unwrap();
+    old_openclaw_plugin(&download);
     let packed = download.display().to_string();
     openclaw(
         &[
@@ -1420,9 +1230,12 @@ async fn an_openclaw_install_moves_over() {
             "--accept-capabilities",
             &packed,
         ],
-        "installing the old plugin",
+        "installing the legacy plugin stub",
     );
-    openclaw(&["plugins", "enable", "marmot"], "enabling the old plugin");
+    openclaw(
+        &["plugins", "enable", "marmot"],
+        "enabling the legacy plugin stub",
+    );
     let home = install.home.display().to_string();
     let (agent, person) = (install.agent.clone(), install.person.clone());
     edit_json(&config, |c| {
@@ -1446,20 +1259,9 @@ async fn an_openclaw_install_moves_over() {
         c["channels"]["marmot"] = Value::Object(channel);
     });
 
-    // The gateway runs with the old plugin, and the person has a message answered through it.
-    let old_gateway = gateway.start(&["openclaw", "gateway", "run"], &root.join("plugin.log"));
-    let (group, group_hex) = install.chat().await;
-    install
-        .exchange_before(&group, &group_hex, BEFORE, BEFORE_ANSWER)
-        .await;
-    let answered_before = install.answers(&group_hex, BEFORE_ANSWER);
-    println!(
-        "answered through the old plugin, {} model requests",
-        model.requests().await
-    );
+    let (group, group_hex) = (install.group.clone(), install.group_hex.clone());
 
-    // The move. The gateway keeps running meanwhile, as it does on the person's machine.
-    install.stop_connector().await;
+    // The move.
     let settings = install.import(Connector::OpenClaw, "wn-agent-openclaw.service");
     install.install("openclaw");
     let kept = std::fs::read_dir(install.agent_folder("openclaw").join("backups"))
@@ -1489,8 +1291,6 @@ async fn an_openclaw_install_moves_over() {
     assert_eq!(channel, json!({"enabled": true, "home": install.home}));
 
     let mut core = install.start_core("openclaw", &settings).await;
-    // The person's gateway is restarted, as the installer says, and loads our plugin.
-    old_gateway.stop().await;
     let moved = model.requests().await;
     let _new_gateway = gateway.start(&["openclaw", "gateway", "run"], &root.join("plugin.log"));
     install.marked(&group_hex).await;
@@ -1499,7 +1299,7 @@ async fn an_openclaw_install_moves_over() {
         .exchange_after(&group, &group_hex, AFTER, AFTER_ANSWER)
         .await;
     install.nothing_from_before(&model, moved).await;
-    assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), answered_before);
+    assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), 0);
 
     let _ = core.kill().await;
     install.end().await;

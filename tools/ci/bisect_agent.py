@@ -88,7 +88,7 @@ INFRA_PATTERNS = [
 # Allowlisted environment variables forwarded to checked-out repository test commands.
 ALLOWED_CHECK_ENV_KEYS = (
     "PATH",
-    "ODIN",
+    "ODIN",  # Kept so historical bisects crossing MDK's pure-Rust markdown upgrade still work.
     "RUSTC_WRAPPER",
     "SCCACHE_DIR",
     "SCCACHE_CACHE_SIZE",

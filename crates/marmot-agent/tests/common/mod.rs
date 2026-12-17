@@ -576,7 +576,7 @@ pub async fn files_sent(world: &World, group: &GroupId) -> Vec<(String, Vec<u8>,
         let name = reference.file_name.clone();
         let downloaded = world
             .runtime
-            .download_media(&world.person, group, reference)
+            .download_media(&world.person, group, None, reference)
             .await
             .unwrap();
         files.push((name, downloaded.plaintext, turn));

@@ -250,14 +250,13 @@ identity is its own program ([D-072](decisions.md#d-072-one-agent-identity-per-c
 A test moves an install of each coding connector over: Codex, Claude Code, OpenCode, Pi and Goose
 (`crates/marmot-agent/tests/import.rs` and `import_coding.rs`). For each, it:
 
-- runs today's `wn-agent`, MDK's `agent-connector` at the revision the core uses, on a home laid out as MDK's
-  `install-terminal-harness-marmot.sh` lays it out: the harness's env file in the home, and the two systemd
-  units with their settings;
-- has the old connector make its identity, a person invite it into a chat of two, and the person write to it,
-  which it stores;
-- stops it as systemd does, makes the plan and checks it: the connector, the owner, who may prompt and
-  approve, the relays, and that what does not map is said; then carries it out, and checks the backup and the
-  settings written for that harness;
+- sets up a synthetic legacy `wn-agent` home (via `MarmotAppRuntime`, since MDK #4329 removed `wn-agent`)
+  laid out as MDK's `install-terminal-harness-marmot.sh` lays it out: `dev/agent-allowlist`, the harness's env
+  file in the home, and the two systemd units with their settings;
+- creates the identity, has a person invite it into a chat of two, and has the person write to it, which it
+  stores before closing the runtime;
+- makes the plan and checks it: the connector, the owner, who may prompt and approve, the relays, and that what
+  does not map is said; then carries it out, and checks the backup and the settings written for that harness;
 - starts the core on those settings, and checks that the person's next message reaches the harness and is
   answered in the same chat, from the same key, and that nothing written before the move reached the harness.
 
@@ -277,16 +276,15 @@ before anything changes.
 
 A second test moves an install of each gateway plugin over: Hermes and OpenClaw
 (`crates/marmot-agent/tests/import_gateways.rs`). It needs Docker, so it runs only when asked, one scenario at a
-time (`cargo test -p marmot-agent --test import_gateways -- --ignored --test-threads=1`). The real gateway runs
-in the repository's image (`python/hermes`, `packages/openclaw/container`) with today's plugin, built from MDK's
-sources as MDK's release builds it and set up as MDK's installer sets it up, and the person has a message
-answered through it. Then the import, `install/hermes.sh` or `install/openclaw.sh` with `--replace-plugin`
-against that same gateway, the core started by the launcher the installer writes, and the gateway restarted with
-the new plugin. The person's next message is sent once and answered, and no request the gateway makes to its
-model after the move holds anything said before it. The model is a scripted one the test serves on the loopback
-address, and no systemd is touched: the import's service manager notes what it stops, and the installer runs with
-`--no-service`.
-Each scenario passed 5 runs of 5, with `wn-agent` stopped at once after the person's last message.
+time (`cargo test -p marmot-agent --test import_gateways -- --ignored --test-threads=1`). Each scenario starts
+from a synthetic legacy home with the old `wn-agent` unit, legacy gateway config, and a minimal legacy plugin
+stub (since MDK #4329 removed `wn-agent` and `integrations/`), with a message stored in the chat before the
+move. Then it runs the import, `install/hermes.sh` or `install/openclaw.sh` with `--replace-plugin` against the
+real gateway in the repository's image (`python/hermes`, `packages/openclaw/container`), starts the core with
+the launcher the installer writes, and starts the gateway with the new plugin. The person's next message is sent
+once and answered, and no request the gateway makes to its model after the move holds anything said before it.
+The model is a scripted one the test serves on the loopback address, and no systemd is touched: the import's
+service manager notes what it stops, and the installer runs with `--no-service`.
 
 The installers' own tests (`install/test_install.py`, on stand-ins for Hermes and OpenClaw that keep their
 settings in files as the real ones do) stop a `--replace-plugin` run at each of its steps in turn, each call

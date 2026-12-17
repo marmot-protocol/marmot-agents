@@ -1,7 +1,8 @@
-//! Taking over one of today's connector installs (D-089). Today's connector itself, MDK's
-//! `agent-connector` that is `wn-agent`, makes the home and joins a person's chat there, and the
-//! files its installer writes are put around it. The import backs the home up and writes the settings, and the core then
-//! runs on the home in place: the same identity, in the same chat, without being invited again.
+//! Taking over a legacy `wn-agent` connector install (D-089). A synthetic legacy home (created
+//! directly via `MarmotAppRuntime` with `wn-agent`'s welcomer allow-list and installer files,
+//! since MDK #4329 removed `wn-agent`) joins a person's chat there. The import backs the home up
+//! and writes the settings, and the core then runs on the home in place: the same identity, in
+//! the same chat, without being invited again.
 
 mod common;
 mod old_connector;
@@ -61,13 +62,6 @@ fn installed_codex(root: &Path, home: &Path, agent: &str, person: &str, relay: &
     .unwrap();
 }
 
-/// Today's connector, as its own program: run by `old_connector::invited`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run by the import test, as the old connector"]
-async fn old_connector() {
-    old_connector::serve().await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_imported_codex_install_keeps_its_identity_and_its_chat() {
     imported(false).await;
@@ -95,7 +89,7 @@ async fn imported(answers: bool) {
         group,
         group_hex,
         relay: _relay,
-    } = invited(".marmot-agents/codex", "codex-harness-agent").await;
+    } = invited(".marmot-agents/codex").await;
     installed_codex(root.path(), &old, &agent, &person, &url);
 
     // The plan reads the install and changes nothing.
