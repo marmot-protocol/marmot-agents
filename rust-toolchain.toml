@@ -1,7 +1,7 @@
 # The same compiler as MDK. The core will link MDK as a library (D-002), so both must build with
 # one compiler (D-053). Change this only together with MDK's rust-toolchain.toml.
 [toolchain]
-channel = "1.97.1"
-# MDK's markdown parser runs `opt` from llvm-tools when it is built optimised.
+channel = "1.100.1"
+# llvm-tools-preview is used by the nightly coverage job (cargo-llvm-cov).
 components = ["rustfmt", "clippy", "llvm-tools-preview"]
 profile = "minimal"

@@ -345,7 +345,7 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   nightly run passes with something new for a track. Stable `X.Y.0` is cut on a `release/vX.Y` branch, on production
   MDK, and patches reach that branch by pull request. Installers stay on stable unless given `--channel staging`,
   which they remember ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
-- The daily MDK pin bump merges itself once CI passes, unless MDK's `[patch]` entries or Odin release moved or
+- The daily MDK pin bump merges itself once CI passes, unless MDK's `[patch]` entries moved or
   `Cargo.lock` could not be updated. `release/*` branches are protected as `master` is
   ([D-205](decisions.md#d-205-mdk-pin-bumps-merge-themselves-once-ci-passes-and-release-branches-are-protected)).
 

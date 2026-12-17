@@ -1,28 +1,16 @@
-//! What the import tests share (D-089): today's connector, MDK's `agent-connector` that is
-//! `wn-agent`, run as its own program on an account home; a person who invites it and talks to it
-//! there; the files today's installers write around the home; and the service managers as the
-//! tests see them.
-//!
-//! A test file that uses it declares the old connector as a test of its own, which this module
-//! runs by re-running the test binary with that test alone:
-//!
-//! ```ignore
-//! #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-//! #[ignore = "run by the import test, as the old connector"]
-//! async fn old_connector() {
-//!     old_connector::serve().await;
-//! }
-//! ```
+//! What the import tests share (D-089): an account home made as the old `wn-agent` connector
+//! leaves one (with its identity, its accepted direct chat, and its `dev/agent-allowlist` file);
+//! a person who invites it and talks to it there; the files today's installers write around the
+//! home; and the service managers as the tests see them.
 
 #![allow(dead_code)]
 
-use agent_control::{AgentControlEnvelope, AgentControlRequest, AgentControlResponse};
 use cgka_traits::GroupId;
 use marmot_account::AccountHome;
 use marmot_agent::import::Places;
 use marmot_agent::import::services::{Loaded, Service, Services};
 use marmot_app::{
-    AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppConfig,
+    AccountSetupRequest, AppError, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppConfig,
     MarmotAppRuntime,
 };
 use std::os::unix::fs::PermissionsExt;
@@ -95,78 +83,20 @@ pub fn chat_messages(
         .unwrap_or_default()
 }
 
-/// Today's connector, `wn-agent`, as its own program: MDK's `agent-connector` at the revision
-/// the core uses, serving its socket on the home as `wn-agent --home <home> --relay <relay>
-/// --allow-loopback-relays` does. Run by the calling binary's `old_connector` test, with the home
-/// and relay in its environment, and stopped as systemd stops a service. It does nothing when
-/// run on its own.
-pub async fn serve() {
-    let (Some(home), Some(relay)) = (
-        std::env::var_os("OLD_CONNECTOR_HOME"),
-        std::env::var("OLD_CONNECTOR_RELAY").ok(),
-    ) else {
-        return;
-    };
-    storage_sqlite::relax_storage_for_test_process();
-    marmot_agent::marmot::start_sqlite();
-    let mut config = agent_connector::AgentConnectorConfig::new(&home);
-    config.relays = vec![relay];
-    config.allow_loopback_relays = true;
-    agent_connector::serve_socket(config).await.unwrap();
-}
-
-/// Why a request to the old connector has no answer.
-#[derive(Debug)]
-pub enum Unanswered {
-    /// Nothing listens on the socket yet: the request was never sent.
-    NotListening,
-    /// It was sent, and no answer came in time: what it asked may or may not have been done.
-    NoAnswer,
-}
-
-/// One request to the old connector's socket, as its clients make them, and its answer, waited
-/// for up to 30 seconds.
-pub async fn ask(
-    socket: &Path,
-    request: AgentControlRequest,
-) -> Result<AgentControlResponse, Unanswered> {
-    let stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .map_err(|_| Unanswered::NotListening)?;
-    let (read, mut write) = stream.into_split();
-    let envelope = AgentControlEnvelope::request(Some("1".into()), request);
-    let exchange = async {
-        agent_control::write_frame(&mut write, &envelope)
-            .await
-            .ok()?;
-        let mut read = tokio::io::BufReader::new(read);
-        let answer: AgentControlEnvelope<AgentControlResponse> =
-            agent_control::read_envelope(&mut read).await.ok()??;
-        Some(answer.payload)
-    };
-    tokio::time::timeout(Duration::from_secs(30), exchange)
-        .await
-        .ok()
-        .flatten()
-        .ok_or(Unanswered::NoAnswer)
-}
-
-/// The texts of the chat as the old connector has stored them, once it is in the chat.
-pub async fn timeline(socket: &Path, agent: &str, group: &str) -> Option<Vec<String>> {
-    let request = AgentControlRequest::TimelineList {
-        account_id_hex: agent.to_string(),
-        group_id_hex: group.to_string(),
-        before: None,
-        after: None,
-        before_inclusive: false,
-        limit: Some(50),
-    };
-    match ask(socket, request).await.ok()? {
-        AgentControlResponse::TimelinePage { messages, .. } => {
-            Some(messages.into_iter().filter_map(|m| m.text).collect())
-        }
-        _ => None,
-    }
+/// Writes `wn-agent`'s welcomer allow-list file (`dev/agent-allowlist/<agent>.json`) for `person`.
+pub fn write_allowlist(home: &Path, agent: &str, person: &str) {
+    let dir = home.join("dev/agent-allowlist");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = serde_json::json!({
+        "account_id_hex": agent,
+        "invite_policy": "allowlist",
+        "welcomer_account_ids_hex": [person],
+    });
+    std::fs::write(
+        dir.join(format!("{agent}.json")),
+        serde_json::to_string_pretty(&body).unwrap() + "\n",
+    )
+    .unwrap();
 }
 
 /// What the person wrote to the old connector before the move.
@@ -190,12 +120,11 @@ pub struct Invited {
     pub relay: nostr_relay_builder::LocalRelay,
 }
 
-/// Today's connector on a home in `folder` under a fresh person's folder, as the installer's
-/// bootstrap sets it up: it makes the identity under `label`, publishes a key package and lets
-/// the person invite it. The person starts a chat with it, it accepts and stores what the person
-/// writes there ([`BEFORE`]), and then it is stopped as systemd stops it. The calling binary's
-/// `old_connector` test is what runs it.
-pub async fn invited(folder: &str, label: &str) -> Invited {
+/// Sets up an account home in `folder` under a fresh person's folder as `wn-agent` leaves one:
+/// creates the identity, publishes a key package, writes `dev/agent-allowlist` for the person,
+/// accepts the person's direct-chat invite, stores what the person writes there ([`BEFORE`]), and
+/// closes the runtime cleanly before returning.
+pub async fn invited(folder: &str) -> Invited {
     storage_sqlite::relax_storage_for_test_process();
     marmot_agent::marmot::start_sqlite();
     let relay = crate::common::relay().await;
@@ -215,47 +144,19 @@ pub async fn invited(folder: &str, label: &str) -> Invited {
         .account_id_hex;
     person_runtime.start().await.unwrap();
 
-    // Today's connector runs on the home. As the installer's bootstrap does over its socket, it
-    // makes the identity, publishes a key package and lets the person invite it.
-    let mut connector = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "old_connector", "--ignored", "--nocapture"])
-        .env("OLD_CONNECTOR_HOME", &old)
-        .env("OLD_CONNECTOR_RELAY", &url)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let socket = old.join("dev/wn-agent.sock");
-    let create = || AgentControlRequest::AccountCreate {
-        label: Some(label.into()),
-        publish_key_package: true,
-    };
-    let mut agent = None;
-    for _ in 0..600 {
-        match ask(&socket, create()).await {
-            Ok(AgentControlResponse::AccountCreated { account }) => {
-                agent = Some(account.account_id_hex);
-                break;
-            }
-            // Not listening yet, or refused outright: nothing was made, so it may be asked again.
-            Ok(_) | Err(Unanswered::NotListening) => {}
-            // Sent and not answered: an identity may have been made, and a second would make the
-            // home one the core refuses. Never asked again.
-            Err(Unanswered::NoAnswer) => panic!("the old connector did not answer AccountCreate"),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let agent = agent.expect("the old connector made its identity");
-    let allow = AgentControlRequest::AllowlistAdd {
-        account_id_hex: agent.clone(),
-        welcomer_account_id_hex: person.clone(),
-    };
-    assert!(matches!(
-        ask(&socket, allow).await,
-        Ok(AgentControlResponse::Allowlist { .. })
-    ));
+    // The agent's home, opened directly via MDK and given wn-agent's welcomer allow-list.
+    let agent_app = local_app(&old, &url);
+    let agent_runtime = MarmotAppRuntime::new(agent_app.clone());
+    let agent = agent_runtime
+        .create_identity(setup(&url))
+        .await
+        .unwrap()
+        .account
+        .account_id_hex;
+    agent_runtime.start().await.unwrap();
+    write_allowlist(&old, &agent, &person);
 
-    // The person starts a chat with it; it accepts, as the person is on its allow-list, and
-    // stores what the person writes there.
+    // The person starts a chat with it; the agent accepts and stores what the person writes there.
     let group = person_runtime
         .start_direct_conversation(&person, &agent)
         .await
@@ -263,23 +164,30 @@ pub async fn invited(folder: &str, label: &str) -> Invited {
     let group_hex = hex::encode(group.as_slice());
     let mut joined = false;
     for _ in 0..120 {
-        if timeline(&socket, &agent, &group_hex).await.is_some() {
-            joined = true;
-            break;
+        let invited = agent_app
+            .pending_group_invites(&agent)
+            .unwrap_or_default()
+            .iter()
+            .any(|invite| invite.group_id == group);
+        if invited {
+            match agent_runtime.accept_group_invite(&agent, &group).await {
+                Ok(_) => {
+                    joined = true;
+                    break;
+                }
+                Err(AppError::AccountWorkerBusy) => {}
+                Err(err) => panic!("accepting the invite failed: {err}"),
+            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(joined, "the old connector joined the chat");
-    // The person writes, and writes again if the old connector has not stored it after a
-    // while, as MDK can take some seconds to settle a chat it has just joined. Then every copy
-    // sent is waited for, so the old connector is stopped having read all the person wrote: a
-    // copy still on its way would reach the core after the move, and the core rightly takes
-    // what reaches it after it started as a prompt (D-111).
-    let copies = async || {
-        let texts = timeline(&socket, &agent, &group_hex)
-            .await
-            .unwrap_or_default();
-        texts.iter().filter(|t| *t == BEFORE).count()
+
+    let copies = || {
+        chat_messages(&agent_runtime, &agent, &group_hex)
+            .into_iter()
+            .filter(|m| m.plaintext == BEFORE)
+            .count()
     };
     let (mut sent, mut stored) = (0, 0);
     for _ in 0..20 {
@@ -290,7 +198,7 @@ pub async fn invited(folder: &str, label: &str) -> Invited {
         sent += 1;
         for _ in 0..6 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            stored = copies().await;
+            stored = copies();
             if stored > 0 {
                 break;
             }
@@ -300,37 +208,17 @@ pub async fn invited(folder: &str, label: &str) -> Invited {
         }
     }
     assert!(stored > 0, "the old connector stored the person's message");
-    // A wall-clock limit: a read of the old connector can itself be slow.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while stored != sent && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        stored = tokio::time::timeout_at(deadline.into(), copies())
-            .await
-            .unwrap_or(stored);
+        stored = copies();
     }
     assert_eq!(
         stored, sent,
         "the old connector stored every copy of the person's message it was sent"
     );
-    // Stopped at once: with MDK at the revision the core uses, a wn-agent stopped in the moment
-    // after a message reached it no longer leaves the home deaf to that chat (MDK #3602).
-    // Stopped as systemd stops it.
-    let pid = connector.id().unwrap().to_string();
-    let killed = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    for _ in 0..300 {
-        if connector.try_wait().ok().flatten().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        connector.try_wait().ok().flatten().is_some(),
-        "the old connector stopped within 30 seconds"
-    );
+    agent_runtime.shutdown_and_close().await.unwrap();
+    drop(agent_app);
     Invited {
         root,
         home: old,
@@ -354,8 +242,6 @@ pub struct Terminal {
     pub prefix: &'static str,
     /// The home's folder under the person's own, by default.
     pub folder: &'static str,
-    /// The account label, by default.
-    pub label: &'static str,
     /// The `wn-agent` service, by default.
     pub agent_service: &'static str,
 }
@@ -364,7 +250,6 @@ pub const CLAUDE: Terminal = Terminal {
     kind: "claude",
     prefix: "WN_CLAUDE",
     folder: ".marmot-agents/claude",
-    label: "claude-harness-agent",
     agent_service: "wn-agent-claude",
 };
 
@@ -372,7 +257,6 @@ pub const OPENCODE: Terminal = Terminal {
     kind: "opencode",
     prefix: "WN_OPENCODE",
     folder: ".marmot-agents/harnesses",
-    label: "terminal-harness-agent",
     agent_service: "wn-agent-harnesses",
 };
 
@@ -380,7 +264,6 @@ pub const PI: Terminal = Terminal {
     kind: "pi",
     prefix: "WN_PI",
     folder: ".marmot-agents/pi",
-    label: "pi-harness-agent",
     agent_service: "wn-agent-pi",
 };
 
@@ -388,7 +271,6 @@ pub const GOOSE: Terminal = Terminal {
     kind: "goose",
     prefix: "WN_GOOSE",
     folder: ".marmot-agents/goose",
-    label: "goose-harness-agent",
     agent_service: "wn-agent-goose",
 };
 

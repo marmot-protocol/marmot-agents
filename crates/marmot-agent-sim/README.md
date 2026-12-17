@@ -84,8 +84,6 @@ token MDK keeps, `Sent before, same token`, `still to land, same token` or `Reje
 
 ## Running it
 
-The crate needs Odin like the core (`AGENTS.md`, "Verification").
-
 ```sh
 cargo test -p marmot-agent-sim --all-features          # the gate, the bug switches, replay
 MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --release -p marmot-agent-sim --all-features   # as hourly canary

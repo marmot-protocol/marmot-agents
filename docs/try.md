@@ -8,9 +8,7 @@ plays the person instead.
 
 Everything runs on one machine, with nothing else needed but a signed-in `codex`. To install an agent as a
 service of your account instead, use a script in `install/`, as the [README](../README.md#installing-an-agent)
-says. Building works on Linux, on x86_64 or arm64, and on macOS with Apple silicon, and needs the pinned Odin
-compiler that MDK uses: install it once with `bash tools/odin/install.sh <absolute folder>` and set `ODIN` to
-the `odin` program in that folder, as "Verification" in [`AGENTS.md`](../AGENTS.md) says.
+says. Building works on Linux, on x86_64 or arm64, and on macOS with Apple silicon.
 
 ## Steps
 

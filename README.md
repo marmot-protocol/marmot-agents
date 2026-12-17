@@ -34,8 +34,7 @@ by hand:
 
 Each harness has an install script in [`install/`](install): `codex.sh`, `claude-code.sh`, `opencode.sh`,
 `cursor.sh`, `antigravity.sh`, `goose.sh`, `pi.sh`, `openclaw.sh` and `hermes.sh`. They work the same on Linux, on x86_64 or
-arm64, and on macOS with Apple silicon. Intel Macs are not supported: the Odin compiler the core needs to build
-has no pinned release for them, and there is no release of the core for them. A script never installs the
+arm64, and on macOS with Apple silicon. Intel Macs are not supported: there is no release of the core for them. A script never installs the
 harness: it uses the one you already have, set up with your own model and sign-in
 ([D-102](docs/decisions.md#d-102-the-installers-connect-to-the-harness-the-person-already-has)). Codex, Claude
 Code, OpenCode, Cursor, Antigravity (`agy` 1.5.18 or newer, signed in with `agy acp --login` or `agy`), Goose and Pi must be on your `PATH`; Hermes and OpenClaw installed, as `hermes` and
@@ -52,12 +51,9 @@ The script downloads `marmot-agent` from the latest
 [release](https://github.com/marmot-protocol/marmot-agents/releases), for Linux on x86_64 or arm64 or macOS on
 Apple silicon, and checks it against the release's `SHA256SUMS`. To build the core here instead, give
 `--from-source`. That needs Rust, from [rustup](https://rustup.rs) (the pinned compiler installs itself on the
-first build), a C toolchain (on macOS, Xcode's command-line tools), and the exact Odin release MDK's markdown
-parser is built with, which `tools/odin/install.sh` downloads and checks:
+first build), and a C toolchain (on macOS, Xcode's command-line tools):
 
 ```sh
-bash tools/odin/install.sh "$HOME/.local/share/marmot-odin"    # once; the folder must be absolute
-export ODIN="$HOME/.local/share/marmot-odin/odin"
 install/codex.sh --from-source --owner <your public key, hex or npub>
 ```
 

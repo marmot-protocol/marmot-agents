@@ -1809,8 +1809,6 @@ install_core() {
     elif [ "$FROM_SOURCE" -eq 1 ]; then
         [ -f "$MA_ROOT/Cargo.toml" ] || die "--from-source needs a checkout of marmot-agents; this script is not in one"
         program_path cargo >/dev/null || die "--from-source needs cargo: install Rust from https://rustup.rs"
-        [ -n "${ODIN:-}" ] && [ -x "${ODIN:-}" ] ||
-            die "--from-source needs the pinned Odin: run bash tools/odin/install.sh <absolute folder> and set ODIN to the odin program there"
         say "building marmot-agent from source (this takes a while)"
         # shellcheck disable=SC2016 # expanded by that shell
         act sh -c 'cd "$1" && cargo build --locked --release -p marmot-agent' sh "$MA_ROOT"
@@ -2389,7 +2387,7 @@ EOF
   --version TAG        install this core release (default: the latest on the channel)
   --channel CHANNEL    stable (the default) or staging, which also takes release candidates;
                        kept for every agent on this machine, which share one core, until changed
-  --from-source        build marmot-agent from this checkout instead (needs cargo and ODIN)
+  --from-source        build marmot-agent from this checkout instead (needs cargo)
   --binary PATH        install this marmot-agent program instead
   --no-service         set up no service
   --no-start           set up the service without starting it

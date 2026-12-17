@@ -1,11 +1,11 @@
-//! Moving today's coding connectors over without being invited again (D-089, M4): Claude Code,
-//! OpenCode, Pi and Goose, each as `install-terminal-harness-marmot.sh` sets it up. Today's
-//! connector itself, MDK's `agent-connector` that is `wn-agent`, makes the home, and a person
-//! invites it and writes to it there; the files the installer writes are put around it. Then it
-//! is stopped as systemd stops it, the import backs the home up and writes the settings, and the
-//! core program, `marmot-agent run` on those settings, takes the home over in place: the person's
-//! next message reaches the harness and is answered in the same chat, by the same agent key, and
-//! nothing the old connector read before the move is read as a prompt.
+//! Moving legacy coding connector installs over without being invited again (D-089, M4): Claude
+//! Code, OpenCode, Pi and Goose, each laid out as `install-terminal-harness-marmot.sh` sets it
+//! up. A synthetic legacy home (created directly via `MarmotAppRuntime` with `wn-agent`'s
+//! welcomer allow-list and installer files, since MDK #4329 removed `wn-agent`) joins a person's
+//! chat and stores what they write there. The import backs the home up and writes the settings,
+//! and the core program, `marmot-agent run` on those settings, takes the home over in place: the
+//! person's next message reaches the harness and is answered in the same chat, by the same agent
+//! key, and nothing stored before the move is read as a prompt.
 //!
 //! The core runs with the harness's own driver, from the settings the import wrote, on a
 //! stand-in for the harness, since each real one needs a model or an account:
@@ -39,13 +39,6 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// Today's connector, as its own program: run by `old_connector::invited`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run by the import test, as the old connector"]
-async fn old_connector() {
-    old_connector::serve().await;
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_imported_claude_code_install_answers_in_its_chat() {
@@ -151,7 +144,7 @@ async fn moved(terminal: Terminal, connector: Connector) {
         group,
         group_hex,
         relay: _relay,
-    } = invited(terminal.folder, terminal.label).await;
+    } = invited(terminal.folder).await;
     let program = stand_in(root.path(), connector);
     installed(
         terminal,
