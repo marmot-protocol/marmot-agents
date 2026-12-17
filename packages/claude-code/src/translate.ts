@@ -393,10 +393,10 @@ export class Translator {
   private readonly approvalIds = new Map<unknown, string>();
   private settings: Json = {};
   private commands: Json[] = [];
-  /** Undefined until named. An explicit clear (null) also rules out automatic naming. */
-  private title?: { session: string | null; value: string | null; fromHook?: boolean; superseded?: string };
+  /** The session's title, once Claude Code has given one (D-177). */
+  private title: string | null = null;
+  private titleSession: string | null = null;
   private pendingReset: Json | null = null;
-  private replacementTitle?: { session: string; value: string | null; fromHook: true };
   /** Tokens currently in the context window, from main-thread assistant usage / result iterations (D-197). */
   private contextUsed: number | null = null;
   /** Current model's context window size, from `result.modelUsage` (D-197). */
@@ -420,40 +420,6 @@ export class Translator {
   /** The session the events name, once Claude Code has named it. */
   get currentSession(): string | null {
     return this.sessionKey ?? this.session;
-  }
-
-  acceptsPrompt(session: string): boolean {
-    if (this.pendingReset) return session !== this.currentSession;
-    return this.currentSession === null || this.currentSession === session;
-  }
-
-  needsTitle(session: string): boolean {
-    if (this.pendingReset) return this.acceptsPrompt(session) && this.replacementTitle?.session !== session;
-    return this.title === undefined || (this.title.session !== null && this.title.session !== session);
-  }
-
-  /** A native edit can reach the chat before an earlier SDK write finishes. */
-  titleToRestore(session: string, saved: string): string | null {
-    if (this.pendingReset || this.currentSession !== session || this.title?.session !== session) return null;
-    // Until the corrective write succeeds, the transcript still holds the earlier name.
-    const current = this.title.value;
-    this.title.superseded = current === saved ? undefined : saved;
-    return current === saved ? null : current;
-  }
-
-  /** Like a setting changed through the SDK, a title may reach the chat before Claude Code echoes it. */
-  named(session: string, title: string, restored = false): AgentEvent[] {
-    if (!this.acceptsPrompt(session) || (!restored && !this.needsTitle(session))) return [];
-    if (this.title?.session === session && this.title.superseded === title.trim()) return [];
-    // The prompt hook can precede both the old turn's result and the new session's init.
-    // Keep the title off the old session. Only a matching init can announce it.
-    if (this.pendingReset) {
-      this.replacementTitle = { session, value: title.trim() || null, fromHook: true };
-      return [];
-    }
-    this.title = { session, value: title.trim() || null, fromHook: true };
-    this.announce("(none: the session title from the SDK)", {});
-    return this.shaped();
   }
 
   feed(line: Line): AgentEvent[] {
@@ -680,7 +646,7 @@ export class Translator {
     ];
     const item = `session:${this.sessionKey}`;
     const body: Json = { harness_version: this.version, settings, actions: [], commands: [...this.commands] };
-    if (this.title?.value) body["title"] = this.title.value;
+    if (this.title !== null) body["title"] = this.title;
     if (this.contextUsed !== null && this.contextSize !== null) {
       body["context"] = { used: this.contextUsed, size: this.contextSize };
     }
@@ -711,8 +677,8 @@ export class Translator {
     }
     this.session = this.sessionKey = this.version = null;
     this.pendingReset = null;
-    this.title = reset ? this.replacementTitle : undefined;
-    this.replacementTitle = undefined;
+    this.title = null;
+    this.titleSession = null;
     this.contextUsed = this.contextSize = null;
     this.settings = {};
     this.commands = [];
@@ -730,10 +696,10 @@ export class Translator {
       this.endSession(this.pendingReset);
     }
     this.session = idOrNull(m["session_id"]);
-    if (this.title) {
-      this.title.session ??= this.session;
-      if (this.title.session !== this.session) this.title = undefined;
+    if (this.titleSession !== null && this.titleSession !== this.session) {
+      this.title = null;
     }
+    this.titleSession = this.session;
     this.version = or(m["claude_code_version"], this.version) ?? null;
     const prevModel = this.settings["model"];
     const nextModel = m["model"] ?? null;
@@ -1072,19 +1038,9 @@ export class Translator {
     if (NOT_SENT_SYSTEM.has(st)) return this.skip(`system / ${word(st)}`);
     if (st === "session_title_changed") {
       // D-177. One before the init goes out with it.
-      const session = this.session ?? (this.title?.fromHook ? this.title.session : null);
-      if (session && m["session_id"] && m["session_id"] !== session) return this.skip("another session's title");
-      const value = typeof m["title"] === "string" ? m["title"].trim() || null : null;
-      // The SDK cannot save a clear. Ignore the name left on disk, including a late write
-      // that still needs correcting. A different name on resume is a new edit.
-      const previous = this.title;
-      const superseded = value === null ? previous?.superseded ?? previous?.value ?? undefined : undefined;
-      this.title = {
-        session: idOrNull(m["session_id"]) ?? session,
-        fromHook: previous?.fromHook ?? false,
-        superseded,
-        value,
-      };
+      if (this.session && m["session_id"] && m["session_id"] !== this.session) return this.skip("another session's title");
+      this.titleSession = idOrNull(m["session_id"]) ?? this.session;
+      this.title = typeof m["title"] === "string" ? m["title"].trim() || null : null;
       return this.announce("system / session_title_changed", m);
     }
     if (st === "status") {

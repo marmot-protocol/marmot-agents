@@ -1,7 +1,8 @@
 # Drivers
 
-Status: draft. [Getting a session title](#getting-a-session-title) is provisional
-([D-211](../decisions.md#d-211-drivers-can-ask-for-a-title-during-a-turn)). Which driver each harness gets is decided
+Status: draft. [Getting a session title](#getting-a-session-title) is decided
+([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only),
+[D-214](../decisions.md#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)). Which driver each harness gets is decided
 ([D-005](../decisions.md#d-005-which-driver-each-harness-gets)), and so is the preference for official
 libraries ([D-006](../decisions.md#d-006-prefer-official-interfaces-and-libraries)), and so are the trait and
 the capability flags ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), and so is how
@@ -126,8 +127,9 @@ every request to return
 
 ## Getting a session title
 
-Codex gets a dynamic `set_session_title` tool on new threads and Claude Code gets an MCP tool on its
-query. Each tool takes just a title. The driver picks the session from the running turn. OpenCode's
+Drivers forward the harness's own session title when it supplies one
+([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only),
+[D-214](../decisions.md#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)). OpenCode's
 driver asks for the first page of sessions in the working folder after a turn, when the session was
 recently active. Only the matching session can supply the title. A missing row or a failed lookup
 leaves the session alone. See [the harness checks](../reference/harness-messages.md#a-sessions-title).

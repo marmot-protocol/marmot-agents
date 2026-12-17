@@ -5114,6 +5114,10 @@ minutes, a day and an hour, is the builder's too.
 
 ## D-211 Drivers can ask for a title during a turn
 
+**Replaced in part by [D-214](#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn).** The synthetic
+`set_session_title` tool and prompt injection for Codex and Claude Code were not adopted and have been
+removed. OpenCode's native `session/list` title lookup remains.
+
 **Clarification, 2026-12-12.** The request below came from an operator. The project owner has
 [been asked whether to keep automatic naming](https://github.com/marmot-protocol/marmot-agents/issues/41#issuecomment-7659351133).
 That choice remains provisional.
@@ -5199,3 +5203,19 @@ as it did on 1.5.28 and 1.5.30. A first reply that is not `end_turn`, or an erro
 prompt be sent in any state; when the driver moves to it, this entry is replaced.
 
 Decided 2026-12-12 by the project owner, who asked for it as the rule for every harness that supports it.
+
+## D-214 Drivers do not inject a title tool into a user's turn
+
+Decided 2026-12-17 by the project owner. Replaces the Codex and Claude Code naming part of
+[D-211](#d-211-drivers-can-ask-for-a-title-during-a-turn).
+
+**Decision.** Codex and Claude Code drivers do not register a synthetic `set_session_title` tool or inject
+naming instructions into the user's turn. Drivers forward whatever title the harness itself produces
+([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)),
+including OpenCode's native title read through `session/list`.
+
+**Why.** Injecting a naming tool and prompt instructions into the user's thread pollutes the model's tool
+surface and prompt, can add an extra model step, and created async transcript-sync complexity in the Claude
+Code driver. When automatic titling is built for harnesses that do not emit one natively, it belongs either
+in the harness's own native titling path or in a separate, short-lived, single-shot call to a cheap model
+outside the user's thread.

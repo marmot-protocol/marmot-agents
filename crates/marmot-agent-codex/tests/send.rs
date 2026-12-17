@@ -212,19 +212,13 @@ fn the_driver_sends_what_the_recorded_client_sent() {
                         started_params = params.clone();
                         // The recorder's sessions were throwaway; the driver's are kept (D-063).
                         // `config` added the recorder's demo MCP server. Every session the
-                        // driver starts has send_file (D-090); only one recording gave it.
+                        // driver starts has its own tool (D-090); only one recording gave it.
                         let mut expected = drop_keys(recorded.clone(), &["config"]);
                         expected["params"]["ephemeral"] = json!(false);
                         if expected["params"].get("dynamicTools").is_none() {
                             expected["params"]["dynamicTools"] = json!([send_file_tool()]);
                         }
-                        // The recordings predate the second tool.
-                        let mut actual = json(&built);
-                        let tools = actual["params"]["dynamicTools"].as_array_mut().unwrap();
-                        let title = tools.pop().unwrap();
-                        assert_eq!(title["name"], "set_session_title");
-                        assert_eq!(title["inputSchema"]["required"], json!(["title"]));
-                        Some((actual, expected))
+                        Some((json(&built), expected))
                     }
                     Some("thread/resume") => {
                         // The driver sends the session's setup again on every resume (rule 10).
@@ -267,8 +261,7 @@ fn the_driver_sends_what_the_recorded_client_sent() {
                         let ordered: Vec<Value> =
                             kind("text").chain(kind("localImage")).cloned().collect();
                         expected["params"]["input"] = ordered.into();
-                        // Only the driver asks for a title in the first turn's context.
-                        Some((drop_keys(json(&built), &["additionalContext"]), expected))
+                        Some((json(&built), expected))
                     }
                     Some("turn/interrupt") => {
                         let turn = params["turnId"].as_str().unwrap();
@@ -396,46 +389,6 @@ fn translator_session(events: &[AgentEvent]) -> Option<String> {
         .session
         .as_ref()
         .map(|s| s.as_str().to_string())
-}
-
-#[test]
-fn only_a_new_unnamed_session_gets_title_instructions_on_its_first_turn() {
-    let mut t = Translator::new();
-    let start = |t: &mut Translator, method: &str, thread: &str, name: Option<&str>| {
-        t.feed(
-            Direction::Out,
-            &json!({"id": 1, "method": method, "params": {}}).to_string(),
-        );
-        t.feed(
-            Direction::In,
-            &json!({"id": 1, "result": {"thread": {"id": thread, "name": name}}}).to_string(),
-        );
-    };
-    let turn = |t: &Translator| t.prompt(2, &prompt("unique request", false)).unwrap();
-    let guided = |request: &str| {
-        let context = json(request)["params"]["additionalContext"].clone();
-        if context.is_null() {
-            return false;
-        }
-        assert_eq!(context["marmot_title"]["kind"], "application");
-        let value = context["marmot_title"]["value"].as_str().unwrap();
-        assert!(!value.contains("unique request"));
-        value.contains("set_session_title")
-    };
-    start(&mut t, "thread/start", "first", None);
-    let first = turn(&t);
-    assert!(guided(&first));
-    t.feed(Direction::Out, &first);
-    t.feed(Direction::In, r#"{"method":"turn/started","params":{"threadId":"first","turn":{"id":"a","status":"inProgress"}}}"#);
-    assert!(!guided(&turn(&t)));
-    t.feed(Direction::In, r#"{"method":"turn/completed","params":{"threadId":"first","turn":{"id":"a","status":"completed"}}}"#);
-    assert!(!guided(&turn(&t)));
-    start(&mut t, "thread/resume", "legacy", None);
-    assert!(!guided(&turn(&t)));
-    start(&mut t, "thread/start", "named", Some("Manual"));
-    assert!(!guided(&turn(&t)));
-    start(&mut t, "thread/start", "new", None);
-    assert!(guided(&turn(&t)));
 }
 
 // Codex offers some decisions as objects. Every recorded command approval offers one, and no

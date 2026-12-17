@@ -81,16 +81,6 @@ pub const NOT_SENT: &[&str] = &[
     "deprecationNotice",
 ];
 
-/// Only a fresh thread is known to have our tool. A resumed unnamed thread may still
-/// call its saved tool. Leave an existing name (including a deliberate clear) alone.
-#[derive(Default, PartialEq, Eq)]
-enum Naming {
-    FirstTurn,
-    #[default]
-    Available,
-    Closed,
-}
-
 #[derive(Default)]
 struct Known {
     model: Option<String>,
@@ -101,7 +91,6 @@ struct Known {
     version: Option<String>,
     /// The thread's name, which is the session's title (D-177).
     title: Option<String>,
-    naming: Naming,
     /// How full the context window is, from the latest `thread/tokenUsage/updated` (D-197).
     context: Option<Context>,
 }
@@ -413,13 +402,6 @@ impl Translator {
                     owner,
                 };
                 self.requests.insert(id.clone(), sent);
-                match method.as_str() {
-                    "turn/start" if self.known.naming == Naming::FirstTurn => {
-                        self.known.naming = Naming::Available;
-                    }
-                    "thread/name/set" => self.known.naming = Naming::Closed,
-                    _ => {}
-                }
                 if method == "thread/settings/update" {
                     let params: Value = m.params.map_or(Value::Null, |p| {
                         serde_json::from_str(p.get()).unwrap_or(Value::Null)
@@ -540,7 +522,6 @@ impl Translator {
                         return;
                     }
                     self.known.title = p.thread_name;
-                    self.known.naming = Naming::Closed;
                     self.thread_settings(&messages::Settings::default(), method, params, out);
                 }
                 "thread/settings/updated" => {
@@ -1135,45 +1116,12 @@ impl Translator {
                 let params = json!({"threadId": thread, "expectedTurnId": turn, "input": input});
                 send::request(id, "turn/steer", params)
             }
-            None => {
-                let mut params = json!({"threadId": thread, "input": input});
-                if self.known.naming == Naming::FirstTurn {
-                    // Keep the person's words and the operator's developer instructions intact.
-                    params["additionalContext"] = json!({"marmot_title": {
-                        "kind": "application",
-                        "value": "Call set_session_title once as soon as the task is clear. Follow the tool’s privacy instructions. Continue the task without announcing the title."
-                    }});
-                }
-                send::request(id, "turn/start", params)
-            }
+            None => send::request(
+                id,
+                "turn/start",
+                json!({"threadId": thread, "input": input}),
+            ),
         })
-    }
-
-    /// Only a person's running turn in the chat's own thread can give it a name. The model
-    /// supplies the title alone. The target always comes from the translator.
-    pub(crate) fn set_title(&self, id: i64, params: &Value) -> Option<String> {
-        let thread = self.session()?;
-        if self.started_by.get(&self.turn) != Some(&StartedBy::User)
-            || self.known.naming == Naming::Closed
-            || params["threadId"] != thread
-            || params["turnId"] != self.turn()?
-            || params["arguments"].as_object()?.len() != 1
-        {
-            return None;
-        }
-        let name = params["arguments"]["title"].as_str()?.trim();
-        if name.is_empty()
-            || name.chars().count() > send::TITLE_LIMIT
-            || name.chars().any(char::is_control)
-            || name.contains(['\u{2028}', '\u{2029}'])
-        {
-            return None;
-        }
-        Some(send::request(
-            id,
-            "thread/name/set",
-            json!({"threadId":thread,"name":name}),
-        ))
     }
 
     /// The request that starts a new session, or resumes one Codex kept. A chat's session is
