@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "state": "red",
-  "updated_at": "2026-12-17T13:04:06Z",
-  "reason": "baseline canary 9ffd1cd28 also fails `CI / Simulator` locally (environmental or upstream breakage)",
-  "run_url": "https://github.com/marmot-protocol/marmot-agents/actions/runs/50056794947"
+  "state": "green",
+  "updated_at": "2026-12-17T13:50:27Z",
+  "reason": "canary verified a6216e058",
+  "run_url": "https://github.com/marmot-protocol/marmot-agents/actions/runs/50062961294"
 }
