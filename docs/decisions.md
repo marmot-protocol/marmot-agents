@@ -5219,3 +5219,37 @@ surface and prompt, can add an extra model step, and created async transcript-sy
 Code driver. When automatic titling is built for harnesses that do not emit one natively, it belongs either
 in the harness's own native titling path or in a separate, short-lived, single-shot call to a cheap model
 outside the user's thread.
+
+## D-215 Codex and Claude Code name new sessions with a separate ephemeral call to a cheap model
+
+Decided 2026-12-17 by the project owner.
+
+**Decision.** When a brand-new, unnamed Codex or Claude Code session receives its first non-slash user
+prompt, the driver fires a single out-of-band, non-persisted call to the cheapest fast model advertised by
+that harness (`luna`/`mini`/`spark`/`nano` from Codex's `model/list`; `haiku` from Claude Code's
+`supportedModels()`), passing only an excerpt of that first message (at most 800 characters) and asking for
+a short 2–6 word topic in the user's language with no quotes, punctuation, paths, or private details.
+
+- **Codex** spawns an isolated `codex exec --ephemeral --skip-git-repo-check --sandbox read-only` call with
+  low reasoning effort, a 20-second timeout, the naming prompt on `stdin` (never in argv), an empty working
+  directory, and a temporary `0700` `CODEX_HOME` containing only a symlink to `auth.json` and a minimal
+  `config.toml` (`sandbox_mode = "read-only"`, `web_search = "disabled"`, `shell_tool = false`,
+  `unified_exec = false`, `apps = false`, `plugins = false`, and no inherited `mcp_servers` or `AGENTS.md`).
+  To fail closed on custom providers, the driver skips naming unless `thread/start` reports
+  `modelProvider == "openai"` and neither `OPENAI_BASE_URL` nor the host `config.toml` sets a custom
+  `model_provider` or `base_url`.
+  If the user's thread is still current and unnamed when the call finishes, the driver sends `thread/name/set`
+  on `app-server`, and Codex's `thread/name/updated` updates the session item
+  ([D-177](#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)).
+- **Claude Code** runs a separate `query()` with `persistSession: false`, `tools: []`, `maxTurns: 1`, and
+  `settingSources: []` (disabling thinking when the chosen model supports `supportsThinkingOff`), with a
+  20-second timeout. If the session is still current and unnamed when it finishes, the driver calls
+  `renameSession()` and emits the session item edit.
+- Resumed sessions, slash commands, and sessions that already received a native title are skipped. If the
+  cheapest model is not advertised, or the one-shot call fails or loses a race to a native rename or reset,
+  the result is silently discarded and never surfaces an error in the chat.
+
+**Why.** Codex does not auto-name threads, and probing Claude Agent SDK across entrypoints and environment
+flags confirmed that headless SDK `query()` sessions do not emit `system / session_title_changed`
+automatically. A separate ephemeral one-shot call gives both harnesses automatic titles without injecting
+synthetic tools or prompt instructions into the user's thread ([D-214](#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)).

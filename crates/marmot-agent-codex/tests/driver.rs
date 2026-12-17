@@ -2436,3 +2436,372 @@ async fn a_stop_of_an_unknown_subagent_stops_nothing() {
     let (written, _) = read_so_far(&mut codex, &mut fake).await;
     assert!(interrupted(&written).is_empty(), "{written:?}");
 }
+
+/// Creates an executable fake `codex` script that records its invocation environment (`CODEX_HOME`,
+/// `config.toml`, `cwd` entries, `argv`, and `stdin`) and writes `reply` to `-o <path>`.
+fn fake_codex_exec(dir: &std::path::Path, reply: &str) -> (String, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let record = dir.join("invocations.log");
+    let script = dir.join("fake-codex");
+    let body = format!(
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+stdin_data="$(cat)"
+cwd_count="$(ls -A . | wc -l | tr -d ' ')"
+config="$(cat "$CODEX_HOME/config.toml")"
+printf 'ARGS=%s\nCWD_COUNT=%s\nSTDIN=%s\nCONFIG=%s\n---\n' "$*" "$cwd_count" "$stdin_data" "$config" >> "{}"
+printf '%s' '{}' > "$out"
+"#,
+        record.display(),
+        reply
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script.to_string_lossy().into_owned(), record)
+}
+
+// D-215: A brand-new unnamed Codex thread names itself via an isolated `codex exec --ephemeral`
+// call with a clean CODEX_HOME (zero inherited MCP servers, shell, apps, plugins, or web search),
+// an empty cwd, and the prompt on stdin (not argv). Works even when `model/list` arrives after the
+// first prompt, delivers `thread/name/set` on a quiet connection, and does not run again on turn 2.
+#[tokio::test]
+async fn new_session_names_itself_via_isolated_codex_exec() {
+    let dir = std::env::temp_dir().join(format!("marmot-codex-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, record) = fake_codex_exec(&dir, "\"Rust Lifetime Basics.\"\nExtra line");
+    let src_home = dir.join("src-home");
+    std::fs::create_dir_all(&src_home).unwrap();
+
+    let (mut codex, mut fake) = connect().await;
+    codex.set_title_program(&program, src_home);
+
+    let driver = tokio::spawn(async move {
+        codex
+            .prompt(prompt("m1", "Explain Rust lifetimes"))
+            .await
+            .unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    assert_eq!(ml["method"], "model/list");
+    let cm = fake.receive().await;
+    assert_eq!(cm["method"], "collaborationMode/list");
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    assert_eq!(ts["method"], "thread/start");
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th1"},
+        "model": "gpt-6.3-astra",
+        "modelProvider": "openai"
+    }}))
+    .await;
+    let turn = fake.hear().await;
+    assert_eq!(turn["method"], "turn/start");
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+
+    let mut codex = driver.await.unwrap();
+    // Answer `model/list` AFTER the first prompt has already been sent (tests late `model/list`).
+    fake.say(json!({"id": ml["id"], "result": {"data": [
+        {"id": "gpt-6.3-astra"},
+        {"id": "gpt-6-luna"}
+    ]}}))
+    .await;
+
+    // Wait for `thread/name/set` to arrive even with no further messages from `app-server`.
+    let set_task = tokio::spawn(async move {
+        loop {
+            let m = fake.receive().await;
+            if m["method"] == "thread/name/set" {
+                return (fake, m);
+            }
+        }
+    });
+    let mut set_task = std::pin::pin!(set_task);
+    let (mut fake, set) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                res = &mut set_task => return res.unwrap(),
+                _ = codex.next_event() => {}
+            }
+        }
+    })
+    .await
+    .expect("thread/name/set in time");
+    assert_eq!(set["params"]["threadId"], "th1");
+    assert_eq!(set["params"]["name"], "Rust Lifetime Basics");
+    fake.say(json!({"id": set["id"], "result": {}})).await;
+    fake.say(json!({"method": "thread/name/updated", "params": {
+        "threadId": "th1", "threadName": "Rust Lifetime Basics"
+    }}))
+    .await;
+
+    let (_, events) = read_so_far(&mut codex, &mut fake).await;
+    let title = events.iter().find_map(|e| match e.event.body() {
+        Body::Session(s) => s.title.clone(),
+        _ => None,
+    });
+    assert_eq!(title.as_deref(), Some("Rust Lifetime Basics"));
+    assert_eq!(codex.unrouted(), 0);
+
+    // Verify isolation of the spawned `codex exec` call.
+    let log = std::fs::read_to_string(&record).unwrap();
+    let args_line = log
+        .lines()
+        .find(|l| l.starts_with("ARGS="))
+        .expect("ARGS line");
+    assert!(
+        args_line.contains(
+            "ARGS=exec --ephemeral --skip-git-repo-check --sandbox read-only --model gpt-6-luna"
+        ),
+        "{args_line}"
+    );
+    assert!(
+        !args_line.contains("Explain Rust lifetimes"),
+        "prompt must not be in argv: {args_line}"
+    );
+    assert!(log.contains("CWD_COUNT=0"), "empty cwd: {log}");
+    assert!(log.contains("STDIN=Write a short 2 to 6 word title"));
+    assert!(log.contains("Explain Rust lifetimes"));
+    assert!(log.contains("sandbox_mode = \"read-only\""));
+    assert!(log.contains("web_search = \"disabled\""));
+    assert!(log.contains("shell_tool = false"));
+    assert!(log.contains("unified_exec = false"));
+    assert!(log.contains("apps = false"));
+    assert!(log.contains("plugins = false"));
+    assert!(
+        !log.contains("mcp_servers"),
+        "no inherited MCP config: {log}"
+    );
+
+    // A second prompt on the same thread does not spawn another naming call.
+    fake.say(
+        json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+    )
+    .await;
+    fake.say(json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "t1", "status": "completed"}}}))
+        .await;
+    let _ = read_so_far(&mut codex, &mut fake).await;
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m2", "Follow up")).await.unwrap();
+        codex
+    });
+    let t2 = fake.hear().await;
+    assert_eq!(t2["method"], "turn/start");
+    fake.say(json!({"id": t2["id"], "result": {"turn": {"id": "t2"}}}))
+        .await;
+    let _codex = driver.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let invocations = std::fs::read_to_string(&record)
+        .unwrap()
+        .matches("\n---\n")
+        .count();
+    assert_eq!(invocations, 1, "only one naming invocation per session");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// D-215: A custom `modelProvider` fails closed (spawns no `codex exec`), a manual rename arriving
+// while naming is in flight wins, and a resumed session is never auto-named.
+#[tokio::test]
+async fn custom_provider_manual_rename_and_resumed_session_are_handled_safely() {
+    let dir = std::env::temp_dir().join(format!("marmot-codex-test2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, record) = fake_codex_exec(&dir, "Generated Title");
+
+    // 1. Custom `modelProvider` ("azure") fails closed and spawns no naming call.
+    let src_home = dir.join("src-home");
+    std::fs::create_dir_all(&src_home).unwrap();
+    let (mut codex, mut fake) = connect().await;
+    codex.set_title_program(&program, src_home.clone());
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m0", "Private query")).await.unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th0"}, "model": "gpt-6-luna", "modelProvider": "azure"
+    }}))
+    .await;
+    let turn = fake.hear().await;
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t0"}}}))
+        .await;
+    let _codex = driver.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !record.exists(),
+        "custom modelProvider must fail closed and spawn no naming call"
+    );
+
+    // 2. Manual rename arriving before the isolated naming call finishes wins, and resuming an
+    // existing session spawns no naming call.
+    let (mut codex, mut fake) = connect().await;
+    codex.set_title_program(&program, src_home);
+
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m1", "Fix the parser")).await.unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th1"}, "model": "gpt-6-luna", "modelProvider": "openai"
+    }}))
+    .await;
+    // Manual rename arrives before the naming call's result is processed.
+    fake.say(json!({"method": "thread/name/updated", "params": {
+        "threadId": "th1", "threadName": "Manual Title"
+    }}))
+    .await;
+    let turn = fake.hear().await;
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+
+    let mut codex = driver.await.unwrap();
+    fake.say(
+        json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+    )
+    .await;
+    fake.say(json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "t1", "status": "completed"}}}))
+        .await;
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert!(
+        !written.iter().any(|m| m["method"] == "thread/name/set"),
+        "already-named session must not send thread/name/set: {written:?}"
+    );
+
+    // Resuming another session does not spawn a naming call.
+    let mut resume_prompt = prompt("m2", "Continue old work");
+    resume_prompt.session = Some("old-th".into());
+    let driver = tokio::spawn(async move {
+        codex.prompt(resume_prompt).await.unwrap();
+        codex
+    });
+    let tr = fake.hear().await;
+    assert_eq!(tr["method"], "thread/resume");
+    fake.say(json!({"id": tr["id"], "result": {
+        "thread": {"id": "old-th"}, "model": "gpt-6-luna", "modelProvider": "openai"
+    }}))
+    .await;
+    let turn2 = fake.hear().await;
+    assert_eq!(turn2["method"], "turn/start");
+    fake.say(json!({"id": turn2["id"], "result": {"turn": {"id": "t2"}}}))
+        .await;
+    let _codex = driver.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let log = std::fs::read_to_string(&record).unwrap_or_default();
+    assert!(
+        !log.contains("Continue old work"),
+        "resumed session must not spawn a naming call: {log}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// D-215: A session started by `Action::NewSession` (a `Purpose::Control` `thread/start`) still
+// records `modelProvider` and names itself on its first prompt.
+#[tokio::test]
+async fn new_session_control_records_provider_and_names_itself() {
+    let dir = std::env::temp_dir().join(format!("marmot-codex-test3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_home = dir.join("src-home");
+    std::fs::create_dir_all(&src_home).unwrap();
+    let (program, _) = fake_codex_exec(&dir, "Fresh Control Title");
+
+    let (mut codex, mut fake) = connect().await;
+    codex.set_title_program(&program, src_home);
+
+    let driver = tokio::spawn(async move {
+        codex
+            .control(Control {
+                request: "r1".into(),
+                by: alice(),
+                action: Action::NewSession {
+                    chat: prompt("m0", "").chat,
+                    session: None,
+                },
+            })
+            .await
+            .unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    assert_eq!(ts["method"], "thread/start");
+    fake.say(json!({"id": ts["id"], "result": {
+        "thread": {"id": "th-new"}, "model": "gpt-6-luna", "modelProvider": "openai"
+    }}))
+    .await;
+
+    let mut codex = driver.await.unwrap();
+    let _ = read_so_far(&mut codex, &mut fake).await;
+
+    let driver = tokio::spawn(async move {
+        codex
+            .prompt(prompt("m1", "Start fresh work"))
+            .await
+            .unwrap();
+        codex
+    });
+    let turn = fake.hear().await;
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], "th-new");
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+    let mut codex = driver.await.unwrap();
+
+    let set_task = tokio::spawn(async move {
+        loop {
+            let m = fake.receive().await;
+            if m["method"] == "thread/name/set" {
+                return (fake, m);
+            }
+        }
+    });
+    let mut set_task = std::pin::pin!(set_task);
+    let (_fake, set) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                res = &mut set_task => return res.unwrap(),
+                _ = codex.next_event() => {}
+            }
+        }
+    })
+    .await
+    .expect("thread/name/set for NewSession thread");
+    assert_eq!(set["params"]["threadId"], "th-new");
+    assert_eq!(set["params"]["name"], "Fresh Control Title");
+    let _ = std::fs::remove_dir_all(&dir);
+}

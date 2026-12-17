@@ -848,6 +848,14 @@ Checked again on 2026-12-11 with scripted replies for OpenCode and Claude Code:
   reply. The driver skips the timestamp placeholder and checks once more after five seconds.
 - On Claude Agent SDK 0.3.331, `/clear` after a completed turn gave a `conversation_reset` with the old
   session id, then `system / init` and `result` with a new one.
+- Checked 2026-12-17 ([D-215](../decisions.md#d-215-codex-and-claude-code-name-new-sessions-with-a-separate-ephemeral-call-to-a-cheap-model)):
+  probing Claude Agent SDK `query()` across `settingSources` settings, `includePartialMessages`, multi-turn
+  conversations, git repositories, `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`,
+  `CLAUDE_CODE_SESSION_ATTENDED=1`, and `CLAUDE_CODE_ENTRYPOINT` (`sdk-ts`, `cli`, `claude-vscode`,
+  `local-agent`, `claude-desktop`) produced no automatic `system / session_title_changed` (only
+  `claude-desktop` emitted `system / post_turn_summary`). An isolated one-shot `query()` with
+  `persistSession: false`, `tools: []`, `maxTurns: 1` on Haiku and an isolated `codex exec --ephemeral`
+  subprocess with a clean temporary `CODEX_HOME` on `gpt-6-luna` each returned a clean title in 2–4 seconds.
 
 These checks used scripted sessions outside the recordings. The recordings contain no `session/list`. The
 table records the original checks from 2026-11-27.

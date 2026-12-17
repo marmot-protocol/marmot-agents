@@ -151,6 +151,74 @@ pub(crate) fn thread_start(id: i64, setup: &Setup) -> String {
     request(id, "thread/start", params.into())
 }
 
+/// The prompt written to stdin of the isolated `codex exec` naming call (D-215).
+const TITLE_PROMPT: &str = "Write a short 2 to 6 word title for a chat starting with the message \
+    below. Use the message's language. Return only the plain title, with no quotes, no markdown, \
+    no trailing punctuation, and no paths, secrets, or private details.\n\n";
+
+/// Maximum characters of the user's first message sent to the titling call.
+const TITLE_PROMPT_MAX_CHARS: usize = 800;
+
+/// Maximum characters kept in a generated session title.
+const TITLE_MAX_CHARS: usize = 80;
+
+/// Minimal `config.toml` written into the temporary `CODEX_HOME` for isolated one-shot session
+/// naming: read-only sandbox, no web search, no shell/apps/plugins, and no inherited MCP servers
+/// or instructions (D-215).
+pub(crate) const ISOLATED_TITLE_CONFIG: &str = "approval_policy = \"on-request\"\n\
+sandbox_mode = \"read-only\"\n\
+web_search = \"disabled\"\n\
+[features]\n\
+shell_tool = false\n\
+unified_exec = false\n\
+apps = false\n\
+plugins = false\n";
+
+/// Builds the naming prompt written to stdin of the isolated `codex exec` call (D-215).
+pub(crate) fn title_prompt(first_message: &str) -> String {
+    let excerpt: String = first_message.chars().take(TITLE_PROMPT_MAX_CHARS).collect();
+    format!("{TITLE_PROMPT}{excerpt}")
+}
+
+/// Persists a generated title on the user's real thread; Codex echoes `thread/name/updated`.
+pub(crate) fn thread_name_set(id: i64, thread: &str, name: &str) -> String {
+    request(
+        id,
+        "thread/name/set",
+        json!({"threadId": thread, "name": name}),
+    )
+}
+
+/// Picks the cheapest fast model advertised by `model/list` for one-shot session naming (D-215).
+pub(crate) fn pick_title_model(data: &[Value]) -> Option<String> {
+    data.iter().find_map(|entry| {
+        let id = entry["id"].as_str().or_else(|| entry["model"].as_str())?;
+        let lower = id.to_ascii_lowercase();
+        let cheap = lower.contains("luna")
+            || lower.contains("mini")
+            || lower.contains("spark")
+            || lower.contains("nano");
+        cheap.then(|| id.to_string())
+    })
+}
+
+/// Cleans a model's one-shot title reply into a single short line, or `None` if nothing remains.
+pub(crate) fn clean_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = collapsed
+        .trim_matches(['"', '\'', '`', '*'])
+        .trim()
+        .trim_end_matches(['.', ':', ';'])
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let capped: String = stripped.chars().take(TITLE_MAX_CHARS).collect();
+    let capped = capped.trim();
+    (!capped.is_empty()).then(|| capped.to_string())
+}
+
 /// A session Codex kept, taken up again with the setup sent afresh.
 pub(crate) fn thread_resume(id: i64, thread: &str, setup: &Setup) -> String {
     let mut params = setup.params();

@@ -59,9 +59,13 @@ type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// What a request the driver sent is for.
 enum Purpose {
-    /// Nothing follows from it: a list of models or modes, or picking a session, which the
+    /// Nothing follows from it: a list of modes, or picking a session, which the
     /// chat's translator follows.
     Plain,
+    /// The model list, from which the driver also picks a cheap model for session naming (D-215).
+    ModelList,
+    /// A `thread/name/set` sent from a completed one-shot title call; replies are ignored (D-215).
+    SetName,
     /// A prompt: a new turn, or, with the turn, one joined to a running turn.
     Prompt(MessageId, Option<String>),
     /// A control, settled by its effect or by Codex refusing it; with the effect, until the
@@ -207,6 +211,9 @@ impl Chat {
     }
 }
 
+/// How long an isolated `codex exec` naming call may run before being killed and dropped (D-215).
+const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A message for a thread no chat has had, held until something names the thread.
 struct Held {
     thread: String,
@@ -279,6 +286,33 @@ pub struct Codex {
     deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
+    /// Executable used to spawn isolated one-shot `codex exec` title calls (`None` in `connect`).
+    program: Option<String>,
+    /// Optional override for the source `CODEX_HOME` checked before spawning (tests only).
+    title_source_home: Option<PathBuf>,
+    /// Cheapest fast model from `model/list`, used for one-shot session naming (D-215).
+    title_model: Option<String>,
+    /// Whether `model/list` has returned at least once.
+    models_listed: bool,
+    /// First prompts waiting for `model/list` before starting a naming job (D-215).
+    pending_titles: Vec<(ChatId, String, String)>,
+    /// Channel carrying completed titles from isolated background `codex exec` tasks (D-215).
+    title_tx: tokio::sync::mpsc::UnboundedSender<(ChatId, String, String)>,
+    title_rx: tokio::sync::mpsc::UnboundedReceiver<(ChatId, String, String)>,
+    /// In-flight isolated title tasks, aborted on `stopped()` / `Drop`.
+    title_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Real threads that should not be auto-named (already attempted or opened via `thread/resume`).
+    title_attempted: HashSet<String>,
+    /// `modelProvider` reported by Codex for each thread, used to fail closed on custom providers.
+    thread_providers: HashMap<String, String>,
+}
+
+impl Drop for Codex {
+    fn drop(&mut self) {
+        for task in self.title_tasks.drain(..) {
+            task.abort();
+        }
+    }
 }
 
 impl Codex {
@@ -299,7 +333,15 @@ impl Codex {
         };
         let mut codex = Self::connect(stdout, stdin, setup).await?;
         codex.child = Some(child);
+        codex.program = Some(program.to_string());
         Ok(codex)
+    }
+
+    /// Sets the executable and source `CODEX_HOME` used for isolated `codex exec` naming (tests).
+    #[doc(hidden)]
+    pub fn set_title_program(&mut self, program: impl Into<String>, source_home: PathBuf) {
+        self.program = Some(program.into());
+        self.title_source_home = Some(source_home);
     }
 
     /// Greets a Codex app server that is already running, over its output and input.
@@ -309,6 +351,7 @@ impl Codex {
         setup: Setup,
     ) -> io::Result<Self> {
         let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(output);
+        let (title_tx, title_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut codex = Self {
             reader: BufReader::new(output).lines(),
             writer: Box::new(input),
@@ -337,6 +380,16 @@ impl Codex {
             patience: PATIENCE,
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
+            program: None,
+            title_source_home: None,
+            title_model: None,
+            models_listed: false,
+            pending_titles: Vec::new(),
+            title_tx,
+            title_rx,
+            title_tasks: Vec::new(),
+            title_attempted: HashSet::new(),
+            thread_providers: HashMap::new(),
         };
         let id = codex.id();
         codex.queue(&initialize(id), None);
@@ -509,18 +562,30 @@ impl Codex {
         if self.gone {
             return false;
         }
-        if self.flush().await.is_err() {
-            self.stopped();
-            return false;
-        }
-        match self.reader.next_line().await {
-            Ok(Some(line)) => {
-                self.route(&line);
-                true
+        loop {
+            while let Ok((chat, target, title)) = self.title_rx.try_recv() {
+                self.apply_generated_title(&chat, &target, &title);
             }
-            Ok(None) | Err(_) => {
+            if self.flush().await.is_err() {
                 self.stopped();
-                false
+                return false;
+            }
+            tokio::select! {
+                line = self.reader.next_line() => {
+                    match line {
+                        Ok(Some(line)) => {
+                            self.route(&line);
+                            return true;
+                        }
+                        Ok(None) | Err(_) => {
+                            self.stopped();
+                            return false;
+                        }
+                    }
+                }
+                Some((chat, target, title)) = self.title_rx.recv() => {
+                    self.apply_generated_title(&chat, &target, &title);
+                }
             }
         }
     }
@@ -628,10 +693,33 @@ impl Codex {
             return;
         };
         let refused = message.get("error").is_some();
+        if !refused
+            && let Some(tid) = message["result"]["thread"]["id"].as_str()
+            && let Some(provider) = message["result"]["modelProvider"]
+                .as_str()
+                .or_else(|| message["result"]["thread"]["modelProvider"].as_str())
+        {
+            self.thread_providers
+                .insert(tid.to_string(), provider.to_string());
+        }
         let mut settles = Vec::new();
         let mut refused_stop = None;
         match purpose {
             Purpose::Plain => {}
+            Purpose::ModelList => {
+                self.models_listed = true;
+                if !refused
+                    && self.title_model.is_none()
+                    && let Some(data) = message["result"]["data"].as_array()
+                {
+                    self.title_model = crate::send::pick_title_model(data);
+                }
+                let pending = std::mem::take(&mut self.pending_titles);
+                for (chat, target, prompt_text) in pending {
+                    self.start_title_job(&chat, target, &prompt_text);
+                }
+            }
+            Purpose::SetName => return,
             Purpose::Prompt(_, None) if refused => {
                 self.starting.remove(&id.expect("a numbered reply")); // no turn will start
             }
@@ -1300,6 +1388,10 @@ impl Codex {
             return;
         }
         self.gone = true;
+        self.pending_titles.clear();
+        for task in self.title_tasks.drain(..) {
+            task.abort();
+        }
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
             let c = self.chats.get_mut(&chat).expect("a chat");
@@ -1387,14 +1479,17 @@ impl Codex {
         }
         self.chats.insert(chat.clone(), Chat::default());
         // Both are queued before either is written, so a write cut short loses neither.
-        for list in [model_list as fn(i64) -> String, collaboration_mode_list] {
+        for (list, purpose) in [
+            (model_list as fn(i64) -> String, Purpose::ModelList),
+            (collaboration_mode_list as fn(i64) -> String, Purpose::Plain),
+        ] {
             let id = self.id();
             let text = list(id);
             let then = Written {
                 chat: chat.clone(),
                 who: None,
                 text: text.clone(),
-                request: Some((id, Purpose::Plain)),
+                request: Some((id, purpose)),
                 settles: Vec::new(),
             };
             self.queue(&text, Some(then));
@@ -1536,8 +1631,80 @@ impl Codex {
             && let Some(c) = self.chats.get_mut(chat)
         {
             c.folder = folder.map(Path::to_path_buf);
+            if let Some(wanted) = session {
+                self.title_attempted.insert(wanted.to_string());
+            }
         }
         picked
+    }
+
+    /// Starts (or queues until `model/list` replies) an isolated `codex exec` task to name a
+    /// brand-new unnamed session from its first non-slash prompt (D-215).
+    fn maybe_name_session(&mut self, chat: &ChatId, prompt_text: &str) {
+        if self.program.is_none() || prompt_text.trim().is_empty() || prompt_text.starts_with('/') {
+            return;
+        }
+        let Some(c) = self.chats.get(chat) else {
+            return;
+        };
+        let Some(target) = c.translator.session().map(String::from) else {
+            return;
+        };
+        // Fail closed: only run isolated `codex exec` when the thread uses Codex's built-in
+        // `openai` provider, so a custom provider/gateway's messages never fall back to OpenAI.
+        if self.thread_providers.get(&target).map(String::as_str) != Some("openai") {
+            return;
+        }
+        if c.translator.has_title() || !self.title_attempted.insert(target.clone()) {
+            return;
+        }
+        if !self.models_listed {
+            self.pending_titles
+                .push((chat.clone(), target, prompt_text.to_string()));
+            return;
+        }
+        self.start_title_job(chat, target, prompt_text);
+    }
+
+    fn start_title_job(&mut self, chat: &ChatId, target: String, prompt_text: &str) {
+        let (Some(program), Some(model)) = (self.program.clone(), self.title_model.clone()) else {
+            return;
+        };
+        if !self.still_unnamed(chat, &target) {
+            return;
+        }
+        self.title_tasks.retain(|t| !t.is_finished());
+        let tx = self.title_tx.clone();
+        let chat = chat.clone();
+        let prompt = crate::send::title_prompt(prompt_text);
+        let source_home = self.title_source_home.clone();
+        self.title_tasks.push(tokio::spawn(async move {
+            if let Some(title) =
+                run_isolated_codex_title(&program, &model, &prompt, source_home).await
+            {
+                let _ = tx.send((chat, target, title));
+            }
+        }));
+    }
+
+    /// Persists a generated title via `thread/name/set` if `target` is still `chat`'s active
+    /// unnamed session (D-215).
+    fn apply_generated_title(&mut self, chat: &ChatId, target: &str, title: &str) {
+        if !self.still_unnamed(chat, target) {
+            return;
+        }
+        let id = self.id();
+        let frame = crate::send::thread_name_set(id, target, title);
+        self.requests
+            .insert(id, (chat.clone(), None, Purpose::SetName));
+        self.queue(&frame, None);
+    }
+
+    /// Whether `target` is still `chat`'s active session and still has no title.
+    fn still_unnamed(&self, chat: &ChatId, target: &str) -> bool {
+        self.chats
+            .get(chat)
+            .is_some_and(|c| c.translator.session() == Some(target) && !c.translator.has_title())
     }
 
     /// The chat that has the answer's item waiting, and the reply to send it, or else the most
@@ -1743,6 +1910,7 @@ impl Driver for Codex {
             |t: &Translator, _| Purpose::Prompt(message.clone(), t.turn().map(String::from));
         self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
             .await?;
+        self.maybe_name_session(&chat, &prompt.text);
         Ok(())
     }
 
@@ -1850,4 +2018,125 @@ impl Driver for Codex {
 /// Now, on the runtime's clock, as [`Driver::arrived`] gives it.
 fn now() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
+}
+
+/// Private temporary directory removed on drop, used to isolate `codex exec` naming calls.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create() -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("marmot-codex-title-{pid}-{nanos}-{seq}"));
+        create_private_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// Runs an isolated, non-persisted `codex exec` call in a clean temporary `CODEX_HOME` (carrying
+/// only `auth.json` and a minimal `config.toml` with no MCP servers, shell, apps, plugins, or web
+/// search) and an empty working directory (D-215).
+async fn run_isolated_codex_title(
+    program: &str,
+    model: &str,
+    prompt: &str,
+    source_home_override: Option<PathBuf>,
+) -> Option<String> {
+    let dir = TempDir::create().ok()?;
+    let home = dir.0.join("home");
+    let cwd = dir.0.join("cwd");
+    create_private_dir(&home).ok()?;
+    create_private_dir(&cwd).ok()?;
+
+    // Fail closed if host env or `config.toml` routes OpenAI traffic to a custom provider or base
+    // URL: the isolated config intentionally omits host settings and must not fall back to OpenAI.
+    if source_home_override.is_none() && std::env::var_os("OPENAI_BASE_URL").is_some() {
+        return None;
+    }
+    let src_home = source_home_override
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+    if let Some(cfg_path) = src_home.as_ref().map(|h| h.join("config.toml"))
+        && cfg_path.exists()
+    {
+        let Ok(cfg) = std::fs::read_to_string(&cfg_path) else {
+            return None;
+        };
+        if cfg.contains("model_provider") || cfg.contains("base_url") {
+            return None;
+        }
+    }
+    if let Some(auth) = src_home.map(|h| h.join("auth.json"))
+        && auth.is_file()
+    {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&auth, home.join("auth.json"));
+        #[cfg(not(unix))]
+        let _ = std::fs::copy(&auth, home.join("auth.json"));
+    }
+    std::fs::write(home.join("config.toml"), crate::send::ISOLATED_TITLE_CONFIG).ok()?;
+
+    let out = dir.0.join("title.txt");
+    let mut child = Command::new(program)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--model",
+            model,
+            "-c",
+            "model_reasoning_effort=\"low\"",
+            "-o",
+        ])
+        .arg(&out)
+        .arg("-")
+        .current_dir(&cwd)
+        .env("CODEX_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+
+    let run = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(prompt.as_bytes()).await.ok()?;
+            stdin.shutdown().await.ok()?;
+        }
+        let status = child.wait().await.ok()?;
+        if !status.success() {
+            return None;
+        }
+        let raw = std::fs::read_to_string(&out).ok()?;
+        crate::send::clean_title(&raw)
+    };
+    tokio::time::timeout(TITLE_TIMEOUT, run)
+        .await
+        .ok()
+        .flatten()
 }

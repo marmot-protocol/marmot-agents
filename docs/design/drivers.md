@@ -2,7 +2,8 @@
 
 Status: draft. [Getting a session title](#getting-a-session-title) is decided
 ([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only),
-[D-214](../decisions.md#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)). Which driver each harness gets is decided
+[D-214](../decisions.md#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn),
+[D-215](../decisions.md#d-215-codex-and-claude-code-name-new-sessions-with-a-separate-ephemeral-call-to-a-cheap-model)). Which driver each harness gets is decided
 ([D-005](../decisions.md#d-005-which-driver-each-harness-gets)), and so is the preference for official
 libraries ([D-006](../decisions.md#d-006-prefer-official-interfaces-and-libraries)), and so are the trait and
 the capability flags ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), and so is how
@@ -129,10 +130,17 @@ every request to return
 
 Drivers forward the harness's own session title when it supplies one
 ([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only),
-[D-214](../decisions.md#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)). OpenCode's
-driver asks for the first page of sessions in the working folder after a turn, when the session was
-recently active. Only the matching session can supply the title. A missing row or a failed lookup
-leaves the session alone. See [the harness checks](../reference/harness-messages.md#a-sessions-title).
+[D-214](../decisions.md#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)). For Codex and Claude
+Code, which do not emit automatic titles in headless mode, the driver names a brand-new unnamed session once
+with a separate, non-persisted one-shot call to the harness's cheapest fast model outside the user's thread
+([D-215](../decisions.md#d-215-codex-and-claude-code-name-new-sessions-with-a-separate-ephemeral-call-to-a-cheap-model)):
+Codex runs an isolated `codex exec --ephemeral` subprocess with a clean temporary `CODEX_HOME` (carrying
+only auth, with no inherited MCP servers, shell tools, apps, plugins, web search, or `AGENTS.md`) and saves
+the title with `thread/name/set`; Claude Code runs a `persistSession: false` Haiku `query()` and saves the
+title with `renameSession()`. OpenCode's driver asks for the first page of sessions in the working folder after a turn,
+when the session was recently active. Only the matching session can supply the title. A missing row or a
+failed lookup leaves the session alone. See
+[the harness checks](../reference/harness-messages.md#a-sessions-title).
 
 ## Sending a file
 
