@@ -79,6 +79,11 @@ class FakeQuery implements QueryLike {
     this.sets.push(`model=${model}`);
     return this.hold ?? Promise.resolve();
   }
+  /** Optional `supportedModels()` result, when a test wants to advertise models (D-215). */
+  models: unknown[] | undefined;
+  supportedModels(): Promise<unknown> {
+    return Promise.resolve(this.models ?? []);
+  }
   close(): void {
     this.closed = true;
     this.wake?.();
@@ -159,13 +164,22 @@ class FakeCore {
   event(where: (e: Json) => boolean): Json | undefined {
     return this.events.find(where);
   }
+  /** Optional `supportedModels()` result, when a test wants to advertise models (D-215). */
+  models: unknown[] | undefined;
+  supportedModels(): Promise<unknown> {
+    return Promise.resolve(this.models ?? []);
+  }
   close(): void {
     this.socket?.destroy();
     this.server.close();
   }
 }
 
-async function start(cwd = "/nowhere", holdHello = false): Promise<{
+async function start(
+  cwd = "/nowhere",
+  holdHello = false,
+  extra: { models?: unknown[]; renameSession?: (sessionId: string, title: string, opts?: { dir?: string }) => Promise<void> } = {},
+): Promise<{
   core: FakeCore;
   queries: FakeQuery[];
   running: Promise<void>;
@@ -189,6 +203,7 @@ async function start(cwd = "/nowhere", holdHello = false): Promise<{
     permissionMode: "default",
     query: ({ prompt, options }) => {
       const q = new FakeQuery(options, prompt);
+      if (extra.models !== undefined) q.models = extra.models;
       queries.push(q);
       return q;
     },
@@ -197,6 +212,7 @@ async function start(cwd = "/nowhere", holdHello = false): Promise<{
     warn: (kind) => warnings.push(kind),
     // A stand-in for the SDK's MCP server: the test calls the tool's handler itself.
     fileServer: (send) => ({ send }),
+    renameSession: extra.renameSession,
     ready: () => (readied += 1),
   });
   const warnings: string[] = [];
@@ -1044,6 +1060,92 @@ test("invalid or unreadable attachments are refused before starting a query", as
     for (const w of warnings) {
       assert.ok(!w.includes(missingPath), "warning must not log attachment path (D-071)");
     }
+  } finally {
+    await done();
+  }
+});
+
+test("a new Claude Code session names itself via an ephemeral one-shot Haiku query (D-215)", async () => {
+  const renamed: [string, string, { dir?: string } | undefined][] = [];
+  const { core, queries, done } = await start("/project", false, {
+    models: [
+      { value: "opus", resolvedModel: "claude-opus-5-5", supportsThinkingOff: false },
+      { value: "claude-haiku-4-5", resolvedModel: "claude-haiku-4-5", supportsThinkingOff: true },
+    ],
+    renameSession: async (sid, title, opts) => {
+      renamed.push([sid, title, opts]);
+    },
+  });
+  try {
+    await core.request("prompt", { ...PROMPT, text: "Explain Rust lifetimes" });
+    const main = queries[0]!;
+    main.say(init("u1"));
+    await until(() => queries.length === 2, "the ephemeral one-shot title query");
+
+    const titleQ = queries[1]!;
+    assert.equal(titleQ.options["persistSession"], false);
+    assert.equal(titleQ.options["model"], "claude-haiku-4-5");
+    assert.deepEqual(titleQ.options["tools"], []);
+    assert.equal(titleQ.options["maxTurns"], 1);
+    assert.deepEqual(titleQ.options["thinking"], { type: "disabled" });
+    assert.deepEqual(titleQ.options["settingSources"], []);
+
+    titleQ.say({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "\"Rust Lifetime Basics.\"\nSecond line" }] },
+    });
+    titleQ.close();
+
+    await until(() => sessionTitles(core).includes("Rust Lifetime Basics"), "the session title edit");
+    assert.deepEqual(renamed, [["s1", "Rust Lifetime Basics", { dir: "/project" }]]);
+
+    // A second prompt in the same session does not launch another title query.
+    main.say(DONE);
+    await until(() => !!core.event((e) => e["type"] === "turn" && e["state"] === "done"), "turn done");
+    await core.request("prompt", { ...PROMPT, message: "m2", text: "Follow up question" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(queries.length, 2, "no second title query on follow-up prompt");
+  } finally {
+    await done();
+  }
+});
+
+test("native session_title_changed wins over one-shot naming and resumed sessions are not auto-named (D-215)", async () => {
+  const renamed: [string, string][] = [];
+  const { core, queries, done } = await start("/project", false, {
+    models: [{ value: "haiku", resolvedModel: "claude-haiku-5-5", supportsThinkingOff: false }],
+    renameSession: async (sid, title) => {
+      renamed.push([sid, title]);
+    },
+  });
+  try {
+    await core.request("prompt", { ...PROMPT, text: "Fix the parser" });
+    const main = queries[0]!;
+    main.say(init("u1"));
+    await until(() => queries.length === 2, "one-shot title query");
+
+    const titleQ = queries[1]!;
+    assert.equal(titleQ.options["model"], "haiku");
+    assert.equal(titleQ.options["thinking"], undefined, "supportsThinkingOff is false");
+
+    // Native title arrives before the one-shot finishes.
+    main.say({ type: "system", subtype: "session_title_changed", session_id: "s1", title: "Native Title" });
+    await until(() => sessionTitles(core).includes("Native Title"), "native title");
+
+    titleQ.say({ type: "assistant", message: { content: [{ type: "text", text: "Generated Title" }] } });
+    titleQ.close();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(renamed, [], "native title prevents renameSession");
+    assert.equal(sessionTitles(core).at(-1), "Native Title");
+
+    // Resuming an existing session does not trigger a one-shot title query.
+    main.say(DONE);
+    await core.request("prompt", { ...PROMPT, message: "m2", session: "s-old", text: "Continue old work" });
+    const resumed = queries[2]!;
+    assert.equal(resumed.options["resume"], "s-old");
+    resumed.say({ ...init("u2"), session_id: "s-old" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(queries.length, 3, "resumed session must not launch a title query");
   } finally {
     await done();
   }

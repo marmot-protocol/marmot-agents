@@ -422,6 +422,21 @@ export class Translator {
     return this.sessionKey ?? this.session;
   }
 
+  /** Whether the current session already has a title (D-177). */
+  get hasTitle(): boolean {
+    return this.title !== null;
+  }
+
+  /** Applies a one-shot generated title if `session` is still current and still unnamed (D-215). */
+  setTitle(session: string, title: string): AgentEvent[] {
+    if (this.session !== session || this.title !== null) return [];
+    this.made = [];
+    this.title = title;
+    this.titleSession = session;
+    this.announce("(none: one-shot session title)", {});
+    return this.shaped();
+  }
+
   feed(line: Line): AgentEvent[] {
     this.made = [];
     this.handle(line);

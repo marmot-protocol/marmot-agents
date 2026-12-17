@@ -334,6 +334,11 @@ impl Translator {
         self.session.as_deref()
     }
 
+    /// Whether the session currently has a title (D-177).
+    pub fn has_title(&self) -> bool {
+        self.known.title.is_some()
+    }
+
     /// The turn running in the session, once Codex has said it started.
     pub fn turn(&self) -> Option<&str> {
         self.turn.as_deref()

@@ -2436,3 +2436,202 @@ async fn a_stop_of_an_unknown_subagent_stops_nothing() {
     let (written, _) = read_so_far(&mut codex, &mut fake).await;
     assert!(interrupted(&written).is_empty(), "{written:?}");
 }
+
+// D-215: A brand-new unnamed Codex thread gets one out-of-band ephemeral title call on the
+// cheapest model advertised by `model/list`. Its notifications stay out of the chat, and the
+// cleaned reply is saved with `thread/name/set` so Codex's `thread/name/updated` updates the
+// session item. A second prompt does not trigger another naming call.
+#[tokio::test]
+async fn new_session_names_itself_via_ephemeral_cheap_model_thread() {
+    let (mut codex, mut fake) = connect().await;
+    let driver = tokio::spawn(async move {
+        codex
+            .prompt(prompt("m1", "Explain Rust lifetimes"))
+            .await
+            .unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    assert_eq!(ml["method"], "model/list");
+    fake.say(json!({"id": ml["id"], "result": {"data": [
+        {"id": "gpt-6.3-astra"},
+        {"id": "gpt-6-luna"}
+    ]}}))
+    .await;
+    let cm = fake.receive().await;
+    assert_eq!(cm["method"], "collaborationMode/list");
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    assert_eq!(ts["method"], "thread/start");
+    assert_eq!(ts["params"]["ephemeral"], false);
+    fake.say(
+        json!({"id": ts["id"], "result": {"thread": {"id": "th1"}, "model": "gpt-6.3-astra"}}),
+    )
+    .await;
+    let turn = fake.hear().await;
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], "th1");
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+
+    // Immediately after the user's turn/start, the driver starts an ephemeral naming thread.
+    let eph = fake.hear().await;
+    assert_eq!(eph["method"], "thread/start");
+    assert_eq!(eph["params"]["ephemeral"], true);
+    assert_eq!(eph["params"]["model"], "gpt-6-luna");
+    assert!(eph["params"].get("dynamicTools").is_none());
+
+    let mut codex = driver.await.unwrap();
+    // Simulate thread/started arriving before the thread/start reply (held, then discarded).
+    fake.say(json!({"method": "thread/started", "params": {"thread": {"id": "eph1"}}}))
+        .await;
+    fake.say(json!({"id": eph["id"], "result": {"thread": {"id": "eph1"}, "model": "gpt-6-luna"}}))
+        .await;
+
+    // Drain until the driver sends turn/start for eph1.
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    let eph_turn = written
+        .iter()
+        .find(|m| m["method"] == "turn/start" && m["params"]["threadId"] == "eph1")
+        .expect("turn/start for ephemeral thread");
+    assert_eq!(eph_turn["params"]["effort"], "low");
+    fake.say(json!({"id": eph_turn["id"], "result": {"turn": {"id": "et1"}}}))
+        .await;
+    fake.say(json!({"method": "item/agentMessage/delta", "params": {
+        "threadId": "eph1", "turnId": "et1", "delta": "\"Rust Lifetime Basics.\"\nExtra line"
+    }}))
+    .await;
+    fake.say(json!({"method": "turn/completed", "params": {
+        "threadId": "eph1", "turn": {"id": "et1", "status": "completed"}
+    }}))
+    .await;
+
+    let (written, events) = read_so_far(&mut codex, &mut fake).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event.header().text.contains("Rust Lifetime Basics")),
+        "ephemeral thread output must never reach the chat: {events:?}"
+    );
+    let set = written
+        .iter()
+        .find(|m| m["method"] == "thread/name/set")
+        .expect("thread/name/set");
+    assert_eq!(set["params"]["threadId"], "th1");
+    assert_eq!(set["params"]["name"], "Rust Lifetime Basics");
+    fake.say(json!({"id": set["id"], "result": {}})).await;
+    fake.say(json!({"method": "thread/name/updated", "params": {
+        "threadId": "th1", "threadName": "Rust Lifetime Basics"
+    }}))
+    .await;
+
+    let (_, events) = read_so_far(&mut codex, &mut fake).await;
+    let title = events.iter().find_map(|e| match e.event.body() {
+        Body::Session(s) => s.title.clone(),
+        _ => None,
+    });
+    assert_eq!(title.as_deref(), Some("Rust Lifetime Basics"));
+    assert_eq!(codex.unrouted(), 0);
+
+    // A second prompt on the same thread does not start another ephemeral thread.
+    fake.say(
+        json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+    )
+    .await;
+    fake.say(json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "t1", "status": "completed"}}}))
+        .await;
+    let _ = read_so_far(&mut codex, &mut fake).await;
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m2", "Follow up")).await.unwrap();
+        codex
+    });
+    let t2 = fake.hear().await;
+    assert_eq!(t2["method"], "turn/start");
+    assert_eq!(t2["params"]["threadId"], "th1");
+    fake.say(json!({"id": t2["id"], "result": {"turn": {"id": "t2"}}}))
+        .await;
+    let mut codex = driver.await.unwrap();
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert!(
+        !written.iter().any(|m| m["method"] == "thread/start"),
+        "second prompt must not open another ephemeral thread: {written:?}"
+    );
+}
+
+// D-215: A manual rename that arrives before the ephemeral call finishes wins, and a resumed
+// session is never auto-named.
+#[tokio::test]
+async fn manual_rename_wins_and_resumed_session_is_not_auto_named() {
+    let (mut codex, mut fake) = connect().await;
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m1", "Fix the parser")).await.unwrap();
+        codex
+    });
+    let init = fake.receive().await;
+    assert_eq!(init["method"], "initialized");
+    let ml = fake.receive().await;
+    fake.say(json!({"id": ml["id"], "result": {"data": [{"id": "gpt-6-luna"}]}}))
+        .await;
+    let cm = fake.receive().await;
+    fake.say(json!({"id": cm["id"], "result": {"data": []}}))
+        .await;
+    let ts = fake.hear().await;
+    fake.say(json!({"id": ts["id"], "result": {"thread": {"id": "th1"}, "model": "gpt-6-luna"}}))
+        .await;
+    let turn = fake.hear().await;
+    fake.say(json!({"id": turn["id"], "result": {"turn": {"id": "t1"}}}))
+        .await;
+    let eph = fake.hear().await;
+    assert_eq!(eph["params"]["ephemeral"], true);
+
+    let mut codex = driver.await.unwrap();
+    // Manual rename arrives before the ephemeral naming thread replies.
+    fake.say(json!({"method": "thread/name/updated", "params": {
+        "threadId": "th1", "threadName": "Manual Title"
+    }}))
+    .await;
+    fake.say(json!({"id": eph["id"], "result": {"thread": {"id": "eph1"}, "model": "gpt-6-luna"}}))
+        .await;
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert!(
+        !written
+            .iter()
+            .any(|m| m["method"] == "turn/start" && m["params"]["threadId"] == "eph1"),
+        "already-named session must not run the ephemeral turn: {written:?}"
+    );
+
+    // End th1's turn, then resuming another session does not trigger an ephemeral naming thread.
+    fake.say(
+        json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+    )
+    .await;
+    fake.say(json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "t1", "status": "completed"}}}))
+        .await;
+    let _ = read_so_far(&mut codex, &mut fake).await;
+    let mut resume_prompt = prompt("m2", "Continue old work");
+    resume_prompt.session = Some("old-th".into());
+    let driver = tokio::spawn(async move {
+        codex.prompt(resume_prompt).await.unwrap();
+        codex
+    });
+    let tr = fake.hear().await;
+    assert_eq!(tr["method"], "thread/resume");
+    fake.say(
+        json!({"id": tr["id"], "result": {"thread": {"id": "old-th"}, "model": "gpt-6-luna"}}),
+    )
+    .await;
+    let turn2 = fake.hear().await;
+    assert_eq!(turn2["method"], "turn/start");
+    assert_eq!(turn2["params"]["threadId"], "old-th");
+    fake.say(json!({"id": turn2["id"], "result": {"turn": {"id": "t2"}}}))
+        .await;
+    let mut codex = driver.await.unwrap();
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert!(
+        !written.iter().any(|m| m["method"] == "thread/start"),
+        "resumed session must not start an ephemeral naming thread: {written:?}"
+    );
+}

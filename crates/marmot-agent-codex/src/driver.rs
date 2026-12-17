@@ -59,9 +59,11 @@ type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// What a request the driver sent is for.
 enum Purpose {
-    /// Nothing follows from it: a list of models or modes, or picking a session, which the
+    /// Nothing follows from it: a list of modes, or picking a session, which the
     /// chat's translator follows.
     Plain,
+    /// The model list, from which the driver also picks a cheap model for session naming (D-215).
+    ModelList,
     /// A prompt: a new turn, or, with the turn, one joined to a running turn.
     Prompt(MessageId, Option<String>),
     /// A control, settled by its effect or by Codex refusing it; with the effect, until the
@@ -207,6 +209,24 @@ impl Chat {
     }
 }
 
+/// An out-of-band ephemeral thread generating a short title for a new session (D-215).
+struct TitleJob {
+    chat: ChatId,
+    target: String,
+    prompt: String,
+    text: String,
+}
+
+/// A driver-internal JSON-RPC request for out-of-band session naming (D-215).
+enum TitleRequest {
+    Start(TitleJob),
+    Turn(String),
+    SetName,
+}
+
+/// Cap on bytes accumulated from an ephemeral naming thread's reply.
+const TITLE_TEXT_CAP: usize = 512;
+
 /// A message for a thread no chat has had, held until something names the thread.
 struct Held {
     thread: String,
@@ -279,6 +299,16 @@ pub struct Codex {
     deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
+    /// Cheapest fast model from `model/list`, used for one-shot session naming (D-215).
+    title_model: Option<String>,
+    /// Out-of-band naming requests waiting for a JSON-RPC reply (D-215).
+    title_requests: HashMap<i64, TitleRequest>,
+    /// Active ephemeral naming threads, keyed by ephemeral thread id (D-215).
+    title_threads: HashMap<String, TitleJob>,
+    /// Real threads that already had a one-shot naming attempt (D-215).
+    title_attempted: HashSet<String>,
+    /// Real threads opened via `thread/resume`, which are never auto-named (D-215).
+    resumed_sessions: HashSet<String>,
 }
 
 impl Codex {
@@ -337,6 +367,11 @@ impl Codex {
             patience: PATIENCE,
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
+            title_model: None,
+            title_requests: HashMap::new(),
+            title_threads: HashMap::new(),
+            title_attempted: HashSet::new(),
+            resumed_sessions: HashSet::new(),
         };
         let id = codex.id();
         codex.queue(&initialize(id), None);
@@ -565,6 +600,12 @@ impl Codex {
         if message.get("method").is_some() {
             let thread = thread_of(line);
             let thread = thread.as_deref();
+            if let Some(t) = thread
+                && self.title_threads.contains_key(t)
+            {
+                self.handle_title_notification(t, &message);
+                return;
+            }
             let calls_tool = message["method"] == "item/tool/call" && message.get("id").is_some();
             let to = thread.and_then(|t| self.whose(t));
             let to = to.or_else(|| thread.and_then(|t| self.started_under(&message, t)));
@@ -623,6 +664,10 @@ impl Codex {
             return;
         }
         let id = message["id"].as_i64();
+        if let Some(req) = id.and_then(|id| self.title_requests.remove(&id)) {
+            self.handle_title_reply(req, &message);
+            return;
+        }
         let Some((chat, who, purpose)) = id.and_then(|id| self.requests.remove(&id)) else {
             self.unrouted += 1;
             return;
@@ -632,6 +677,14 @@ impl Codex {
         let mut refused_stop = None;
         match purpose {
             Purpose::Plain => {}
+            Purpose::ModelList => {
+                if !refused
+                    && self.title_model.is_none()
+                    && let Some(data) = message["result"]["data"].as_array()
+                {
+                    self.title_model = crate::send::pick_title_model(data);
+                }
+            }
             Purpose::Prompt(_, None) if refused => {
                 self.starting.remove(&id.expect("a numbered reply")); // no turn will start
             }
@@ -1300,6 +1353,8 @@ impl Codex {
             return;
         }
         self.gone = true;
+        self.title_requests.clear();
+        self.title_threads.clear();
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
             let c = self.chats.get_mut(&chat).expect("a chat");
@@ -1387,14 +1442,17 @@ impl Codex {
         }
         self.chats.insert(chat.clone(), Chat::default());
         // Both are queued before either is written, so a write cut short loses neither.
-        for list in [model_list as fn(i64) -> String, collaboration_mode_list] {
+        for (list, purpose) in [
+            (model_list as fn(i64) -> String, Purpose::ModelList),
+            (collaboration_mode_list as fn(i64) -> String, Purpose::Plain),
+        ] {
             let id = self.id();
             let text = list(id);
             let then = Written {
                 chat: chat.clone(),
                 who: None,
                 text: text.clone(),
-                request: Some((id, Purpose::Plain)),
+                request: Some((id, purpose)),
                 settles: Vec::new(),
             };
             self.queue(&text, Some(then));
@@ -1536,8 +1594,143 @@ impl Codex {
             && let Some(c) = self.chats.get_mut(chat)
         {
             c.folder = folder.map(Path::to_path_buf);
+            if let Some(wanted) = session {
+                self.resumed_sessions.insert(wanted.to_string());
+            }
         }
         picked
+    }
+
+    /// Starts an out-of-band ephemeral thread to name a brand-new unnamed session from its first
+    /// non-slash prompt (D-215). Never touches the user's thread or blocks the prompt.
+    fn maybe_name_session(&mut self, chat: &ChatId, prompt_text: &str) {
+        if prompt_text.trim().is_empty() || prompt_text.starts_with('/') {
+            return;
+        }
+        let Some(model) = self.title_model.clone() else {
+            return;
+        };
+        let Some(c) = self.chats.get(chat) else {
+            return;
+        };
+        let Some(target) = c.translator.session().map(String::from) else {
+            return;
+        };
+        if c.translator.has_title()
+            || self.resumed_sessions.contains(&target)
+            || !self.title_attempted.insert(target.clone())
+        {
+            return;
+        }
+        let cwd = c
+            .folder
+            .as_deref()
+            .and_then(Path::to_str)
+            .or_else(|| (!self.setup.cwd.is_empty()).then_some(self.setup.cwd.as_str()))
+            .map(str::to_string);
+        let id = self.id();
+        let frame = crate::send::ephemeral_thread_start(id, cwd.as_deref(), &model);
+        self.title_requests.insert(
+            id,
+            TitleRequest::Start(TitleJob {
+                chat: chat.clone(),
+                target,
+                prompt: prompt_text.to_string(),
+                text: String::new(),
+            }),
+        );
+        self.queue(&frame, None);
+    }
+
+    /// Whether `target` is still `chat`'s active session and still has no title.
+    fn still_unnamed(&self, chat: &ChatId, target: &str) -> bool {
+        self.chats
+            .get(chat)
+            .is_some_and(|c| c.translator.session() == Some(target) && !c.translator.has_title())
+    }
+
+    /// Handles a JSON-RPC reply to an out-of-band naming request (D-215).
+    fn handle_title_reply(&mut self, req: TitleRequest, message: &Value) {
+        let refused = message.get("error").is_some();
+        match req {
+            TitleRequest::Start(job) => {
+                if refused {
+                    return;
+                }
+                let Some(ephemeral) = message["result"]["thread"]["id"].as_str() else {
+                    return;
+                };
+                // Discard any notification (such as `thread/started`) held before this reply.
+                self.held.retain(|h| h.thread != ephemeral);
+                if !self.still_unnamed(&job.chat, &job.target) {
+                    return;
+                }
+                let turn_id = self.id();
+                let frame = crate::send::title_turn_start(turn_id, ephemeral, &job.prompt);
+                self.title_threads.insert(ephemeral.to_string(), job);
+                self.title_requests
+                    .insert(turn_id, TitleRequest::Turn(ephemeral.to_string()));
+                self.queue(&frame, None);
+            }
+            TitleRequest::Turn(ephemeral) => {
+                if refused {
+                    self.title_threads.remove(&ephemeral);
+                }
+            }
+            TitleRequest::SetName => {}
+        }
+    }
+
+    /// Handles a notification or server request from an ephemeral naming thread (D-215).
+    fn handle_title_notification(&mut self, ephemeral: &str, message: &Value) {
+        if message.get("id").is_some() {
+            self.refuse_unrouted(&message["id"], Some(ephemeral));
+            return;
+        }
+        match message["method"].as_str() {
+            Some("item/agentMessage/delta") => {
+                if let Some(delta) = message["params"]["delta"].as_str()
+                    && let Some(job) = self.title_threads.get_mut(ephemeral)
+                    && job.text.len() < TITLE_TEXT_CAP
+                {
+                    let remaining = TITLE_TEXT_CAP - job.text.len();
+                    let take = delta
+                        .char_indices()
+                        .take_while(|(i, c)| i + c.len_utf8() <= remaining)
+                        .last()
+                        .map_or(0, |(i, c)| i + c.len_utf8());
+                    job.text.push_str(&delta[..take]);
+                }
+            }
+            Some("item/completed") => {
+                let item = &message["params"]["item"];
+                if item["type"] == "agentMessage"
+                    && let Some(text) = item["text"].as_str()
+                    && let Some(job) = self.title_threads.get_mut(ephemeral)
+                    && job.text.is_empty()
+                {
+                    job.text = text.chars().take(TITLE_TEXT_CAP).collect();
+                }
+            }
+            Some("turn/completed") => {
+                let Some(job) = self.title_threads.remove(ephemeral) else {
+                    return;
+                };
+                if !self.still_unnamed(&job.chat, &job.target) {
+                    return;
+                }
+                if let Some(title) = crate::send::clean_title(&job.text) {
+                    let id = self.id();
+                    let frame = crate::send::thread_name_set(id, &job.target, &title);
+                    self.title_requests.insert(id, TitleRequest::SetName);
+                    self.queue(&frame, None);
+                }
+            }
+            Some("error") => {
+                self.title_threads.remove(ephemeral);
+            }
+            _ => {}
+        }
     }
 
     /// The chat that has the answer's item waiting, and the reply to send it, or else the most
@@ -1743,6 +1936,10 @@ impl Driver for Codex {
             |t: &Translator, _| Purpose::Prompt(message.clone(), t.turn().map(String::from));
         self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
             .await?;
+        self.maybe_name_session(&chat, &prompt.text);
+        if !self.unwritten.is_empty() && self.flush_in_time().await.is_err() {
+            self.stopped();
+        }
         Ok(())
     }
 

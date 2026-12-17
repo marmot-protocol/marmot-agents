@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import { renameSession } from "@anthropic-ai/claude-agent-sdk";
 import { fileServer, SEND_FILE_TOOL, type FileServer } from "./files.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal, type Capabilities, type Hello } from "./socket.ts";
 
@@ -103,6 +104,8 @@ export interface ConnectorOptions {
   sendFile?: (chat: string, path: string) => Promise<void>;
   /** Makes the MCP server for `send_file`; defaults to the SDK's. */
   fileServer?: FileServer;
+  /** Persists a one-shot generated title; defaults to the SDK's `renameSession` (D-215). */
+  renameSession?: typeof renameSession;
   /** Says what went wrong, by kind only (D-071). */
   warn?: (kind: string) => void;
 }
@@ -166,6 +169,13 @@ class Chat {
   run: Run | null = null;
   /** The session to resume when the next prompt starts a query: one that ended without being asked to. */
   resumable: string | null = null;
+  /** The folder the current query runs in. */
+  cwd = "";
+  /** First non-slash prompt waiting for a one-shot title call once session and model are known (D-215). */
+  pendingTitle: { prompt: string; cwd: string } | null = null;
+  /** Sessions that already had a one-shot naming attempt, and sessions opened via `resume` (D-215). */
+  readonly titleAttempted = new Set<string>();
+  readonly resumedSessions = new Set<string>();
   /** The prompts taken since a turn last started. */
   prompts: string[] = [];
   /** Messages sent during the running turn that Claude Code has not started yet, by uuid (D-212). */
@@ -241,11 +251,58 @@ export function promptText(params: Json): string {
   return out + said;
 }
 
+const TITLE_PROMPT =
+  "Write a short 2 to 6 word title for a chat starting with the message below. " +
+  "Use the message's language. Return only the plain title, with no quotes, no markdown, " +
+  "no trailing punctuation, and no paths, secrets, or private details.\n\n";
+const TITLE_PROMPT_MAX_CHARS = 800;
+const TITLE_MAX_CHARS = 80;
+const TITLE_TEXT_CAP = 512;
+const TITLE_TIMEOUT_MS = 20_000;
+
+interface TitleModel {
+  model: string;
+  supportsThinkingOff: boolean;
+}
+
+/** Picks the cheapest Haiku model advertised by `supportedModels()` (D-215). */
+function pickTitleModel(response: unknown): TitleModel | null {
+  if (!Array.isArray(response)) return null;
+  for (const entry of response) {
+    const m = object(entry);
+    const value = text(m["value"]);
+    const resolved = text(m["resolvedModel"]);
+    if (value !== "" && (value.toLowerCase().includes("haiku") || resolved.toLowerCase().includes("haiku"))) {
+      return { model: value, supportsThinkingOff: m["supportsThinkingOff"] === true };
+    }
+  }
+  return null;
+}
+
+/** Cleans a model's one-shot title reply into a single short line, or `null` if nothing remains. */
+function cleanTitle(raw: string): string | null {
+  const firstLine = raw.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "");
+  if (firstLine === undefined) return null;
+  const collapsed = firstLine.replace(/\s+/g, " ");
+  const stripped = collapsed
+    .replace(/^["'`*]+|["'`*]+$/g, "")
+    .trim()
+    .replace(/[.:;]+$/, "")
+    .trim();
+  if (stripped === "") return null;
+  const capped = [...stripped].slice(0, TITLE_MAX_CHARS).join("").trim();
+  return capped === "" ? null : capped;
+}
+
 export class Connector {
   private readonly chats = new Map<string, Chat>();
   /** The chat each session belongs to: every session seen since the connector started. */
   private readonly owners = new Map<string, string>();
   private readonly options: ConnectorOptions;
+  /** Cheapest Haiku model learned from `supportedModels()`, for one-shot session naming (D-215). */
+  private titleModel: TitleModel | null = null;
+  /** In-flight one-shot title queries, closed when the connector shuts down (D-215). */
+  private readonly titleQueries = new Set<QueryLike>();
 
   constructor(options: ConnectorOptions) {
     this.options = options;
@@ -265,6 +322,8 @@ export class Connector {
       if (chat.run !== null) this.stop(chat.run);
       chat.run = null;
     }
+    for (const q of this.titleQueries) q.close();
+    this.titleQueries.clear();
   }
 
   // -- prompts
@@ -285,8 +344,19 @@ export class Connector {
       this.endRun(chat, []);
     }
     // A session starts in the chat's folder, and a running one stays where it is (D-101).
+    const startingFresh = chat.run === null && session === null && chat.resumable === null;
     if (chat.run === null) this.start(chat, session ?? chat.resumable, folder ?? this.options.cwd);
     const run = chat.run!;
+    const rawText = text(params["text"]);
+    if (rawText.trim() !== "" && !rawText.startsWith("/") && chat.pendingTitle === null) {
+      const sid = chat.translator.currentSession;
+      if (
+        startingFresh ||
+        (sid !== null && !chat.translator.hasTitle && !chat.titleAttempted.has(sid) && !chat.resumedSessions.has(sid))
+      ) {
+        chat.pendingTitle = { prompt: rawText, cwd: chat.cwd };
+      }
+    }
     const msg: UserMessage = {
       type: "user",
       message: { role: "user", content },
@@ -400,6 +470,11 @@ export class Connector {
       this.own(resume, chat);
     }
     chat.resumable = null;
+    chat.cwd = folder;
+    if (resume !== null) {
+      chat.resumedSessions.add(resume);
+      chat.pendingTitle = null;
+    }
     this.feed(chat, { dir: "out", via: "call", msg: { method: "query", options } });
     const canUseTool: CanUseTool = (toolName, input, opts) => this.permission(chat, run, toolName, input, opts);
     const q = this.options.query({ prompt: inbox, options: { ...options, ...this.fileTool(chat, folder), canUseTool } });
@@ -411,7 +486,11 @@ export class Connector {
       this.feed(chat, { dir: "out", via: "call", msg: { method: "supportedModels" } });
       q.supportedModels().then(
         (response) => {
-          if (chat.run === run) this.feed(chat, { dir: "in", via: "call", msg: { method: "supportedModels", response } });
+          if (this.titleModel === null) this.titleModel = pickTitleModel(response);
+          if (chat.run === run) {
+            this.feed(chat, { dir: "in", via: "call", msg: { method: "supportedModels", response } });
+            this.maybeStartTitle(chat);
+          }
         },
         () => this.warn("the models could not be listed"),
       );
@@ -514,9 +593,85 @@ export class Connector {
     else chat.nextSession.push(...settles);
     this.dispatch(chat, events);
     // The messages that query had not started go with it.
+    chat.pendingTitle = null;
     chat.prompts = [];
     chat.steered.clear();
     chat.turnPrompts.clear();
+  }
+
+  /** Launches a one-shot ephemeral title query once a new session and Haiku model are known (D-215). */
+  private maybeStartTitle(chat: Chat): void {
+    const pending = chat.pendingTitle;
+    const model = this.titleModel;
+    const sid = chat.translator.currentSession;
+    if (pending === null || model === null || chat.run === null || sid === null) return;
+    chat.pendingTitle = null;
+    if (chat.translator.hasTitle || chat.resumedSessions.has(sid) || chat.titleAttempted.has(sid)) return;
+    chat.titleAttempted.add(sid);
+    void this.runTitleQuery(chat, sid, pending.prompt, pending.cwd, model);
+  }
+
+  private async runTitleQuery(chat: Chat, sessionId: string, prompt: string, cwd: string, model: TitleModel): Promise<void> {
+    const inbox = new Inbox();
+    const excerpt = [...prompt].slice(0, TITLE_PROMPT_MAX_CHARS).join("");
+    inbox.push({
+      type: "user",
+      message: { role: "user", content: `${TITLE_PROMPT}${excerpt}` },
+      parent_tool_use_id: null,
+      uuid: randomUUID(),
+    });
+    inbox.close();
+    const opts: Json = {
+      cwd,
+      settingSources: [],
+      persistSession: false,
+      model: model.model,
+      tools: [],
+      maxTurns: 1,
+    };
+    if (model.supportsThinkingOff) opts["thinking"] = { type: "disabled" };
+    let q: QueryLike;
+    try {
+      q = this.options.query({ prompt: inbox, options: opts });
+    } catch {
+      return;
+    }
+    this.titleQueries.add(q);
+    const timer = setTimeout(() => q.close(), TITLE_TIMEOUT_MS);
+    timer.unref();
+    let raw = "";
+    try {
+      for await (const m of q) {
+        const msg = object(m);
+        if (msg["type"] === "assistant" && raw.length < TITLE_TEXT_CAP) {
+          const content = object(msg["message"])["content"];
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              const b = object(block);
+              if (b["type"] === "text" && typeof b["text"] === "string") {
+                raw += b["text"].slice(0, TITLE_TEXT_CAP - raw.length);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      return;
+    } finally {
+      clearTimeout(timer);
+      this.titleQueries.delete(q);
+    }
+    const title = cleanTitle(raw);
+    if (title === null || chat.run === null || chat.translator.currentSession !== sessionId || chat.translator.hasTitle) {
+      return;
+    }
+    try {
+      await (this.options.renameSession ?? renameSession)(sessionId, title, { dir: cwd });
+    } catch {
+      this.warn("the session title could not be saved");
+    }
+    if (chat.run === null || chat.translator.currentSession !== sessionId || chat.translator.hasTitle) return;
+    this.dispatch(chat, chat.translator.setTitle(sessionId, title));
   }
 
   // -- approvals and questions
@@ -730,6 +885,7 @@ export class Connector {
 
   private feed(chat: Chat, line: Line): void {
     this.dispatch(chat, chat.translator.feed(line));
+    if (chat.pendingTitle !== null) this.maybeStartTitle(chat);
   }
 
   /** Sends events to the core, naming the prompts a new turn responds to and the requests each settles. */
@@ -892,6 +1048,8 @@ export interface RunOptions {
   warn: (kind: string) => void;
   /** Makes the MCP server for `send_file`; defaults to the SDK's. */
   fileServer?: FileServer;
+  /** Persists a one-shot generated title; defaults to the SDK's `renameSession` (D-215). */
+  renameSession?: typeof renameSession;
   /** Called once the core has taken the hello: the connector is ready (D-178). */
   ready?: () => void;
 }
@@ -927,6 +1085,7 @@ export async function run(options: RunOptions): Promise<void> {
     },
     sendFile: (chat, path) => core.request("send_file", { chat, path }),
     fileServer: options.fileServer,
+    renameSession: options.renameSession,
     warn: options.warn,
   });
   const harness: Hello["harness"] = { name: "claude-code" };
