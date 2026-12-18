@@ -3045,14 +3045,20 @@ class OpenClaw(Translator):
                       {"phase": "final"} if kind == "final" else {}, f"{method} [{kind}]", p)
             return
         if kind == "final":
-            return self.own_reply(method, text, p)
+            if self.commands:
+                return self.own_reply(method, text, p)
+            has_content = bool((text or "").strip() or payload.get("mediaUrl") or payload.get("mediaUrls"))
+            if not payload.get("isStatusNotice") and has_content:
+                self.ensure_turn()
+                self.emit(f"message:{self.seq + 1}", "message", "done", "Message", text,
+                          {"phase": "final"}, f"{method} [{kind}]", p)
+                return
+            return self.unknown("deliver [final] that is not the agent's, with no command waiting")
         self.unknown(f"deliver [{kind}] with no message index")
 
     def own_reply(self, method, text, p):
         """OpenClaw answers a slash command itself. The reply carries no mark of which command it
         answers, so it is taken as the answer to the oldest one still waiting."""
-        if not self.commands:
-            return self.unknown("deliver [final] that is not the agent's, with no command waiting")
         command = self.commands.pop(0).split()[0]
         if command != "/stop":
             body, title = {"kind": "command_output"}, "Command output"

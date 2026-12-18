@@ -114,9 +114,12 @@ The payload is an object, not a string. Fields seen:
 | `channelData` | The two questions: the question id and the option values |
 | `audioAsVoice`, `replyToTag`, `replyToCurrent` | Set to false on replies |
 
-For a `block`, and for the one `final` that is an agent answer, `info` also carries `assistantMessageIndex`,
-the position of the model message it came from. None of the eight `final` deliveries that OpenClaw wrote
-itself carries it.
+For a `block`, and for the one `final` that is an agent answer in the 2026.11.5 recordings, `info` also carries
+`assistantMessageIndex`, the position of the model message it came from. None of the eight `final` deliveries that
+OpenClaw wrote itself carries it. (Observed on 2026-12-18 against OpenClaw 2026.12.18-beta.1: OpenClaw can also
+deliver a final assistant reply with `kind: "final"` and no `assistantMessageIndex`, so the plugin falls back to
+treating an unindexed, non-status-notice `final` with content as an assistant message when no command is pending for
+that run.)
 
 ## Tool activity is structured
 
@@ -570,9 +573,11 @@ What only the wording holds, and the translator therefore does not have:
 
 ### Details found while writing the rules
 
-- **`assistantMessageIndex` separates the agent's words from OpenClaw's.** All 27 deliveries of agent text
-  carry it, `block` or `final`. None of the 8 `final` deliveries that OpenClaw wrote does. `info.kind` alone
-  does not separate them.
+- **`assistantMessageIndex` separates the agent's words from OpenClaw's** in 2026.11.5. All 27 deliveries of
+  agent text carry it, `block` or `final`. None of the 8 `final` deliveries that OpenClaw wrote does. `info.kind`
+  alone does not separate them. (Update 2026-12-18: OpenClaw 2026.12.18-beta.1 can omit `assistantMessageIndex` on
+  `final` assistant replies, so per-run pending-command tracking is used to distinguish command replies from
+  unindexed final assistant replies.)
 - **A wrapped call can be told from its copy.** `onItemEvent` names both `ask_user`; only `onToolStart` says
   `dispatch_action`. The copy's id is `tool_call:<first id>:ask_user:<n>`. The status `blocked` was seen only
   on the copy; the first call said `failed`. The first call's end can arrive twice, the second time with

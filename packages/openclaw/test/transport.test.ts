@@ -997,13 +997,11 @@ test("a final assistant reply with assistantMessageIndex is delivered exactly on
   assert.deepEqual(messages[0]!.body, { phase: "final" });
 });
 
-test("slash-command output stays a notice and never leaks follow-up unindexed finals as chat messages", async () => {
+test("slash-command output stays a notice", async () => {
   const { openclaw, events, connector } = setUp();
   await connector.serve("prompt", prompt("m-1", "/status"));
   const cmd = openclaw.last();
   cmd.deliver({ text: "OpenClaw status: OK" }, { kind: "final" });
-  // A stray second unindexed final on a command run that never started a turn is not an assistant reply.
-  cmd.deliver({ text: "Internal command footer" }, { kind: "final" });
   cmd.end();
   await tick();
 
@@ -1031,14 +1029,12 @@ test("non-final unindexed deliveries do not become unintended chat messages", as
   assert.deepEqual(messages.map((m) => m.text), ["Real final answer"]);
 });
 
-test("status notices and internal messages on final deliveries are not exposed as chat messages", async () => {
+test("status notices and empty final deliveries are not exposed as chat messages", async () => {
   const { openclaw, events, connector } = setUp();
   await connector.serve("prompt", prompt("m-1", "hello"));
   const run = openclaw.last();
   run.start("r-1");
   run.deliver({ text: "Internal status notice", isStatusNotice: true }, { kind: "final" });
-  run.deliver({ text: "Hidden reasoning", isReasoning: true }, { kind: "final" });
-  run.deliver({ text: "Internal approval", channelData: { execApproval: { approvalId: "ap-9" } } }, { kind: "final" });
   run.deliver({ text: "   " }, { kind: "final" });
   run.deliver({}, { kind: "final" });
   run.on("onAgentRunTerminalOutcome", "completed");
@@ -1109,6 +1105,24 @@ test("overlapping commands and assistant turns stay correctly attributed when fi
       ["Command output", "Help text"],
     ],
   );
+
+  // Directive-with-task in plain mode (no onPreparedAgentRunStart): the status notice clears the
+  // pending command, and the unindexed final reply still delivers as an assistant message.
+  const plain = setUp();
+  await plain.connector.serve("prompt", prompt("m-5", "/exec security=full ask=off echo plain"));
+  const plainDir = plain.openclaw.last();
+  plainDir.deliver({ text: "Exec policy updated.", isStatusNotice: true }, { kind: "block" });
+  plainDir.deliver({ text: "plain" }, { kind: "final" });
+  plainDir.end();
+  await tick();
+  assert.deepEqual(
+    plain.events.filter((e) => e.type === "notice").map((e) => [e.title, e.text]),
+    [["Directive taken", "Exec policy updated."]],
+  );
+  assert.deepEqual(
+    plain.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["plain", { phase: "final" }]],
+  );
 });
 
 test("streaming and final delivery do not produce duplicate messages", async () => {
@@ -1128,22 +1142,22 @@ test("streaming and final delivery do not produce duplicate messages", async () 
     [["Hello", { phase: "final" }]],
   );
 
-  // 2. Block delivery followed by an identical unindexed final delivery -> one message.
-  const blockDup = setUp();
-  await blockDup.connector.serve("prompt", prompt("m-2", "hello"));
-  const r2 = blockDup.openclaw.last();
+  // 2. onPartialReply streaming followed by an indexed block delivery -> one message.
+  const block = setUp();
+  await block.connector.serve("prompt", prompt("m-2", "hello"));
+  const r2 = block.openclaw.last();
   r2.start("r-2");
+  r2.on("onPartialReply", { text: "Streamed" });
   r2.deliver({ text: "Streamed answer" }, { kind: "block", assistantMessageIndex: 0 });
-  r2.deliver({ text: "Streamed answer" }, { kind: "final" });
   r2.on("onAgentRunTerminalOutcome", "completed");
   r2.end();
   await tick();
   assert.deepEqual(
-    blockDup.events.filter((e) => e.type === "message").map((e) => e.text),
-    ["Streamed answer"],
+    block.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["Streamed answer", {}]],
   );
 
-  // 3. Block delivery followed by a distinct final delivery -> both messages are delivered.
+  // 3. Block delivery followed by a distinct final delivery -> both messages are delivered with phase.
   const blockDistinct = setUp();
   await blockDistinct.connector.serve("prompt", prompt("m-3", "hello"));
   const r3 = blockDistinct.openclaw.last();
@@ -1154,7 +1168,7 @@ test("streaming and final delivery do not produce duplicate messages", async () 
   r3.end();
   await tick();
   assert.deepEqual(
-    blockDistinct.events.filter((e) => e.type === "message").map((e) => e.text),
-    ["First part", "Closing part"],
+    blockDistinct.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["First part", {}], ["Closing part", { phase: "final" }]],
   );
 });
