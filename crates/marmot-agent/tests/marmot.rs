@@ -2466,3 +2466,174 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
     core.stop().await;
     world.runtime.shutdown().await;
 }
+
+const PQ_CIPHERSUITE: u16 = 0x0020;
+const CLASSICAL_CIPHERSUITE: u16 = 0x0001;
+
+// A brand-new chat created with a freshly initialized agent negotiates the post-quantum
+// ciphersuite (0x0020) and delivers prompts and replies end to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_chat_with_an_agent_is_post_quantum() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let core = world.start(Echo::new(Arc::default()));
+
+    let group = world
+        .runtime
+        .create_group(&world.person, "", std::slice::from_ref(&world.agent), None)
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let hex = world.joined(&group).await;
+
+    let person_state = world
+        .runtime
+        .group_mls_state(&world.person, &group)
+        .await
+        .unwrap();
+    let agent_state = world
+        .runtime
+        .group_mls_state(&world.marmot.label, &group)
+        .await
+        .unwrap();
+    assert_eq!(
+        person_state.ciphersuite, PQ_CIPHERSUITE,
+        "new chat with agent must use post-quantum ciphersuite 0x0020"
+    );
+    assert_eq!(
+        agent_state.ciphersuite, PQ_CIPHERSUITE,
+        "agent must join the post-quantum group on 0x0020"
+    );
+
+    world
+        .runtime
+        .send_tagged_text(&world.person, &group, "hello pq".into(), Vec::new())
+        .await
+        .unwrap();
+    let reply = eventually(|| {
+        world
+            .sent_by_agent(&hex, 9)
+            .into_iter()
+            .find(|m| m.plaintext.contains("echo: hello pq"))
+    })
+    .await;
+    assert!(reply.plaintext.contains("echo: hello pq"));
+
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
+// An agent originally initialized on classical-only MDK (0x0001) automatically publishes its
+// post-quantum KeyPackage (0x0020) when reopened with the default config, so new chats with it
+// negotiate 0x0020.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_classical_agent_publishes_pq_key_package_on_upgrade() {
+    storage_sqlite::relax_storage_for_test_process();
+    marmot_agent::marmot::start_sqlite();
+    let relay = common::relay().await;
+    let url = relay.url().await.to_string();
+    let endpoint = cgka_traits::TransportEndpoint(url.clone());
+
+    let person_home = tempfile::tempdir().unwrap();
+    let person_app = marmot_app::MarmotApp::with_relay_and_config(
+        person_home.path(),
+        url.clone(),
+        marmot_app::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let person_runtime = marmot_app::MarmotAppRuntime::new(person_app);
+    let person_setup = marmot_app::AccountSetupRequest {
+        default_relays: vec![endpoint.clone()],
+        bootstrap_relays: vec![endpoint.clone()],
+        publish_initial_key_package: true,
+        ..marmot_app::AccountSetupRequest::default()
+    };
+    let person = person_runtime.create_identity(person_setup).await.unwrap();
+    person_runtime.start().await.unwrap();
+
+    // 1. Initialize the agent on classical-only (0x0001), simulating an earlier release.
+    let agent_home = tempfile::tempdir().unwrap();
+    let agent_id = {
+        let account_home = marmot_account::AccountHome::open(agent_home.path());
+        let classical_cfg = marmot_app::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_supported_ciphersuites([CLASSICAL_CIPHERSUITE]);
+        let app = marmot_app::MarmotApp::try_with_relays_and_account_home_and_config(
+            agent_home.path(),
+            vec![url.clone()],
+            account_home,
+            classical_cfg,
+        )
+        .unwrap();
+        let runtime = marmot_app::MarmotAppRuntime::new(app);
+        let setup = marmot_app::AccountSetupRequest {
+            default_relays: vec![endpoint.clone()],
+            bootstrap_relays: vec![endpoint],
+            publish_initial_key_package: true,
+            ..marmot_app::AccountSetupRequest::default()
+        };
+        let made = runtime.create_identity(setup).await.unwrap();
+        runtime.shutdown().await;
+        made.account.account_id_hex
+    };
+
+    // Before upgrade, a new chat with the agent is classical (0x0001).
+    let before = person_runtime
+        .create_group(
+            &person.account.label,
+            "",
+            std::slice::from_ref(&agent_id),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    assert_eq!(
+        person_runtime
+            .group_mls_state(&person.account.label, &before)
+            .await
+            .unwrap()
+            .ciphersuite,
+        CLASSICAL_CIPHERSUITE
+    );
+
+    // 2. Reopen the agent's home through `marmot_agent::marmot::open` (default config) and start it.
+    let settings = format!(
+        "home = {:?}\nrelays = [{url:?}]\nowner = {:?}\nwhite_noise = false\n\
+         allow_loopback_relays = true\n[connector]\n",
+        agent_home.path(),
+        person.account.account_id_hex,
+    );
+    let config = marmot_agent::config::Config::parse(&settings).unwrap();
+    let (_home, _app, agent_runtime) = marmot_agent::marmot::open(&config).unwrap();
+    agent_runtime.start().await.unwrap();
+
+    // Once the upgraded agent's open-time maintenance publishes its 0x0020 KeyPackage, a new chat
+    // with it negotiates 0x0020.
+    let mut upgraded_suite = 0;
+    for _ in 0..30 {
+        if let Ok(created) = person_runtime
+            .create_group(
+                &person.account.label,
+                "pq-check",
+                std::slice::from_ref(&agent_id),
+                None,
+            )
+            .await
+            && let Some(group) = created.operation
+            && let Ok(state) = person_runtime
+                .group_mls_state(&person.account.label, &group)
+                .await
+            && state.ciphersuite == PQ_CIPHERSUITE
+        {
+            upgraded_suite = state.ciphersuite;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(upgraded_suite, PQ_CIPHERSUITE);
+
+    agent_runtime.shutdown().await;
+    person_runtime.shutdown().await;
+}

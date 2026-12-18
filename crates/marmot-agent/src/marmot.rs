@@ -757,10 +757,29 @@ impl Marmot {
         Ok((groups.into_iter()).filter(|g| !g.pending_confirmation && !g.archived))
     }
 
+    /// The current group id for `group`: `group` itself, or its `ReInit` successor when MDK has
+    /// replaced it (e.g. a classical-to-post-quantum upgrade). `None` when MDK does not know
+    /// `group`; [`NotNow`] when MDK could not be read.
+    pub fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
+        let record = self
+            .app
+            .group(&self.label, group.as_str())
+            .map_err(|_| NotNow)?;
+        Ok(record.map(|r| GroupKey(r.group_id_hex)))
+    }
+
     /// Each group the agent has accepted, as `marmot-agent groups` shows it to `owner`: its id, its
     /// name, whether it is the owner's two-person chat and whether `activity` lists it (D-136).
     /// [`NotNow`] when MDK could not list them.
     pub fn listed(&self, owner: &PubKey, activity: &FullActivity) -> Result<Vec<Listed>, NotNow> {
+        let mut activity = activity.clone();
+        for listed in activity.listed_groups().to_vec() {
+            if let Some(head) = self.lineage_head(&listed)?
+                && head != listed
+            {
+                activity.rebind(&listed, &head);
+            }
+        }
         Ok((self.accepted()?)
             .map(|g| {
                 let two: Option<Vec<PubKey>> =
@@ -965,6 +984,12 @@ pub trait Side: Clone + Send + Sync + 'static {
 
     /// The groups the agent has accepted; [`NotNow`] when they could not be listed.
     fn groups(&self) -> Result<Vec<GroupKey>, NotNow>;
+
+    /// The current group id for `group`: `group` itself, or its `ReInit` successor when MDK has
+    /// replaced it. `None` when MDK does not know `group`; [`NotNow`] when MDK could not be read.
+    fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
+        Ok(Some(group.clone()))
+    }
 
     /// The two accounts in `group` now, when MDK marks it a two-person chat: no name and two
     /// accounts. `None` for any other group; [`NotNow`] when MDK could not say.
@@ -1295,6 +1320,10 @@ impl Side for Marmot {
 
     fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
         Marmot::groups(self)
+    }
+
+    fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
+        Marmot::lineage_head(self, group)
     }
 
     fn outcome(&self, group: &GroupKey, token: &Token) -> Result<Outcome, NotNow> {

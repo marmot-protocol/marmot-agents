@@ -129,6 +129,27 @@ impl FullActivity {
             Self::Groups(groups) => groups.contains(group),
         }
     }
+
+    /// The groups listed explicitly in `full_activity`, if not `all`.
+    pub fn listed_groups(&self) -> &[GroupKey] {
+        match self {
+            Self::All => &[],
+            Self::Groups(groups) => groups,
+        }
+    }
+
+    /// Carries an explicit listing from a `ReInit` predecessor to its successor so a group listed
+    /// in `settings.toml` keeps its setting after a ciphersuite upgrade.
+    pub fn rebind(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+        if let Self::Groups(groups) = self
+            && groups.contains(old)
+            && !groups.contains(new)
+        {
+            groups.push(new.clone());
+            return true;
+        }
+        false
+    }
 }
 
 /// Whether a group is the owner's two-person chat with the agent, which is sent everything: `two`,

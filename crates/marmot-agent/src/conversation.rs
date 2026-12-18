@@ -801,6 +801,91 @@ impl Conversation {
         self
     }
 
+    /// Every group id this conversation holds state or configuration for, so the core can check
+    /// whether MDK replaced any of them via `ReInit`.
+    pub fn known_groups(&self) -> Vec<GroupKey> {
+        let mut groups: BTreeSet<GroupKey> = self.saved.chats.keys().cloned().collect();
+        groups.extend(self.saved.agents.keys().cloned());
+        groups.extend(self.activity.listed_groups().iter().cloned());
+        groups.extend(self.saved.items.values().map(|r| r.group.clone()));
+        groups.extend(self.saved.forgotten.iter().filter_map(|f| f.group.clone()));
+        groups.extend(self.saved.pending.values().map(|p| p.group.clone()));
+        groups.extend(self.saved.outbox.iter().map(|q| q.group.clone()));
+        groups.into_iter().collect()
+    }
+
+    /// Moves all state and configuration for `old` to `new` after a `ReInit` ciphersuite upgrade,
+    /// preserving the opaque `chat_id` (and therefore the chat's session, folder, rights, answers,
+    /// activity level, and liveness status). Returns whether anything changed.
+    pub fn rebind_group(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+        if old == new {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(chat_id) = self.saved.chats.remove(old) {
+            // Preserve the predecessor's opaque chat_id (and its session, folder, rights, and
+            // settings) unless `new` already has its own distinct session.
+            let replace = match self.saved.chats.get(new) {
+                None => true,
+                Some(existing) => {
+                    existing != &chat_id && !self.saved.sessions.contains_key(existing)
+                }
+            };
+            if replace {
+                self.saved.chats.insert(new.clone(), chat_id);
+            }
+            changed = true;
+        }
+        if let Some(old_agents) = self.saved.agents.remove(old) {
+            self.saved
+                .agents
+                .entry(new.clone())
+                .or_default()
+                .extend(old_agents);
+            changed = true;
+        }
+        for record in self.saved.items.values_mut() {
+            if record.group == *old {
+                record.group = new.clone();
+                changed = true;
+            }
+        }
+        for forgotten in &mut self.saved.forgotten {
+            if forgotten.group.as_ref() == Some(old) {
+                forgotten.group = Some(new.clone());
+                changed = true;
+            }
+        }
+        for pending in self.saved.pending.values_mut() {
+            if pending.group == *old {
+                pending.group = new.clone();
+                changed = true;
+            }
+        }
+        for queued in &mut self.saved.outbox {
+            if queued.group == *old {
+                queued.group = new.clone();
+                changed = true;
+            }
+        }
+        if let Some(members) = self.members.remove(old) {
+            self.members.entry(new.clone()).or_insert(members);
+            changed = true;
+        }
+        if let Some(owner) = self.owners.remove(old) {
+            self.owners.entry(new.clone()).or_insert(owner);
+            changed = true;
+        }
+        if let Some(direct) = self.direct.remove(old) {
+            self.direct.entry(new.clone()).or_insert(direct);
+            changed = true;
+        }
+        if self.activity.rebind(old, new) {
+            changed = true;
+        }
+        changed
+    }
+
     /// The folder a chat's sessions work in: the one it chose, or else the driver's own. `None`
     /// when the driver states no folder.
     pub fn chat_folder(&self, chat: &ChatId) -> Option<PathBuf> {
