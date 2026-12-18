@@ -823,7 +823,17 @@ impl Conversation {
         }
         let mut changed = false;
         if let Some(chat_id) = self.saved.chats.remove(old) {
-            self.saved.chats.entry(new.clone()).or_insert(chat_id);
+            // Preserve the predecessor's opaque chat_id (and its session, folder, rights, and
+            // settings) unless `new` already has its own distinct session.
+            let replace = match self.saved.chats.get(new) {
+                None => true,
+                Some(existing) => {
+                    existing != &chat_id && !self.saved.sessions.contains_key(existing)
+                }
+            };
+            if replace {
+                self.saved.chats.insert(new.clone(), chat_id);
+            }
             changed = true;
         }
         if let Some(old_agents) = self.saved.agents.remove(old) {

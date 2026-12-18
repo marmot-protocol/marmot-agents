@@ -1232,6 +1232,10 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// edited where that changed (D-175, D-176). On a start, on a group's change, and on the
     /// tick after MDK could not say.
     async fn show_rights(&mut self) -> Result<(), Unsaved> {
+        if !self.reconcile_reinit()? {
+            self.members_again = true;
+            return Ok(());
+        }
         let Ok(groups) = self.marmot.groups() else {
             self.members_again = true;
             return Ok(());
@@ -1445,10 +1449,15 @@ impl<D: Driver, M: Side> Core<D, M> {
         Ok(())
     }
 
-    /// Checks every group the core holds state for against MDK's `ReInit` lineage head and
-    /// migrates any predecessor group id to its successor. Returns `true` when every known group
-    /// could be checked, or `false` if any lookup returned [`NotNow`].
+    /// Checks every known group no longer listed as accepted against MDK's `ReInit` lineage head
+    /// and migrates any predecessor group id to its successor. Returns `true` when every candidate
+    /// could be checked, or `false` if listing groups or any lookup returned [`NotNow`].
     fn reconcile_reinit(&mut self) -> Result<bool, Unsaved> {
+        let Ok(accepted) = self.marmot.groups() else {
+            return Ok(false);
+        };
+        let accepted: HashSet<GroupKey> = accepted.into_iter().collect();
+
         let mut known: BTreeSet<GroupKey> = self.read.keys().cloned().collect();
         known.extend(self.history.keys().cloned());
         known.extend(self.next_heartbeat.keys().cloned());
@@ -1463,6 +1472,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         let mut complete = true;
         let mut migrated = false;
         for old in known {
+            if accepted.contains(&old) {
+                continue;
+            }
             match self.marmot.lineage_head(&old) {
                 Ok(Some(new)) if new != old => {
                     if self.rebind_group(&old, &new) {
@@ -1612,8 +1624,25 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// has ended, nothing more is read, and the next driver reads on from the mark (D-139). A
     /// driver that ended after the look refuses that message's prompt as one that has ended: it
     /// was never given, and the mark stays before it (D-180).
-    async fn catch_up_group(&mut self, group: GroupKey) -> Result<(), Unsaved> {
+    async fn catch_up_group(&mut self, mut group: GroupKey) -> Result<(), Unsaved> {
         self.behind.remove(&group);
+        // Resolve the requested group to its ReInit lineage head before reading so a queued
+        // predecessor notification or retry never reads successor rows under the old group id and
+        // advances the mark past undelivered messages.
+        match self.marmot.lineage_head(&group) {
+            Ok(Some(head)) if head != group => {
+                if self.rebind_group(&group, &head) {
+                    self.save()?;
+                }
+                group = head;
+                self.behind.remove(&group);
+            }
+            Ok(_) => {}
+            Err(NotNow) => {
+                self.read_later(&group);
+                return Ok(());
+            }
+        }
         // The next driver reads on from the mark (D-139). A group with an inbound attachment
         // download in flight pauses reading until that download finishes (D-197).
         if self.gone || self.downloads.is_group_busy(&group) {
@@ -1644,6 +1673,19 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.read_later(&group);
             return Ok(());
         };
+        // If ReInit completed between lineage_head and stored(), rows may carry the successor's
+        // group id: do not advance `self.read` past undelivered messages; reconcile and re-read
+        // under the canonical successor group id next turn.
+        if let Some(other) = page
+            .messages
+            .iter()
+            .find(|m| m.group != group)
+            .map(|m| m.group.clone())
+        {
+            let _ = self.reconcile_reinit()?;
+            self.behind.insert(other);
+            return Ok(());
+        }
         let Some(last) = page.last else {
             self.read_through(&group);
             return Ok(());
@@ -4628,6 +4670,7 @@ mod tests {
         struct ReInitSide {
             agent: PubKey,
             owner: PubKey,
+            accepted: Arc<Mutex<Vec<GroupKey>>>,
             stored: Arc<Mutex<Vec<Message>>>,
             lineage: Arc<Mutex<LineageMap>>,
         }
@@ -4675,7 +4718,11 @@ mod tests {
             }
 
             fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-                Ok(Vec::new())
+                Ok(self.accepted.lock().unwrap().clone())
+            }
+
+            async fn members(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+                Ok(Some(vec![self.agent.clone(), self.owner.clone()]))
             }
 
             fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
@@ -4763,9 +4810,11 @@ mod tests {
         }]));
         let lineage: Arc<Mutex<LineageMap>> = Arc::default();
 
+        let accepted = Arc::new(Mutex::new(vec![old.clone()]));
         let side = ReInitSide {
             agent,
             owner: owner.clone(),
+            accepted: accepted.clone(),
             stored: stored.clone(),
             lineage: lineage.clone(),
         };
@@ -4786,9 +4835,9 @@ mod tests {
         let chat_id = first.chat.clone();
         assert_eq!(core.read.get(&old), Some(&1));
 
-        // Now MDK performs ReInit: `old` resolves to `new`, and a new message arrives in `new`.
-        // First simulate a transient NotNow on lineage_head: catch_up_group must defer rather
-        // than calling start_of(new) and replaying `before reinit`.
+        // Now MDK performs ReInit: `accepted` switches from `old` to `new`, and a new message
+        // arrives in `new`.
+        *accepted.lock().unwrap() = vec![new.clone()];
         stored.lock().unwrap().push(Message {
             group: new.clone(),
             event: EventKey::from("e2"),
@@ -4802,7 +4851,21 @@ mod tests {
             order: Some(2),
             source_epoch: None,
         });
+
+        // 1. Simulate a stale predecessor read where ReInit completes between lineage_head and
+        //    stored(): catch_up_group(old) sees a row keyed by `new`, must NOT advance `read[old]`
+        //    past `e2`, and queues `new` for catch-up instead.
+        core.catch_up_group(old.clone()).await.unwrap();
+        assert_eq!(core.read.get(&old), Some(&1));
+        assert!(prompts_rx.try_recv().is_err());
+        assert!(core.behind.contains(&new));
+
+        // 2. Simulate a transient NotNow on lineage_head(old): show_rights() must defer rather
+        //    than minting a fresh chat_id for `new`, and catch_up_group(new) must defer rather
+        //    than calling start_of(new) and replaying `before reinit`.
         lineage.lock().unwrap().insert(old.clone(), Err(NotNow));
+        core.show_rights().await.unwrap();
+        assert!(core.members_again);
         core.catch_up_group(new.clone()).await.unwrap();
         assert!(
             prompts_rx.try_recv().is_err(),
@@ -4810,13 +4873,15 @@ mod tests {
         );
         assert!(core.waits(&new));
 
-        // Once lineage_head resolves `old` -> `new`, catch_up_group migrates state and delivers
-        // only `after reinit` under the exact same chat_id.
+        // 3. Once lineage_head resolves `old` -> `new`, show_rights() and catch_up_group(old)
+        //    migrate state and deliver only `after reinit` under the exact same chat_id.
         lineage
             .lock()
             .unwrap()
             .insert(old.clone(), Ok(Some(new.clone())));
-        core.catch_up_group(new.clone()).await.unwrap();
+        core.show_rights().await.unwrap();
+        assert!(!core.members_again);
+        core.catch_up_group(old.clone()).await.unwrap();
 
         let second = prompts_rx.try_recv().unwrap();
         assert_eq!(second.text, "after reinit");
