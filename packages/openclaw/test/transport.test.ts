@@ -946,3 +946,229 @@ test("inbound attachments are staged into OpenClaw's media store and passed in c
     (e: unknown) => e instanceof Refusal && e.reason === "failed",
   );
 });
+
+// -- final reply delivery with and without assistantMessageIndex
+
+test("a final assistant reply without assistantMessageIndex is delivered exactly once", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  run.deliver({ text: "Hello" }, { kind: "final" });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  run.end();
+  await tick();
+
+  const messages = events.filter((e) => e.type === "message");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.text, "Hello");
+  assert.deepEqual(messages[0]!.body, { phase: "final" });
+  assert.equal(messages[0]!.turn, "r-1");
+  assert.equal(events.filter((e) => e.type === "notice").length, 0);
+
+  // Plain mode (no onPreparedAgentRunStart callback): opens a driver turn and closes it when the run ends.
+  const plain = setUp();
+  await plain.connector.serve("prompt", prompt("m-2", "hello plain"));
+  const plainRun = plain.openclaw.last();
+  plainRun.deliver({ text: "Hello plain" }, { kind: "final" });
+  plainRun.end();
+  await tick();
+  assert.deepEqual(
+    plain.events.map((e) => [e.type, e.state]),
+    [["session", "running"], ["turn", "running"], ["message", "done"], ["turn", "done"]],
+  );
+  assert.equal(plain.events[2]!.text, "Hello plain");
+  assert.deepEqual(plain.events[2]!.body, { phase: "final" });
+});
+
+test("a final assistant reply with assistantMessageIndex is delivered exactly once", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  run.deliver({ text: "Indexed reply" }, { kind: "final", assistantMessageIndex: 0 });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  run.end();
+  await tick();
+
+  const messages = events.filter((e) => e.type === "message");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.text, "Indexed reply");
+  assert.deepEqual(messages[0]!.body, { phase: "final" });
+});
+
+test("slash-command output stays a notice", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "/status"));
+  const cmd = openclaw.last();
+  cmd.deliver({ text: "OpenClaw status: OK" }, { kind: "final" });
+  cmd.end();
+  await tick();
+
+  assert.equal(events.filter((e) => e.type === "message").length, 0);
+  const notices = events.filter((e) => e.type === "notice");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]!.title, "Command output");
+  assert.equal(notices[0]!.text, "OpenClaw status: OK");
+  assert.deepEqual(notices[0]!.body, { kind: "command_output" });
+});
+
+test("non-final unindexed deliveries do not become unintended chat messages", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  run.deliver({ text: "unindexed block" }, { kind: "block" });
+  run.deliver({ text: "unindexed custom" }, { kind: "partial" });
+  run.deliver({ text: "Real final answer" }, { kind: "final" });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  run.end();
+  await tick();
+
+  const messages = events.filter((e) => e.type === "message");
+  assert.deepEqual(messages.map((m) => m.text), ["Real final answer"]);
+});
+
+test("status notices and empty final deliveries are not exposed as chat messages", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  run.deliver({ text: "Internal status notice", isStatusNotice: true }, { kind: "final" });
+  run.deliver({ text: "   " }, { kind: "final" });
+  run.deliver({}, { kind: "final" });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  run.end();
+  await tick();
+
+  assert.equal(events.filter((e) => e.type === "message").length, 0);
+  assert.equal(events.filter((e) => e.type === "notice").length, 0);
+});
+
+test("overlapping commands and assistant turns stay correctly attributed when final replies omit assistantMessageIndex", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "What is 2+2?"));
+  const turnRun = openclaw.last();
+  turnRun.start("r-1");
+
+  // A slash command runs concurrently while the assistant turn is still in flight.
+  await connector.serve("prompt", prompt("m-2", "/status"));
+  const cmdRun = openclaw.last();
+
+  // The assistant finishes and delivers an unindexed final BEFORE the slash command replies.
+  turnRun.deliver({ text: "4" }, { kind: "final" });
+  turnRun.on("onAgentRunTerminalOutcome", "completed");
+  turnRun.end();
+
+  // Then the slash command delivers its own final output.
+  cmdRun.deliver({ text: "Status: healthy" }, { kind: "final" });
+  cmdRun.end();
+  await tick();
+
+  const messages = events.filter((e) => e.type === "message");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.text, "4");
+  assert.deepEqual(messages[0]!.body, { phase: "final" });
+  assert.equal(messages[0]!.turn, "r-1");
+
+  const notices = events.filter((e) => e.type === "notice");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]!.title, "Command output");
+  assert.equal(notices[0]!.text, "Status: healthy");
+
+  // A directive-with-task run starts a turn and delivers an unindexed final while another command waits.
+  await connector.serve("prompt", prompt("m-3", "/exec security=full ask=off echo hi"));
+  const directiveRun = openclaw.last();
+  directiveRun.deliver({ text: "Exec policy updated.", isStatusNotice: true }, { kind: "block" });
+  directiveRun.start("r-2");
+
+  await connector.serve("prompt", prompt("m-4", "/help"));
+  const helpRun = openclaw.last();
+
+  directiveRun.deliver({ text: "hi" }, { kind: "final" });
+  directiveRun.on("onAgentRunTerminalOutcome", "completed");
+  directiveRun.end();
+
+  helpRun.deliver({ text: "Help text" }, { kind: "final" });
+  helpRun.end();
+  await tick();
+
+  assert.deepEqual(
+    events.filter((e) => e.type === "message").map((e) => e.text),
+    ["4", "hi"],
+  );
+  assert.deepEqual(
+    events.filter((e) => e.type === "notice").map((e) => [e.title, e.text]),
+    [
+      ["Command output", "Status: healthy"],
+      ["Directive taken", "Exec policy updated."],
+      ["Command output", "Help text"],
+    ],
+  );
+
+  // Directive-with-task in plain mode (no onPreparedAgentRunStart): the status notice clears the
+  // pending command, and the unindexed final reply still delivers as an assistant message.
+  const plain = setUp();
+  await plain.connector.serve("prompt", prompt("m-5", "/exec security=full ask=off echo plain"));
+  const plainDir = plain.openclaw.last();
+  plainDir.deliver({ text: "Exec policy updated.", isStatusNotice: true }, { kind: "block" });
+  plainDir.deliver({ text: "plain" }, { kind: "final" });
+  plainDir.end();
+  await tick();
+  assert.deepEqual(
+    plain.events.filter((e) => e.type === "notice").map((e) => [e.title, e.text]),
+    [["Directive taken", "Exec policy updated."]],
+  );
+  assert.deepEqual(
+    plain.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["plain", { phase: "final" }]],
+  );
+});
+
+test("streaming and final delivery do not produce duplicate messages", async () => {
+  // 1. onPartialReply streaming followed by an unindexed final delivery -> one message.
+  const partial = setUp();
+  await partial.connector.serve("prompt", prompt("m-1", "hello"));
+  const r1 = partial.openclaw.last();
+  r1.start("r-1");
+  r1.on("onPartialReply", { text: "Hel" });
+  r1.on("onPartialReply", { text: "Hello" });
+  r1.deliver({ text: "Hello" }, { kind: "final" });
+  r1.on("onAgentRunTerminalOutcome", "completed");
+  r1.end();
+  await tick();
+  assert.deepEqual(
+    partial.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["Hello", { phase: "final" }]],
+  );
+
+  // 2. onPartialReply streaming followed by an indexed block delivery -> one message.
+  const block = setUp();
+  await block.connector.serve("prompt", prompt("m-2", "hello"));
+  const r2 = block.openclaw.last();
+  r2.start("r-2");
+  r2.on("onPartialReply", { text: "Streamed" });
+  r2.deliver({ text: "Streamed answer" }, { kind: "block", assistantMessageIndex: 0 });
+  r2.on("onAgentRunTerminalOutcome", "completed");
+  r2.end();
+  await tick();
+  assert.deepEqual(
+    block.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["Streamed answer", {}]],
+  );
+
+  // 3. Block delivery followed by a distinct final delivery -> both messages are delivered with phase.
+  const blockDistinct = setUp();
+  await blockDistinct.connector.serve("prompt", prompt("m-3", "hello"));
+  const r3 = blockDistinct.openclaw.last();
+  r3.start("r-3");
+  r3.deliver({ text: "First part" }, { kind: "block", assistantMessageIndex: 0 });
+  r3.deliver({ text: "Closing part" }, { kind: "final" });
+  r3.on("onAgentRunTerminalOutcome", "completed");
+  r3.end();
+  await tick();
+  assert.deepEqual(
+    blockDistinct.events.filter((e) => e.type === "message").map((e) => [e.text, e.body]),
+    [["First part", {}], ["Closing part", { phase: "final" }]],
+  );
+});

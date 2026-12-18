@@ -295,6 +295,11 @@ interface Ending {
   native: unknown;
 }
 
+interface PendingCommand {
+  run: string | null;
+  text: string;
+}
+
 export interface TranslatorOptions {
   /** The OpenClaw release, for the session item (D-044). */
   version?: string;
@@ -353,8 +358,8 @@ export class Translator {
   private asking: unknown = null;
   /** Message id -> what the person sent. */
   private readonly inboundText = new Map<unknown, string>();
-  /** Slash commands handed to OpenClaw and not yet answered. */
-  private readonly commands: string[] = [];
+  /** Slash commands handed to OpenClaw and not yet answered, tagged with their run when known. */
+  private readonly commands: PendingCommand[] = [];
   /** Approval id -> the decision the client sent. */
   private readonly decisions = new Map<unknown, unknown>();
   /**
@@ -607,10 +612,11 @@ export class Translator {
   private callOut(method: string, m: Json): void {
     if (method === "inbound.run") {
       // Only a message that is run can be answered. A command is answered by OpenClaw itself.
-      const text = this.inboundText.get(object(m["params"])["messageId"] ?? null) ?? "";
+      const messageId = object(m["params"])["messageId"] ?? null;
+      const text = this.inboundText.get(messageId) ?? "";
       this.lastRun = text;
       if (text.startsWith("/") || text.startsWith("!")) {
-        this.commands.push(text);
+        this.commands.push({ run: typeof messageId === "string" ? messageId : null, text });
         const parts = words(text);
         if (parts[0] === "/approve" && parts.length >= 3) this.decisions.set(parts[1], parts[2]);
       }
@@ -686,8 +692,20 @@ export class Translator {
   }
 
   private removeCommand(text: string): void {
-    const at = this.commands.indexOf(text);
+    const at =
+      this.lineRun !== null
+        ? this.commands.findIndex((c) => c.run === this.lineRun)
+        : this.commands.findIndex((c) => c.text === text);
     if (at !== -1) this.commands.splice(at, 1);
+  }
+
+  /**
+   * Index of the pending command that this line belongs to, or -1 if none. When the plugin named the
+   * run, only that run's command matches; a replay has no run, and takes the oldest command waiting.
+   */
+  private pendingCommandIndex(): number {
+    if (this.lineRun !== null) return this.commands.findIndex((c) => c.run === this.lineRun);
+    return this.commands.length > 0 ? 0 : -1;
   }
 
   // -- sessions
@@ -843,7 +861,7 @@ export class Translator {
     const key = object(p["transcriptStart"])["sessionKey"];
     if (truthy(key)) this.session = this.name(String(key));
     const ran = this.ran();
-    if (ran !== null && this.commands.includes(ran)) {
+    if (ran !== null) {
       // The message started a run, so it was a directive with a task, or a command the model answers.
       // OpenClaw sends no reply of its own for it.
       this.removeCommand(ran);
@@ -1114,12 +1132,23 @@ export class Translator {
       return;
     }
     if ("assistantMessageIndex" in info) {
-      // Only the agent's own words carry a message index.
+      // The agent's own words, carrying a message index.
       this.ensureTurn();
       this.emit(this.next("message"), "message", "done", "Message", text, kind === "final" ? { phase: "final" } : {}, `${method} [${word(kind)}]`, p);
       return;
     }
-    if (kind === "final") return this.ownReply(method, text, p);
+    if (kind === "final") {
+      const cmdIdx = this.pendingCommandIndex();
+      if (cmdIdx !== -1) return this.ownReply(method, text, p, cmdIdx);
+      const hasContent = plain(text).trim() !== "" || truthy(payload["mediaUrl"]) || truthy(payload["mediaUrls"]);
+      if (!truthy(payload["isStatusNotice"]) && hasContent) {
+        // Newer OpenClaw builds can omit assistantMessageIndex on a final assistant reply.
+        this.ensureTurn();
+        this.emit(this.next("message"), "message", "done", "Message", text, { phase: "final" }, `${method} [${word(kind)}]`, p);
+        return;
+      }
+      return this.noRule("deliver [final] that is not the agent's, with no command waiting");
+    }
     this.noRule(`deliver [${word(kind)}] with no message index`);
   }
 
@@ -1128,10 +1157,8 @@ export class Translator {
    * plugin names the run it came from, which is the command's own; a replay has no run, and takes it as
    * the answer to the oldest command still waiting.
    */
-  private ownReply(method: string, text: unknown, p: unknown): void {
-    if (this.commands.length === 0) return this.noRule("deliver [final] that is not the agent's, with no command waiting");
-    const own = this.lineRun !== null ? this.commands.indexOf(this.inboundText.get(this.lineRun) ?? "") : -1;
-    const command = words(own !== -1 ? this.commands.splice(own, 1)[0]! : this.commands.shift()!)[0] ?? "";
+  private ownReply(method: string, text: unknown, p: unknown, cmdIdx: number): void {
+    const command = words(this.commands.splice(cmdIdx, 1)[0]!.text)[0] ?? "";
     if (command !== "/stop") {
       const body: Json = { kind: "command_output" };
       let title = "Command output";
