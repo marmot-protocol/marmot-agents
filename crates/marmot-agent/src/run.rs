@@ -196,6 +196,14 @@ impl Default for Files {
 }
 
 impl Files {
+    fn rebind(&mut self, old: &GroupKey, new: &GroupKey) {
+        for item in &mut self.waiting {
+            if item.group == *old {
+                item.group = new.clone();
+            }
+        }
+    }
+
     /// How many files are held, uploading or waiting.
     fn held(&self) -> usize {
         self.running.len() + self.waiting.len()
@@ -284,6 +292,22 @@ struct Downloads {
 }
 
 impl Downloads {
+    fn rebind(&mut self, old: &GroupKey, new: &GroupKey) {
+        for group in self.active_groups.values_mut() {
+            if group == old {
+                *group = new.clone();
+            }
+        }
+        if self.busy_groups.remove(old) {
+            self.busy_groups.insert(new.clone());
+        }
+        for item in &mut self.waiting {
+            if item.group == *old {
+                item.group = new.clone();
+            }
+        }
+    }
+
     fn is_group_busy(&self, group: &GroupKey) -> bool {
         self.busy_groups.contains(group)
     }
@@ -830,6 +854,8 @@ impl<D: Driver, M: Side> Core<D, M> {
         mut events: M::Events,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Unsaved> {
+        // Rebind any groups MDK replaced via ReInit while stopped before flushing or recovering.
+        let _ = self.reconcile_reinit()?;
         // What a stopped core left queued goes first, then what it left open is closed.
         self.flush_all().await?;
         let recovered = self.conversation.recover();
@@ -954,7 +980,10 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
                 Woke::Downloaded(ended) => self.download_done(ended).await?,
                 Woke::Marmot(Live::Message(message)) => self.live(message).await?,
-                Woke::Marmot(Live::Groups) => self.consider_invitations().await?,
+                Woke::Marmot(Live::Groups) => {
+                    let _ = self.reconcile_reinit()?;
+                    self.consider_invitations().await?;
+                }
                 Woke::Marmot(Live::Other) => {}
                 Woke::Marmot(Live::Lagged) => {
                     self.reconcile_invitations().await?;
@@ -1416,12 +1445,104 @@ impl<D: Driver, M: Side> Core<D, M> {
         Ok(())
     }
 
+    /// Checks every group the core holds state for against MDK's `ReInit` lineage head and
+    /// migrates any predecessor group id to its successor. Returns `true` when every known group
+    /// could be checked, or `false` if any lookup returned [`NotNow`].
+    fn reconcile_reinit(&mut self) -> Result<bool, Unsaved> {
+        let mut known: BTreeSet<GroupKey> = self.read.keys().cloned().collect();
+        known.extend(self.history.keys().cloned());
+        known.extend(self.next_heartbeat.keys().cloned());
+        known.extend(self.behind.iter().cloned());
+        known.extend(self.retry.keys().cloned());
+        known.extend(self.queued.iter().cloned());
+        known.extend(self.unread.keys().cloned());
+        known.extend(self.invites.keys().cloned());
+        known.extend(self.drained.keys().cloned());
+        known.extend(self.conversation.known_groups());
+
+        let mut complete = true;
+        let mut migrated = false;
+        for old in known {
+            match self.marmot.lineage_head(&old) {
+                Ok(Some(new)) if new != old => {
+                    if self.rebind_group(&old, &new) {
+                        migrated = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(NotNow) => complete = false,
+            }
+        }
+        if migrated {
+            self.save()?;
+        }
+        Ok(complete)
+    }
+
+    /// Moves all core and conversation state from `old` to `new` after a `ReInit` ciphersuite
+    /// upgrade.
+    fn rebind_group(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+        if old == new {
+            return false;
+        }
+        let mut changed = self.conversation.rebind_group(old, new);
+        if let Some(mark) = self.read.remove(old) {
+            self.read
+                .entry(new.clone())
+                .and_modify(|existing| *existing = (*existing).max(mark))
+                .or_insert(mark);
+            changed = true;
+        }
+        if let Some(since) = self.history.remove(old) {
+            self.history
+                .entry(new.clone())
+                .and_modify(|existing| *existing = (*existing).min(since))
+                .or_insert(since);
+            changed = true;
+        }
+        if let Some(at) = self.next_heartbeat.remove(old) {
+            self.next_heartbeat
+                .entry(new.clone())
+                .and_modify(|existing| *existing = (*existing).min(at))
+                .or_insert(at);
+            changed = true;
+        }
+        if self.behind.remove(old) {
+            self.behind.insert(new.clone());
+            changed = true;
+        }
+        if let Some(retry) = self.retry.remove(old) {
+            self.retry.entry(new.clone()).or_insert(retry);
+            changed = true;
+        }
+        if self.queued.remove(old) {
+            self.queued.insert(new.clone());
+            changed = true;
+        }
+        if let Some(again) = self.unread.remove(old) {
+            self.unread.entry(new.clone()).or_insert(again);
+            changed = true;
+        }
+        if let Some(again) = self.invites.remove(old) {
+            self.invites.entry(new.clone()).or_insert(again);
+            changed = true;
+        }
+        if let Some(count) = self.drained.remove(old) {
+            self.drained.entry(new.clone()).or_insert(count);
+            changed = true;
+        }
+        self.files.rebind(old, new);
+        self.downloads.rebind(old, new);
+        changed
+    }
+
     /// Reads what was stored for each group after its mark: what arrived while the core was down,
     /// while it fell behind, or with no notice. A group with no mark starts where
     /// [`Core::start_of`] says. A group waiting to be read again is left to its time. When MDK
     /// cannot list the groups, the whole catch-up is tried again later: a failed list is not an
     /// account with no groups.
     async fn catch_up(&mut self) -> Result<(), Unsaved> {
+        let _ = self.reconcile_reinit()?;
         let groups = match self.marmot.groups() {
             Ok(groups) => groups,
             Err(NotNow) => {
@@ -1500,10 +1621,24 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
         let mark = match self.read.get(&group) {
             Some(&mark) => mark,
-            None => match self.start_of(&group)? {
-                Some(start) => start,
-                None => return Ok(()),
-            },
+            None => {
+                // Before treating a group with no read mark as brand new, check whether MDK
+                // replaced one of our known groups with it via ReInit (e.g. a classical-to-PQ
+                // upgrade): MDK stitches predecessor messages into the successor's timeline, so
+                // starting fresh would replay prompts and drop the chat's session.
+                let complete = self.reconcile_reinit()?;
+                if let Some(&mark) = self.read.get(&group) {
+                    mark
+                } else if !complete {
+                    self.read_later(&group);
+                    return Ok(());
+                } else {
+                    match self.start_of(&group)? {
+                        Some(start) => start,
+                        None => return Ok(()),
+                    }
+                }
+            }
         };
         let Ok(page) = self.marmot.stored(&group, mark, PAGE) else {
             self.read_later(&group);
@@ -1914,7 +2049,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             return Ok(());
         };
-        let _ = self.downloads.active_groups.remove(&task_id);
+        let active_group = self.downloads.active_groups.remove(&task_id);
         let DownloadedPrompt {
             order,
             mut prompt,
@@ -1922,6 +2057,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             event,
             files,
         } = downloaded;
+        let group = active_group.unwrap_or(group);
         self.downloads.busy_groups.remove(&group);
 
         let mut failure: Option<&'static str> = None;
@@ -4482,5 +4618,217 @@ mod tests {
         let listed = format!("{{ people = [\"{}\"] }}", peer_a.as_str());
         let got_listed = run_case(&listed, initial_stored).await;
         assert_eq!(got_listed, vec!["from peer a"]);
+    }
+
+    #[tokio::test]
+    async fn reinit_migrates_group_state_without_replaying_prompts() {
+        type LineageMap = HashMap<GroupKey, Result<Option<GroupKey>, NotNow>>;
+
+        #[derive(Clone)]
+        struct ReInitSide {
+            agent: PubKey,
+            owner: PubKey,
+            stored: Arc<Mutex<Vec<Message>>>,
+            lineage: Arc<Mutex<LineageMap>>,
+        }
+
+        impl Side for ReInitSide {
+            type Events = mpsc::UnboundedReceiver<Live>;
+
+            fn agent(&self) -> &PubKey {
+                &self.agent
+            }
+
+            async fn next(&self, events: &mut Self::Events) -> Live {
+                events.recv().await.unwrap_or(Live::Closed)
+            }
+
+            async fn publish_name(&self, _name: &str, _relays: &[String]) -> Result<(), NotNow> {
+                Ok(())
+            }
+
+            async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
+                Ok(Some(Incoming::Heard(crate::conversation::Heard {
+                    chat: crate::conversation::Where {
+                        group: message.group,
+                        name: None,
+                        direct: true,
+                        members: 2,
+                    },
+                    event: message.event,
+                    author: message.sender,
+                    author_name: "Owner".into(),
+                    text: message.content,
+                    reply_to: None,
+                    mentions_agent: true,
+                    attachments: Vec::new(),
+                    incoming_files: Vec::new(),
+                })))
+            }
+
+            fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
+                Vec::new()
+            }
+
+            async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
+                true
+            }
+
+            fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
+                Ok(Vec::new())
+            }
+
+            fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
+                self.lineage
+                    .lock()
+                    .unwrap()
+                    .get(group)
+                    .cloned()
+                    .unwrap_or_else(|| Ok(Some(group.clone())))
+            }
+
+            fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+                Ok(Some(vec![self.agent.clone(), self.owner.clone()]))
+            }
+
+            fn stored(&self, _group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
+                // MDK stitches predecessor and successor rows into one insert_order timeline.
+                let rows: Vec<Message> = self
+                    .stored
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m.order.unwrap_or(0) > after)
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let last = rows.last().and_then(|m| m.order);
+                let more = rows.len() >= limit;
+                Ok(Page {
+                    messages: rows,
+                    last,
+                    more,
+                })
+            }
+
+            async fn send(
+                &self,
+                _group: &GroupKey,
+                _what: &Sending,
+                token: &crate::Token,
+            ) -> Result<EventKey, SendFailed> {
+                Ok(EventKey::from(format!("sent-{}", token.mdk).as_str()))
+            }
+
+            async fn send_file(
+                &self,
+                _group: &GroupKey,
+                _file: &crate::files::Outgoing,
+                _turn: Option<&marmot_agent_events::TurnId>,
+            ) -> Result<EventKey, FileFailed> {
+                Ok(EventKey::from("file"))
+            }
+
+            fn outcome(&self, _group: &GroupKey, token: &crate::Token) -> Result<Outcome, NotNow> {
+                Ok(Outcome::Went(EventKey::from(token.mdk.as_str())))
+            }
+        }
+
+        let agent = PubKey::from("aa".repeat(32).as_str());
+        let owner = PubKey::from("bb".repeat(32).as_str());
+        let old = GroupKey::from("11".repeat(32).as_str());
+        let new = GroupKey::from("22".repeat(32).as_str());
+
+        let state = tempfile::tempdir().unwrap();
+        let settings = format!(
+            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n\
+             full_activity = [\"{}\"]\n[connector]\n",
+            owner.as_str(),
+            old.as_str(),
+        );
+        let config = Config::parse(&settings).unwrap();
+
+        let stored = Arc::new(Mutex::new(vec![Message {
+            group: old.clone(),
+            event: EventKey::from("e1"),
+            sender: owner.clone(),
+            sender_name: Some("Owner".into()),
+            kind: 9,
+            content: "before reinit".into(),
+            tags: Vec::new(),
+            recorded_at: 110,
+            received_at: 110,
+            order: Some(1),
+            source_epoch: None,
+        }]));
+        let lineage: Arc<Mutex<LineageMap>> = Arc::default();
+
+        let side = ReInitSide {
+            agent,
+            owner: owner.clone(),
+            stored: stored.clone(),
+            lineage: lineage.clone(),
+        };
+        let (_tx_out, outputs) = mpsc::unbounded_channel();
+        let (prompts_tx, mut prompts_rx) = mpsc::unbounded_channel();
+        let driver = Hand {
+            outputs,
+            prompts: prompts_tx,
+            told: Arc::default(),
+        };
+        let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
+        core.since = 100;
+
+        // Establish read mark and chat_id on the classical predecessor group.
+        core.catch_up_group(old.clone()).await.unwrap();
+        let first = prompts_rx.try_recv().unwrap();
+        assert_eq!(first.text, "before reinit");
+        let chat_id = first.chat.clone();
+        assert_eq!(core.read.get(&old), Some(&1));
+
+        // Now MDK performs ReInit: `old` resolves to `new`, and a new message arrives in `new`.
+        // First simulate a transient NotNow on lineage_head: catch_up_group must defer rather
+        // than calling start_of(new) and replaying `before reinit`.
+        stored.lock().unwrap().push(Message {
+            group: new.clone(),
+            event: EventKey::from("e2"),
+            sender: owner,
+            sender_name: Some("Owner".into()),
+            kind: 9,
+            content: "after reinit".into(),
+            tags: Vec::new(),
+            recorded_at: 120,
+            received_at: 120,
+            order: Some(2),
+            source_epoch: None,
+        });
+        lineage.lock().unwrap().insert(old.clone(), Err(NotNow));
+        core.catch_up_group(new.clone()).await.unwrap();
+        assert!(
+            prompts_rx.try_recv().is_err(),
+            "transient lineage lookup failure must not fall through to start_of and replay"
+        );
+        assert!(core.waits(&new));
+
+        // Once lineage_head resolves `old` -> `new`, catch_up_group migrates state and delivers
+        // only `after reinit` under the exact same chat_id.
+        lineage
+            .lock()
+            .unwrap()
+            .insert(old.clone(), Ok(Some(new.clone())));
+        core.catch_up_group(new.clone()).await.unwrap();
+
+        let second = prompts_rx.try_recv().unwrap();
+        assert_eq!(second.text, "after reinit");
+        assert_eq!(
+            second.chat, chat_id,
+            "ReInit must preserve the opaque chat_id and harness session"
+        );
+        assert!(
+            prompts_rx.try_recv().is_err(),
+            "predecessor prompt must not be replayed after ReInit"
+        );
+        assert!(!core.read.contains_key(&old));
+        assert_eq!(core.read.get(&new), Some(&2));
     }
 }
