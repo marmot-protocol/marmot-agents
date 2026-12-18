@@ -988,8 +988,9 @@ export class Connector {
         // step or turn end, and after one second even if the SDK stalls.
         chat.pendingText ??= { id: pendingId, session, events: [], timer: setTimeout(() => this.flushText(chat), 1000) };
         chat.pendingText.events.push(out);
-      } else if (pendingId && chat.pendingText && event.type === "session" && settles.length === 0) {
-        // The same SDK block can also report context usage. Keep that update after its text.
+      } else if (chat.pendingText && event.type === "session" && open && event.session === chat.pendingText.session) {
+        // A title, usage or setting update says nothing about the next block. Keep it and
+        // any settlement in order behind the text, under the same one-second deadline.
         chat.pendingText.events.push(out);
       } else {
         this.flushText(chat);

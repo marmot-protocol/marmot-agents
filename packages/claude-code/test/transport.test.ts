@@ -272,6 +272,24 @@ test("the recorded web search alerts only for its answer", async () => {
   await done();
 });
 
+test("title and setting updates between text and its tool keep the preface quiet and settle in order", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(assistant("u2", "a", progress));
+  q.say({ type: "system", subtype: "session_title_changed", session_id: "s1", title: "Current topic" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const action = { type: "set", session: "s1", setting: "model", value: "model-b" };
+  assert.deepEqual((await core.request("control", { request: "x1", by: ALICE, action }))["result"], {});
+  q.say(assistant("u3", "a", tool));
+  await until(() => core.events.some((e) => e["type"] === "tool"), "the tool");
+  const words = core.events.findIndex((e) => e["type"] === "message");
+  assert.deepEqual(core.events[words]?.["body"], { phase: "commentary" });
+  const following = core.events.slice(words + 1);
+  assert.deepEqual(following.map((e) => e["type"]), ["session", "session", "tool"]);
+  assert.deepEqual(following.map((e) => e["settles"]), [undefined, ["x1"], undefined]);
+  await done();
+});
+
 test("a new session cannot overtake the previous session's words or silence them with a reused id", async () => {
   const { core, queries, done } = await start();
   const { q } = await turn(core, queries);
