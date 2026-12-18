@@ -1669,22 +1669,32 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
             }
         };
-        let Ok(page) = self.marmot.stored(&group, mark, PAGE) else {
+        let Ok(mut page) = self.marmot.stored(&group, mark, PAGE) else {
             self.read_later(&group);
             return Ok(());
         };
-        // If ReInit completed between lineage_head and stored(), rows may carry the successor's
-        // group id: do not advance `self.read` past undelivered messages; reconcile and re-read
-        // under the canonical successor group id next turn.
-        if let Some(other) = page
-            .messages
-            .iter()
-            .find(|m| m.group != group)
-            .map(|m| m.group.clone())
-        {
-            let _ = self.reconcile_reinit()?;
-            self.behind.insert(other);
-            return Ok(());
+        // MDK stitches predecessor rows into the successor's page while keeping each row's
+        // original `group_id_hex`. Rewrite rows whose lineage head is `group` so they are handled
+        // under the canonical successor id; if a row belongs to a newer successor (ReInit finished
+        // between `lineage_head` and `stored`), defer without advancing `self.read`.
+        for message in &mut page.messages {
+            if message.group == group {
+                continue;
+            }
+            match self.marmot.lineage_head(&message.group) {
+                Ok(Some(head)) if head == group => {
+                    message.group = group.clone();
+                }
+                Ok(Some(head)) => {
+                    let _ = self.reconcile_reinit()?;
+                    self.behind.insert(head);
+                    return Ok(());
+                }
+                Ok(None) | Err(NotNow) => {
+                    self.read_later(&group);
+                    return Ok(());
+                }
+            }
         }
         let Some(last) = page.last else {
             self.read_through(&group);
@@ -4835,12 +4845,26 @@ mod tests {
         let chat_id = first.chat.clone();
         assert_eq!(core.read.get(&old), Some(&1));
 
-        // Now MDK performs ReInit: `accepted` switches from `old` to `new`, and a new message
-        // arrives in `new`.
+        // Now MDK performs ReInit: `accepted` switches from `old` to `new`. An unread message
+        // from before ReInit (`e2`, still carrying `group = old`) is stitched into `new`'s
+        // timeline ahead of a new message in `new` (`e3`).
         *accepted.lock().unwrap() = vec![new.clone()];
         stored.lock().unwrap().push(Message {
-            group: new.clone(),
+            group: old.clone(),
             event: EventKey::from("e2"),
+            sender: owner.clone(),
+            sender_name: Some("Owner".into()),
+            kind: 9,
+            content: "unread before reinit".into(),
+            tags: Vec::new(),
+            recorded_at: 115,
+            received_at: 115,
+            order: Some(2),
+            source_epoch: None,
+        });
+        stored.lock().unwrap().push(Message {
+            group: new.clone(),
+            event: EventKey::from("e3"),
             sender: owner,
             sender_name: Some("Owner".into()),
             kind: 9,
@@ -4848,13 +4872,13 @@ mod tests {
             tags: Vec::new(),
             recorded_at: 120,
             received_at: 120,
-            order: Some(2),
+            order: Some(3),
             source_epoch: None,
         });
 
         // 1. Simulate a stale predecessor read where ReInit completes between lineage_head and
         //    stored(): catch_up_group(old) sees a row keyed by `new`, must NOT advance `read[old]`
-        //    past `e2`, and queues `new` for catch-up instead.
+        //    past `e2`/`e3`, and queues `new` for catch-up instead.
         core.catch_up_group(old.clone()).await.unwrap();
         assert_eq!(core.read.get(&old), Some(&1));
         assert!(prompts_rx.try_recv().is_err());
@@ -4873,20 +4897,30 @@ mod tests {
         );
         assert!(core.waits(&new));
 
-        // 3. Once lineage_head resolves `old` -> `new`, show_rights() and catch_up_group(old)
-        //    migrate state and deliver only `after reinit` under the exact same chat_id.
+        // 3. Once lineage_head resolves `old` -> `new`, show_rights() and retrying the deferred
+        //    group migrate state, deliver the stitched unread predecessor row (`e2`) AND the
+        //    successor row (`e3`) under the exact same chat_id, and never replay `e1`.
         lineage
             .lock()
             .unwrap()
             .insert(old.clone(), Ok(Some(new.clone())));
         core.show_rights().await.unwrap();
         assert!(!core.members_again);
+        if let Some(again) = core.unread.get_mut(&new) {
+            again.at = None;
+        }
         core.catch_up_group(old.clone()).await.unwrap();
 
         let second = prompts_rx.try_recv().unwrap();
-        assert_eq!(second.text, "after reinit");
+        assert_eq!(second.text, "unread before reinit");
         assert_eq!(
             second.chat, chat_id,
+            "stitched predecessor row must be delivered under the same chat_id"
+        );
+        let third = prompts_rx.try_recv().unwrap();
+        assert_eq!(third.text, "after reinit");
+        assert_eq!(
+            third.chat, chat_id,
             "ReInit must preserve the opaque chat_id and harness session"
         );
         assert!(
@@ -4894,6 +4928,6 @@ mod tests {
             "predecessor prompt must not be replayed after ReInit"
         );
         assert!(!core.read.contains_key(&old));
-        assert_eq!(core.read.get(&new), Some(&2));
+        assert_eq!(core.read.get(&new), Some(&3));
     }
 }
