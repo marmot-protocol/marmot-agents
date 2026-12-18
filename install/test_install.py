@@ -4790,6 +4790,63 @@ exec "{real_curl}" "$@"
         installed_pkg = json.loads((m.data / "lib/packages/claude-code/package.json").read_text())
         self.assertEqual(installed_pkg["version"], "0.1.1")
 
+    def test_lock_is_current_on_darwin_uses_fstat(self):
+        # On macOS, stat(/dev/fd/9) reports devfs st_dev so `[ /dev/fd/9 -ef "$file" ]` is always
+        # false. Verify the non-Linux perl fstat(9) path succeeds for the open lock file and fails
+        # once that file is unlinked and replaced.
+        m = Machine(self)
+        lock = m.dir / "install.lock"
+        script = (
+            '. "$1"; OS=Darwin; '
+            'exec 9>>"$2"; '
+            'lock_is_current "$2" || exit 10; '
+            'rm -f "$2"; : >"$2"; '
+            '! lock_is_current "$2" || exit 11'
+        )
+        subprocess.run(
+            ["bash", "-c", script, "_", str(HERE / "lib.sh"), str(lock)],
+            check=True,
+        )
+
+    def test_launchd_bootout_waits_for_unload_before_returning(self):
+        # launchctl bootout returns asynchronously on macOS while launchd is still tearing down
+        # the service. Verify launchd_bootout polls `launchctl print` until it fails, and fails
+        # cleanly when the service stays loaded past MA_BOOTOUT_WAIT.
+        m = Machine(self)
+        counter = m.dir / "print-count"
+        launchctl = m.bin / "launchctl"
+        launchctl.write_text(
+            f"""#!/bin/sh
+echo "launchctl $*" >> "{m.log}"
+case "$1" in
+    bootout) exit 0 ;;
+    print)
+        n=$(cat "{counter}" 2>/dev/null || echo 0)
+        n=$((n + 1))
+        echo "$n" > "{counter}"
+        [ "$n" -le "${{STAY_LOADED:-2}}" ] && exit 0
+        exit 113 ;;
+esac
+exit 0
+"""
+        )
+        launchctl.chmod(0o755)
+        env = {**os.environ, "PATH": f"{m.bin}:{os.environ['PATH']}"}
+        subprocess.run(
+            ["bash", "-c", '. "$1"; launchd_bootout org.marmot.marmot-agent.hermes', "_", str(HERE / "lib.sh")],
+            env=env,
+            check=True,
+        )
+        self.assertEqual(int(counter.read_text().strip()), 3)
+
+        counter.unlink()
+        timeout = subprocess.run(
+            ["bash", "-c", '. "$1"; MA_BOOTOUT_WAIT=1 launchd_bootout org.marmot.marmot-agent.hermes', "_", str(HERE / "lib.sh")],
+            env={**env, "STAY_LOADED": "999"},
+            check=False,
+        )
+        self.assertNotEqual(timeout.returncode, 0)
+
 
 def verify_units(test: unittest.TestCase, units: list) -> None:
     """Has systemd read the units, where this machine can."""

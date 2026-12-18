@@ -690,9 +690,22 @@ lock_installs() {
         fi
         # Held on the file in its place, or on one a refused run took away while this one waited: then
         # it is opened again, where a run after this one finds it.
-        if [ /dev/fd/9 -ef "$MA_DATA/install.lock" ]; then break; fi
+        if lock_is_current "$MA_DATA/install.lock"; then break; fi
     done
     MA_LOCKED=1
+}
+
+# Whether descriptor 9 is still the file at $1 (not one unlinked while waiting). On macOS,
+# stat(/dev/fd/9) reports devfs's st_dev so `[ /dev/fd/9 -ef "$1" ]` is always false; fstat(9)
+# through perl (which macOS ships) compares the real (st_dev, st_ino).
+lock_is_current() {
+    if [ "${OS:-}" = Linux ]; then
+        [ /dev/fd/9 -ef "$1" ]
+    elif program_path perl >/dev/null; then
+        perl -e 'open(my $f, ">&=", 9) or exit 1; my @a = stat($f) or exit 1; my @b = stat($ARGV[0]) or exit 1; exit(($a[0] == $b[0] && $a[1] == $b[1]) ? 0 : 1)' -- "$1"
+    else
+        [ /dev/fd/9 -ef "$1" ]
+    fi
 }
 
 # As a refused run ends, still holding the lock: the data folder it made for the lock, should that be
@@ -1320,10 +1333,21 @@ services_stop() {
         done
     else
         for service in "$@"; do
-            launchctl bootout "gui/$(id -u)/$service" >/dev/null 2>&1 9>&- || true
-            ! launchctl print "gui/$(id -u)/$service" >/dev/null 2>&1 9>&- || return 1
+            launchd_bootout "$service" || return 1
         done
     fi
+}
+
+# Stops a macOS LaunchAgent and waits until launchd finishes unloading it: `launchctl bootout`
+# returns before teardown finishes, so an immediate `launchctl bootstrap` can fail with EIO (5).
+launchd_bootout() {
+    local target until=$((SECONDS + ${MA_BOOTOUT_WAIT:-10}))
+    target="gui/$(id -u)/$1"
+    launchctl bootout "$target" >/dev/null 2>&1 9>&- || true
+    while launchctl print "$target" >/dev/null 2>&1 9>&-; do
+        [ "$SECONDS" -lt "$until" ] || return 1
+        sleep 0.2
+    done
 }
 
 # Takes the services of an agent moved over out of what starts at login, as they were before its first
@@ -2244,7 +2268,10 @@ start_services() {
             return 0
         fi
         for label in $labels; do
-            if [ "$DRY_RUN" -eq 0 ]; then launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true; fi
+            if [ "$DRY_RUN" -eq 0 ]; then
+                launchd_bootout "$label" ||
+                    die "the previous service $label did not stop in time before restart"
+            fi
         done
         ready_reset
         # launchd orders nothing: the connector is started once the core's socket listens, as After= does.
