@@ -1,8 +1,8 @@
 // The transport, run against a fake core on a real Unix socket and a fake `query` in place of the
-// SDK's: no network and no Claude Code. Every value here is made up.
+// SDK's: no network and no Claude Code. The web search test uses a scrubbed recording.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -248,6 +248,109 @@ async function turn(core: FakeCore, queries: FakeQuery[]): Promise<{ q: FakeQuer
 
 const BASH = { command: "touch x", description: "make a file" };
 const SUGGESTION = { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "touch x" }], behavior: "allow", destination: "localSettings" };
+
+function assistant(uuid: string, id: string, ...content: Json[]): Json {
+  return { type: "assistant", uuid, session_id: "s1", parent_tool_use_id: null, message: { id, content, stop_reason: null } };
+}
+
+const progress = { type: "text", text: "Checking the files." };
+const tool = { type: "tool_use", id: "t1", name: "Bash", input: BASH };
+
+test("the recorded web search alerts only for its answer", async () => {
+  const { core, queries, done } = await start();
+  await core.request("prompt", PROMPT);
+  const recording = new URL("../../../fixtures/recordings/claude/web_search.jsonl", import.meta.url);
+  for (const line of readFileSync(recording, "utf8").trim().split("\n")) {
+    const { via, msg } = JSON.parse(line);
+    if (via !== "message") continue;
+    queries[0]!.say(msg);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await until(() => core.events.some((e) => e["type"] === "turn" && e["state"] === "done"), "the search's end");
+  const messages = core.events.filter((e) => e["type"] === "message");
+  assert.deepEqual(messages.map((e) => e["body"]), [{ phase: "commentary" }, {}]);
+  await done();
+});
+
+test("a new session cannot overtake the previous session's words or silence them with a reused id", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(assistant("u2", "a", progress));
+  q.say({ ...init("u3"), session_id: "s2", model: "model-b" });
+  q.say({ ...assistant("u4", "a", tool), session_id: "s2" });
+  await until(() => core.events.some((e) => e["type"] === "tool"), "the second session's tool");
+  const words = core.event((e) => e["type"] === "message")!;
+  assert.deepEqual(words["body"], {});
+  assert.ok(core.events.indexOf(words) < core.events.findIndex((e) => e["session"] === "s2"));
+  await done();
+});
+
+for (const split of [true, false]) {
+  test(`text before a tool call is commentary (D-078, ${split ? "split" : "combined"} blocks)`, async () => {
+    const { core, queries, done } = await start();
+    const { q } = await turn(core, queries);
+    if (split) {
+      q.say(assistant("u2", "a", progress));
+      q.say(assistant("u3", "a", tool));
+    } else {
+      q.say(assistant("u2", "a", progress, tool));
+    }
+    q.say(assistant("u4", "b", { type: "text", text: "Found two." }));
+    q.say(DONE);
+    await until(() => core.events.some((e) => e["type"] === "turn" && e["state"] === "done"), "the turn's end");
+    const messages = core.events.filter((e) => e["type"] === "message");
+    assert.deepEqual(messages.map((e) => [e["text"], e["body"]]), [[progress.text, { phase: "commentary" }], ["Found two.", {}]]);
+    assert.ok(core.events.indexOf(messages[0]!) < core.events.findIndex((e) => e["type"] === "tool"));
+    await done();
+  });
+}
+
+test("another assistant message's tool cannot silence an answer", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(assistant("u2", "a", progress));
+  q.say(assistant("u3", "b", tool));
+  await until(() => core.events.some((e) => e["type"] === "tool"), "the unrelated tool");
+  assert.deepEqual(core.event((e) => e["type"] === "message")?.["body"], {});
+  await done();
+});
+
+test("the preface to a question is quiet even though the question produces no tool event", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  const input = { questions: [{ header: "Files", question: "Include hidden files?", options: [] }] };
+  q.say(assistant("u2", "a", progress));
+  q.say(assistant("u3", "a", { type: "tool_use", id: "q", name: "AskUserQuestion", input }));
+  await until(() => core.events.some((e) => e["type"] === "message"), "the preface");
+  void q.ask("AskUserQuestion", input, { toolUseID: "q", requestId: "r1" });
+  await until(() => core.events.some((e) => e["type"] === "question"), "the question");
+  assert.deepEqual(core.event((e) => e["type"] === "message")?.["body"], { phase: "commentary" });
+  assert.equal(core.event((e) => e["type"] === "question")?.["state"], "waiting");
+  await done();
+});
+
+test("a query failure releases the last text before cancellation", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(assistant("u2", "a", progress));
+  q.fail(new Error("stopped"));
+  await until(() => core.events.some((e) => e["state"] === "cancelled"), "cancellation");
+  assert.deepEqual(core.event((e) => e["type"] === "message")?.["body"], {});
+  assert.ok(core.events.findIndex((e) => e["type"] === "message") < core.events.findIndex((e) => e["state"] === "cancelled"));
+  await done();
+});
+
+test("a stalled query still delivers its last words once", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  q.say(assistant("u2", "a", progress));
+  await until(() => core.events.some((e) => e["type"] === "message"), "the answer without a result");
+  q.say(assistant("u3", "a", tool));
+  q.say(DONE);
+  await until(() => core.events.some((e) => e["type"] === "turn" && e["state"] === "done"), "the turn's end");
+  assert.deepEqual(core.events.filter((e) => e["type"] === "message").map((e) => e["body"]), [{}]);
+  await done();
+});
 
 test("the hello names the protocol, the token, Claude Code and its seven capabilities", async () => {
   const { core, done } = await start();
