@@ -166,6 +166,8 @@ interface PendingSet {
 /** One chat: its translator, its session, and what waits for an effect. */
 class Chat {
   readonly translator = new Translator();
+  /** Text whose assistant message may still produce a tool block (D-078). */
+  pendingText: { id: string; session: string; events: CoreEvent[]; timer: NodeJS.Timeout } | null = null;
   run: Run | null = null;
   /** The session to resume when the next prompt starts a query: one that ended without being asked to. */
   resumable: string | null = null;
@@ -318,6 +320,9 @@ export class Connector {
   /** Ends every session's query, as the connector goes. */
   close(): void {
     for (const chat of this.chats.values()) {
+      // The core socket has already closed. No buffered event can be sent now.
+      if (chat.pendingText) clearTimeout(chat.pendingText.timer);
+      chat.pendingText = null;
       if (chat.run !== null) this.stop(chat.run);
       chat.run = null;
     }
@@ -541,6 +546,7 @@ export class Connector {
    * and the next prompt resumes the session unless Claude Code already reset it.
    */
   private failed(chat: Chat, run: Run): void {
+    this.flushText(chat);
     this.stop(run);
     chat.run = null;
     this.dropWaiting(chat);
@@ -583,6 +589,7 @@ export class Connector {
 
   /** Ends the chat's query and its session, settling `settles` on the event that ends it. */
   private endRun(chat: Chat, settles: string[]): void {
+    this.flushText(chat);
     if (chat.run !== null) this.stop(chat.run);
     chat.run = null;
     chat.resumable = null;
@@ -885,12 +892,43 @@ export class Connector {
   }
 
   private feed(chat: Chat, line: Line): void {
-    this.dispatch(chat, chat.translator.feed(line));
+    const msg = object(line.msg);
+    const assistant = msg["type"] === "assistant" && msg["parent_tool_use_id"] == null;
+    const message = assistant ? object(msg["message"]) : {};
+    const content = message["content"];
+    const tool = message["stop_reason"] === "tool_use" ||
+      (Array.isArray(content) && content.some((b) => object(b)["type"] === "tool_use"));
+    const id = text(message["id"]);
+    const session = text(msg["session_id"]);
+    // Some tools (questions and plans) produce no tool event. Look at the SDK block itself.
+    const pending = chat.pendingText;
+    if (pending && assistant) {
+      const same = pending.id === id && pending.session === session;
+      if (!same || tool || message["stop_reason"] != null) this.flushText(chat, same && tool);
+    }
+    const events = chat.translator.feed(line);
+    if (tool) {
+      for (const event of events) {
+        if (event.type === "message") event.body = { ...event.body, phase: "commentary" };
+      }
+    }
+    this.dispatch(chat, events, !tool && message["stop_reason"] == null ? id : "", session);
     if (chat.pendingTitle !== null) this.maybeStartTitle(chat);
   }
 
+  private flushText(chat: Chat, commentary = false): void {
+    const pending = chat.pendingText;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    chat.pendingText = null;
+    for (const event of pending.events) {
+      if (commentary && event.type === "message") event.body = { ...event.body, phase: "commentary" };
+      this.options.send(event);
+    }
+  }
+
   /** Sends events to the core, naming the prompts a new turn responds to and the requests each settles. */
-  private dispatch(chat: Chat, events: AgentEvent[]): void {
+  private dispatch(chat: Chat, events: AgentEvent[], pendingId = "", session = ""): void {
     for (const event of events) {
       if (event.session !== undefined) this.own(event.session, chat);
       const settles: string[] = [];
@@ -945,7 +983,19 @@ export class Connector {
       const out: CoreEvent = { ...rest, chat: chat.id };
       if (prompts.length > 0) out.prompts = prompts;
       if (settles.length > 0) out.settles = settles;
-      this.options.send(out);
+      if (pendingId && event.type === "message") {
+        // The SDK also sends final answers with a null stop reason. Release them at the next
+        // step or turn end, and after one second even if the SDK stalls.
+        chat.pendingText ??= { id: pendingId, session, events: [], timer: setTimeout(() => this.flushText(chat), 1000) };
+        chat.pendingText.events.push(out);
+      } else if (chat.pendingText && event.type === "session" && open && event.session === chat.pendingText.session) {
+        // A title, usage or setting update says nothing about the next block. Keep it and
+        // any settlement in order behind the text, under the same one-second deadline.
+        chat.pendingText.events.push(out);
+      } else {
+        this.flushText(chat);
+        this.options.send(out);
+      }
     }
   }
 
