@@ -19,9 +19,12 @@ Read these before anything else. The first three are also questions in [Before y
   (`--settings`), and the harness's installer takes them and runs the agent as a service
   ([`move.md`](move.md#steps), step 3). Hermes and OpenClaw take `--replace-plugin` as well; the coding harnesses
   take no flag ([D-160](decisions.md#d-160-the-coding-installers-take-an-install-moved-over-and-run-it-as-a-service)).
-- **The import has only been tested on homes made by `wn-agent` at the MDK revision the core uses** (`bea7b40`,
-  of 2026-11-25). MDK's published connectors are `wn-agent-v0.19.0`, of 2026-11-22. A home made by 0.19.0 has
-  never been moved over. This test is the first time.
+- **The import has only been tested on stand-ins for `wn-agent`'s homes**, which its tests make with MDK's
+  library and lay out as `wn-agent` does (`crates/marmot-agent/tests/import.rs`, `import_coding.rs` and
+  `import_gateways.rs`). The old connectors' code was removed from MDK in
+  [mdk#4329](https://github.com/marmot-protocol/mdk/pull/4329); their last release is `wn-agent-v0.24.0-rc.1`, of
+  2026-12-13. This test installs `wn-agent-v0.19.0`, of 2026-11-22. A home made by 0.19.0 has never been moved
+  over. This test is the first time.
 - **White Noise may not show agent items.** The core sends reasoning, tools, plans and threads as kinds 1201 and
   1202 ([D-112](decisions.md#d-112-the-core-sends-kinds-1201-1202-and-edits-and-a-turns-message-is-started_by)).
   An app shows them only once it is built on an MDK that has them ([`try.md`](try.md)). Several checks below
@@ -65,7 +68,7 @@ The owner answered these on 2026-11-26; the plan below follows the answers.
     `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (as CI does, `.github/actions/harnesses`).
   - Its GNU coreutils is 9.4, so Hermes's plugin swap goes the two-step way, with a moment of no plugin
     ([`move.md`](move.md#steps)). That is fine; it tests that path.
-- **8 vCPUs, 16 GB of memory, 100 GB of disk**, to build the core on the machine and run seven harnesses at once
+- **8 vCPUs, 16 GB of memory, 100 GB of disk**, to build the core on the machine and run nine harnesses at once
   *(inferred: MDK's build is large, and Rust's target folder grows past 20 GB)*.
 - **Snapshots.** Take one after [setup](#setup), one after [making history](#making-history), and one before each
   move. A snapshot is the only way back after a move that worked ([Going back](#going-back)).
@@ -97,14 +100,15 @@ terminal before going on: a plain question, answered.
 | Hermes | 0.23.2 | `HERMES_TESTED` in `install/hermes.sh`; MDK's plugin needs 0.19.0 or newer | a model, with `hermes setup`; its gateway set up as a service, so `hermes gateway restart` works |
 | OpenClaw | 2026.11.5 | the oldest our plugin takes (`packages/openclaw/package.json`); MDK's needs 2026.10.10 or newer | a model, with its own onboarding; its gateway set up as a service, so `openclaw gateway restart` works |
 | Cursor | 2026.11.22 | what the ACP driver was checked on | `cursor-agent login` |
+| Antigravity | at least 1.5.28; note which | `AGY_TESTED` in `install/antigravity.sh` is 1.5.18; from 1.5.28 a message sent during a turn joins it ([D-213](decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)) | `agy acp --login`, or run `agy` |
 
 Each harness's model key is the owner's. None goes in this repository, the report or a chat.
 
 Make a work folder for each coding harness, under the home, so that today's `/<path>` picker can reach it:
 
 ```sh
-mkdir -p ~/swap-test/work/{claude,codex,opencode,pi,goose,cursor}
-for h in claude codex opencode pi goose cursor; do mkdir -p ~/swap-test/work/$h/out; done
+mkdir -p ~/swap-test/work/{claude,codex,opencode,pi,goose,cursor,antigravity}
+for h in claude codex opencode pi goose cursor antigravity; do mkdir -p ~/swap-test/work/$h/out; done
 echo "a file the agent may send" > ~/swap-test/work/codex/out/report.txt   # and the same in each
 echo "a file the agent must not send" > ~/swap-test/outside.txt
 ```
@@ -137,8 +141,8 @@ twice.
 Build it on the machine, not elsewhere: a build made on a newer distribution, such as Debian 13, will not run on
 24.04's older C library *(inferred)*. That is why releases are built on 22.04.
 
-To try the release's own layout too, package the build and use its install scripts for Cursor's fresh install
-([M8](#m8-cursor-a-fresh-install)):
+To try the release's own layout too, package the build and use its install scripts for the fresh installs
+([M8](#m8-cursor-and-antigravity-fresh-installs)):
 
 ```sh
 tools/release/package.sh "$CORE" x86_64-unknown-linux-gnu ~/swap-test/dist
@@ -147,8 +151,10 @@ mkdir -p ~/swap-test/release && tar -xzf ~/swap-test/dist/marmot-agent-x86_64-un
 
 ## Today's connectors
 
-Install them the way MDK's guide says (`integrations/README.md` in MDK): each installer downloaded beside its
-checksum, checked, then run. Define the guide's `install_verified` helper once (copy it from that page), then:
+Install them the way MDK's guide says (`integrations/README.md` in MDK, at the `wn-agent-v0.19.0` tag): each
+installer downloaded beside its checksum, checked, then run. Define the guide's `install_verified` helper once
+(copy it from that page), then:
+
 
 ```sh
 base_url="https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.19.0"
@@ -236,7 +242,7 @@ moving the next.
 4. **Hermes** (M6). An installer and a plugin swap; the failure check [F3](#f3-an-upgrade-that-fails-part-way)
    runs here first.
 5. **OpenClaw** (M7). The same, with OpenClaw's settings file.
-6. **Cursor** (M8). A fresh install: it has no connector today.
+6. **Cursor** and **Antigravity** (M8). Fresh installs: they have no connector today.
 
 Before each, take a snapshot, and send "Reply with the word `<W5>`." in the two-person chat *while the move is
 under way* (after the import stopped the old services, before the core starts). That is the gap message, checked
@@ -325,15 +331,16 @@ The same, with `openclaw` for `hermes`, and `openclaw gateway restart`. Passing 
 plugin's settings out of OpenClaw's (its socket, account and sender policy), and OpenClaw starts with the new
 plugin.
 
-### M8: Cursor, a fresh install
+### M8: Cursor and Antigravity, fresh installs
 
-From the packaged release, so its install script uses the `marmot-agent` beside it:
+From the packaged release, so its install scripts use the `marmot-agent` beside them:
 
 ```sh
 ~/swap-test/release/marmot-agent-x86_64-unknown-linux-gnu/install/cursor.sh --owner "$OWNER_NPUB" --cwd ~/swap-test/work/cursor
+~/swap-test/release/marmot-agent-x86_64-unknown-linux-gnu/install/antigravity.sh --owner "$OWNER_NPUB" --cwd ~/swap-test/work/antigravity
 ```
 
-It prints the agent's npub. Invite it from White Noise into a new two-person chat, and make a group with *B* as
+Each prints the agent's npub. Invite it from White Noise into a new two-person chat, and make a group with *B* as
 before. Run H1 to H3, then the checks that apply.
 
 ## Checks after each move
@@ -359,9 +366,9 @@ Run them in order, after each move. Where a step needs an item to be seen, White
 | C14 Who may invite | *C*, who is on no list, makes a new group with the agent in it. On Codex, *B* does the same | The agent never joins *C*'s group, and does not answer in it. Codex joins *B*'s, as the invite list carried over. Leave *B*'s group afterwards |
 
 What needs approval: Codex, any command (with `approval_policy = "untrusted"`); Claude Code, a shell command;
-Goose, any tool (with `GOOSE_MODE=approve`); OpenCode and Cursor, whatever they ask about *(inferred: they ask
-for some tools, not all)*; Hermes, a command it confirms, such as H5's; OpenClaw, a command its own approval
-settings ask about. Pi never asks.
+Goose, any tool (with `GOOSE_MODE=approve`); OpenCode, Cursor and Antigravity, whatever they ask about
+*(inferred: they ask for some tools, not all)*; Hermes, a command it confirms, such as H5's; OpenClaw, a command its
+own approval settings ask about. Pi never asks.
 
 ## Failure checks
 
@@ -380,7 +387,7 @@ sent again, no command runs twice, and the next prompt is answered.
 
 ### F2: The network stops
 
-Once all eight agents run. From the hypervisor's console, disconnect the machine's network for five minutes. While
+Once all nine agents run. From the hypervisor's console, disconnect the machine's network for five minutes. While
 it is down, send one prompt to each agent's two-person chat. Then connect it again.
 
 Passing: no core needs restarting. Each prompt is answered once after the network is back. A turn that was running
@@ -466,30 +473,30 @@ reads the members before each send)*.
 Fill in one table, a column per harness. Write `pass`, `fail`, `not seen` (White Noise could not show it), or
 `n/a`.
 
-| | Claude Code | Codex | OpenCode | Pi | Goose | Hermes | OpenClaw | Cursor |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T installed today's connector | | | | | | | | n/a |
-| H1 to H8 history | | | | | | | | n/a |
-| Import dry run as expected | | | | | | | | n/a |
-| Move | | | | | | | | fresh |
-| C1 same identity | | | | | | | | n/a |
-| C2 same groups | | | | | | | | n/a |
-| C3 nothing old read again | | | | | | | | n/a |
-| C4 gap message (once / none) | | | | | | | | n/a |
-| C5 catching up | | | | | | | | |
-| C6 who may prompt | | | | | | | | |
-| C7 who may approve | | | | n/a | | | | |
-| C8 files | | | | | | | | |
-| C9 full activity | | | | | | | | |
-| C10 items edited | | | | | | | | |
-| C11 a question | | | | | | | | |
-| C12 subagents | n/a | | n/a | n/a | n/a | n/a | n/a | n/a |
-| C13 Stop | | | | | | | | |
-| C14 who may invite | | | | | | | | |
-| F1 kill mid-turn | n/a | | n/a | n/a | n/a | | n/a | n/a |
-| F2 network | | | | | | | | |
-| F3a / F3b failed upgrade | n/a | n/a | n/a | n/a | n/a | | n/a | n/a |
-| F4 third person | | | n/a | n/a | n/a | n/a | n/a | n/a |
+| | Claude Code | Codex | OpenCode | Pi | Goose | Hermes | OpenClaw | Cursor | Antigravity |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T installed today's connector | | | | | | | | n/a | n/a |
+| H1 to H8 history | | | | | | | | n/a | n/a |
+| Import dry run as expected | | | | | | | | n/a | n/a |
+| Move | | | | | | | | fresh | fresh |
+| C1 same identity | | | | | | | | n/a | n/a |
+| C2 same groups | | | | | | | | n/a | n/a |
+| C3 nothing old read again | | | | | | | | n/a | n/a |
+| C4 gap message (once / none) | | | | | | | | n/a | n/a |
+| C5 catching up | | | | | | | | | |
+| C6 who may prompt | | | | | | | | | |
+| C7 who may approve | | | | n/a | | | | | |
+| C8 files | | | | | | | | | |
+| C9 full activity | | | | | | | | | |
+| C10 items edited | | | | | | | | | |
+| C11 a question | | | | | | | | | |
+| C12 subagents | n/a | | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| C13 Stop | | | | | | | | | |
+| C14 who may invite | | | | | | | | | |
+| F1 kill mid-turn | n/a | | n/a | n/a | n/a | | n/a | n/a | n/a |
+| F2 network | | | | | | | | | |
+| F3a / F3b failed upgrade | n/a | n/a | n/a | n/a | n/a | | n/a | n/a | n/a |
+| F4 third person | | | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 
 Also write down: the `marmot-agents` commit, the White Noise build, and each harness's release.
 

@@ -26,9 +26,10 @@ their channels, with a narrower contract than a driver
 has a scenario that runs it end to end against the real harness on MDK's test relay. What is built next, and in what order, is in
 [`docs/plan.md`](docs/plan.md). The core program is called `marmot-agent`
 ([D-050](docs/decisions.md#d-050-the-core-program-is-called-marmot-agent)). Everything else is design and
-decisions under `docs/`, plus recorded harness sessions and the tools that made them. The connectors that ship
-today are in the MDK repository (`integrations/`, `crates/agent-connector`, `crates/agent-control`); they are
-being replaced by what is designed here, not extended.
+decisions under `docs/`, plus recorded harness sessions and the tools that made them. The old connectors' code
+(`integrations/`, `crates/agent-connector`, `crates/agent-control`) was removed from MDK in
+[mdk#4329](https://github.com/marmot-protocol/mdk/pull/4329); their source survives at MDK's `wn-agent-v*` tags,
+the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over with [`docs/move.md`](docs/move.md).
 
 ## Read these first
 
@@ -257,7 +258,7 @@ team PRs run a fast static gate in CI and rely on local verification + hourly `c
 | Fast Team PR | Same-repo PR by a `write`/`maintain`/`admin` collaborator without `ci:full`; ~45–60 seconds, zero Rust compile | Verified PR commit signatures, `tree-state` check (fails closed when `red` unless labeled `tree-fix` or `revert`), hard-enforced D-162 commit trailers, `Rust format` (`cargo fmt --all --check`), `ShellCheck`, `Recordings`, `TypeScript`, `Python`, `Documents`, and `CI passed` |
 | External / fork PR (or `ci:full` label) | Fork PRs, non-collaborators, read-only members, or any PR labeled `ci:full`; under 10 minutes (`ci:full` runs the full gate) | All Rust Clippy, workspace tests, conformance, simulator, install scripts, and TLA+ models when watched paths changed; external PRs are merged only by a collaborator with write access after reviewing the head commit |
 | Hourly `canary` | Hourly on `master` (`.github/workflows/canary.yml`), skipping when `master == canary`; aim under 30 minutes ([D-161](docs/decisions.md#d-161-ci-no-longer-runs-on-pushes-to-master), [D-163](docs/decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches), [D-168](docs/decisions.md#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) | Full gate whatever changed, simulator at `MARMOT_AGENT_SIM_RUNS=200`, Docker move-over tests, Kani proofs, and `master` cache refresh; fast-forwards `canary` on green, or watched by the revert-only bisect agent |
-| Nightly | Once a night on the verified `canary` branch (`.github/workflows/nightly.yml`, [D-164](docs/decisions.md#d-164-nightly-verification-runs-against-the-verified-canary-branch)), and by hand | The simulator on a new seed with many runs, the property tests at `PROPTEST_CASES=10000`, five minutes of each fuzz target, TLC on larger bounds, a coverage report, a 64th of the core's mutants, and `check_cassettes.py --strict` on the model double's cassettes; a failed job opens an issue |
+| Nightly | Once a night on the verified `canary` branch (`.github/workflows/nightly.yml`, [D-164](docs/decisions.md#d-164-nightly-verification-runs-against-the-verified-canary-branch)), and by hand | The simulator on a new seed with many runs, the property tests at `PROPTEST_CASES=10000`, five minutes of each fuzz target, TLC on larger bounds, a coverage report, a 64th of the core's mutants, and `check_cassettes.py --strict` on the model double's cassettes; a failed job opens an issue; once the night's checks pass, it asks `release.yml` for a release candidate of each track, built from that commit ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)) |
 
 The job `CI passed` needs every other job of `ci.yml` and is the one check `master` requires. It checks the run's
 jobs against the list of names each tier expects (`EXPECTED` in `ci.yml`), so a new job, or a new leg of a matrix,
@@ -305,9 +306,9 @@ change to the core's run loop, conversation or Marmot side, run that too:
 MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --release -p marmot-agent-sim --all-features
 ```
 
-Hourly `canary` also runs the move-over tests that need Docker and nothing else, no key and no sign-in: today's
-Hermes and OpenClaw installs moved over, with a scripted model. Run them for a change to the import or the
-install scripts:
+Hourly `canary` also runs the move-over tests that need Docker and nothing else, no key and no sign-in: stand-ins
+for today's Hermes and OpenClaw installs moved over, with a scripted model. Run them for a change to the import or
+the install scripts:
 
 ```sh
 cargo test --locked --all-features -p marmot-agent --test import_gateways -- --ignored --nocapture --test-threads=1

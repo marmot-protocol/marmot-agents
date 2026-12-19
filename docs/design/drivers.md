@@ -455,9 +455,9 @@ session per chat:
 
 Its capabilities: it can interrupt; a message sent during a turn joins it at Claude Code's next step (`fold`,
 [D-212](../decisions.md#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)); the core names the
-sessions, and they can be resumed; approvals come to the chat; no approval commands. It takes no files yet
-(`files_in` is `none`, [D-083](../decisions.md#d-083-the-core-passes-no-files-to-a-harness-yet)): Claude Code reads images, and
-passing them on is a later step.
+sessions, and they can be resumed; approvals come to the chat; no approval commands. It takes any file
+(`files_in` is `any`, [D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)): JPEG, PNG, GIF and WebP
+images up to 5 MiB go inline, and other files are named by path in the prompt for Claude Code to read.
 
 ## The ACP driver
 
@@ -484,11 +484,16 @@ cwd = "/home/me/work"
   `goose acp`, on the model its own settings name (`goose configure`), and reads `GOOSE_MODE` from its
   environment. Antigravity runs as `agy acp` (tested on `agy` 1.5.18, signed in with `agy acp --login` or `agy`).
 - **Goose can also run in a throwaway container**, as this project's tests and recordings run it, and as
-  `install/goose.sh --container` sets it up. `tools/goose/goose-acp.sh <model-key-file> [goose-home]` builds
-  the image from [`tools/goose`](../../tools/goose/Dockerfile) (Goose pinned, with its checksum) and runs it
-  with `docker run -i --rm`, speaking ACP on its standard input and output. The work folder is mounted at the
-  same path, so the paths the core and Goose name agree; Goose's sessions live in `goose-home`, so they survive
-  the container; the model key file is mounted read-only and never copied. The script refuses a work folder
+  `install/goose.sh --container` sets it up. `tools/goose/goose-acp.sh <model-key-file> [goose-home]` runs
+  the image built from [`tools/goose`](../../tools/goose/Dockerfile) (Goose pinned, with its checksum), building
+  it when it is missing, with `docker run -i --rm`, speaking ACP on its standard input and output. The installer
+  builds the image itself and gives it the tag the script runs before the service starts
+  ([D-195](../decisions.md#d-195-pis-and-gooses-container-image-tag-moves-before-the-service-starts-with-the-old-image-kept-in-the-upgrade-record)).
+  The work folder is mounted at the same path, so the paths the core and Goose name agree; Goose's sessions live
+  in `goose-home`, so they survive the container; the model key file is mounted read-only and never copied. Set
+  up by the installer, it also mounts the core's inbox of received files read-only at the same path
+  ([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
+  The script refuses a work folder
   that holds `goose-home` or the key, or lies inside `goose-home`, or holds or lies inside the folder of every agent, which the installer names in `MARMOT_AGENT_DATA`,
   links resolved, and Docker keeps no log of
   the container, since what Goose writes holds the conversation. So the command is
@@ -566,8 +571,9 @@ announces steering, as OpenCode does
 ([D-186](../decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)),
 or is Antigravity 1.5.28 or later, which takes a second `session/prompt` into the running turn
 ([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)); the core names the sessions, which
-can be resumed when the agent can load or resume them; approvals come to the chat; no approval commands; no
-files passed to the agent ([D-083](../decisions.md#d-083-the-core-passes-no-files-to-a-harness-yet)).
+can be resumed when the agent can load or resume them; approvals come to the chat; no approval commands. It
+takes any file (`files_in` is `any`, [D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)): images up to
+5 MiB go inline when the agent says it takes images, and other files go as `resource_link` blocks.
 
 ### Using another ACP harness
 
@@ -808,7 +814,7 @@ The seven flags, and where each plugin stands. Neither plugin states the eighth,
 | `sessions` | `core` or `own` | Always `own` | `own` | `own` |
 | `resume` | yes or no | Whether the gateway's own store outlives a restart | Yes, in its state folder | Yes, in Hermes's home |
 | `approvals` | yes or no | Yes only when the gateway hands its channel approvals | Yes, once forwarding is on, which the installer turns on for Marmot chats when it is off | Yes, as approval cards, which the plugin claims |
-| `files_in` | `none`, `images` or `any` | `none`, as for every driver until files passed to a harness are designed ([D-083](../decisions.md#d-083-the-core-passes-no-files-to-a-harness-yet)) | `none` | `none` |
+| `files_in` | `none`, `images` or `any` | What the gateway can take ([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)) | `any`, put in OpenClaw's media store | `any`, as Hermes's media paths |
 | `approval_commands` | a list | The gateway's commands that approve or widen what the agent may do, read in its source | `/approve`, `/exec`, `/elevated`, `/elev` anywhere; `/config` and nine more at the start ([the OpenClaw plugin](#the-openclaw-plugin)) | `/approve`, `/deny`, `/yolo`, `/approvals`, `/memory`, `/skills`, `/codex-runtime`, `/codex_runtime`, at the start |
 
 What a channel plugin needs that a driver does not is the socket's chat section, for the gateway's own message
@@ -825,7 +831,8 @@ gateway does not publish, its reference page lists it, with the version it was r
 that internal changes. The tests of the plugin's own package run against a fake gateway, which stands in for
 these internals, so they cannot see such a change; the test that can is the end-to-end scenario against the
 real gateway, which runs on demand and must pass before a milestone closes, or the move-over test, which runs the
-real gateway on a scripted model in hourly `canary`. The lists are in
+real gateway on a scripted model in the full gate (hourly `canary`, and pull requests labeled `ci:full`). The
+lists are in
 [OpenClaw's reference page](../reference/openclaw-messages.md#what-the-plugin-relies-on-outside-the-plugin-sdk) and
 [Hermes's](../reference/hermes-messages.md#what-the-plugin-relies-on-outside-the-published-plugin-interface). Since
 2026-11-24 each has such a test.
@@ -857,8 +864,9 @@ packages/openclaw/run.sh <agent home> <openclaw state folder> <work folder> <mod
 
 The script builds the image from [`container/Dockerfile`](../../packages/openclaw/container/Dockerfile)
 (OpenClaw pinned at 2026.11.5) and runs it as the calling user, with the core's socket folder, the token
-(read-only), OpenClaw's state folder, the work folder and the model key (read-only) mounted. A Unix socket works
-across the mount. Started with the core, the script waits for its socket, and refuses a work folder that holds
+(read-only), OpenClaw's state folder, the work folder, the model key (read-only) and the core's inbox of received
+files (read-only, at the same path, [D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted))
+mounted. A Unix socket works across the mount. Started with the core, the script waits for its socket, and refuses a work folder that holds
 the agent's home, the state folder or the key, or lies inside the home or the state folder, or holds or lies
 inside the folder of every agent, which the installer names in `MARMOT_AGENT_DATA`, links resolved. Docker keeps no log of the container, and of the gateway's output only the
 plugin's own fixed messages, which name what happened by kind, reach the script's standard error
@@ -906,7 +914,7 @@ the translator reads in use what it was tested on:
 - **The agent's message tool is offered no actions**, until the socket's chat section is designed.
 
 Its capabilities: it can interrupt; a message sent during a turn waits (`queue`); OpenClaw picks the sessions
-(`own`), and they outlive a restart, in its state folder; approvals come to the chat; no files yet. Its
+(`own`), and they outlive a restart, in its state folder; approvals come to the chat; it takes any file. Its
 approval commands are `/approve`, `/exec`, `/elevated` and `/elev` anywhere in a message, and `/config`,
 `/debug`, `/bash`, `!`, `/allowlist`, `/acp`, `/codex`, `/mcp`, `/plugins` and `/plugin` at the start. These are as
 [the contract's table](#channel-plugins) has them, accepted with it
@@ -941,7 +949,9 @@ python/hermes/run.sh <agent home> <work folder> hermes-home <model key file> [mo
 
 The image ([`python/hermes/Dockerfile`](../../python/hermes/Dockerfile)) holds Hermes at a pinned commit and
 the plugin. Only the core's socket folder and the plugin's token are mounted from the agent's home, never the
-rest of it, and Hermes runs as the user that owns them; the script waits for the core's socket, and refuses a
+rest of it, and Hermes runs as the user that owns them. The core's inbox of received files, kept outside the home,
+is mounted read-only at the same path ([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
+The script waits for the core's socket, and refuses a
 work folder that holds the agent's home or the key, or lies inside the home, or holds or lies inside the folder of every agent, which the installer names in `MARMOT_AGENT_DATA`,
 links resolved. The image is built for that user and group, so its tag names them
 (`marmot-agents-hermes-<uid>-<gid>`). Hermes's own home is a Docker volume, so its sessions survive a restart;
@@ -1043,8 +1053,8 @@ may approve a flagged command without asking the chat
 ([`hermes-messages.md`](../reference/hermes-messages.md)).
 
 Its capabilities: it can interrupt; a message sent during a turn is folded into it (`fold`); Hermes keeps its
-own sessions, and they survive a restart; the approvals Hermes puts to a person come to the chat; it takes no
-files yet. Its approval commands, each counted at the start of a message, are `/approve`, `/deny`, `/yolo`,
+own sessions, and they survive a restart; the approvals Hermes puts to a person come to the chat; it takes any
+file. Its approval commands, each counted at the start of a message, are `/approve`, `/deny`, `/yolo`,
 `/approvals`, `/memory`, `/skills`, `/codex-runtime` and `/codex_runtime`, each name Hermes runs a command under
 ([D-150](../decisions.md#d-150-the-core-matches-a-typed-command-as-the-harness-reads-it-failing-towards-asking-for-the-right-to-approve)).
 

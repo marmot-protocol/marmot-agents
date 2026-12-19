@@ -4,9 +4,8 @@ Status: draft 0. The principles are decided
 ([D-007](../decisions.md#d-007-one-shared-event-vocabulary),
 [D-008](../decisions.md#d-008-pass-everything-through)), and so is which chats are sent which types for the pilot
 ([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group), [D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)). Everything else on this page is a proposal: the item
-types, the fields and the rules. It is no longer a guess, though. A prototype applies it to 123 recorded sessions
-with Codex, Claude Code, Hermes and OpenClaw, and every native message either becomes an agent event or is
-deliberately not sent.
+types, the fields and the rules. It is no longer a guess, though. A prototype applies it to 192 recorded sessions
+from every harness, and every native message either becomes an agent event or is deliberately not sent.
 See [Checked against real sessions](#checked-against-real-sessions). The open points are
 [here](../open-questions.md#the-event-model).
 
@@ -49,7 +48,7 @@ clients know how to render. Agent events extend that set.
 | `session` | A session with the harness: what it is, and the settings, actions and slash commands it offers |
 
 `session` is the newest, added on 2026-11-18 ([D-030](../decisions.md#d-030-a-session-is-an-item-the-eleventh-type)). The
-prototype produces it for all four harnesses. What that showed is in
+prototype produces it for every harness. What that showed is in
 [answers and controls](answers-and-controls.md#checked-against-the-recordings).
 
 A command, a file edit and a web search are all the `tool` type, told apart by `kind`. One harness reports them
@@ -90,8 +89,9 @@ client always draws the latest one.
 ## One turn, as events
 
 This is a real recording, [`codex/approval_allowed`](../../fixtures/recordings/codex/approval_allowed.jsonl),
-translated by the prototype. Sixty-one native messages become eight events. Ids, native payloads, repeated
-fields and the shell wrapper around the command are left out.
+translated by the prototype. Sixty-one native messages become twelve events. The four `session` events, the
+session item and its edits, are left out here, and so are ids, native payloads, repeated fields and the shell
+wrapper around the command.
 
 | # | Type | State | Title | Text |
 | --- | --- | --- | --- | --- |
@@ -122,14 +122,14 @@ Only the fields in `body` differ.
 | `turn` | `started_by`: `user`, `agent` or `control`. On ending: `duration_ms`, `usage`. Whether there is a fourth source, something on the owner's machine outside the harness, is [Q-25](../open-questions.md#q-25-can-something-outside-the-chat-and-the-harness-start-a-turn) |
 | `message` | `phase`: `commentary` or `final`, when the harness says. `parent`, for a subagent's message |
 | `reasoning` | Nothing beyond the text |
-| `tool` | `kind`, `name`. For a command: `command`, `cwd`, then `exit_code`, `duration_ms`, `output`. For an edit: `changes`, each with a path and a diff. For a search: `query`. Otherwise `input` and `output` |
+| `tool` | `kind`, `name`. For a command: `command`, `cwd`, then `exit_code`, `duration_ms`, `output`. For an edit: `changes`, each with a path and a diff. For a search: `query`. For a file read, such as an image: `path`. Otherwise `input` and `output`. When it failed: `error`, when the harness says why |
 | `approval` | `subject`: the item awaiting permission. `choices`: each with an `id`, a `label` and an `effect` of `allow` or `deny`. Once answered: `answer` |
 | `question` | `answer_via`: `request` or `message`. `questions`: each with an `id`, the `text`, `options`, whether `multiple` selections are allowed, whether free text is allowed, and whether the answer is `secret`. Once answered: `answer` |
 | `plan` | `text`, or `entries` each with a text and a state |
 | `task` | `kind`, `description`, `subject`. A `usage` once known, and whether a person can write to the subagent ([D-123](../decisions.md#d-123-stop-and-writing-in-a-subagents-thread)), are not built |
 | `notice` | `kind`: `compaction`, `waiting`, `retry`, `warning`, `model_changed`, `command_output`, `refused` ([D-077](../decisions.md#d-077-a-refused-notice-says-why-something-was-not-acted-on)), and `status`, which the core sends in the owner's two-person chat alone ([D-199](../decisions.md#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat), provisional). For `waiting`, `duration_ms`: how long. For `refused` and `model_changed`, a `reason`. For `status`, `liveness`: `status` (`running` or `stopped`), `updated_at` (Unix seconds) and `heartbeat_secs`, and `updates`, what has a newer stable release, when the owner turned the update check on ([D-210](../decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice), provisional) |
 | `error` | What was being attempted (`request`), the harness's error `code`, and `will_retry`, whether the harness will try again itself, when it says |
-| `session` | `settings`: each with an `id`, a `label`, its `value`, the `options` it accepts when the harness says, display labels for them in `option_labels` ([D-201](../decisions.md#d-201-session-settings-carry-optional-display-labels-alongside-raw-wire-option-values)), whether changing it needs the right to approve, and `owner_only` on the core's own settings, which an app offers to the owner alone ([D-207](../decisions.md#d-207-a-session-items-setting-says-when-only-the-owner-may-change-it)). `actions`: each with an `id`, a `label` and a `description`. `commands`: each with a `name`, a `description` and a `hint`. `rights`: who in the chat may `prompt` and who may `approve`, each `everyone` or members' keys ([D-176](../decisions.md#d-176-the-session-item-says-who-in-the-chat-may-prompt-and-who-may-approve)). `title`, when the harness gives one ([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)). The owner's optional `label`, and the `owner`'s key when the owner chooses ([D-175](../decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts), [D-179](../decisions.md#d-179-the-owner-shown-in-a-session-item-is-a-field-of-the-item-not-a-p-tag)). `capabilities`: optional object with `interrupt`, `mid_turn` (`fold`, `restart` or `queue`) and `files_in` (`none`, `images` or `any`), filled in by the core from the driver's capabilities ([D-196](../decisions.md#d-196-the-session-item-carries-whether-the-agent-can-stop-what-a-message-during-a-turn-does-and-which-files-it-reads), provisional). `context`: optional object with `used` and `size` in tokens, filled in by Codex, ACP and Claude Code drivers when their harness reports both numbers and throttled mid-turn by the core ([D-198](../decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits), provisional). The first one in a chat is the core's, sent when the agent joins, `done` and naming no session |
+| `session` | `harness_version`. `settings`: each with an `id`, a `label`, its `value`, the `options` it accepts when the harness says, display labels for them in `option_labels` ([D-201](../decisions.md#d-201-session-settings-carry-optional-display-labels-alongside-raw-wire-option-values)), whether changing it needs the right to approve, and `owner_only` on the core's own settings, which an app offers to the owner alone ([D-207](../decisions.md#d-207-a-session-items-setting-says-when-only-the-owner-may-change-it)). `actions`: each with an `id`, a `label` and a `description`. `commands`: each with a `name`, a `description` and a `hint`. `rights`: who in the chat may `prompt` and who may `approve`, each `everyone` or members' keys ([D-176](../decisions.md#d-176-the-session-item-says-who-in-the-chat-may-prompt-and-who-may-approve)). `title`, when the harness gives one ([D-177](../decisions.md#d-177-the-session-item-carries-the-sessions-title-its-project-comes-later-to-full-activity-chats-only)). The owner's optional `label`, and the `owner`'s key when the owner chooses ([D-175](../decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts), [D-179](../decisions.md#d-179-the-owner-shown-in-a-session-item-is-a-field-of-the-item-not-a-p-tag)). `capabilities`: optional object with `interrupt`, `mid_turn` (`fold`, `restart` or `queue`) and `files_in` (`none`, `images` or `any`), filled in by the core from the driver's capabilities ([D-196](../decisions.md#d-196-the-session-item-carries-whether-the-agent-can-stop-what-a-message-during-a-turn-does-and-which-files-it-reads), provisional). `context`: optional object with `used` and `size` in tokens, filled in by Codex, ACP and Claude Code drivers when their harness reports both numbers and throttled mid-turn by the core ([D-198](../decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits), provisional). The first one in a chat is the core's, sent when the agent joins, `done` and naming no session |
 
 ## Answers and controls
 
@@ -184,17 +184,20 @@ driver code.
 
 | | |
 | --- | --- |
-| Recordings | 123: 28 Codex, 29 Claude Code, 27 Hermes, 39 OpenClaw |
-| Native messages | 15,800 |
-| Agent events produced | 1,309 |
+| Recordings | 125: 29 Codex, 30 Claude Code, 27 Hermes, 39 OpenClaw |
+| Native messages | 15,950 |
+| Agent events produced | 1,458 |
 | Native messages with no rule | 0 |
 | Items left open at the end of a recording | 0 |
 
-The events by type: 423 `turn`, 207 `session`, 207 `notice`, 197 `tool`, 169 `message`, 76 `approval`,
-12 `question`, 8 `task`, 6 `error`, 2 `plan`, 2 `reasoning`.
+The events by type: 429 `turn`, 328 `session`, 222 `message`, 211 `tool`, 159 `notice`, 74 `approval`,
+13 `question`, 12 `task`, 6 `error`, 2 `plan`, 2 `reasoning`.
 
-The `session` type was added on 2026-11-18, with 33 more recordings to test it and the controls. Its 207
-events are 128 sessions and 79 edits. The paragraphs below describe the first 90 recordings. See
+The prototype also translates the 67 recordings of Pi and of the ACP agents (OpenCode, Goose, Cursor and
+Antigravity), with no native message left without a rule. They are not in these figures.
+
+The `session` type was added on 2026-11-18, with 33 more recordings to test it and the controls. Its 328
+events are 130 sessions and 198 edits. The paragraphs below describe the first 90 recordings. See
 [answers and controls](answers-and-controls.md#checked-against-the-recordings).
 
 **A gateway fits, with less to say.** Hermes was added after the two coding harnesses, as a check that the ten
@@ -230,7 +233,7 @@ counts: [`../reference/openclaw-messages.md`](../reference/openclaw-messages.md#
 | A Codex question can be a field on an ordinary message | `answer_via` on a question |
 | A question can hold several questions, allow several selections, or be secret | `questions` is a list; `multiple` and `secret` on each |
 | Compaction is a turn of its own in Codex; background work starts a turn in Claude Code | `started_by` on a turn |
-| Steering stays in the turn for Codex and ends it for Claude Code | A message sent during a turn goes to the harness as it is; the driver reports what happened to the turn |
+| Steering stays in the turn for Codex and ends it for Claude Code (since [D-212](../decisions.md#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it), Claude Code folds it too) | A message sent during a turn goes to the harness as it is; the driver reports what happened to the turn |
 
 Detail and evidence for each: [`../reference/harness-messages.md`](../reference/harness-messages.md).
 
@@ -242,7 +245,6 @@ Detail and evidence for each: [`../reference/harness-messages.md`](../reference/
 - Volume. In one developer's real use a turn averaged about 12 tool calls, 7 reasoning blocks and 3.5 pieces of
   text. With each tool call sent twice that is roughly 35 events per turn
   ([Q-12](../open-questions.md#q-12-how-many-events-is-too-many)).
-- The other four harnesses.
 
 ## What is deliberately not in the model
 

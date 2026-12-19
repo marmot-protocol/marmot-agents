@@ -107,7 +107,7 @@ Checked on 2026-11-23 with TLC v1.7.4 (Java 21, in the pinned image) by `tools/t
 is: the cases that must pass on 4 workers, those that must fail on one. A committed counterexample that breaks
 a liveness property is found with liveness checked once, at the end of the search, and TLC's fingerprint
 function and seed fixed (`-lncheck final -fp 1 -seed 1`): otherwise TLC checks liveness on a timer, in an order
-its random fingerprint function decides, and the trace moves from run to run. The small bounds, every pull request:
+its random fingerprint function decides, and the trace moves from run to run. The small bounds, which CI checks:
 **one harness request or two, one answer `r1`, one interrupt `r2`, one new-session control `r3`, two prompts,
 one death of a harness process, one session item shown again unasked (none in Pi's shape), and up to five
 sessions.** Each configuration says how it differs.
@@ -170,10 +170,10 @@ With `StrayAsks`: `NeverStrayAnswered` (a request from a session no chat has is 
 reached within 2,300 distinct states. That a request held while a session is picked is answered is shown by
 `HeldDropped`: the defect changes only that step, so the passing `driver-stray` reaches it.
 
-All 41 DriverTransport cases take 3½ to 11 minutes with 4 workers here, on a machine busy with other work (the
-Codex shape 1 to 4 minutes, ACP's 1 to 2, Pi's under 2, two chats 10 s, every failing case under 15 s); CI runs them on every
-pull request in a job of their own (`--model DriverTransport`), beside `CoreLifecycle`'s two, under D-094's 15
-minutes.
+All 40 DriverTransport cases take 3½ to 11 minutes with 4 workers here, on a machine busy with other work (the
+Codex shape 1 to 4 minutes, ACP's 1 to 2, Pi's under 2, two chats 10 s, every failing case under 15 s); CI runs
+them in a job of their own (`--model DriverTransport`), beside `CoreLifecycle`'s three, under D-094's 15 minutes,
+whenever it runs the models ([the README](README.md#running)).
 
 **Larger bounds**, safety only, the same day with 8 workers: Codex's shape with two chats, one request of the
 harness, and everything else as `DriverTransport.codex.cfg` (a death, a new session, a session item shown

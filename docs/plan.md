@@ -14,7 +14,8 @@ a driver per harness, and agent activity as durable items that are edited as the
 ## What has to be true for the swap
 
 - **Every harness MDK connects today has a replacement here**: Claude Code, Codex, OpenCode, Pi, Goose, Hermes
-  and OpenClaw. Cursor is new.
+  and OpenClaw. Cursor and Antigravity are new
+  ([D-170](decisions.md#d-170-google-antigravity-cli-is-driven-through-acp)).
 - **Nothing that works today is lost**: a separate identity per connector, the invite allow-list, outbound
   media read only from allowed folders, sends that are not repeated after a crash, catching up on messages
   missed while offline, installers, and an agent sending a file to the chat
@@ -23,6 +24,9 @@ a driver per harness, and agent activity as durable items that are edited as the
   ([D-089](decisions.md#d-089-an-install-moves-over-by-importing-its-account-home-in-place)).
 - **MDK carries the new shape of kinds 1201 and 1202**, and its old connector code is deleted. The first half is
   done: MDK carries it since 2026-11-22, and the core sends it ([D-112](decisions.md#d-112-the-core-sends-kinds-1201-1202-and-edits-and-a-turns-message-is-started_by)).
+  The second is done too: the old connectors' code was removed from MDK in
+  [mdk#4329](https://github.com/marmot-protocol/mdk/pull/4329), on 2026-12-14; existing installs keep running and
+  move over with [`move.md`](move.md), and the old source survives at MDK's `wn-agent-v*` tags.
 
 ## Milestones
 
@@ -113,8 +117,9 @@ Built so far, provisional until the owner accepts what others can see:
 
 - **Moving the coding connectors over.** A test (`crates/marmot-agent/tests/import.rs` and `import_coding.rs`)
   moves an install of each of today's coding connectors over: Codex, Claude Code, OpenCode, Pi and Goose. It
-  runs today's real `wn-agent`, at the MDK revision the core uses, laid out as MDK's installer lays it out,
-  lets a person invite it and write to it, stops it as systemd does, and imports the home. Then the core
+  makes a stand-in for `wn-agent`'s home with MDK's library, with `wn-agent`'s allow-list and installer files,
+  laid out as MDK's installer lays it out, lets a person invite it and write to it, stops it as systemd does,
+  and imports the home. Then the core
   answers the person's next message in the same chat, from the same key, and reads nothing from before as a
   prompt. It runs on MDK's test relay, not yet on a test machine, and on stand-ins for the harnesses: for
   OpenCode, Goose and Pi the core is `marmot-agent run` on the imported settings with its own driver; for
@@ -124,9 +129,10 @@ Built so far, provisional until the owner accepts what others can see:
   ([D-160](decisions.md#d-160-the-coding-installers-take-an-install-moved-over-and-run-it-as-a-service)); its
   own tests run it on stand-ins, not after a real import.
 - **Moving the gateway plugins over.** A second test (`crates/marmot-agent/tests/import_gateways.rs`) does the
-  same for Hermes and OpenClaw against the real gateways in containers, with today's plugin in them, through
-  `install/hermes.sh` and `install/openclaw.sh` with `--replace-plugin`. It needs Docker and runs when asked; the
-  gateways' model is a scripted one the test serves.
+  same for Hermes and OpenClaw against the real gateways in containers, with a stand-in for today's plugin in
+  them, through `install/hermes.sh` and `install/openclaw.sh` with `--replace-plugin`. It needs Docker and runs
+  in the full gate (hourly `canary`, and `ci:full` pull requests); the gateways' model is a scripted one the
+  test serves.
 - **An agent that installs itself.** [`INSTALL.md`](../INSTALL.md) is the guide an agent follows when its user
   asks it, from a prompt the app gives, to connect itself to White Noise
   ([D-191](decisions.md#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it)), and the agent
@@ -136,10 +142,11 @@ Built so far, provisional until the owner accepts what others can see:
   pull request that moves it to the next one, a release candidate after each nightly run that passes, stable
   releases from a `release/vX.Y` branch on production MDK, and an installer channel for release candidates
   ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
-  Being built, from 2026-12-11.
+  Built on 2026-12-11; release candidates of 0.2.0 are cut from it (`v0.2.0-rc.7` on 2026-12-19). No
+  `release/vX.Y` branch, and so no stable release from one, exists yet.
 - **An agent sending a file.** A driver asks the core to send a file, and the core sends it from an allowed
   folder as an encrypted attachment tagged with its turn. Codex, Claude Code, Pi and the ACP agents (OpenCode,
-  Goose and Cursor, through an MCP server the ACP driver serves on the loopback address,
+  Goose, Cursor and Antigravity, through an MCP server the ACP driver serves on the loopback address,
   [D-110](decisions.md#d-110-an-acp-agent-gets-the-file-tool-from-a-loopback-mcp-server-on-by-default))
   each get a `send_file` tool (Pi's from an extension the driver ships); connectors on the socket send a
   `send_file` request. See [sending a file](design/drivers.md#sending-a-file) and
@@ -153,8 +160,10 @@ Built so far, provisional until the owner accepts what others can see:
   ([D-200](decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone));
   whether the agent answers every message in a group, built
   ([D-204](decisions.md#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt));
-  and how much of its activity a chat is sent ([issue 5](https://github.com/marmot-protocol/marmot-agents/issues/5)),
-  being built, from 2026-12-11, pulled forward by the project owner.
+  how much of its activity a chat is sent, built
+  ([D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item));
+  and, for the whole agent, whether it checks for newer releases, built
+  ([D-210](decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice)).
 - **Sends that survive a crash.** On MDK 0.19.0, every send in the core's outbox (the agent's words and their
   edits, items and their later versions, notices, and what stands in for a dropped send) is handed to MDK under
   a token saved with it, and a send tried again under it, after a lost answer or a restart, gives back the same
@@ -164,11 +173,12 @@ Built so far, provisional until the owner accepts what others can see:
   ([D-142](decisions.md#d-142-how-subagent-threads-are-built), point 4). See
   [sends that give up](design/verification.md#first-fix-what-is-known).
 - **Subagents as threads.** On MDK with pull requests 3622, 3630 and 3640, which place agent items in threads
-  (in `bea7b400`, the revision the core uses), a driver names the subagent each event belongs to, and the core puts it in that
+  (first in `bea7b400`), a driver names the subagent each event belongs to, and the core puts it in that
   subagent's thread with NIP-22's tags; edits repeat the root's, and the subagent's words are thread messages.
-  Codex's driver says its harness tells subagents apart; the others do not, and are unchanged. Not built yet:
-  writing to a running subagent, which no driver allows, and a Stop that stops only one subagent
-  ([D-142](decisions.md#d-142-how-subagent-threads-are-built)).
+  Codex's driver says its harness tells subagents apart; the others do not, and are unchanged. A Stop in a
+  subagent's thread stops that subagent alone where the driver can, which only Codex's does
+  ([D-149](decisions.md#d-149-stop-in-a-subagents-thread-stops-that-subagent-alone)). Not built yet: writing to
+  a running subagent, which no driver allows ([D-142](decisions.md#d-142-how-subagent-threads-are-built)).
 - **Catching up after being offline.** On MDK master after 0.19.0 (`7f7dcc6ca`, which holds MDK's fixes for
   #3602 and #3603), the core reads each chat from its saved mark, a page at a time in the order MDK stored the
   messages, and moves the mark as it handles each. MDK's live notice of a message only wakes that chat's reader,
@@ -194,9 +204,9 @@ These are the project owner's to arrange. This repository does not change MDK.
 | When | What | Where |
 | --- | --- | --- |
 | Now | Remove the QUIC preview stack ([D-067](decisions.md#d-067-the-quic-preview-stack-is-removed)) | MDK, the Marmot specification, the apps |
-| After M1 | Kinds 1201 and 1202 in the new shape: items with versioned edits, answers and controls, who is alerted. The specification comes from here. Done in MDK on 2026-11-22 (MDK pull request 3613); not yet in the specification | MDK, the Marmot specification |
+| After M1 | Kinds 1201 and 1202 in the new shape: items with versioned edits, answers and controls, who is alerted. The specification comes from here. Done in MDK on 2026-11-22 (MDK pull request 3613), and in the specification on 2026-11-28 ([D-190](decisions.md#d-190-the-marmot-specification-adopts-agents-in-chats)) | MDK, the Marmot specification |
 | After that | White Noise shows agent items ([Q-20](open-questions.md#q-20-what-do-the-apps-need)) | The apps |
-| At the swap | Delete the old connectors, their installers and their release workflows | MDK |
+| At the swap | Delete the old connectors, their installers and their release workflows. Done in MDK on 2026-12-14 (MDK pull request 4329) | MDK |
 
 ## Not before the swap
 

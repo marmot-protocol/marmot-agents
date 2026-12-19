@@ -129,10 +129,16 @@ Three things to notice:
 Harnesses do not all support the same things. One folds a message sent during a turn into that turn; another
 ends the turn. One takes images; another takes nothing.
 
-Each driver declares what its harness does as a set of flags. The core reads three of
-them: who picks the session, whether a session survives a restart, and which typed commands need the right to
-approve. Apps read the rest, to show only the controls that work and to say what a message sent during a turn
-will do. Nothing above a driver checks the harness's name. Decided as
+Each driver declares what its harness does as a set of flags. The core reads four of them: which files a prompt
+may carry
+([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)),
+which typed commands need the right to approve, whether the harness tells its subagents apart, and whether it can
+stop one ([D-149](../decisions.md#d-149-stop-in-a-subagents-thread-stops-that-subagent-alone)). It copies three
+onto each chat's session item for apps: whether the agent can stop, what a message sent during a turn does, and
+which files it reads
+([D-196](../decisions.md#d-196-the-session-item-carries-whether-the-agent-can-stop-what-a-message-during-a-turn-does-and-which-files-it-reads)).
+Apps read them to show only the controls that work and to say what a message sent during a turn will do.
+Nothing above a driver checks the harness's name. Decided as
 [D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags).
 
 ## Where the edges are

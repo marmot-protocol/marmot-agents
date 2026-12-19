@@ -58,7 +58,7 @@ notice that told of it: since review round 1 such a notice is replaced too, and 
 
 ## Driving the simulator with them (step 5)
 
-The simulator's schedule (`crates/marmot-agent-sim/src/schedule.rs` on the `core-simulator` branch) uses the
+The simulator's schedule (`crates/marmot-agent-sim/src/schedule.rs`) uses the
 same names, but most of its steps arm what happens next rather than say what happened, and the core takes its
 own steps. These files cannot be fed to it as they are. Trace validation, step 5, has to add:
 
@@ -161,4 +161,5 @@ posted. A token is an item and a version.
 | [`hold-retry-changed`](hold-retry-changed.json) | H1 | Found in review, and fixed on 2026-11-24: MDK posts the tool's closing version, handed with its native message, and the answer is lost; someone joins; the core tries it again without the native message, MDK refuses the token, and the core's notice settles `r1` again. Now the defect `RetryChanged` |
 | [`hold-handed-again`](hold-handed-again.json) | H4 | Found in review, and fixed on 2026-11-25 (#194): the tool goes to MDK in the owner's chat and the answer is lost; someone joins; the core asks MDK whether it keeps the token, MDK lets go of it, and the core hands the tool again, which MDK takes as new and posts to the chat as it is now. Now the defect `HandAgain` |
 | [`hold-forgot-held`](hold-forgot-held.json) | H5 | Found in review, and fixed on 2026-11-25 (#182): the tool goes to MDK in the owner's chat and the answer is lost; MDK lets go of its token; someone joins; asked, MDK has no such token, and the core holds the tool back as one MDK never took, where D-109 tells the chat it may not have been delivered. Now the defect `ForgotHeld` |
+| [`hold-settled-owned`](hold-settled-owned.json) | H1 | Found in review, and fixed on 2026-11-25: the tool's closing version goes to MDK in the owner's chat, MDK posts it and the answer is lost; someone joins; asked, MDK says its engine has it, and the core, as MDK may let go of the token within the minute, tells the chat it may not have been delivered, with a notice that settles `r1` again. Now the defect `SettleOwned` |
 | [`hold-kept-posted-later`](hold-kept-posted-later.json) | H4 | The limit, accepted for the pilot ([D-148](../../../docs/decisions.md#d-148-for-the-pilot-a-send-of-the-full-activity-that-mdk-keeps-and-posts-after-someone-joins-is-an-accepted-limit)): MDK keeps a send of the tool handed while the chat was the owner's, someone joins, and MDK posts it to them |

@@ -99,8 +99,10 @@ leaves it behind. A schedule that cannot be written stops `run` before that run,
 is reported and fails it. A failure leaves `NAME.capsule.json`: the schedule shrunk to a short one that fails the same
 property, the original, the property and the trace. The seed tests write theirs under the target folder
 (`target/tmp/marmot-agent-sim`), and CI keeps that folder as the `simulator-capsules` artifact of a failed run.
-A pull request runs the gate at the normal count (20), hourly `canary` at 200, and the nightly workflow 5,000 runs
-from a new seed each night, its run's id, which the run prints.
+A pull request from outside the team runs the gate at the normal count (20), and a team pull request runs it only
+when labelled `ci:full`, at 200 ([D-169](../../docs/decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
+Hourly `canary` runs it at 200, and the nightly workflow 5,000 runs from a new seed each night, its run's id, which
+the run prints.
 
 ## Replaying a capsule
 
@@ -127,5 +129,5 @@ each. No release has the feature: the release builds `-p marmot-agent` alone, an
 
 1. Add the variant to `Family` in `src/schedule.rs`, with its name, and its weights in `Family::mix`; a new kind of
    fault needs a step in `Action`, a weight in `Mix`, and its handling in `src/sim.rs` (`apply`) and `src/world.rs`.
-2. Add it to `Family::GATE` if it must pass on every pull request, and a test in `tests/seeds.rs`.
+2. Add it to `Family::GATE` if it must pass in the gate, and a test in `tests/seeds.rs`.
 3. A change to what an existing name generates raises that family's `version`.

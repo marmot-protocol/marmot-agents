@@ -12,7 +12,7 @@ the ids a connector sees, how often a prompt is delivered, and the credential
 The core speaks the driver section now, with the fields in [the messages, as built](#the-messages-as-built):
 the trait's shapes ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), accepted at the
 end of M2 ([D-081](../decisions.md#d-081-the-socket-messages-as-built-are-accepted)). One request of the chat
-section, `send_file`, is built and is a proposal until the owner accepts it. Not designed: the other requests of
+section, `send_file`, is built and decided ([D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)). Not designed: the other requests of
 the chat section ([Q-32](../open-questions.md#q-32-what-does-the-sockets-chat-section-carry)), and
 administration ([Q-05](../open-questions.md#q-05-how-is-the-agent-administered)).
 
@@ -179,7 +179,7 @@ caused it still arrives as a `tool` item.
 
 An agent's file goes to the chat as an encrypted attachment, only from folders the settings allow
 ([D-090](../decisions.md#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)). The
-request for it, `send_file`, is built as a proposal: see [the messages, as built](#the-messages-as-built) and
+request for it, `send_file`, is built and decided ([D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)): see [the messages, as built](#the-messages-as-built) and
 [sending a file](drivers.md#sending-a-file). The other requests are not designed yet.
 
 ## Capabilities
@@ -197,8 +197,8 @@ was seen in its scenario, where Hermes went on in the same session after a crash
 | `sessions`: who picks the session | `core` or `own` | `core` | `core` | `own` | `own` |
 | `resume`: a session survives a restart | yes or no | Yes | Yes | Yes | Yes, in its state folder |
 | `approvals` | yes or no | Yes | Yes | Yes | Yes, if the owner switched forwarding on |
-| `files_in`: attachments on a prompt | `none`, `images` or `any` | `images` | `images` | `none`, for now | `none`, for now |
-| `approval_commands`: typed commands that need the right to approve | a list; each entry says whether it counts anywhere in a message or only at the start | None | None | `/approve`, `/deny`, `/yolo`, `/approvals`, `/memory`, `/skills`, `/codex-runtime`, each at the start | `/approve`, `/exec` anywhere in a message, `/elevated` and more |
+| `files_in`: attachments on a prompt ([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)) | `none`, `images` or `any` | `images` | `any` | `any` | `any` |
+| `approval_commands`: typed commands that need the right to approve | a list; each entry says whether it counts anywhere in a message or only at the start | None | None | `/approve`, `/deny`, `/yolo`, `/approvals`, `/memory`, `/skills`, `/codex-runtime`, `/codex_runtime`, each at the start | `/approve`, `/exec` anywhere in a message, `/elevated` and more |
 
 `approval_commands` exists because Hermes and OpenClaw accept an approval typed as a message. A typed message
 is a prompt, and needs only the right to prompt. So the core checks a message that starts with one of these
@@ -287,11 +287,11 @@ token is `connector.token` there, which the core writes the first time ([D-038](
 ```json
 {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {
   "protocol": "marmot.agent-control.v3",
-  "connector": {"name": "claude-code", "version": "0.1.0"},
-  "harness": {"name": "claude-code", "version": "2.1.326"},
+  "connector": {"name": "marmot-agent-claude-code", "version": "0.1.0"},
+  "harness": {"name": "claude-code", "version": "2.1.331"},
   "token": "…",
   "capabilities": {"interrupt": true, "mid_turn": "fold", "sessions": "core", "resume": true,
-                   "approvals": true, "files_in": "images", "approval_commands": []}}}
+                   "approvals": true, "files_in": "any", "approval_commands": []}}}
 ```
 
 The seven flags of D-058, every one. A connector whose harness works in a folder a chat may move adds
@@ -358,7 +358,9 @@ The protocol version stays `marmot.agent-control.v3`: a connector that never sen
 
 ## What it replaces
 
-MDK's `wn-agent` daemon speaks `marmot.agent-control.v2`: one JSON message per line over a Unix socket. It has
+MDK's `wn-agent` daemon speaks `marmot.agent-control.v2`: one JSON message per line over a Unix socket. MDK
+removed it from its `master` branch on 2026-12-14 (MDK pull request 4329); its last release is
+`wn-agent-v0.24.0-rc.1`. It has
 54 request types, most of them about chat messages, account management and maintenance. Agent activity is a
 small corner of it.
 
@@ -385,7 +387,9 @@ change the rules about who controls it.
 
 The proposal is that the owner administers the agent through a configuration file and the core's own
 command line, and later from the chat. The command line still has to reach the running core, so v3 gets an
-administration section that only the owner's tools may use. Its messages are not designed here.
+administration section that only the owner's tools may use. Its messages are not designed here. From the chat,
+the owner already changes the core's own settings on the session item, which no connector may change
+([D-203](../decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)).
 
 ## What was decided
 

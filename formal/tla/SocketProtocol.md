@@ -84,7 +84,7 @@ bounded, so they end.
 ## Configurations and results
 
 Checked on 2026-11-23 with TLC v1.7.4 by `tools/tla/check.py`, on 4 workers for the cases that pass and one for
-those that fail. The small bounds, every pull request: **one prompt and its turn, one interrupt, two
+those that fail. The small bounds, which CI checks: **one prompt and its turn, one interrupt, two
 connections that go (a drop or a give-up)**; each fair configuration is one kind of connector.
 
 | Case | Configuration | Expected | Distinct states | Counterexample |

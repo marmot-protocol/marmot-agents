@@ -7,7 +7,7 @@ settled by [D-133](../decisions.md#d-133-an-edit-of-an-item-in-a-subagents-threa
 Built on 2026-11-24 in the core and the Codex driver
 ([D-141](../decisions.md#d-141-subagent-threads-are-built-before-the-swap),
 [as built](#as-built), [D-142](../decisions.md#d-142-how-subagent-threads-are-built)), and in MDK by pull
-requests 3622, 3630 and 3640, which are in `bea7b400`, the revision the core uses; the White Noise apps have their part still to do. Still open: two proposals from the cases, which were
+requests 3622, 3630 and 3640, which are in `bea7b400`, the revision the core used then; the White Noise apps have their part still to do. Still open: two proposals from the cases, which were
 not among the points decided ([still open](#still-open)).
 The direction was agreed with the project owner on 2026-11-20 and sharpened on 2026-11-23, after a research round
 written up in [subagents, threads and what others do](../reference/subagents-prior-art.md).
@@ -112,7 +112,7 @@ still place it in its thread ([D-133](../decisions.md#d-133-an-edit-of-an-item-i
 
 ### What MDK has to do
 
-Done in MDK by pull requests 3622, 3630 and 3640 (in `bea7b400`, which the core uses now): a kind
+Done in MDK by pull requests 3622, 3630 and 3640 (in `bea7b400`, which the core used then): a kind
 1201 with `E` joins its thread under its `e`, an edit keeps its first event's place and may repeat `E`, `K` and
 `P`, the agent's own comments in its threads neither alert nor count as unread, a `p` naming the sender is no
 mention, and a late joiner is shown an item from its edits. What follows was the list as read on 2026-11-23,
@@ -230,7 +230,8 @@ agent does does
 ([D-009](../decisions.md#d-009-groups-are-first-class-and-every-member-sees-agent-activity),
 [Q-12](../open-questions.md#q-12-how-many-events-is-too-many)). For the pilot, any other chat is sent only a
 subagent's approvals and questions
-([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)). An MLS application message is encrypted once
+([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)),
+unless the owner sets that chat to full activity ([D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)). An MLS application message is encrypted once
 for the whole group, not once per member, so the cost is each device downloading and storing it, not the agent
 encrypting it many times. No subagent volume has been measured; in one developer's Claude Code use,
 background-task messages were about 7 per turn.

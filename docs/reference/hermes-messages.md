@@ -721,7 +721,10 @@ interface (`BasePlatformAdapter`, `MessageEvent`, `SendResult`) and `ctx.registe
 | `_mark_connected` and `_mark_disconnected`, helpers of `BasePlatformAdapter` | Telling Hermes the platform is up or down | Not known; the leading underscore suggests not (inferred) | The scenario's first step, if a change makes the call fail: the platform then does not start (inferred, not tried) |
 
 Each row now has a test that fails when it changes, as [D-118](../decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)
-asks; the last two were added on 2026-11-24. The move-over test runs in CI's merge-queue tier, not on a pull request.
+asks; the last two were added on 2026-11-24. The move-over test runs in CI's full gate: hourly on `master`, and
+on a pull request only when it comes from a fork or is labelled `ci:full`
+([D-163](../decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches),
+[D-169](../decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
 
 Read on 2026-11-24 in Hermes's source at commit `40d1e95f`, in the image `tools/record/hermes` builds: Hermes's
 list of what a plugin may import, `hermes_cli/data/plugin_api.json`, names `resolve_gateway_approval_card` and

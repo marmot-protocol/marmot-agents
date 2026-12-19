@@ -48,7 +48,7 @@ cut anywhere, pays most.
    `handed`, `generation`), and **OpenClaw's approval vouching**: the plan's `Gateways` model. `SocketProtocol`
    checks the connection's side of both (`AnswerOnEffect`, `NoReset`); what is left is in the gateway. Pays some:
    asyncio tasks and the gateway's own callbacks interleave (judgement, from a brief reading).
-6. **Codex's subagents** (D-117, D-132): being built on another branch; not modelled until it is on master. Then
+6. **Codex's subagents** (D-117, D-132): on master since 2026-11-23 (#124), and not modelled. A model of them in
    `DriverTransport` would need a subagent's thread whose requests are held while it starts, which it now stands
    in for with a pick.
 

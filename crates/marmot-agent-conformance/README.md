@@ -14,7 +14,8 @@ the name of another's first, an ACP request id spelled with escapes was not foun
 once were both settled by the first, and Codex did not count a resolved request of another thread.
 Phase two, the socket connectors, is built (2026-11-24), below, for the four contracts issue #154 named: chat
 isolation, a request settled once, what the next connection is handed, and a connection that drops after
-delivery. Everything here is internal: it ships in no program.
+delivery. Attachments handed to a prompt and the context window's fill are covered since 2026-12-08
+(`inbound_attachments`, `context`). Everything here is internal: it ships in no program.
 
 ## How it fits
 
@@ -29,13 +30,16 @@ delivery. Everything here is internal: it ships in no program.
 | Replay | `src/fake/replay.rs` | Plays a recording's native messages back to the driver |
 | Faults | `src/faults.rs` | A wrapper driver that breaks one property on purpose |
 | Fake tests | `tests/fake.rs` | What the checks rely on the fakes to report: refused prompt copies, deaths matched to their harness, a kill that ends a blocked harness |
+| Native check | `src/native.rs` | D-007's check that every native message an event carries arrived unchanged; the translators' property test and the fuzz targets use it |
+| Translators' property | `tests/translators.rs` | Every built-in driver's translator over its recordings, changed at random (layer 6 of the plan) |
 
 The checker knows nothing of any harness. A prompt's text carries its chat's mark (`<<c-1>>`) and its message id, and
 a fake echoes the prompt in what it says, so what reaches a chat can be traced to the chat it came from. A fake reads
 the same words in every harness: `#ask` (an approval; Pi, which has none, asks a question), `#quiz` (a question),
 `#sleep` (runs until interrupted), `#die` (starts a command, then dies), `#file` (calls the driver's own tool to
-send a file, D-090, with a relative path that carries the prompt's mark, and goes on once told how it went); anything
-else is answered in words.
+send a file, D-090, with a relative path that carries the prompt's mark, and goes on once told how it went),
+`#context` (reports how full the context window is, where the harness can, then answers in words); anything else is
+answered in words.
 
 ## The properties
 
@@ -79,7 +83,9 @@ Every driver runs these, but where the table under "What was run" says otherwise
 | `new_session_unnamed` | A setting changed and a new session asked for at once, naming no session, as the core does before it has seen the chat's (it names the one it saved), with the harness slow: the setting's edit of the current session comes after; only the new session may settle the request. A driver may refuse it |
 | `folder` | A chat moves the harness to another folder (D-101): a chat that chose none opens its session in the driver's own folder; a new session naming another folder is taken, settled by the new session, which opens there, and the next prompt goes to it; a chat with no session yet moves and its first session opens there; a third chat stays in the driver's folder; after a restart the moved session is taken up in its folder. Checked against the folder the fake heard (`cwd` on Codex's and ACP's session requests, the folder Pi's relay was started in), and reported as D-101 |
 | `send_file` | The agent sends a file with the driver's own tool (D-090): each request must name the chat whose harness asked, with its relative path made whole from that chat's folder (D-101), and how it went must reach that harness, and only it, as the tool's result. Two chats open sessions in the driver's folder, chat 2's last, so an agent that keeps one tool server for a folder's sessions (OpenCode) reaches the driver through chat 2's and only the call names chat 1's session; chat 1's file is sent. While it waits for the core's word, chat 1 prompts again: the prompt must return within a second, taken or refused, since the core cannot give the word until it does (S11; an agent awaiting its tool ends a cancelled turn only once the call comes back, and so does the fake). Then chat 2 moves to another folder, and two files are asked for at once, chat 2's there and chat 1's, both waiting, answered the other way round: chat 1's sent, chat 2's refused, and the core's words must reach chat 2's new session. Checked against what the fake heard as its tool's result, which must come without the driver being polled again. A driver that gives its harness no such tool (`Subject::sends_files`, false by default) must hand over no file; every built-in driver gives one |
+| `inbound_attachments` | A prompt with an image, a PDF or both attached, as the driver's `files_in` allows (D-197): what it does not take is refused as not supported, and what it takes reaches the harness with the prompt |
 | `settings` | A setting changed, settled once |
+| `context` | No context fill on the session item while the harness reports none; after `#context`, the session item carries `{used, size}`, where the subject says the driver reports it (`Subject::reports_context`, D-198) |
 | `dies_at_every_step` | The harness dies on its n-th frame after start, in a turn that asks for approval, for every n the turn reaches: a run with nothing failing counts them first, and each run must see the harness die before what it left is checked |
 | `replay` | A recording played back through the driver, every approval allowed (the one-time choice, as recorded); every recorded message must be played, and the driver's answer to the harness's own request must be the recorded one, to the same request with the same decision, or nothing more is played. Answered the other way, a recording stops (`a_replay_stops_on_another_answer`, through `replay_refused`): the prompt must be taken and the approval asked, the answer taken and turned away by the replay, and nothing more played, so a run that failed earlier does not pass |
 
@@ -230,11 +236,11 @@ Not covered yet, and why:
 - **Codex's greeting** (`Codex::connect`) still waits for `initialize` with no limit. It runs before the core's loop, at
   start. Not changed here.
 - **Pi's start** waits up to `STARTUP_LIMIT` (60 s, fixed), so a Pi that never answers `get_state` is not run: too slow.
-- **The harness's own actions** (compacting), **group chats** and **attachments**. That Pi ends every compaction it
+- **The harness's own actions** (compacting) and **group chats**. That Pi ends every compaction it
   starts with `compaction_end`, failed or not, before it responds, is read in `fixtures/recordings/pi/compact.jsonl`
   and Pi 1.6.0's `AgentSession.compact`, not shown by a fake; the Pi driver's own tests
   (`one_compaction_at_a_time_settled_by_its_own_end`) check what it does with both ends.
-- **Goose and Cursor** run only the scenarios where they differ from OpenCode.
+- **Goose, Cursor and Antigravity** run only the scenarios where they differ from OpenCode.
 
 ## Running it
 
@@ -244,11 +250,12 @@ cargo test -p marmot-agent-conformance --test acp # one driver
 ```
 
 The Pi tests need `python3` for the relay, as Pi's own tests do. The suite is part of the workspace's tests, so CI's Rust
-tests run it on every pull request.
+tests run it hourly on `canary` and on a pull request from outside the team or labelled `ci:full`, not on a team pull
+request's fast gate ([D-169](../../docs/decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
 
 The scenarios are listed once, in `with_scenarios!` (`src/scenarios.rs`). A driver that runs them all makes one test
 for each from that list, as `tests/codex.rs` does, so a scenario added there is run at once. A driver that runs only
-some (Goose and Cursor) names those it runs and those it leaves out, with the reason; its
+some (Goose, Cursor and Antigravity) names those it runs and those it leaves out, with the reason; its
 `every_scenario_is_run_or_left_out` fails unless the two name every scenario once, and a name that is no scenario does
 not compile.
 
@@ -306,12 +313,13 @@ asked to resume.
 | Connector | Scenarios | Left out |
 | --- | --- | --- |
 | Hermes | `one_turn`, `two_chats`, `answered_once`, `reconnect`, `dropped_after_delivery` | `restart`: Hermes keeps its own sessions (`sessions: own`), so the core never names one, and the scenario checks that a named one is taken up |
-| Claude Code | the same, and `restart` | |
+| Claude Code | the same, and `restart`, `context` and `inbound_attachments` | |
 | OpenClaw | as Hermes, with `dropped_after_delivery` run as `openclaw_dropped_after_delivery`, which also requires that the event settling the answer reached the core before the drop | as Hermes |
 
 The rest of `with_scenarios!` is not run yet: the faults on the harness's pipe (pieces, half frames, a harness that
-stops reading) do not apply, as these harnesses are libraries called in process, and deaths at each step, files,
-settings and new sessions are not scripted yet.
+stops reading) do not apply, as these harnesses are libraries called in process, and deaths at each step, files the
+agent sends, settings and new sessions are not scripted yet; nor are context fill and attachments for Hermes and
+OpenClaw.
 
 | Scenario | What happens |
 | --- | --- |

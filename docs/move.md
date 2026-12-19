@@ -14,9 +14,11 @@ fresh, and `--replace-plugin` lists the gateway's work folder in `files_from`. D
 ([D-160](decisions.md#d-160-the-coding-installers-take-an-install-moved-over-and-run-it-as-a-service)): a coding
 install moves over through its installer, which runs it as a service, as a gateway's does.
 
-One of today's connectors (installed by MDK's `install-*-marmot.sh`) moves to the core without anyone inviting
-the agent again. The core uses the old account home where it is, so the agent keeps its identity, its keys, its
-encryption state and its chats.
+An install of the old connectors, made by MDK's `install-*-marmot.sh`, keeps running as it is. MDK has removed
+them ([MDK #4329](https://github.com/marmot-protocol/mdk/pull/4329)); their last release is
+`wn-agent-v0.24.0-rc.1`. Such an install moves to the core without anyone inviting the agent again. The core
+uses the old account home where it is, so the agent keeps its identity, its keys, its encryption state and its
+chats.
 
 ## Steps
 
@@ -25,6 +27,23 @@ checkout instead, give it `--from-source`, as the [README](../README.md#installi
 newer MDK has already migrated opens only with a core on that MDK or newer: if the old connector ran on a newer
 MDK than the latest stable release, give the installer `--channel staging`, for the newest release candidate
 ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+
+Steps 1 and 2 run `marmot-agent` before the installer has put it in `~/.local/bin`. Take it from an unpacked
+release, checked against the release's `SHA256SUMS` first. For Linux on x86_64 (`aarch64-unknown-linux-gnu`
+for arm64, `aarch64-apple-darwin` for a Mac, where `shasum -a 256 -c -` takes the place of `sha256sum -c -`):
+
+```sh
+curl -fLO https://github.com/marmot-protocol/marmot-agents/releases/latest/download/marmot-agent-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/marmot-protocol/marmot-agents/releases/latest/download/SHA256SUMS
+grep ' marmot-agent-x86_64-unknown-linux-gnu.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf marmot-agent-x86_64-unknown-linux-gnu.tar.gz
+```
+
+The program is then `marmot-agent-x86_64-unknown-linux-gnu/bin/marmot-agent`, and the installers beside it, in
+`install/`, install that one. The installers of `v0.1.0` take no `--channel`: for the staging channel, unpack the
+newest release candidate instead, with `download/TAG` in place of `latest/download`, TAG being its tag, such as
+`v0.2.0-rc.7`. From a checkout, `cargo build --locked --release -p marmot-agent` makes
+`target/release/marmot-agent`. The steps below call it `marmot-agent`.
 
 1. See what the import would do. It reads the home, its services and its allow-lists, and changes nothing:
 
@@ -122,7 +141,7 @@ MDK than the latest stable release, give the installer `--channel staging`, for 
    (`plugins.load.paths`), as a checkout of it does, take that folder out of `plugins.load.paths` before you
    run the installer, once the import has stopped the old services: OpenClaw would load it in place of the
    new one, so the installer refuses it, even with `--replace-plugin`. A plugin OpenClaw installed itself, as
-   today's installer puts it in, is replaced as above. The move is done once the core runs as a service. If the installer fails before that, or is
+   the old installer puts it in, is replaced as above. The move is done once the core runs as a service. If the installer fails before that, or is
    stopped (Ctrl-C, or a `TERM`), it puts the gateway's settings and the old plugin back from those copies
    before it ends, and says so; run it again once what failed is fixed. It notes the copies in
    `plugin-change` in the agent's folder until the move is done, so if it is killed outright, run it
@@ -143,7 +162,7 @@ MDK than the latest stable release, give the installer `--channel staging`, for 
      are exchanged at once.
 
    A failure as the core's service is started (`systemctl` or `launchctl` failing) also puts the gateway
-   back, but leaves that service in place, and the core may have run: to go back to today's connector
+   back, but leaves that service in place, and the core may have run: to go back to the old connector
    from there, follow [going back](#going-back), with the backup of the home. A run that finds the new
    plugin in and the old plugin's settings still in the channel, which OpenClaw then refuses to read or
    start with, takes those settings out of OpenClaw's settings file, after keeping a copy of it
@@ -158,9 +177,10 @@ in; one received through that second is history
 Keep the gap short, and ask again afterwards if no answer comes.
 
 Up to MDK 0.19.0, a `wn-agent` stopped in the moment after a message reached it left the home deaf to that chat
-for the core ([MDK #3602](https://github.com/marmot-protocol/mdk/issues/3602)). That is fixed in the MDK
-revision the core uses: the import tests stop `wn-agent` at once after the person's last message, and each
-passed 10 runs of 10.
+for the core ([MDK #3602](https://github.com/marmot-protocol/mdk/issues/3602)). MDK fixed that, and the import
+tests, which stopped `wn-agent` at once after the person's last message, then passed 10 runs of 10. Since MDK
+removed `wn-agent`, they use a stand-in that opens the home through MDK and closes it cleanly once it has
+stored the message, so they no longer test that moment.
 
 After the move, the gateway starts a new conversation in each chat ([D-119](decisions.md#d-119-how-a-gateway-install-moves-over-its-work-folder-a-half-done-openclaw-move-a-fresh-conversation)): the new
 plugin names a chat by the core's own id for it, not by the group, so what Hermes or OpenClaw kept of a chat's conversation stays with

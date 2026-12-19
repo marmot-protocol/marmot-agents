@@ -38,7 +38,8 @@ research.
 | Goose | `goose acp` (ACP is its native interface) | Built in | Vendor | ACP |
 | Hermes | Platform plugin interface (Python) | Built in: `hermes acp` | Vendor | Plugin |
 | OpenClaw | Channel plugin interface (TypeScript) | Built in: `openclaw acp` | Vendor | Plugin |
-| Cursor | Cursor SDK (TypeScript) | Exists; not examined | Not examined | Native, TypeScript |
+| Cursor | Cursor SDK (TypeScript) | Built in: `cursor-agent acp` | Vendor | ACP |
+| Antigravity | Not examined | Built in: `agy acp` | Vendor | ACP |
 
 ## Per harness
 

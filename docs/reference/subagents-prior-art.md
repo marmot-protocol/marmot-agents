@@ -16,7 +16,7 @@ purpose, so it does not have to be repeated.
   under [MDK at `029e057`](#mdk-at-029e057). The rest of the page is as read on 2026-11-23.
 - **Noted on 2026-11-27:** MDK's history was rewritten on 2026-11-24, and neither revision is on it now. `6f6b427`
   was the merge of MDK pull request 3613, and `029e0579f` that of pull request 3640 (3622 and 3630 before it). All
-  four are in `bea7b400`, the revision the core uses now; what this page says of them was not re-read there.
+  four are in `bea7b400`, the revision the core used then; what this page says of them was not re-read there.
 - **Not done:** no harness was run for this page, and no new recording was made. The only recordings of
   subagents are Codex's, from 2026-11-20 ([`fixtures/recordings/codex/subagents`](../../fixtures/recordings/codex/subagents)).
   Pages that failed to load are named where they matter. Items marked "inferred" are conclusions, not

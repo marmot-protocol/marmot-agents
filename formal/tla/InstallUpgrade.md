@@ -146,8 +146,8 @@ install to upgrade but the first, 2 kills and 2 runs that fail or are stopped, u
 | `install-bug-ChangeOutsideRecord` | Hermes's, the code before the second fix | U1 fails | 4,693 | [`install-plugin-put-back-apart`](counterexamples/install-plugin-put-back-apart.json) |
 | `install-bug-TakesOverAnother` | two agents', the code before the fourth fix | U1 fails | 11,899 | [`install-another-agents-change-left`](counterexamples/install-another-agents-change-left.json) |
 
-Every case of this model together takes under a minute here, so all of it runs on every pull request that
-changes `install/`. `install-all` has fewer states than before the second fix (92,983 then): another harness's
+Every case of this model together takes under a minute here, so all of it runs whenever CI runs the models
+([below](#running)). `install-all` has fewer states than before the second fix (92,983 then): another harness's
 install no longer leaves a plugin change under way, for later runs to finish. With the defect
 `ChangeOutsideRecord` it had 103,226. The fourth fix added `want` and the agents, and a run that fails no longer
 puts its own plugin change back apart from the upgrade's, which moved `install-hermes`, `install-all` and
@@ -227,5 +227,7 @@ tools/tla/run.sh formal/tla InstallUpgrade.tla InstallUpgrade.pi.cfg
 ```
 
 CI runs this model's cases with `ActivityHoldBack`'s in the `TLA+ models (InstallUpgrade and ActivityHoldBack)`
-job, in hourly `canary` (and manual full-tier runs) always, and on a pull request when it changes `install/`, or any other
-code a model follows, `formal/`, `tools/tla/` or `.github/workflows/ci.yml`.
+job: always in hourly `canary`, manual full-tier runs and a pull request labelled `ci:full`, and on a pull request
+from outside the team when it changes `install/`, or any other code a model follows, `formal/`, `tools/tla/` or
+`.github/workflows/ci.yml`. A team pull request's fast gate does not run it
+([D-169](../../docs/decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).

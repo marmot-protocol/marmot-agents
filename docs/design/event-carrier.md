@@ -49,7 +49,7 @@ What MDK has changed since is in the sections below.
 
 Read from MDK at `a2d3486ac` (above) on 2026-11-19. Older connector releases were not checked.
 
-Today's `wn-agent` adds nothing to these events. A connector hands it the fields and MDK builds the event.
+`wn-agent` at that revision added nothing to these events. A connector handed it the fields and MDK built the event.
 
 | Kind | Tags | Content |
 | --- | --- | --- |
@@ -77,7 +77,8 @@ An app that knows about agents can use the tag to group the message with the res
 
 ## Everything else is one kind: an agent item, kind 1201
 
-Turns, tool calls, approvals, questions, plans, tasks, notices, errors and reasoning are all sent as kind 1201.
+Turns, tool calls, approvals, questions, plans, tasks, notices, errors, reasoning and sessions are all sent as kind
+1201.
 The item's type is a tag inside it, not a different kind
 ([D-023](../decisions.md#d-023-one-kind-carries-every-agent-item)).
 
@@ -252,7 +253,9 @@ mechanism: the turn item's text becomes "Working · ran 3 commands", then "Finis
 files", each an edit of the same item.
 
 At a lower detail level, the agent would send only the turn item and not each tool call. How many edits of it to
-send, and how often, is part of that product question.
+send, and how often, is part of that product question. The core already sends a reduced set, without tool calls,
+to every chat that is not sent the agent's full activity
+([D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)).
 
 ## What older apps show
 
