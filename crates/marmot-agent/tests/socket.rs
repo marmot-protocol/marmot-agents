@@ -334,6 +334,9 @@ impl Away {
         world.words(&hex, "echo: zero").await;
         first.abort();
         let _ = first.await;
+        // Wait until the first connector's core has exited and `serve` is accepting again.
+        let (refused, _) = connect(&endpoint.socket, "not the token").await;
+        assert!(refused.get("error").is_some(), "{refused}");
         Self {
             world,
             endpoint,
@@ -345,23 +348,23 @@ impl Away {
         }
     }
 
-    /// Three prompts arrive, and are stored.
+    /// Three prompts arrive and are stored, each in order before the next is sent.
     async fn store_three(&self) {
+        let key = marmot_agent::GroupKey(self.hex.clone());
         for text in ["one", "two", "three"] {
             (self.world.runtime)
                 .send_message(&self.world.person, &self.group, text.as_bytes().to_vec())
                 .await
                 .unwrap();
+            eventually(|| {
+                let page = self.world.marmot.stored(&key, 0, 1000).ok()?;
+                page.messages
+                    .iter()
+                    .any(|m| m.content == text)
+                    .then_some(())
+            })
+            .await;
         }
-        let key = marmot_agent::GroupKey(self.hex.clone());
-        eventually(|| {
-            let page = self.world.marmot.stored(&key, 0, 1000).ok()?;
-            page.messages
-                .iter()
-                .any(|m| m.content == "three")
-                .then_some(())
-        })
-        .await;
     }
 
     /// Runs a connector with `script` until it goes, and gives the prompts it was given.
