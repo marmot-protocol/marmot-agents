@@ -87,9 +87,9 @@ Install nothing yourself: if something is missing or too old, tell the user what
 Tell the user, in their language, in five short points. Start each with what they get, and keep its limits
 beside it:
 
-- **Their own agent, in a chat on their phone.** They talk to it from White Noise, in chats that are end-to-end
-  encrypted. The relays that carry them cannot read them, but they see delivery metadata, such as when messages
-  pass and roughly how big they are.
+- **Their own agent, in a chat on their phone.** They talk to it from White Noise, or another Marmot app, in
+  chats that are end-to-end encrypted. The relays that carry them cannot read them, but they see delivery
+  metadata, such as when messages pass and roughly how big they are.
 - **It runs on this computer, with the harness and sign-in they already use** (Goose or Pi with `--container`
   runs in a throwaway container instead, on a model endpoint they choose). Its model provider still sees what the
   agent sees, as it does now: their messages to it, the files it reads, and its replies.
