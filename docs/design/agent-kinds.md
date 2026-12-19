@@ -104,7 +104,7 @@ Built on 2026-11-22 with the move to MDK's kinds, and accepted by the owner on 2
 
 ## An item in a subagent's thread
 
-Decided on 2026-11-23 ([D-121](../decisions.md#d-121-a-subagent-is-a-thread-in-the-agents-own-group-with-nip-22s-tags-as-nip-22-defines-them)); built on 2026-11-24 in the core and in MDK by pull requests 3622, 3630 and 3640, which are in `bea7b400`, the revision the core uses ([D-142](../decisions.md#d-142-how-subagent-threads-are-built)). Each subagent
+Decided on 2026-11-23 ([D-121](../decisions.md#d-121-a-subagent-is-a-thread-in-the-agents-own-group-with-nip-22s-tags-as-nip-22-defines-them)); built on 2026-11-24 in the core and in MDK by pull requests 3622, 3630 and 3640, which are in `bea7b400`, the revision the core used then ([D-142](../decisions.md#d-142-how-subagent-threads-are-built)). Each subagent
 is a thread in the agent's group, rooted at its `task` item, and every item in it carries NIP-22's tags as NIP-22
 defines them, the same way a comment does:
 
@@ -135,8 +135,11 @@ drafted ([D-183](../decisions.md#d-183-the-agents-words-carry-settles)).
 
 ## Provisional additions
 
-Built on 2026-11-21 while fixing the known gaps of [testing and verification](verification.md). These are
-**provisional**: the owner has not accepted them, and they are not in `docs/decisions.md`.
+Built on 2026-11-21 while fixing the known gaps of [testing and verification](verification.md), unless a point
+gives a later date. These are **provisional**: the owner has not accepted them. Those from November are not in
+`docs/decisions.md`; those from December link the decision that records them, provisional or, for
+[D-210](../decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice),
+decided except for the names the builder chose.
 
 - **At most 200 `settles` on one event.** An item's version, or the agent's words, that would settle more goes
   out as several versions of the same item, the same and numbered on, each settling at most 200; words leave the

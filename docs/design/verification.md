@@ -178,7 +178,9 @@ fixed on 2026-11-21, each with a test that failed first.
   revision the core uses since 2026-11-22 (`7f7dcc6ca`): the check passed 15 runs of 15 there and runs again, as do
   the two tests of a core stopped just after, or five seconds after, a message (`tests/stop.rs`, each 15 of 15).
   The import tests no longer pause before they stop `wn-agent`: stopped at once after the person's last message,
-  each of the six that run it, in `tests/import.rs` and `tests/import_coding.rs`, passed 10 runs of 10.
+  each of the six that run it, in `tests/import.rs` and `tests/import_coding.rs`, passed 10 runs of 10. Since MDK
+  removed `wn-agent` (MDK pull request 4329), the import tests run no `wn-agent`: each starts from a stand-in legacy
+  home, made with MDK's runtime, with `wn-agent`'s welcomer allow-list and installer files.
 - **A live notice could move the mark past a message** (S10, L3). **Fixed** on 2026-11-22, on MDK master after
   0.19.0 (`7f7dcc6ca`), which can page a chat forward from a saved place in the order messages were stored here
   ([MDK #3603](https://github.com/marmot-protocol/mdk/issues/3603)). The core moved a chat's read mark to the place of
@@ -489,8 +491,8 @@ then check that no log, debug output, file or recording contains one.
 ### 10. Real harnesses
 
 The scenarios against real harnesses stay. Claude Code's and Codex's run in CI on the
-[model double](#11-a-model-double); the gateway move tests use it too, and run by hand, since they need Docker;
-the rest run by hand. Most tests use recorded
+[model double](#11-a-model-double); the gateway move tests use it too, and need Docker, so they run in the full
+gate only ([In CI](#in-ci)); the rest run by hand. Most tests use recorded
 sessions instead of live models. The scenarios that need a model (OpenCode, Goose, Pi, OpenClaw and Hermes), and the
 recorders in `tools/record`, read it from these names, with no default anywhere in the code
 ([D-100](../decisions.md#d-100-the-installers-defaults)):
@@ -534,7 +536,7 @@ Codex the same way, with a mock server streaming scripted Responses events.
 | --- | --- |
 | Claude Code, as our driver runs it (Agent SDK 0.3.326, Claude Code 2.1.326) | Works. `ANTHROPIC_BASE_URL` and a dummy `ANTHROPIC_API_KEY`, a cleared environment, a new `HOME` and `CLAUDE_CONFIG_DIR`: no sign-in is read. The whole M2 scenario passes through the core: thinking, text, a `Bash` call needing approval, an interrupt while it waits, a new session, a crash mid-command, `send_file`, a move to another folder. About 17 s. |
 | Codex (`codex app-server` 0.171.0, as `marmot-agent-codex` runs it) | Works. A new `CODEX_HOME` whose `config.toml` names a `[model_providers.double]` with `wire_api = "responses"` and an `env_key` holding a dummy: no ChatGPT sign-in. The whole M1 scenario passes through the core, including approvals of `exec_command`. About 9 s. |
-| Gateways on Chat Completions | Works. The gateway move tests (`tests/import_gateways.rs`) now run on the double, scripted, in place of the stub model they had; Hermes's and OpenClaw's pass, with the old plugin and ours (about 4 min each, most of it Docker). OpenClaw's first run failed: it puts its runtime context in a user message of its own after the person's words, so the key's `prompt` now takes every user message since the model last spoke, as the stub did. OpenCode, Goose and Pi take the same OpenAI-compatible address. |
+| Gateways on Chat Completions | Works. The gateway move tests (`tests/import_gateways.rs`) now run on the double, scripted, in place of the stub model they had; Hermes's and OpenClaw's pass, with the old plugin (since MDK pull request 4329, a small stand-in for it) and ours (about 4 min each, most of it Docker). OpenClaw's first run failed: it puts its runtime context in a user message of its own after the person's words, so the key's `prompt` now takes every user message since the model last spoke, as the stub did. OpenCode, Goose and Pi take the same OpenAI-compatible address. |
 | Cursor | Not possible. `--endpoint` points at Cursor's own backend (its first call is `POST /auth/exchange_user_api_key`), and the agent's loop runs on Cursor's servers. Left out. |
 | Recording through numes | numes serves Chat Completions only (`/api/v1/chat/completions`; `/responses` and `/messages` are 404). The double translates an Anthropic Messages or Responses request to Chat Completions and writes the reply back in the harness's format. A Claude Code turn was recorded this way on a free model and is replayed on every run. A Codex turn recorded the same way, by hand; it is not committed. |
 

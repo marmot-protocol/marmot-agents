@@ -152,6 +152,8 @@ live in a configuration file ([D-073](decisions.md#d-073-standing-settings-live-
 owner administers from the chat is decided: owner-only settings the core owns on the session item, per chat or,
 on the owner's two-person chat, for the whole agent, never changed by the agent
 ([D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)).
+The owner sees the core's health in one status notice in their two-person chat
+([D-199](decisions.md#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat)).
 The rest, an administration section on the socket and the account itself, waits until after the swap.
 
 ### Q-32 What does the socket's chat section carry?
@@ -295,6 +297,9 @@ Narrowed by
 for the pilot a group is sent the full activity only when the owner lists it, so the question is now about the
 owner's two-person chat and the groups listed. The owner can set any chat, their own included, to the reduced set
 from the chat ([D-206](decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)), which sends less on a metered connection.
+During a turn, the core holds back an edit of the session item that only changes how full the context window is,
+until the fill moves by at least 5 percentage points
+([D-198](decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits)).
 
 One real number: in four days of one developer's use of Claude Code, a turn averaged about 12 tool calls,
 7 reasoning blocks and 3.5 pieces of text, which is roughly 35 events if each tool call is sent twice. Those
@@ -333,10 +338,15 @@ out:
 
 ### Q-28 How does someone know a release is genuine?
 
-Today's agent releases in MDK are published with a checksum file beside each download. A checksum catches a
-broken download, not a replaced one: whoever can replace a release file can replace its checksum too. The
-releases carry no signature or attestation. Signing them will be needed eventually, both for MDK's current
-agent releases and for whatever this repository ships, and it must come before any kind of automatic update.
+MDK's old agent releases (`wn-agent-v*`, the last `wn-agent-v0.24.0-rc.1`) were published with a checksum file
+beside each download. A checksum catches a broken download, not a replaced one: whoever can replace a release
+file can replace its checksum too. The releases carry no signature or attestation. This repository's releases
+are the same: each has a `SHA256SUMS` file and a `latest.json` manifest, and no signature on its files; only the
+stable release tags must be signed
+([D-166](decisions.md#d-166-per-track-releases-compatibility-manifests-and-protected-release-tags)). Signing this
+repository's releases will be needed eventually, and it must come before any kind of automatic update. The update
+check only reports newer releases and installs nothing
+([D-210](decisions.md#d-210-the-owner-can-turn-on-a-daily-check-for-newer-releases-shown-in-the-status-notice)).
 Not scheduled. Raised in [issue 12](https://github.com/marmot-protocol/marmot-agents/issues/12).
 
 ### Q-20 What do the apps need?

@@ -1,8 +1,8 @@
 # Reference: what Codex, Claude Code, ACP agents and Pi actually send
 
 This page is detailed on purpose. It records what two harnesses send over their native interfaces, what
-OpenCode, Goose and Cursor send over ACP, and what Pi sends over its RPC mode, taken from real sessions, and
-how each message relates to the proposed [event model](../design/event-model.md). Pi was added on
+OpenCode, Goose, Cursor and Antigravity send over ACP, and what Pi sends over its RPC mode, taken from real
+sessions, and how each message relates to the proposed [event model](../design/event-model.md). Pi was added on
 2026-11-21, in [its own section](#pi).
 
 ## Sources
@@ -16,6 +16,7 @@ how each message relates to the proposed [event model](../design/event-model.md)
 | [`fixtures/recordings/acp/opencode`](../../fixtures/recordings/README.md#acp-opencode) | 13 scripted sessions with OpenCode 2.3.2 over ACP, recorded on 2026-11-21 (`steer` on 2026-11-27) | Read in full, for the [ACP section](#acp-opencode) only |
 | [`fixtures/recordings/acp/goose`](../../fixtures/recordings/README.md#acp-goose) | The 12 of 2026-11-21 with Goose 1.59.2, in a container, and `restart_mid_turn`, recorded on 2026-11-21 | Read in full, for the [Goose section](#acp-goose) only |
 | [`fixtures/recordings/acp/cursor`](../../fixtures/recordings/README.md#acp-cursor) | 11 of them with the Cursor Agent CLI 2026.11.19, recorded on 2026-11-21 | Read in full, for the [Cursor section](#acp-cursor) only |
+| [`fixtures/recordings/acp/antigravity`](../../fixtures/recordings/README.md#acp-antigravity) | 11 with Google Antigravity CLI 1.5.18, recorded on 2026-11-26, and `fold` and `fold_refused` with 1.5.30, recorded on 2026-12-12 | Read in full, for the [Antigravity section](#acp-antigravity) only |
 | [`tools/prototype/translate.py`](../../tools/prototype/translate.py) | A prototype that turns every recording into proposed agent events, except the subagent recordings: it follows one thread, and showing several is the Codex driver's transport's work ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them)) | To check that nothing is left without a home |
 
 Limits of this evidence:

@@ -135,8 +135,8 @@ per step, so a pass under it holds under the stronger assumption too.
 
 Checked on 2026-11-22 with TLC v1.7.4 (Java 21, in the pinned image) by `tools/tla/check.py`: the cases that
 must pass on 4 workers, those that must fail on one, so their traces and counts repeat (the unfair one's count
-moves, since TLC checks liveness on a timer during the search; its trace does not). The small bounds, every pull
-request: **one chat `c1`, one prompt `p1`, one control `r1` (a new-session control), the session item `s1` (2
+moves, since TLC checks liveness on a timer during the search; its trace does not). The small bounds, which CI
+checks: **one chat `c1`, one prompt `p1`, one control `r1` (a new-session control), the session item `s1` (2
 events from the driver, so 3 versions with the core's close), 1 down (a crash, a failed save, a driver stop or a
 stop), 1 send with an unknown outcome, no try dropped by MDK (in the fair configuration, one, and two dropped
 tries give a send up), no refusal in a live group, MDK keeping each send under its token (`TokenDedupe`) and
@@ -286,6 +286,7 @@ python3 tools/tla/check.py --bounds larger-liveness   # their liveness, which ta
 Temurin 21 image with Docker. `TLC_WORKERS` sets TLC's workers (default 1); `TLC_HEAP` its heap (default 2g).
 
 CI runs `check.py` in the `TLA+ models` jobs, three for this model, one for `SocketProtocol`, one for
-`DriverTransport`, and one for `InstallUpgrade` and `ActivityHoldBack` together: in hourly `canary` always,
-and on a pull request when it changes `formal/`, `tools/tla/`, the code a model follows or
-`.github/workflows/ci.yml`.
+`DriverTransport`, and one for `InstallUpgrade` and `ActivityHoldBack` together: always in hourly `canary` and on
+a pull request labelled `ci:full`, and on a pull request from outside the team when it changes `formal/`,
+`tools/tla/`, the code a model follows or `.github/workflows/ci.yml`. A team pull request's fast gate does not run
+them ([D-169](../../docs/decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).

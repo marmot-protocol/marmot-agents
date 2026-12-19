@@ -52,39 +52,56 @@ read, `canary` moved since: follow the one at SHA.
 Run only commands that read. Tell the user only what failed and what they must decide; skip what passed.
 Install nothing yourself: if something is missing or too old, tell the user what to install, and stop.
 
-- **The computer.** Linux on x86_64 or arm64, or macOS on Apple silicon (`uname -sm`). Intel Macs are not
-  supported. Linux needs `systemctl --user`; macOS uses launchd.
+- **The computer.** Linux on x86_64 or arm64, or macOS on Apple silicon (`uname -sm`): each has a release of
+  the core. Intel Macs are not supported: there is no release for them. Linux needs `systemctl --user`; macOS
+  uses launchd.
 - **Your harness.** Find which harness you are running in, and its row in step 7. Its program must be on
-  `PATH`, at the version the row needs. The user signs in themselves, with the row's command: never run it,
+  `PATH`, at the version the row needs. If it is older than the version the row says it was tested with,
+  recommend that the user update it first. The user signs in themselves, with the row's command: never run it,
   and never read a credential file, keychain or secret variable. Where the row names a file, test only that
   it exists (`test -e`); otherwise ask the user to confirm they are signed in.
-- **Tools.** There is no release yet, so the core is built from source. It needs `git`, `curl`, Rust (`cargo`;
-  the user installs it from [rustup.rs](https://rustup.rs)) and a C compiler (`cc`; on macOS, Xcode's
-  command-line tools), plus what the row needs: Node 24, or Docker for Pi's `--container`.
+- **Tools.** The script downloads the core, `marmot-agent`, from the latest stable release for this computer
+  and checks it against the release's `SHA256SUMS`. That needs `curl` and `sha256sum` (on macOS, `shasum`), and
+  the checkout of step 6 needs `git`, plus what the row needs: Node 24 with npm, or Docker for Goose's or Pi's
+  `--container`. Only a build from source (`--from-source`) needs Rust (`cargo`; the user installs it from
+  [rustup.rs](https://rustup.rs)) and a C compiler (`cc`; on macOS, Xcode's command-line tools).
 - **An agent already there.** The agent's folder, AGENT, is
   `${XDG_DATA_HOME:-$HOME/.local/share}/marmot-agent/agents/NAME`, NAME being the harness's id, such as
   `codex`. If `AGENT/settings.toml` exists, this is an update, not a first install. If its
   `send_files_from_agent_home` is `true`, say so in the plan of step 5. Its `owner` must be the user's key,
   compared as a key: it may be written in hex, and the dry run of step 6 compares it with `--owner`. If it is
   another key, stop and tell the user. Never leave out `--owner` or give another key to get past it.
-- **Network.** The clone and the build reach GitHub and Rust's crate registry.
+- **A core already on this computer.** Every agent here runs the one core, `~/.local/bin/marmot-agent`, and an
+  install replaces it for all of them, first install or update. If
+  `${XDG_DATA_HOME:-$HOME/.local/share}/marmot-agent/channel` says `staging`, the script installs the newest
+  release on that channel, release candidate or stable, as the last install here did; say so in the plan. If
+  `~/.local/bin/marmot-agent` exists and that `channel` file does not, earlier versions of this guide most
+  likely built it from source, on MDK's newest release candidate, and a stable release may be too old to open
+  the accounts of the agents already here. Then plan `--from-source`, and say why
+  ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+- **Network.** The clone and the download reach GitHub. Claude Code and OpenClaw also fetch packages from npm's
+  registry, a `--container` its image's parts, and a build from source Rust's crate registry.
 
 ## 4. Explain
 
-Tell the user, in their language, in five short points:
+Tell the user, in their language, in five short points. Start each with what they get, and keep its limits
+beside it:
 
-- Their phone and the agent talk in White Noise chats that are end-to-end encrypted. The relays that carry
-  them cannot read them, but they see delivery metadata, such as when messages pass and roughly how big they are.
-- The agent's model provider still sees what the agent sees, as it does now: their messages to it, the files it
-  reads, and its replies.
-- Only they may give it work and approve what it does, until they change its settings. In a group, it answers
-  when mentioned, and the group sees its replies, turns, questions and errors; their two-person chat with it
-  sees everything it does. On an update, read the `prompt`, `approve` and `full_activity` lines of its
+- **Their own agent, in a chat on their phone.** They talk to it from White Noise, or another Marmot app, in
+  chats that are end-to-end encrypted. The relays that carry them cannot read them, but they see delivery
+  metadata, such as when messages pass and roughly how big they are.
+- **It runs on this computer, with the harness and sign-in they already use** (Goose or Pi with `--container`
+  runs in a throwaway container instead, on a model endpoint they choose). Its model provider still sees what the
+  agent sees, as it does now: their messages to it, the files it reads, and its replies.
+- **Only they may give it work and approve what it does**, until they change its settings. In a group, it
+  answers when mentioned, and the group sees its replies, turns, questions and errors; their two-person chat with
+  it sees everything it does. On an update, read the `prompt`, `approve` and `full_activity` lines of its
   `settings.toml` first, and say who else they let give it work or approve, and which groups they let see
   everything it does.
-- What their harness asks before it acts, and what else its row's notes in step 7 say; nothing of other
-  harnesses. If your own approvals are already off, say so, and recommend turning them on before installing.
-- The agent does not send files from its own account folder, which holds its keys, unless its settings allow it
+- **They see what it does, and answer what it asks, in the chat.** Say what their harness asks before it acts,
+  and what else its row's notes in step 7 say; nothing of other harnesses. If your own approvals are already off,
+  say so, and recommend turning them on before installing.
+- **It does not send files from its own account folder**, which holds its keys, unless its settings allow it
   (`send_files_from_agent_home`).
 
 ## 5. Choices, then one approval
@@ -93,7 +110,7 @@ First ask the user for what the plan needs:
 
 - **The folder the agent works in** (`--cwd`). Not for Hermes and OpenClaw, nor for an update, unless the
   user wants to change it.
-- **The row's choices**: Goose's mode, Pi with or without `--container`, which Hermes or OpenClaw.
+- **The row's choices**: Goose's mode, Goose or Pi with or without `--container`, which Hermes or OpenClaw.
 - **The checkout's folder**, which must not exist yet. Suggest `~/src/marmot-agents-SHORT`, SHORT being the
   first 7 characters of SHA.
 
@@ -103,8 +120,10 @@ Then ask once, for one exact plan. Show:
   admin rights or changes your own settings, with the reason;
 - where things go: the checkout, `marmot-agent` in `~/.local/bin`, and the agent in AGENT, run as a service of
   their account;
-- that the first build takes a while: it compiles several hundred Rust packages, which can take from several
-  minutes to over half an hour;
+- where the core comes from: the latest stable release, which the script downloads and checks against the
+  release's `SHA256SUMS` (that catches a broken download, not a replaced one: releases are not signed yet), or the newest release candidate with `--channel staging`; with `--from-source`, a
+  build here instead, which compiles several hundred Rust packages and can take from several minutes to over
+  half an hour;
 - how to undo it: the script prints a command, `install/HARNESS.sh --uninstall --name NAME` from
   `~/.local/share/marmot-agent/lib`, that stops and removes the service and keeps the agent's folder;
 - this sentence: "Once it runs, the agent sends you a short welcome in English in your White Noise chat with it."
@@ -126,27 +145,28 @@ If it fails, stop. Then run the harness's script with `--dry-run` first. It chan
 shows every file and command:
 
 ```sh
-bash 'CHECKOUT/install/HARNESS.sh' --from-source --yes --owner NPUB --cwd 'FOLDER' [the row's options] --dry-run
+bash 'CHECKOUT/install/HARNESS.sh' --yes --owner NPUB --cwd 'FOLDER' [the row's options] [--channel staging or --from-source, as planned] --dry-run
 ```
 
 Put each path in single quotes, as shown, so the shell takes it as it is; if a path holds a single quote, ask
 the user for another. Leave out `--cwd` where step 5 says. If the dry run stops or shows anything the approved
 plan did not say, stop and tell the user. Otherwise run the same command without `--dry-run`. `--yes` makes the
-script ask nothing, as it would at a terminal: it stops if a value is missing.
+script ask nothing, as it would at a terminal: it stops if a value is missing. Without `--from-source`, the real
+run downloads the core and stops, changing nothing, if it does not match the release's `SHA256SUMS`.
 
 ## 7. Each harness
 
 | Harness | Script | The user signs in with | Notes |
 | --- | --- | --- | --- |
-| Codex | `codex.sh` | `codex login` | Ask through Codex's approvals for network access to clone and build, and to write outside the workspace, rather than switching the sandbox off. |
+| Codex | `codex.sh` | `codex login` | Ask through Codex's approvals for network access to clone and download (or build), and to write outside the workspace, rather than switching the sandbox off. |
 | Claude Code | `claude-code.sh` | `claude`, then `/login`; on Linux, `~/.claude/.credentials.json` exists | An `ANTHROPIC_API_KEY` does not reach the service, and the script refuses to rely on one. Keep `--permission-mode default`, which asks in the chat. Needs Node 24. |
 | OpenCode | `opencode.sh` | `opencode auth login` | |
 | Cursor | `cursor.sh` | `cursor-agent login` | |
-| Antigravity | `antigravity.sh` | `agy acp --login`, or `agy` | Needs `agy` 1.5.18 or newer. |
-| Goose | `goose.sh` | `goose configure` | Its default mode asks nothing. Recommend `--goose-mode approve`: Goose then asks in the chat before each tool. |
-| Pi | `pi.sh` | Running `pi` once, to set up a model provider | Pi asks nobody before a tool runs. Uncontained, it acts with the user's rights, as when they run Pi. `--container` (Linux and Docker) needs `--model-url`, `--model` and `--model-key FILE`: the user writes the key into FILE themselves, outside the chat, readable only by them (`chmod 600`), and gives you only its path. Never ask for the key. |
-| Hermes | `hermes.sh` | `hermes setup` | It may send its tool steps as messages, in groups too. The script uses the Hermes that `hermes config path` names (`HERMES_HOME`). If it has the Marmot plugin of today's connectors, follow [`docs/move.md`](docs/move.md) and add `--replace-plugin`. |
-| OpenClaw | `openclaw.sh` | `openclaw onboard` | The script uses the gateway that `openclaw config file` names (`OPENCLAW_HOME`). Today's Marmot plugin: as for Hermes. Needs OpenClaw 2026.11.5 or later and Node 24. |
+| Antigravity | `antigravity.sh` | `agy acp --login`, or `agy` | Tested with `agy` 1.5.18; the script warns about an older one. |
+| Goose | `goose.sh` | `goose configure` | Its default mode asks nothing. Recommend `--goose-mode approve`: Goose then asks in the chat before each tool. Tested with Goose 1.59.2. `--container` (Linux on x86_64, and Docker) needs what Pi's does, and its key is handled the same way. |
+| Pi | `pi.sh` | Running `pi` once, to set up a model provider | Pi asks nobody before a tool runs. Uncontained, it acts with the user's rights, as when they run Pi. Tested with Pi 1.6.0. `--container` (Linux and Docker) needs `--model-url`, `--model` and `--model-key FILE`: the user writes the key into FILE themselves, outside the chat, readable only by them (`chmod 600`), and gives you only its path. Never ask for the key. |
+| Hermes | `hermes.sh` | `hermes setup` | It may send its tool steps as messages, in groups too. Tested with Hermes 0.23.2. The script uses the Hermes that `hermes config path` names (`HERMES_HOME`). If it has the Marmot plugin of the old connectors, follow [`docs/move.md`](docs/move.md) and add `--replace-plugin`. |
+| OpenClaw | `openclaw.sh` | `openclaw onboard` | The script uses the gateway that `openclaw config file` names (`OPENCLAW_HOME`). The old Marmot plugin: as for Hermes. Needs OpenClaw 2026.11.5 or later and Node 24. |
 
 One Hermes or OpenClaw serves one agent.
 

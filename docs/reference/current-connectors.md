@@ -4,6 +4,11 @@ This page is detailed on purpose. It records how the existing connectors in
 [MDK](https://github.com/marmot-protocol/mdk) behave, so that the new design can be checked against them and so
 that nobody has to repeat the inventory.
 
+- **Noted on 2026-12-19:** MDK pull request [4329](https://github.com/marmot-protocol/mdk/pull/4329), merged on
+  2026-12-14, removed `integrations/`, `crates/agent-connector`, `crates/agent-control` and the `wn-agent` release
+  track from MDK's `master`. The code this page describes is kept at the tag
+  [`wn-agent-v0.24.0-rc.1`](https://github.com/marmot-protocol/mdk/tree/wn-agent-v0.24.0-rc.1) of 2026-12-13, the
+  last `wn-agent` release; read the paths below there. What the page says was read at the revisions it names.
 - **Read at:** MDK commit `a2d3486ac`, on 2026-11-17. That revision, the merge of MDK pull request 3484, is no
   longer on MDK's history, which was rewritten on 2026-11-24 (noted on 2026-11-27).
 - **How:** two code inventories done by research agents, with file and line references. The claims marked
@@ -12,7 +17,7 @@ that nobody has to repeat the inventory.
 
 ## Re-checked on 2026-11-26
 
-At MDK commit `bea7b40`, the revision the core uses, in the read-only cargo checkout, for
+At MDK commit `bea7b40`, the revision the core used then, in the read-only cargo checkout, for
 [the swap test](../swap-test.md). Read in the code and in `integrations/README.md`; nothing was run. What changed
 since the sections below were written:
 
@@ -173,7 +178,8 @@ Read at MDK commit `bf4778a` on 2026-11-21, in `scripts/install-terminal-harness
 `integrations/openclaw/marmot/src/sender-policy.ts` and `integrations/hermes/marmot/{adapter,diagnostics,doctor}.py`.
 This is what `marmot-agent import` reads
 ([D-089](../decisions.md#d-089-an-install-moves-over-by-importing-its-account-home-in-place)). Not checked
-against a real install; the import test runs `agent-connector` itself at that commit.
+against a real install. The import tests now make the home directly with MDK's `MarmotAppRuntime`, and write
+the installers' files around it themselves (`crates/marmot-agent/tests/old_connector`).
 
 | Installer | Home | Account label | `wn-agent` service (systemd / launchd) | Harness service |
 | --- | --- | --- | --- | --- |

@@ -3,9 +3,10 @@
 This page is the starting point for the design. It says what the project does, how it is laid out, why it is laid
 out that way, and where to look for more.
 
-Status: the design is agreed in outline, and the core runs end to end with Codex ([how to try it](try.md)). Decided
-points are in [`decisions.md`](decisions.md); everything else is a proposal until it lands there. What is built
-next is in [`plan.md`](plan.md).
+Status: the design is agreed in outline, and every harness in the table below is driven and released, the
+newest stable release being [v0.1.0](https://github.com/marmot-protocol/marmot-agents/releases/tag/v0.1.0)
+([how to try it](try.md)). Decided points are in [`decisions.md`](decisions.md); everything else is a proposal
+until it lands there. What is built next, up to the swap, is in [`plan.md`](plan.md).
 
 ## What it does
 
@@ -90,7 +91,7 @@ Details and reasons are in [`design/drivers.md`](design/drivers.md).
 | How do I try what is built? | [`try.md`](try.md) |
 | How does an agent install itself? | [`../INSTALL.md`](../INSTALL.md) |
 | How do I use an agent from White Noise? | [`using.md`](using.md) |
-| How does an install of today's connectors move over? | [`move.md`](move.md) |
+| How does an install of the old connectors move over? | [`move.md`](move.md) |
 | What is true of the system now? | [`current-state.md`](current-state.md) |
 | What have we decided, and why? | [`decisions.md`](decisions.md) |
 | What is still undecided? | [`open-questions.md`](open-questions.md) |
@@ -102,7 +103,7 @@ Details and reasons are in [`design/drivers.md`](design/drivers.md).
 | What travels over the socket? | [`design/socket-protocol.md`](design/socket-protocol.md) |
 | How is each harness driven, and how do I add one? | [`design/drivers.md`](design/drivers.md) |
 | How does a chat show an agent's subagents? (decided, and built for Codex) | [`design/subagents.md`](design/subagents.md) |
-| What do today's connectors in MDK do? | [`reference/current-connectors.md`](reference/current-connectors.md) |
+| What did the old connectors in MDK do? | [`reference/current-connectors.md`](reference/current-connectors.md) |
 | What did we learn from other projects? | [`reference/prior-art.md`](reference/prior-art.md) |
 | What interface does each harness offer? | [`reference/harness-interfaces.md`](reference/harness-interfaces.md) |
 | What do Codex and Claude Code actually send? | [`reference/harness-messages.md`](reference/harness-messages.md) |
@@ -115,20 +116,19 @@ Details and reasons are in [`design/drivers.md`](design/drivers.md).
 The `design/` documents are meant to be read by people. The `reference/` documents are long and detailed; they
 exist so that nobody, human or agent, has to redo the research behind a decision.
 
-## Where the code will live
+## Where the code lives
 
-`crates/` holds four crates so far: `marmot-agent-events`, the agent event and its item types;
-`marmot-agent-driver`, the trait a driver implements; `marmot-agent-codex`, the Codex driver; and
-`marmot-agent`, the core, being built. `packages/claude-code` is the Claude Code driver and `python/` the Hermes
-channel plugin; the rest of the table is the planned shape, so that the code lands in the right place. The core program is called `marmot-agent`
-([D-050](decisions.md#d-050-the-core-program-is-called-marmot-agent)), and the Codex driver is built first
-([D-052](decisions.md#d-052-the-codex-driver-is-built-first)).
+The core program is called `marmot-agent`
+([D-050](decisions.md#d-050-the-core-program-is-called-marmot-agent)), and the Codex driver was built first
+([D-052](decisions.md#d-052-the-codex-driver-is-built-first)). [`AGENTS.md`](../AGENTS.md) lists every crate.
 
 | Path | Holds |
 | --- | --- |
-| `crates/` | The Rust core, the driver trait, the Rust drivers (Codex, Pi, ACP), and the core's simulator |
+| `crates/` | The Rust core, the driver trait, the Rust drivers (Codex, Pi, ACP), the terminal client, the core's simulator, the driver conformance suite and the fuzz targets |
 | `packages/` | TypeScript: the Claude Code driver, the OpenClaw channel plugin |
 | `python/` | The Hermes channel plugin |
+| `install/` | The install scripts, one per harness |
+| `tools/pi/`, `tools/goose/` | The containers that `--container` runs Pi and Goose in |
 | `docs/` | Design, decisions and reference |
 | `fixtures/recordings/` | Real harness sessions, recorded message by message |
 | `tools/record/` | The recorders, the scrubber and the structure inventory |

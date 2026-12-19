@@ -63,8 +63,10 @@ Three things follow:
 An answer or a control is an event of kind 1202, sent by a person's app to the group. Its `details` tag says which action
 it is ([D-027](../decisions.md#d-027-answers-and-controls-are-one-kind-of-event-kind-1202)).
 
-Kind 1202 is reserved for agent events and has no definition in the specification. MDK today uses it for rows
-an agent sends about its own operations. That use ends with the old connectors.
+Kind 1202 was reserved for agent events, with no definition in the specification, and MDK used it for rows an
+agent sent about its own operations. MDK replaced that shape with this one on 2026-11-22
+([D-051](../decisions.md#d-051-kinds-1201-and-1202-take-the-new-shape-and-the-old-one-is-not-kept)), and the specification has defined it since 2026-11-28
+([D-190](../decisions.md#d-190-the-marmot-specification-adopts-agents-in-chats)).
 
 ### 2. It names its agent, and what it acts on
 
@@ -202,8 +204,10 @@ approve, interrupt or change settings.
 ### 8. A message sent during a turn is still a message
 
 Steering is not a control. A chat message that arrives while a turn is running is a prompt like any other. What
-happens to it depends on the harness: Codex, Pi, Claude Code and OpenCode can fold it into the running turn, Hermes
-does so by itself, and OpenClaw holds it until the turn ends.
+happens to it depends on the harness: Codex, Pi, Claude Code, OpenCode and Antigravity 1.5.28 or later
+([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)) can fold it into the running
+turn, Hermes does so by itself, OpenClaw holds it until the turn ends, and the other ACP agents end the turn and
+start another.
 
 The core keeps no queue of its own. It passes the message on at once, and the harness does what it does
 natively ([D-040](../decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). Each
@@ -275,7 +279,9 @@ python3 tools/prototype/translate.py --check fixtures/recordings/codex fixtures/
     fixtures/recordings/hermes fixtures/recordings/openclaw
 ```
 
-The result: 128 sessions and 79 edits of a session item, with no native message left without a rule.
+The result: 128 sessions and 79 edits of a session item, with no native message left without a rule. Run again
+on 2026-12-19, over 125 recordings, the same command gives 130 sessions and 198 edits, still with no native
+message left without a rule. The table and the list of edits below are from the first runs.
 
 ### What each harness says about a session
 
@@ -475,7 +481,8 @@ In the core:
 - **Choosing among past sessions.** "New session" is here. Listing and resuming older ones depends on how a
   chat maps to a session ([Q-07](../open-questions.md#q-07-how-does-a-chat-map-to-a-harness-session)).
 - **Changing who may prompt and approve from the chat**
-  ([Q-10](../open-questions.md#q-10-how-are-permissions-changed-from-the-chat)).
+  ([Q-10](../open-questions.md#q-10-how-are-permissions-changed-from-the-chat)), beyond the owner's per-chat
+  `prompt` and `approve` settings ([D-200](../decisions.md#d-200-the-owner-can-override-who-may-prompt-and-approve-per-chat-with-default-owner-or-everyone), above).
 
 ## What was decided
 
