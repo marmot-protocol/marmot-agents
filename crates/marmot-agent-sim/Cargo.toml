@@ -17,7 +17,7 @@ marmot-agent-driver = { path = "../marmot-agent-driver" }
 marmot-agent-events = { path = "../marmot-agent-events" }
 # MDK's reading of an agent item, so the simulated MDK refuses what MDK would. At the revision the
 # core depends on, and moved with it.
-cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "c37e9224934cd1d7e55ad93d464da12dc7e66e89" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "1a8faa788863f5126be9c54984cfcb9bc1b9d4d4" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The virtual clock is tokio's paused time, which needs `test-util`.
