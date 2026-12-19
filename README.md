@@ -6,11 +6,12 @@ You run an agent harness such as Claude Code, Codex or Hermes on your own machin
 end-to-end encrypted group, so you and the people you choose can talk to it from White Noise on your phone, see
 what it is doing, approve what it asks, and control it as fully as you could at the terminal.
 
-> **Status: building towards the swap.** The design is in [`docs/`](docs/README.md). The code so far is a Rust
-> workspace under [`crates/`](crates), with the core and the Codex driver, and the Claude Code driver in
-> [`packages/claude-code`](packages/claude-code). The core runs end to end with Codex
-> ([how to try it](docs/try.md)).
-> The connectors that ship today live in [MDK](https://github.com/marmot-protocol/mdk) under `integrations/`.
+> **Status: every harness is driven; building towards the swap.** The core, `marmot-agent`, and a connector or
+> plugin for each harness below are released: the newest stable release is
+> [v0.1.0](https://github.com/marmot-protocol/marmot-agents/releases/tag/v0.1.0), and a release candidate is cut
+> from `master` after each nightly run that passes. The connectors White Noise has shipped until now live in
+> [MDK](https://github.com/marmot-protocol/mdk) under `integrations/`; this project replaces them at the swap
+> ([`docs/plan.md`](docs/plan.md)). An existing install moves over with [`docs/move.md`](docs/move.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
@@ -25,6 +26,23 @@ what it is doing, approve what it asks, and control it as fully as you could at 
    agent, and which chat belongs to which session.
 4. Harnesses that need another language connect to the core over a local socket, and so do Hermes and OpenClaw,
    messaging gateways in their own right, through a channel plugin that runs inside each.
+
+## Supported harnesses
+
+| Harness | How it connects | Install script |
+| --- | --- | --- |
+| Codex | Driver built into the core, over `codex app-server` | [`install/codex.sh`](install/codex.sh) |
+| Claude Code | Connector over the core's local socket | [`install/claude-code.sh`](install/claude-code.sh) |
+| OpenCode | Built-in ACP driver | [`install/opencode.sh`](install/opencode.sh) |
+| Cursor | Built-in ACP driver | [`install/cursor.sh`](install/cursor.sh) |
+| Antigravity | Built-in ACP driver | [`install/antigravity.sh`](install/antigravity.sh) |
+| Goose | Built-in ACP driver | [`install/goose.sh`](install/goose.sh) |
+| Pi | Driver built into the core, over `pi --mode rpc` | [`install/pi.sh`](install/pi.sh) |
+| Hermes | Channel plugin inside the Hermes gateway | [`install/hermes.sh`](install/hermes.sh) |
+| OpenClaw | Channel plugin inside the OpenClaw gateway | [`install/openclaw.sh`](install/openclaw.sh) |
+
+Another harness that speaks ACP can be connected with `[acp]` settings
+([Using another ACP harness](docs/design/drivers.md#using-another-acp-harness)).
 
 ## Installing an agent
 
@@ -111,9 +129,8 @@ home, makes no new one, and runs the agent as a service
 
 - `--dry-run` shows every file and command the script would write and run, and does nothing.
 - Running the script again updates `marmot-agent` and the service, and keeps the agent's settings and
-  identity. Until there is a release, give it `--from-source` each time. A `--cwd` or `--model-key` given
-  again replaces the old one, and nothing else in the settings. An `--owner` given again must be the agent's
-  owner, in hex or as an npub, or the script stops before it changes anything
+  identity. A `--cwd` or `--model-key` given again replaces the old one, and nothing else in the settings. An
+  `--owner` given again must be the agent's owner, in hex or as an npub, or the script stops before it changes anything
   ([D-191](docs/decisions.md#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it)).
   A first install also writes the welcome the agent sends you once, `welcome.md` in its folder, which a run
   again keeps ([D-192](docs/decisions.md#d-192-the-agent-welcomes-its-owner-once-in-their-two-person-chat)).
