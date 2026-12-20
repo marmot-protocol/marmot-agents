@@ -1,0 +1,85 @@
+name: Bug report
+description: Report reproducible incorrect behavior, driver failure, or regression in marmot-agents
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues in this repository are public.** If you are reporting a suspected security vulnerability, use [GitHub private vulnerability reporting](https://github.com/marmot-protocol/marmot-agents/security/advisories/new) instead. Keep private keys (`nsec`), API tokens, local socket credentials, and private conversation transcripts out of public issues.
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Agent filing guidance</summary>
+
+        Before filing an agent-researched issue, read [AGENTS.md](https://github.com/marmot-protocol/marmot-agents/blob/master/AGENTS.md), [docs/current-state.md](https://github.com/marmot-protocol/marmot-agents/blob/master/docs/current-state.md), and [docs/decisions.md](https://github.com/marmot-protocol/marmot-agents/blob/master/docs/decisions.md). Put a concise investigation in **Evidence** below; this guidance is not included in the submitted issue body.
+
+        - [ ] Check current `origin/master` or `origin/canary` source. Separate observed behavior, reproduced behavior, source findings, and hypotheses; never invent reproductions or test results.
+        - [ ] Search open and closed issues and PRs by symptom and root cause. Link canonical issues instead of opening duplicates.
+        - [ ] Identify the owning layer (`marmot-agent` core/socket, built-in driver, channel plugin, `marmot-agent-chat`, simulator/conformance, or upstream MDK).
+        - [ ] Propose the smallest sufficient conformance, simulator, or unit regression test. Separate checks actually run from checks proposed.
+        - [ ] Never claim or overwrite an issue already assigned to a teammate or linked to an open PR. Sanitize all keys, tokens, group ids, and transcripts.
+
+        Ordinary reporters can submit their observations without completing this investigation.
+
+        </details>
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: Give the smallest reliable command, driver/plugin setup, or simulator seed that triggers the bug.
+      placeholder: |
+        1. Configure …
+        2. Run …
+        3. Observe …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version, tag, or commit
+      placeholder: e.g. v0.1.0 or master @ abc1234
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Platform and harness / gateway
+      placeholder: e.g. macOS arm64, Codex / Claude Code / ACP / OpenClaw / Hermes
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / area
+      options:
+        - marmot-agent core & socket protocol
+        - Built-in harness drivers (ACP / Pi / etc.)
+        - Channel plugins (Claude Code / OpenClaw / Hermes)
+        - marmot-agent-chat CLI
+        - Simulator / conformance / fuzzing
+        - Install / CI / docs
+        - Unsure
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Paste sanitized failing test output, logs, or simulator seeds. Never include private keys, API tokens, or private transcripts.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched open and closed issues for this problem.
+          required: true
+        - label: I removed secrets, private keys, API tokens, and private transcripts from the report.
+          required: true
