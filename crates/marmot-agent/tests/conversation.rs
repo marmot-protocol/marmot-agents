@@ -1912,6 +1912,190 @@ fn finished_items_are_forgotten_once_their_sends_have_gone() {
     );
 }
 
+/// A shell command that printed `output`.
+fn shell(output: &str) -> Body {
+    Body::Tool(body::Tool {
+        kind: body::ToolKind::Command,
+        name: "shell".into(),
+        command: Some("cat big".into()),
+        cwd: Some("/work".into()),
+        exit_code: Some(0),
+        duration_ms: Some(5),
+        output: Some(output.into()),
+        changes: vec![body::Change {
+            path: "big.txt".into(),
+            diff: format!("+{output}"),
+            change: None,
+        }],
+        query: None,
+        path: None,
+        input: Some(serde_json::json!({ "printed": output })),
+        error: None,
+    })
+}
+
+/// `event` with `text` as its plain rendering.
+fn with_text(event: AgentEvent, text: &str) -> AgentEvent {
+    let header = Header {
+        text: text.into(),
+        ..event.header().clone()
+    };
+    AgentEvent::new(header, event.body().clone(), None).unwrap()
+}
+
+/// The state as the core saves it.
+fn saved_json(talk: &Conversation) -> serde_json::Value {
+    serde_json::to_value(talk.saved()).unwrap()
+}
+
+// What a finished tool printed, ran or changed, and what a finished reasoning said, is not kept:
+// every save writes every item kept, and with them a state file grew to tens of megabytes, so
+// each event's saves held up the core. The state stays small however much they printed; an open
+// item keeps all of it, since closing it sends it again.
+#[test]
+fn finished_items_keep_no_output() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let output = "x".repeat(32 * 1024);
+    for n in 0..200 {
+        let cmd = event(&format!("cmd-{n}"), State::Done, shell(&output));
+        talk.emitted(emitted(&chat, cmd));
+        let thought = event(
+            &format!("think-{n}"),
+            State::Done,
+            Body::Reasoning(Default::default()),
+        );
+        talk.emitted(emitted(&chat, with_text(thought, &output)));
+    }
+    talk.emitted(emitted(
+        &chat,
+        event("open", State::Running, shell(&output)),
+    ));
+    ack_all(&mut talk);
+    let saved = saved_json(&talk);
+    let size = serde_json::to_vec(&saved).unwrap().len();
+    // 400 finished items printed 12.8 MB between them; the open one is 3 × 32 KB.
+    assert!(size < 400 * 1024 + 3 * output.len(), "{size} bytes");
+    let cmd = &saved["items"][format!("{chat}/cmd-0")]["last"];
+    assert_eq!(
+        cmd["body"],
+        serde_json::json!({"kind": "command", "name": "shell", "exit_code": 0, "duration_ms": 5})
+    );
+    assert_eq!(cmd["text"], "");
+    assert_eq!(cmd["state"], "done");
+    assert_eq!(
+        saved["items"][format!("{chat}/think-0")]["last"]["text"],
+        ""
+    );
+    let open = &saved["items"][format!("{chat}/open")]["last"];
+    assert_eq!(open["body"]["output"], output.as_str());
+    assert_eq!(open["text"], "the plain rendering");
+}
+
+// A finished item kept small goes on as before, across a restart: its next version is an edit
+// of its first event at the next version, and goes out whole (S3).
+#[test]
+fn a_finished_items_next_version_goes_out_whole() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    sent(
+        &mut talk,
+        &chat,
+        event("cmd", State::Running, shell("")),
+        "e-cmd",
+    );
+    talk.emitted(emitted(&chat, event("cmd", State::Done, shell("first"))));
+    ack_all(&mut talk);
+    let mut talk = conversation(talk.saved().clone());
+    let _ = talk.recover();
+    let (_, _, again) = the_item(&mut talk, |t| {
+        t.emitted(emitted(&chat, event("cmd", State::Done, shell("again"))))
+    });
+    assert_eq!(
+        (again.version, again.first),
+        (3, Some(EventKey::from("e-cmd")))
+    );
+    assert_eq!(again.event.header().text, "the plain rendering");
+    let Body::Tool(tool) = again.event.body() else {
+        panic!("not a tool")
+    };
+    assert_eq!(tool.output.as_deref(), Some("again"));
+}
+
+// The state number moves with every change to what is saved, and only reading it leaves the
+// number as it is: the core saves a state whose number is unchanged without making it again
+// (#461).
+#[test]
+fn the_saved_state_number_moves_with_a_change() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let before = talk.saved_state();
+    let _ = (talk.saved().clone(), talk.queued_groups());
+    assert_eq!(talk.saved_state(), before, "reading changes nothing");
+    talk.emitted(emitted(&chat, event("cmd", State::Running, shell(""))));
+    assert_ne!(talk.saved_state(), before, "a new item is a change");
+}
+
+// A state file from before kept finished items whole: they are made small as the conversation
+// starts, so its first save is small too, and what the core goes by is as it was. An item left
+// open is closed by the restart with all it showed (D-070).
+#[test]
+fn a_state_file_with_whole_finished_items_is_taken_up() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let output = "x".repeat(32 * 1024);
+    sent(
+        &mut talk,
+        &chat,
+        event("cmd", State::Running, shell("")),
+        "e-cmd",
+    );
+    talk.emitted(emitted(&chat, event("cmd", State::Done, shell("done"))));
+    sent(
+        &mut talk,
+        &chat,
+        event("open", State::Running, shell(&output)),
+        "e-open",
+    );
+    ack_all(&mut talk);
+    // As a core from before wrote it: the finished command whole.
+    let mut before = saved_json(&talk);
+    let key = format!("{chat}/cmd");
+    let whole = serde_json::to_value(event("cmd", State::Done, shell(&output))).unwrap();
+    before["items"][&key]["last"] = whole;
+    let whole_size = serde_json::to_vec(&before).unwrap().len();
+
+    let mut talk = conversation(serde_json::from_value(before.clone()).unwrap());
+    let after = saved_json(&talk);
+    let size = serde_json::to_vec(&after).unwrap().len();
+    assert!(
+        size + 3 * output.len() < whole_size,
+        "{size} of {whole_size}"
+    );
+    for field in ["version", "first", "first_token", "closed_in_chat"] {
+        assert_eq!(
+            after["items"][&key][field], before["items"][&key][field],
+            "{field}"
+        );
+    }
+    assert_eq!(after["items"][&key]["last"]["body"]["name"], "shell");
+    assert_eq!(after["items"][&key]["last"]["body"].get("output"), None);
+    let open = format!("{chat}/open");
+    assert_eq!(after["items"][&open], before["items"][&open]);
+
+    let acts = talk.recover();
+    let closed = items_of(&talk, acts);
+    let closed = (closed.iter())
+        .find(|i| i.event.header().item.as_str() == "open")
+        .expect("the open item is closed");
+    assert_eq!(closed.event.header().state, State::Cancelled);
+    assert_eq!(closed.first, Some(EventKey::from("e-open")));
+    let Body::Tool(tool) = closed.event.body() else {
+        panic!("not a tool")
+    };
+    assert_eq!(tool.output.as_deref(), Some(output.as_str()));
+}
+
 // ------------------------------------------------------------------ every item fits (S7)
 
 /// A small generator of test values, the same on every run.
