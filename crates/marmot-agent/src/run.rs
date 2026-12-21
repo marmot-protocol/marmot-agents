@@ -340,6 +340,49 @@ pub struct Kept {
     pub history: BTreeMap<GroupKey, u64>,
 }
 
+/// The core's state as a save writes it, borrowed: the same JSON as [`Kept`], without copying the
+/// state first (#461).
+#[derive(Serialize)]
+struct KeptNow<'a> {
+    conversation: &'a Saved,
+    read: &'a BTreeMap<GroupKey, i64>,
+    #[serde(skip_serializing_if = "no_history")]
+    history: &'a BTreeMap<GroupKey, u64>,
+}
+
+fn no_history(history: &&BTreeMap<GroupKey, u64>) -> bool {
+    history.is_empty()
+}
+
+impl KeptNow<'_> {
+    fn of(kept: &Kept) -> KeptNow<'_> {
+        KeptNow {
+            conversation: &kept.conversation,
+            read: &kept.read,
+            history: &kept.history,
+        }
+    }
+
+    fn to_kept(&self) -> Kept {
+        Kept {
+            conversation: self.conversation.clone(),
+            read: self.read.clone(),
+            history: self.history.clone(),
+        }
+    }
+}
+
+/// The bytes the last save wrote, and the core's state they were made from, when known.
+struct Written {
+    bytes: Vec<u8>,
+    /// What the bytes were made from, when known: a save of the same writes the same bytes.
+    from: Option<MadeFrom>,
+}
+
+/// The conversation's state number ([`Conversation::saved_state`]), the read marks and the
+/// history, as a save found them.
+type MadeFrom = (u64, BTreeMap<GroupKey, i64>, BTreeMap<GroupKey, u64>);
+
 /// Which save fails: one that would write a state it matches.
 type FailWhen = dyn Fn(&Kept) -> bool + Send + Sync;
 
@@ -372,7 +415,7 @@ pub struct Store {
     /// The bytes on disk, as the last save wrote them, so a save of the same state writes
     /// nothing (#155). `None` while the store does not know: before its first save, and after
     /// one that failed partway.
-    written: std::sync::Mutex<Option<Vec<u8>>>,
+    written: std::sync::Mutex<Option<Written>>,
     /// What it wrote, if it counts it.
     writes: Option<Writes>,
     /// A fault for the tests of a failed save, as the simulator will put one
@@ -438,16 +481,59 @@ impl Store {
     /// A state the same as the last one this store wrote is on disk already, so nothing is
     /// written: what is durable is the same either way (#155).
     pub fn save(&self, kept: &Kept) -> std::io::Result<()> {
+        self.save_now(&KeptNow::of(kept), None)
+    }
+
+    /// Saves the core's state as [`Self::save`] does, its conversation in state `state`
+    /// ([`Conversation::saved_state`]). A conversation in the state the last save was made from,
+    /// with the same marks, is the state on disk already: it is neither copied nor made into
+    /// JSON again, which on a large state cost more than the write (#461). Tests and the
+    /// simulator run with debug checks, which make the JSON anyway and stop on a state that
+    /// changed without its number.
+    fn save_core(
+        &self,
+        conversation: &Saved,
+        state: u64,
+        read: &BTreeMap<GroupKey, i64>,
+        history: &BTreeMap<GroupKey, u64>,
+    ) -> std::io::Result<()> {
+        let kept = KeptNow {
+            conversation,
+            read,
+            history,
+        };
+        self.save_now(&kept, Some(state))
+    }
+
+    fn save_now(&self, kept: &KeptNow<'_>, state: Option<u64>) -> std::io::Result<()> {
         // A fault meets every save, written or not, so a crash can be put at any of them.
         if let Some((when, failed)) = &self.fault
-            && (failed.load(SeqCst) || when(kept))
+            && (failed.load(SeqCst) || when(&kept.to_kept()))
         {
             failed.store(true, SeqCst);
             return Err(std::io::Error::other("a save made to fail"));
         }
-        let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
+        let from = state.map(|state| (state, kept.read, kept.history));
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if written.as_ref() == Some(&bytes) {
+        if let (Some(last), Some((state, read, history))) = (written.as_ref(), from)
+            && last
+                .from
+                .as_ref()
+                .is_some_and(|(s, r, h)| *s == state && r == read && h == history)
+        {
+            #[cfg(debug_assertions)]
+            assert!(
+                serde_json::to_vec(kept).is_ok_and(|bytes| bytes == last.bytes),
+                "the state changed without a new state number"
+            );
+            return Ok(());
+        }
+        let from = from.map(|(state, read, history)| (state, read.clone(), history.clone()));
+        let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
+        if let Some(last) = written.as_mut()
+            && last.bytes == bytes
+        {
+            last.from = from;
             return Ok(());
         }
         // Until this save has ended well, what is on disk may be the old state or the new one.
@@ -467,7 +553,7 @@ impl Store {
         if let Some(writes) = &self.writes {
             writes.add(bytes.len());
         }
-        *written = Some(bytes);
+        *written = Some(Written { bytes, from });
         Ok(())
     }
 }
@@ -2458,12 +2544,15 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     fn save(&self) -> Result<(), Unsaved> {
-        let kept = Kept {
-            conversation: self.conversation.saved().clone(),
-            read: self.read.clone(),
-            history: self.history.clone(),
-        };
-        self.store.save(&kept).map_err(|_| Unsaved)
+        let conversation = &self.conversation;
+        (self.store)
+            .save_core(
+                conversation.saved(),
+                conversation.saved_state(),
+                &self.read,
+                &self.history,
+            )
+            .map_err(|_| Unsaved)
     }
 }
 
@@ -3086,6 +3175,85 @@ mod tests {
         store.save(&kept).unwrap();
         assert_ne!(inode(), first, "a changed state is written");
         assert_eq!(store.load().unwrap().read, kept.read);
+    }
+
+    // A conversation in the state the last save was made from, with the same marks, is not made
+    // into JSON again; new marks, or a conversation in a new state, are written. The same bytes
+    // under a new state number write nothing, as before (#155, #461).
+    #[test]
+    fn a_save_of_the_state_it_was_made_from_is_skipped() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, writes) = Store::new(dir.path()).counting_writes();
+        let file = dir.path().join("marmot-agent-state.json");
+        let inode = || std::fs::metadata(&file).unwrap().ino();
+        let mut kept = Kept::default();
+        let save = |kept: &Kept, state| {
+            (store.save_core(&kept.conversation, state, &kept.read, &kept.history)).unwrap()
+        };
+        save(&kept, 1);
+        let first = inode();
+        save(&kept, 1);
+        save(&kept, 2);
+        assert_eq!(
+            (inode(), writes.count()),
+            (first, 1),
+            "nothing new is written"
+        );
+        kept.read.insert(GroupKey::from("g"), 7);
+        save(&kept, 2);
+        assert_eq!(writes.count(), 2, "new marks are written");
+        kept.history.insert(GroupKey::from("g"), 3);
+        save(&kept, 2);
+        assert_eq!(writes.count(), 3, "a new history is written");
+        assert_eq!(store.load().unwrap().history, kept.history);
+        let mut changed = serde_json::to_value(&kept).unwrap();
+        changed["conversation"]["kind_1201"] = serde_json::json!(true);
+        let kept: Kept = serde_json::from_value(changed).unwrap();
+        save(&kept, 3);
+        assert_eq!(
+            writes.count(),
+            4,
+            "a conversation in a new state is written"
+        );
+        let loaded = serde_json::to_value(store.load().unwrap()).unwrap();
+        assert_eq!(loaded["conversation"]["kind_1201"], true);
+    }
+
+    // The checks that tests and the simulator run with stop on a state that changed under the
+    // number of the last save, so a change the number misses cannot pass them unsaved (#461).
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the state changed without a new state number")]
+    fn a_change_without_a_new_state_number_stops_the_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let a = Kept::default();
+        let mut changed = serde_json::to_value(&a).unwrap();
+        changed["conversation"]["kind_1201"] = serde_json::json!(true);
+        let b: Kept = serde_json::from_value(changed).unwrap();
+        store
+            .save_core(&a.conversation, 1, &a.read, &a.history)
+            .unwrap();
+        let _ = store.save_core(&b.conversation, 1, &b.read, &b.history);
+    }
+
+    // The borrowed state a save writes is the same JSON as the state the store loads.
+    #[test]
+    fn a_save_of_the_core_writes_what_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut kept = Kept::default();
+        kept.read.insert(GroupKey::from("g"), 7);
+        kept.history.insert(GroupKey::from("g"), 3);
+        let made = serde_json::to_vec(&kept).unwrap();
+        (store.save_core(&kept.conversation, 1, &kept.read, &kept.history)).unwrap();
+        let file = dir.path().join("marmot-agent-state.json");
+        assert_eq!(std::fs::read(&file).unwrap(), made);
+        kept.history.clear();
+        let made = serde_json::to_vec(&kept).unwrap();
+        (store.save_core(&kept.conversation, 2, &kept.read, &kept.history)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), made);
     }
 
     // A save that failed once the new file was in place leaves the store not knowing what is on

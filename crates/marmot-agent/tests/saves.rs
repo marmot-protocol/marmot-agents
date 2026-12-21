@@ -15,7 +15,9 @@
 //! state is saved in `MARMOT_AGENT_SAVES_DIR` (by default the system's temporary folder), so it
 //! can be run on the file system to be measured; `MARMOT_AGENT_SAVES_BACKLOGS` lists the backlogs
 //! (by default `0,50,500`). Results, with the machine they came from, are in
-//! `docs/design/verification.md` ("What a save costs").
+//! `docs/design/verification.md` ("What a save costs"). A second measurement,
+//! [`events_per_second`], times how fast the core takes driver events once it keeps many
+//! finished items (#461).
 
 use marmot_agent::carrier::Asked;
 use marmot_agent::config::Config;
@@ -29,7 +31,7 @@ use marmot_agent_driver::{
     Refusal, Sessions,
 };
 use marmot_agent_events::body::{
-    Approval, Body, Choice, Effect, Message as Words, StartedBy, Turn,
+    Approval, Body, Choice, Effect, Message as Words, StartedBy, Tool, ToolKind, Turn,
 };
 use marmot_agent_events::{AgentEvent, Header, State};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -576,4 +578,161 @@ async fn what_a_save_costs_under_an_outbox_backlog() {
             m.serialize,
         );
     }
+}
+
+/// A finished shell command that printed `output`.
+fn tool(output: &str) -> Body {
+    Body::Tool(Tool {
+        kind: ToolKind::Command,
+        name: "shell".into(),
+        command: Some("cargo test".into()),
+        cwd: Some("/work".into()),
+        exit_code: Some(0),
+        duration_ms: Some(5),
+        output: Some(output.into()),
+        changes: Vec::new(),
+        query: None,
+        path: None,
+        input: Some(serde_json::json!({ "cmd": "cargo test" })),
+        error: None,
+    })
+}
+
+/// How many driver events a second the core takes once it keeps many finished items (#461). The
+/// core takes `MARMOT_AGENT_SAVES_WARM` finished tool items (by default 2,048, as many as it
+/// keeps), each with `MARMOT_AGENT_SAVES_OUTPUT` bytes of output (by default 5,000), then the
+/// bench times `MARMOT_AGENT_SAVES_ITEMS` more (by default 300), each shown running and then
+/// done, in the owner's two-person chat, whose sends MDK takes:
+///
+/// ```sh
+/// cargo test --release -p marmot-agent --test saves events_per_second -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement, run by hand"]
+async fn events_per_second() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().map_or(d, |v| v.parse().unwrap());
+    let warm = env("MARMOT_AGENT_SAVES_WARM", 2048);
+    let items = env("MARMOT_AGENT_SAVES_ITEMS", 300);
+    let out = env("MARMOT_AGENT_SAVES_OUTPUT", 5000);
+    let under = std::env::var_os("MARMOT_AGENT_SAVES_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let state = tempfile::tempdir_in(under).unwrap();
+    let (store, writes) = Store::new(state.path()).counting_writes();
+    let settings = format!(
+        "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{OWNER}\"\n[connector]\n"
+    );
+    let config = Config::parse(&settings).unwrap();
+    let mdk = Mdk {
+        agent: PubKey::from(AGENT),
+        stored: Arc::default(),
+        stored_now: Arc::default(),
+        approval: Arc::default(),
+        sends: Arc::default(),
+    };
+    let (outputs, outputs_in) = mpsc::unbounded_channel();
+    let (prompts_out, mut prompts) = mpsc::unbounded_channel();
+    let (answered, _answer) = oneshot::channel();
+    let taken = Arc::new(Mutex::new(Taken {
+        count: 0,
+        waiting: false,
+        since: Instant::now(),
+    }));
+    let driver = Harnessed {
+        outputs: outputs_in,
+        prompts: prompts_out,
+        taken: taken.clone(),
+        answered: Some(answered),
+        saves: Arc::default(),
+        writes: writes.clone(),
+    };
+    let core = Core::new(mdk.clone(), driver, &config, store).unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let live = Subscribed {
+        events: (),
+        since: 0,
+    };
+    let running = tokio::spawn(async move {
+        core.run(live, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    // Waits until the core has taken `count` outputs and waits for the next; a core that ended,
+    // as on a failed save, ends the bench.
+    let drained = |count: usize| {
+        let (taken, running) = (taken.clone(), &running);
+        async move {
+            loop {
+                let now = *taken.lock().unwrap();
+                if now.count == count && now.waiting {
+                    return;
+                }
+                assert!(
+                    !running.is_finished(),
+                    "the core ended before the bench was done"
+                );
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+        }
+    };
+    mdk.owner_says(DIRECT, 9, "start");
+    let direct = prompts.recv().await.unwrap();
+    let mut sent = 0;
+    let mut send = |output| {
+        outputs.send(output).unwrap();
+        sent += 1;
+        sent
+    };
+    let mut at = send(event(&direct, "turn", State::Running, turn(), "Working"));
+    let big = "o".repeat(out);
+    let started = Instant::now();
+    for n in 0..warm {
+        at = send(event(
+            &direct,
+            &format!("w{n}"),
+            State::Done,
+            tool(&big),
+            &big,
+        ));
+        if n % 256 == 255 {
+            drained(at).await;
+        }
+    }
+    drained(at).await;
+    let warm_time = started.elapsed();
+    let state_file = state.path().join("marmot-agent-state.json");
+    let size = std::fs::metadata(&state_file).unwrap().len();
+    let (w0, b0) = (writes.count(), writes.bytes());
+    let small = "o".repeat(out / 5);
+    let started = Instant::now();
+    for n in 0..items {
+        send(event(
+            &direct,
+            &format!("t{n}"),
+            State::Running,
+            tool(&small),
+            &small,
+        ));
+        at = send(event(
+            &direct,
+            &format!("t{n}"),
+            State::Done,
+            tool(&big),
+            &big,
+        ));
+    }
+    drained(at).await;
+    let took = started.elapsed();
+    let events = 2 * items;
+    let size_after = std::fs::metadata(&state_file).unwrap().len();
+    println!(
+        "{warm} finished items of {out} B taken in {warm_time:?}; state file {size} B, then {size_after} B; {events} events in {took:?}: {:.1} events/s, {:.2} ms each, {:.2} writes and {:.2} MB written each",
+        events as f64 / took.as_secs_f64(),
+        took.as_secs_f64() * 1000.0 / events as f64,
+        (writes.count() - w0) as f64 / events as f64,
+        (writes.bytes() - b0) as f64 / events as f64 / 1e6,
+    );
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
 }

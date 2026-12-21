@@ -655,6 +655,33 @@ Not built, and proposed only if backlogs of thousands turn out to happen: a stat
 outbox each time, such as an outbox kept as a file appended to, so a save's cost no longer grows with what
 waits; and one write for everything a stop closes, not one for each.
 
+### Many finished items (#461)
+
+A busy agent's state file grew to 5 to 15 MB without any backlog: the core keeps its last 2,048 finished items,
+and each finished tool item kept everything its command printed. Every save cloned that state and made it into
+JSON, even one that then wrote nothing, and a driver event takes about four saves. With the state file at
+14 MB, the core's thread was busy with saves, it read the driver's output late, and replies came minutes late.
+
+Now a finished tool or reasoning item keeps its ids, state, version and type, and drops its command, output,
+changes and text, which nothing reads again; open items stay whole, and an older state file is slimmed when it
+loads. The conversation numbers its state on each change, and a save of the state and marks its store last
+wrote makes no JSON. Every save before a send is still there (S3, S4, D-037, D-070, D-109).
+
+Measured on 2026-12-20 by `events_per_second` in `crates/marmot-agent/tests/saves.rs`, an ignored test run by
+hand, with a release build on a shared build server and the state in `/tmp`:
+
+```sh
+cargo test --release -p marmot-agent --test saves events_per_second -- --ignored --nocapture
+```
+
+The core first takes 2,048 tool items that each printed 5 KB, then 300 more, each starting and finishing in the
+owner's chat, and the bench times those 600 events.
+
+| | State file | Events per second | Per event | Writes per event | Written per event |
+| --- | --- | --- | --- | --- | --- |
+| Before | 21.7 MB | 7.7 | 130 ms | 3 | 65 MB |
+| After | 1.0 MB | 130 | 7.7 ms | 3 | 3.3 MB |
+
 ## In CI
 
 Pull requests keep CI fast, by running independent checks as parallel jobs

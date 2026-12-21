@@ -46,8 +46,8 @@ use marmot_agent_driver::{
     MessageId, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
 };
 use marmot_agent_events::body::{
-    Body, Liveness, LivenessStatus, Notice, NoticeKind, Session, SessionCapabilities, Setting,
-    Update,
+    Body, Liveness, LivenessStatus, Notice, NoticeKind, Reasoning, Session, SessionCapabilities,
+    Setting, Tool, Update,
 };
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
 use serde::{Deserialize, Serialize};
@@ -389,6 +389,14 @@ impl Saved {
         numbers
     }
 
+    /// Takes up a state file that kept its finished items whole, as one from before did: the
+    /// first save after a restart is as small as the ones after it ([`Record::slim`]).
+    fn slim_finished(&mut self) {
+        for record in self.items.values_mut() {
+            record.slim();
+        }
+    }
+
     /// Takes up a state file whose items' first events went out under the temporary kind of
     /// D-069, which no edit applies to: each item's next version goes out as a new kind 1201
     /// event, the first of the item in the chat from then on. The agent's words were chat
@@ -579,7 +587,104 @@ impl Record {
     fn open(&self) -> bool {
         matches!(self.last.header().state, State::Running | State::Waiting)
     }
+
+    /// Leaves out of a finished item what nothing reads again: its native message, and what a
+    /// tool printed, ran or changed, or a reasoning said, which can run to megabytes. Every save
+    /// writes every item kept, so with them the state file grew to tens of megabytes and each
+    /// event's saves held up the core. What a finished item is kept for stays: its ids, state
+    /// and version, which a late request or a later version goes by; its type, which says which
+    /// chats are sent it (D-136); and the whole body of every other type, which a later version
+    /// of a turn or a session, a Stop or the status item is made from. An open item is left
+    /// whole, as closing it sends its body again.
+    fn slim(&mut self) {
+        if self.open() {
+            return;
+        }
+        let header = self.last.header();
+        let (header, body) = match self.last.body() {
+            Body::Tool(tool) => (
+                Header {
+                    text: String::new(),
+                    ..header.clone()
+                },
+                Body::Tool(Tool {
+                    kind: tool.kind,
+                    name: tool.name.clone(),
+                    command: None,
+                    cwd: None,
+                    exit_code: tool.exit_code,
+                    duration_ms: tool.duration_ms,
+                    output: None,
+                    changes: Vec::new(),
+                    query: None,
+                    path: None,
+                    input: None,
+                    error: None,
+                }),
+            ),
+            Body::Reasoning(_) => (
+                Header {
+                    text: String::new(),
+                    ..header.clone()
+                },
+                Body::Reasoning(Reasoning::default()),
+            ),
+            _ if self.last.native().is_none() => return,
+            body => (header.clone(), body.clone()),
+        };
+        self.last = AgentEvent::new(header, body, None)
+            .expect("an event with no native message repeats no secret");
+    }
 }
+
+/// A value whose every change is seen: each time it is taken to be changed it is given a new
+/// state number, so the same number means it is as it was. Only taken to be changed, as by a
+/// `get_mut` that changes nothing, still counts as a change, which costs a save at most. Its fields
+/// are private to its own module, so nothing in this file changes the value past the number.
+mod tracked {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) struct Tracked<T> {
+        value: T,
+        state: u64,
+    }
+
+    impl<T> Tracked<T> {
+        pub(super) fn new(value: T) -> Self {
+            Self {
+                value,
+                state: next_state(),
+            }
+        }
+
+        /// The value's state number.
+        pub(super) fn state(&self) -> u64 {
+            self.state
+        }
+    }
+
+    /// A state number not given before: a value put in place of another never takes its number.
+    fn next_state() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    impl<T> std::ops::Deref for Tracked<T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            &self.value
+        }
+    }
+
+    impl<T> std::ops::DerefMut for Tracked<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.state = next_state();
+            &mut self.value
+        }
+    }
+}
+use tracked::Tracked;
 
 /// A request the driver was handed and that is not settled yet. Kept across a restart, so a core
 /// that stopped settles it when it starts again (D-070).
@@ -688,7 +793,7 @@ pub struct Conversation {
     update_check: bool,
     /// What runs, which the update check looks for newer releases of (D-210).
     programs: Vec<Program>,
-    saved: Saved,
+    saved: Tracked<Saved>,
     /// Chats the driver has taken a prompt or a new session for since it started (D-065).
     taken: HashSet<String>,
     /// The new sessions the driver took and the core settled before they showed, by request,
@@ -720,6 +825,7 @@ impl Conversation {
             saved.move_to_kind_1201();
         }
         saved.take_up_numbers();
+        saved.slim_finished();
         Self {
             agent,
             harness: harness.into(),
@@ -735,7 +841,7 @@ impl Conversation {
             answers: Answers::default(),
             update_check: false,
             programs: Vec::new(),
-            saved,
+            saved: Tracked::new(saved),
             taken: HashSet::new(),
             late: HashMap::new(),
             messages: HashMap::new(),
@@ -912,6 +1018,12 @@ impl Conversation {
     /// What to keep across a restart.
     pub fn saved(&self) -> &Saved {
         &self.saved
+    }
+
+    /// Which state [`Self::saved`] is in: the same number means nothing in it was changed since,
+    /// so a save of it would write what is on disk already (#461).
+    pub fn saved_state(&self) -> u64 {
+        self.saved.state()
     }
 
     /// After a restart: closes as interrupted every item a stopped core left open, and settles as
@@ -1441,11 +1553,13 @@ impl Conversation {
         let turn_open =
             matches!(emitted.event.body(), Body::Session(_)) && self.has_open_turn(&chat);
         let full_activity = self.full_activity(&group);
-        let record = self.saved.items.entry(key.clone()).or_insert_with(|| {
+        // Borrowed once, so the item and the rest of the state can be held together.
+        let saved = &mut *self.saved;
+        let record = saved.items.entry(key.clone()).or_insert_with(|| {
             let (first, first_token, version, thread) =
-                match self.saved.forgotten.iter().position(|f| f.key == key) {
+                match saved.forgotten.iter().position(|f| f.key == key) {
                     Some(at) => {
-                        let f = self.saved.forgotten.remove(at).expect("found");
+                        let f = saved.forgotten.remove(at).expect("found");
                         (f.first, f.first_token, f.version, f.thread)
                     }
                     None => (None, None, 0, None),
@@ -1491,7 +1605,7 @@ impl Conversation {
         // the same, so a Stop finds a subagent's turn by it (D-117). A chat the core has not
         // read yet is decided when the send is taken.
         let settles_here = (emitted.settles.iter())
-            .any(|r| (self.saved.pending.get(&r.0)).is_some_and(|p| p.group == group));
+            .any(|r| (saved.pending.get(&r.0)).is_some_and(|p| p.group == group));
         if full_activity == Some(false) && !activity::for_every_chat(&emitted.event, settles_here) {
             let requests: Vec<String> = emitted.settles.iter().map(|r| r.0.clone()).collect();
             let acts = self.settle_for_hidden(&chat, &group, header.turn.as_ref(), &requests);
@@ -1511,7 +1625,7 @@ impl Conversation {
         }
         if let Body::Message(message) = emitted.event.body() {
             for request in named {
-                let ours = (self.saved.pending.get(&request.0)).is_some_and(|p| p.group == group);
+                let ours = (saved.pending.get(&request.0)).is_some_and(|p| p.group == group);
                 if ours && !record.held.contains(&request.0) {
                     record.held.push(request.0.clone());
                 }
@@ -1521,20 +1635,20 @@ impl Conversation {
                 record.words = Some(text.clone());
                 // A new chat message carries what the words settle.
                 let mut held = std::mem::take(&mut record.held);
-                let first_words = record.first.is_none()
-                    && !(self.saved.outbox.iter()).any(|q| q.what.key() == key);
+                let first_words =
+                    record.first.is_none() && !(saved.outbox.iter()).any(|q| q.what.key() == key);
                 let remark = message.phase == Some(marmot_agent_events::body::Phase::Commentary);
                 let settles = if first_words {
                     // As many as MDK takes in a chat message, sized by the event ids their tags
                     // carry; the turn carries the rest. What is no longer pending settles nothing.
-                    held.retain(|r| (self.saved.pending.get(r)).is_some_and(|p| p.group == group));
+                    held.retain(|r| (saved.pending.get(r)).is_some_and(|p| p.group == group));
                     let events: Vec<EventKey> = held
                         .iter()
-                        .map(|r| self.saved.pending[r].event.clone())
+                        .map(|r| saved.pending[r].event.clone())
                         .collect();
                     let fit = carrier::words_settles_fit(header.turn.as_ref(), remark, &events);
                     by_turn = held.split_off(fit);
-                    take_pending(&mut self.saved.pending, &group, &held)
+                    take_pending(&mut saved.pending, &group, &held)
                 } else {
                     by_turn = held;
                     Vec::new()
@@ -3332,12 +3446,10 @@ impl Conversation {
     }
 
     /// A finished item is kept for a while, to recognise a late request that names it, without
-    /// its native message, which nothing needs again.
+    /// what nothing needs again ([`Record::slim`]).
     fn finished(&mut self, key: String) {
-        if let Some(record) = self.saved.items.get_mut(&key)
-            && record.last.native().is_some()
-        {
-            record.last = crate::carrier::rebuild(&record.last, record.last.body().clone());
+        if let Some(record) = self.saved.items.get_mut(&key) {
+            record.slim();
         }
         if !self.saved.finished.contains(&key) {
             self.saved.finished.push_back(key);
