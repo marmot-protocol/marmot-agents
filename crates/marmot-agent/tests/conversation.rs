@@ -2847,6 +2847,48 @@ fn repeated_settles_on_held_words_do_not_consume_tag_budget() {
     assert_eq!(settles.len(), budget);
 }
 
+// A finished message whose text is only whitespace is no words: no chat message goes out (one
+// would have nothing to read), what it names is settled by the turn, and a later blank version
+// never edits away words already sent.
+#[test]
+fn blank_words_are_not_a_chat_message() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    sent(
+        &mut talk,
+        &chat,
+        event("t1", State::Running, turn()),
+        "e-t1",
+    );
+    let with_text = |item: &str, text: &str| {
+        let header = Header {
+            item: item.into(),
+            text: text.into(),
+            ..words(State::Done).header().clone()
+        };
+        AgentEvent::new(header, Body::Message(Message::default()), None).unwrap()
+    };
+    assert!(
+        talk.emitted(emitted(&chat, with_text("w2", "\n")))
+            .is_empty()
+    );
+    let r1 = interrupt_taken(&mut talk, "r1");
+    let mut blank = emitted(&chat, with_text("w0", "\n\n\n"));
+    blank.settles = vec![r1];
+    let (_, _, turn_v2) = the_item(&mut talk, |t| t.emitted(blank));
+    assert_eq!(turn_v2.event.header().item.as_str(), "t1");
+    assert_eq!(turn_v2.settles, vec![EventKey::from("r1")]);
+
+    the_words(&mut talk, |t| {
+        t.emitted(emitted(&chat, with_text("w1", "hi")))
+    });
+    talk.sent(&format!("{chat}/w1"), EventKey::from("e-w1"));
+    assert!(
+        talk.emitted(emitted(&chat, with_text("w1", " \n")))
+            .is_empty()
+    );
+}
+
 // The first chat message for an item still carries its settled requests directly even when
 // another item is waiting in the outbox.
 #[test]

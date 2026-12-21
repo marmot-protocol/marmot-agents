@@ -3795,8 +3795,10 @@ fn take_pending(
 }
 
 /// The text of the agent's words: the plain rendering, which for a message is what it said.
+/// None while it runs, or when it is only whitespace, which would be a chat message with nothing
+/// to read.
 fn message_text(header: &Header, _message: &marmot_agent_events::body::Message) -> String {
-    if matches!(header.state, State::Running) {
+    if matches!(header.state, State::Running) || header.text.trim().is_empty() {
         return String::new();
     }
     header.text.clone()
