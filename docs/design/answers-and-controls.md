@@ -206,8 +206,9 @@ approve, interrupt or change settings.
 Steering is not a control. A chat message that arrives while a turn is running is a prompt like any other. What
 happens to it depends on the harness: Codex, Pi, Claude Code, OpenCode and Antigravity 1.5.28 or later
 ([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)) can fold it into the running
-turn, Hermes does so by itself, OpenClaw holds it until the turn ends, and the other ACP agents end the turn and
-start another.
+turn, Hermes does so by itself, OpenClaw holds it until the turn ends, the ACP driver holds it for OpenRig
+([D-216](../decisions.md#d-216-openrig-is-driven-through-acp-and-a-message-during-a-turn-waits-in-the-driver)), and
+the other ACP agents end the turn and start another.
 
 The core keeps no queue of its own. It passes the message on at once, and the harness does what it does
 natively ([D-040](../decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). Each

@@ -450,6 +450,36 @@ sent during a turn (`fold`, `fold_refused`, recorded on 1.5.30 on 2026-12-12). W
 
 `acp/antigravity/expected/` holds the expected events.
 
+## ACP: OpenRig
+
+Seven of the same scenarios with `rig acp serve`, and two that show what only OpenRig refuses (`prompt_refused`,
+`load_unused`). What they show is in
+[`docs/reference/harness-messages.md`](../../docs/reference/harness-messages.md#acp-openrig).
+
+| | |
+| --- | --- |
+| Interface | `rig acp serve --to dev-build@demo`, ACP protocol version 1, JSON-RPC 2.0 over stdio |
+| Version | `@openrig/cli` 0.8.4 (`openrig`), with its daemon |
+| Model | None: the team's member was a script |
+| Recorded on | 2026-12-23 |
+
+- **The member is a script, not a model.** OpenRig's daemon, its queue and `rig acp serve` are the real ones, and
+  every message here is theirs. The script did what each prompt says with the `rig` commands a member uses, so the
+  words of the replies are the script's.
+- **`command` and `failing_command`** show no command: OpenRig reports the task, never what a member runs. The failure
+  is in the member's words, and the task is `done`.
+- **`question`**: the member's question arrives as a tool call and as `elicitation/create` for the same id. The
+  translators show the one question.
+- **`interrupt`**: `session/cancel` ends the turn as `cancelled`. OpenRig says in the chat that the task goes on.
+- **`prompt_refused`**: a second `session/prompt` during a turn is refused (error -32602), and the first goes on to its
+  end.
+- **`load`**: the replayed conversation comes before the reply to `session/load`.
+- **`load_unused`**: a session that never had a prompt cannot be loaded after a restart (error -32602), so the recorder
+  starts a new one.
+- **Not here**: approvals, which OpenRig does not ask for over ACP, and `resume`, which it does not offer.
+
+`acp/openrig/expected/` holds the expected events.
+
 ## Pi
 
 Pi is recorded through its RPC mode, `pi --mode rpc`, in a container. The recorder starts Pi the way the Pi

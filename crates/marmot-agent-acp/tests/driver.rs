@@ -1269,6 +1269,175 @@ async fn a_second_prompt_antigravity_refuses_leaves_the_turn_running() {
     agent.await.unwrap();
 }
 
+async fn turn_ended(acp: &mut Acp) -> Emitted {
+    loop {
+        let e = event(acp).await;
+        if matches!(e.event.body(), Body::Turn(_)) && e.event.header().state != State::Running {
+            return e;
+        }
+    }
+}
+
+/// OpenRig refuses a second prompt in a running turn, and never sends the result of a turn it was
+/// asked to cancel. So a message during a turn is held, not sent over a cancelled one, and each
+/// held message starts a turn of its own, in order.
+#[tokio::test]
+async fn openrig_is_sent_a_message_during_a_turn_once_the_turn_ends() {
+    let (mut acp, mut stand) = connected_agent("openrig", json!({})).await;
+    assert_eq!(acp.capabilities().mid_turn, MidTurn::Queue);
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        stand.hears_nothing(200).await;
+        stand.reply(&first, json!({"stopReason": "end_turn"})).await;
+        for text in ["/second", "third"] {
+            let held = stand.next().await;
+            assert_eq!(held["method"], "session/prompt");
+            assert_eq!(held["params"]["sessionId"], "s1");
+            assert_eq!(held["params"]["prompt"][0]["text"], text);
+            stand.hears_nothing(50).await;
+            stand.reply(&held, json!({"stopReason": "end_turn"})).await;
+        }
+        stand
+    });
+    for (id, text) in [("m-1", "first"), ("m-2", "/second"), ("m-3", "third")] {
+        let message = Prompt {
+            text: text.into(),
+            ..prompt_in("c-1", id, None)
+        };
+        acp.prompt(message).await.unwrap();
+    }
+    for id in ["m-1", "m-2", "m-3"] {
+        let ended = turn_ended(&mut acp).await;
+        assert_eq!(ended.event.header().state, State::Done);
+        assert_eq!(ended.prompts, vec![id.into()]);
+    }
+    agent.await.unwrap();
+}
+
+/// A Stop ends only the turn it names: a message held for that turn, or sent while it is being
+/// stopped, goes next.
+#[tokio::test]
+async fn openrig_is_sent_a_held_message_after_a_stop() {
+    let (mut acp, mut stand) = connected_agent("openrig", json!({})).await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        assert_eq!(stand.next().await["method"], "session/cancel");
+        stand.hears_nothing(200).await;
+        stand
+            .reply(&first, json!({"stopReason": "cancelled"}))
+            .await;
+        for _ in 0..2 {
+            let held = stand.next().await;
+            assert_eq!(held["method"], "session/prompt");
+            stand.reply(&held, json!({"stopReason": "end_turn"})).await;
+        }
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    let turn = loop {
+        if let Some(turn) = event(&mut acp).await.event.header().turn.clone() {
+            break turn;
+        }
+    };
+    acp.prompt(prompt_in("c-1", "m-2", None)).await.unwrap();
+    let stop = Control {
+        request: RequestId::from("r-1"),
+        by: person(),
+        action: Action::Interrupt {
+            turn,
+            subagent: None,
+        },
+    };
+    acp.control(stop).await.unwrap();
+    acp.prompt(prompt_in("c-1", "m-3", None)).await.unwrap();
+    let stopped = turn_ended(&mut acp).await;
+    assert_eq!(stopped.event.header().state, State::Cancelled);
+    assert_eq!(stopped.settles, vec![RequestId::from("r-1")]);
+    assert_eq!(stopped.prompts, vec!["m-1".into()]);
+    assert_eq!(turn_ended(&mut acp).await.prompts, vec!["m-2".into()]);
+    assert_eq!(turn_ended(&mut acp).await.prompts, vec!["m-3".into()]);
+    agent.await.unwrap();
+}
+
+/// When OpenRig's process ends, the interrupted turn names the messages it was holding too, so
+/// none of them looks as if it is still to come.
+#[tokio::test]
+async fn a_message_held_when_openrig_ends_is_named_by_the_interrupted_turn() {
+    let (mut acp, mut stand) = connected_agent("openrig", json!({})).await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        stand.next().await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    acp.prompt(prompt_in("c-1", "m-2", None)).await.unwrap();
+    drop(agent.await.unwrap());
+    let ended = turn_ended(&mut acp).await;
+    assert_eq!(ended.event.header().state, State::Cancelled);
+    assert_eq!(ended.prompts, vec!["m-1".into(), "m-2".into()]);
+}
+
+/// OpenRig keeps a session only once it has had a task, and may erase old tasks, so a chat's saved
+/// session can be one it does not have. A new one takes its place, and the chat is told.
+#[tokio::test]
+async fn a_session_openrig_does_not_have_is_replaced_by_a_new_one() {
+    let (mut acp, mut stand) = connected_agent("openrig", json!({})).await;
+    let agent = tokio::spawn(async move {
+        let load = stand.next().await;
+        assert_eq!(load["method"], "session/load");
+        stand
+            .send(json!({"jsonrpc": "2.0", "id": load["id"], "error": {
+                "code": -32602, "message": "No session old from owner@external on this machine"}}))
+            .await;
+        let new = stand.next().await;
+        assert_eq!(new["method"], "session/new");
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let asked = stand.next().await;
+        assert_eq!(asked["params"]["sessionId"], "s1");
+        stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", Some("old")))
+        .await
+        .unwrap();
+    agent.await.unwrap();
+    let mut seen = Vec::new();
+    while seen.len() < 4 {
+        seen.push(event(&mut acp).await);
+    }
+    assert!(matches!(seen[0].event.body(), Body::Notice(_)));
+    let said = &seen[0].event.header().title;
+    assert_eq!(said, "OpenRig has no tasks from this conversation");
+    assert!(matches!(seen[1].event.body(), Body::Session(_)));
+    assert!(matches!(seen[2].event.body(), Body::Turn(_)));
+    assert_eq!(seen[3].event.header().state, State::Done);
+}
+
+/// Any other refusal keeps the chat's session: with its daemon stopped, OpenRig still has it.
+#[tokio::test]
+async fn a_session_openrig_cannot_reach_is_not_replaced() {
+    let (mut acp, mut stand) = connected_agent("openrig", json!({})).await;
+    let agent = tokio::spawn(async move {
+        let load = stand.next().await;
+        assert_eq!(load["method"], "session/load");
+        stand
+            .send(json!({"jsonrpc": "2.0", "id": load["id"], "error": {
+                "code": -32000, "message": "Daemon not running."}}))
+            .await;
+        stand.hears_nothing(200).await;
+        stand
+    });
+    let refused = acp.prompt(prompt_in("c-1", "m-1", Some("old"))).await;
+    assert_eq!(refused.unwrap_err().reason, Reason::Failed);
+    assert!(matches!(event(&mut acp).await.event.body(), Body::Error(_)));
+    agent.await.unwrap();
+}
+
 async fn connected_with_prompt_caps(prompt_caps: Value) -> (Acp, Stand) {
     let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(stand_side);

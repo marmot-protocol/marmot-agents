@@ -30,14 +30,18 @@ Write to it as you would to a person; it answers in the same chat.
   its session settings ("Answers in this group"): then each message from someone who may prompt there is for it
   too, and others' messages are passed over in silence.
 - **While it works,** a message goes to the harness at once. Codex, Claude Code, Pi, Hermes, OpenCode and
-  Antigravity (1.5.28 or newer) take it into the running work; OpenClaw holds it until the turn ends; another
-  ACP harness ends the turn and starts again with it.
+  Antigravity (1.5.28 or newer) take it into the running work; OpenClaw holds it until the turn ends;
+  another ACP harness ends the turn and starts again with it. With OpenRig, the agent keeps the message
+  until the task ends and then sends it. If the agent restarts first, the message is lost and must be sent
+  again.
 - **Approvals and questions** appear in the chat with their choices. Tap one to answer. An answer from someone
   without the right is refused, with the reason. A secret answer is taken only in a chat of you and the agent
   alone.
 - **To stop it,** tap **Stop** while it works. **New session**, in its session controls, starts over with an
   empty context. The session settings also hold what the harness offers, such as its model or mode. A message
   that starts with a slash goes to the harness as typed.
+  With OpenRig, **Stop** only ends the wait: the team goes on with the task, and its result is not sent to
+  the chat later. Messages waiting behind that task are sent next.
 - **Session titles.** When a new Codex or Claude Code session gets its first message, the driver asks the
   harness's cheapest model, in a separate call that keeps nothing, for a short title from at most the first 800
   characters of that message. Codex skips this unless it runs on OpenAI's own provider. OpenCode names its own
@@ -79,6 +83,8 @@ keys, unless you allow it.
   given at install. Someone who may approve can move a chat to another folder from its session settings; that
   starts a new session there. The `folders` setting lists where chats may go: `~` allows any folder in your
   home, `/` anywhere. Hermes and OpenClaw keep their own workspace.
+  An OpenRig team works in the folder its own file names, and moving the chat does not move the team.
+  A message sent while the team is stopped waits until it is started again.
 
 ## Its settings
 

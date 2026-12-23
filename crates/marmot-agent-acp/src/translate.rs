@@ -36,8 +36,8 @@ use agent_client_protocol_schema::v1::{
 use marmot_agent_driver::{Answer, Given, Reason, Refusal};
 use marmot_agent_events::body::{
     AnswerVia, Answered, Approval, ApprovalAnswer, Asked, Change, ChangeKind, Choice, Command,
-    Context, Effect, Error, Message, Offered, Plan, PlanEntry, PlanEntryState, Question, Reasoning,
-    Session, Setting, StartedBy, Tool, ToolKind, Turn, Usage,
+    Context, Effect, Error, Message, Notice, NoticeKind, Offered, Plan, PlanEntry, PlanEntryState,
+    Question, Reasoning, Session, Setting, StartedBy, Tool, ToolKind, Turn, Usage,
 };
 use marmot_agent_events::{AgentEvent, Body, Header, Native, State};
 use serde::Deserialize;
@@ -862,9 +862,14 @@ impl Translator {
         if (self.harness == "opencode" && t.name.as_deref() == Some("question"))
             || (self.harness == "antigravity-acp-server"
                 && t.name.as_deref() == Some("ask_question"))
+            || (self.harness == "openrig"
+                && id.contains('#')
+                && t.status != Some(ToolCallStatus::Failed))
         {
             // OpenCode's `question` and Antigravity's `ask_question` ask through a form, which
-            // becomes the one question item (rule 4 of the event model).
+            // becomes the one question item (rule 4 of the event model). So does a question of an
+            // OpenRig team, whose tool call is `<task>#<question>`; it is shown only when it fails,
+            // to say that the answer was not recorded.
             return;
         }
         if self.harness == "cursor"
@@ -908,16 +913,7 @@ impl Translator {
                 .map(str::to_string)
         };
         let content = t.content.as_deref().unwrap_or_default();
-        let texts: Vec<&str> = content
-            .iter()
-            .filter_map(|c| match c {
-                ToolCallContent::Content(c) => match &c.content {
-                    ContentBlock::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
+        let texts = texts(content);
         let output = (!texts.is_empty()).then(|| texts.join("\n"));
         let path = t
             .locations
@@ -1251,6 +1247,20 @@ impl Translator {
                     None => format!("{}:{}", show(self.turn.as_deref()), id_text(id)),
                 };
                 let item = self.fresh("question", &named, &key);
+                // OpenRig names who asks in the message only, and why in the tool call only.
+                if self.harness == "openrig"
+                    && let ElicitationScope::Session(scope) = &form.scope
+                    && let Some(q) = questions.first_mut()
+                {
+                    let why = scope
+                        .tool_call_id
+                        .as_ref()
+                        .and_then(|t| self.tools.get(t.0.as_ref()))
+                        .and_then(|t| t.content.as_deref())
+                        .map(texts)
+                        .unwrap_or_default();
+                    q.text = [vec![p.message.as_str()], why].concat().join("\n\n");
+                }
                 let text = questions
                     .first()
                     .map_or_else(|| p.message.clone(), |q| q.text.clone());
@@ -1387,19 +1397,40 @@ impl Translator {
             let item = format!("error:{}:{}", show(owner.0.as_deref()), id_text(m.id));
             let message = reply.message.unwrap_or_default();
             let kind = format!("error response to {shown}");
-            let body = Body::Error(Error {
+            let mut body = Body::Error(Error {
                 request: method.clone(),
                 code: reply.code,
                 will_retry: None,
             });
+            let (mut state, mut title, mut text) = (
+                State::Failed,
+                "The agent refused a request",
+                message.as_str(),
+            );
+            if self.harness == "openrig"
+                && method.as_deref() == Some("session/load")
+                && reply.code == Some(-32602)
+            {
+                // OpenRig has no task of this session: it never had one, or OpenRig erased them.
+                // The driver starts a new session, and the chat is told (D-174, D-216).
+                body = Body::Notice(Notice {
+                    kind: NoticeKind::Warning,
+                    duration_ms: None,
+                    reason: None,
+                    liveness: None,
+                });
+                state = State::Done;
+                title = "OpenRig has no tasks from this conversation";
+                text = "A new one starts with this message.";
+            }
             self.emit_owned(
                 out,
                 owner,
                 &item,
                 body,
-                State::Failed,
-                "The agent refused a request",
-                &message,
+                state,
+                title,
+                text,
                 Some(native(&kind, error.get())),
             );
             self.later_requests.retain(|r| *r != id);
@@ -2033,6 +2064,20 @@ fn id_text(id: Option<&RawValue>) -> String {
         Some(_) => id.map_or_else(|| "None".into(), |id| id.get().to_string()),
         None => "None".into(),
     }
+}
+
+/// The texts a tool call holds.
+fn texts(content: &[ToolCallContent]) -> Vec<&str> {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            ToolCallContent::Content(c) => match &c.content {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

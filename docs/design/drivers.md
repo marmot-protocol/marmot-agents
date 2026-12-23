@@ -55,6 +55,7 @@ It does not decide who is allowed to do anything, and it does not touch Marmot. 
 | Claude Code | Native | TypeScript | The Claude Agent SDK | `@anthropic-ai/claude-agent-sdk` |
 | Cursor | ACP | Rust | `cursor-agent acp` | `agent-client-protocol` ([D-080](../decisions.md#d-080-cursor-is-driven-through-acp)) |
 | Antigravity | ACP, with a small Antigravity flavour | Rust | `agy acp` | `agent-client-protocol` ([D-170](../decisions.md#d-170-google-antigravity-cli-is-driven-through-acp)) |
+| OpenRig | ACP, with a small OpenRig flavour | Rust | `rig acp serve --to MEMBER@TEAM` | `agent-client-protocol` ([D-216](../decisions.md#d-216-openrig-is-driven-through-acp-and-a-message-during-a-turn-waits-in-the-driver)) |
 | Hermes | Channel plugin | Python | Hermes's platform plugin interface | Hermes itself |
 | OpenClaw | Channel plugin | TypeScript | OpenClaw's channel plugin interface | OpenClaw itself |
 
@@ -463,9 +464,9 @@ images up to 5 MiB go inline, and other files are named by path in the prompt fo
 
 Built into the core, in [`crates/marmot-agent-acp`](../../crates/marmot-agent-acp), with the same two halves as
 the Codex driver. It reads ACP with the official types (`agent-client-protocol-schema`). The translator turns one
-chat's ACP session into agent events and is tested against the OpenCode, Goose, Cursor and Antigravity recordings; the
-transport runs one agent process for every chat of an agent, routes each message to the chat whose session it
-names, and is tested against a stand-in agent. What each agent sends is in
+chat's ACP session into agent events and is tested against the OpenCode, Goose, Cursor, Antigravity and OpenRig
+recordings; the transport runs one agent process for every chat of an agent, routes each message to the chat whose
+session it names, and is tested against a stand-in agent. What each agent sends is in
 [`reference/harness-messages.md`](../reference/harness-messages.md#acp-opencode).
 
 The core is started with an `[acp]` section in place of `[codex]`:
@@ -501,9 +502,15 @@ cwd = "/home/me/work"
   in `MODEL_BASE_URL` and `MODEL_NAME` in its environment; neither has a default ([D-100](../decisions.md#d-100-the-installers-defaults)).
   Goose runs in its own default mode, `auto`, which asks nothing; `GOOSE_MODE=approve` makes it ask in the chat
   before every tool call.
+- **OpenRig runs as `rig acp serve --to MEMBER@TEAM`** and speaks ACP v1 on stdio. Its daemon and the team
+  must be running. The receiving member is part of the command, so it is kept in the agent's own settings.
+  The team works in the folder its own file names; the `cwd` in the ACP session is only a label.
+  `session/cancel` ends only the wait: the team goes on with the task, and OpenRig does not send that
+  task's result later.
 - **A prompt** starts the chat's session if it has none (`session/new`), or takes up the one the core names
   ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)) with `session/resume` when the
-  agent offers it and `session/load` otherwise; what `session/load` replays is not sent again. Goose, after taking up a
+  agent offers it and `session/load` otherwise; what `session/load` replays is not sent again. OpenRig
+  cannot load a session it has no tasks of, so a new one takes its place and the chat is told. Goose, after taking up a
   session, carries on by itself with the turn a crash cut off, says so in `_meta.goose.activeRunId`, and
   refuses a prompt until it clears it; before every prompt, the driver cancels such a run, answers what it
   asks meanwhile as cancelled, and holds the prompt until Goose clears it, since a restart closes the turn
@@ -520,8 +527,11 @@ cwd = "/home/me/work"
   or later it is sent as a second `session/prompt`, without waiting for the reply, and the turn goes on under
   the new request (D-213). It goes the first way only if the agent did not take it, if it is a slash command,
   if the turn is being stopped, or, for Antigravity, if a permission or question is open (it refuses a prompt
-  then). **New
-  session** sends `session/new`, only when no turn is running. **`set`** sends `session/set_config_option`, and is settled by its reply, even one that changed nothing.
+  then).
+  For OpenRig, the driver keeps each message and prompts with it, in order, when the turn ends (`queue`).
+  Stop ends only the turn it names, so the next kept message goes then
+  ([D-216](../decisions.md#d-216-openrig-is-driven-through-acp-and-a-message-during-a-turn-waits-in-the-driver)).
+  **New session** sends `session/new`, only when no turn is running. **`set`** sends `session/set_config_option`, and is settled by its reply, even one that changed nothing.
 - **Item ids** of tools, approvals and questions name the session as well as the agent's tool-call id, which
   is the agent's own for one session; so an answer can only reach the chat whose request it names.
 - **Writing**: each message goes whole to a task that writes it, so a call the core abandons never leaves
@@ -570,7 +580,8 @@ Its capabilities: it can interrupt; a message during a turn restarts it, or join
 announces steering, as OpenCode does
 ([D-186](../decisions.md#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)),
 or is Antigravity 1.5.28 or later, which takes a second `session/prompt` into the running turn
-([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)); the core names the sessions, which
+([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)),
+or is OpenRig, for which the driver holds it until the turn ends (`queue`); the core names the sessions, which
 can be resumed when the agent can load or resume them; approvals come to the chat; no approval commands. It
 takes any file (`files_in` is `any`, [D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)): images up to
 5 MiB go inline when the agent says it takes images, and other files go as `resource_link` blocks.

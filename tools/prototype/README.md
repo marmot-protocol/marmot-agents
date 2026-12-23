@@ -19,7 +19,7 @@ python3 tools/prototype/translate.py fixtures/recordings/claude/question.jsonl
 python3 tools/prototype/translate.py --check fixtures/recordings/codex fixtures/recordings/claude \
     fixtures/recordings/hermes fixtures/recordings/openclaw fixtures/recordings/acp/opencode \
     fixtures/recordings/acp/goose fixtures/recordings/acp/cursor fixtures/recordings/acp/antigravity \
-    fixtures/recordings/pi
+    fixtures/recordings/acp/openrig fixtures/recordings/pi
 ```
 
 It has a translator for each harness that has recordings: Codex, Claude Code, Hermes, OpenClaw, Pi, and
