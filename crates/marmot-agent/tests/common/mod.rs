@@ -22,7 +22,7 @@ use marmot_app::{
 };
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -178,10 +178,11 @@ impl World {
         Self::on_blossom(settings, None).await
     }
 
-    /// As [`World::new`], with a Blossom server that holds each file it is sent until the
-    /// [`HeldUploads`] given with it lets it through.
+    /// As [`World::new`], with a Blossom server that holds each file it is sent once
+    /// [`HeldUploads::hold`] is called, until the [`HeldUploads`] given with it lets it through.
     pub async fn with_held_files(settings: &str) -> (Self, Arc<HeldUploads>) {
         let held = Arc::new(HeldUploads {
+            holding: AtomicBool::new(false),
             started: AtomicUsize::new(0),
             through: tokio::sync::Semaphore::new(0),
         });
@@ -451,17 +452,26 @@ pub async fn relay() -> nostr_relay_builder::LocalRelay {
     }
 }
 
-/// A stand-in Blossom server's hold on the files it is sent: each is held until the test lets it
-/// through, so that a test can act while an upload is under way however slow the machine is.
+/// A stand-in Blossom server's hold on the files it is sent: once [`HeldUploads::hold`] is called,
+/// each upload is held until the test lets it through, so that a test can act while an upload is
+/// under way however slow the machine is.
 pub struct HeldUploads {
-    /// Files sent to the server so far, through or still held.
+    /// Whether uploads are held: starts off so group setup (which uploads post-quantum ratchet
+    /// trees to the same Blossom server) finishes before the test holds file uploads.
+    holding: AtomicBool,
+    /// Held files sent to the server so far, through or still held.
     started: AtomicUsize,
     /// Files let through.
     through: tokio::sync::Semaphore,
 }
 
 impl HeldUploads {
-    /// How many files have been sent to the server.
+    /// Starts holding subsequent uploads until [`HeldUploads::release`] lets them through.
+    pub fn hold(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+    }
+
+    /// How many held files have been sent to the server.
     pub fn started(&self) -> usize {
         self.started.load(Ordering::SeqCst)
     }
@@ -472,6 +482,9 @@ impl HeldUploads {
     }
 
     async fn take(&self) {
+        if !self.holding.load(Ordering::SeqCst) {
+            return;
+        }
         self.started.fetch_add(1, Ordering::SeqCst);
         self.through.acquire().await.expect("never closed").forget();
     }
@@ -536,7 +549,7 @@ pub async fn blossom(held: Option<Arc<HeldUploads>>) -> String {
                         blobs.lock().unwrap().insert(hash, body);
                         (201, "application/json", descriptor.to_string().into_bytes())
                     }
-                    "GET" => {
+                    "GET" | "HEAD" => {
                         let hash = path.trim_start_matches('/').split('.').next().unwrap_or("");
                         match blobs.lock().unwrap().get(hash) {
                             Some(blob) => (200, "application/octet-stream", blob.clone()),
@@ -550,7 +563,9 @@ pub async fn blossom(held: Option<Arc<HeldUploads>>) -> String {
                     reply.len()
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(&reply).await;
+                if method != "HEAD" {
+                    let _ = stream.write_all(&reply).await;
+                }
             });
         }
     });
