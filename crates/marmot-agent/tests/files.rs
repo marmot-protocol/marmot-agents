@@ -272,6 +272,7 @@ async fn a_slow_upload_holds_up_nothing_else() {
         .await
         .unwrap();
     let hex = world.joined(&group).await;
+    uploads.hold();
     let chat = Chat {
         world: &world,
         group: group.clone(),
