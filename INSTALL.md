@@ -108,7 +108,7 @@ beside it:
 
 First ask the user for what the plan needs:
 
-- **The folder the agent works in** (`--cwd`). Not for Hermes and OpenClaw, nor for an update, unless the
+- **The folder the agent works in** (`--cwd`). Not for Hermes, OpenClaw and OpenRig, nor for an update, unless the
   user wants to change it.
 - **The row's choices**: Goose's mode, Goose or Pi with or without `--container`, which Hermes or OpenClaw.
 - **The checkout's folder**, which must not exist yet. Suggest `~/src/marmot-agents-SHORT`, SHORT being the

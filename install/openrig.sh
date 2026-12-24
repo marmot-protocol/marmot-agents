@@ -68,6 +68,13 @@ check_receiver() {
 
 harness_prepare() { :; }
 
+# The start script talks to the OpenRig checked above too, whatever the shell that runs it names:
+# OpenRig takes an empty value as none.
+harness_env() {
+    say "OPENRIG_URL="
+    say "OPENRIG_HOME="
+}
+
 harness_settings() {
     say "[acp]"
     say "name = \"openrig\""

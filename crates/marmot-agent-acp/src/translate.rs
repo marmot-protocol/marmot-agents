@@ -36,8 +36,8 @@ use agent_client_protocol_schema::v1::{
 use marmot_agent_driver::{Answer, Given, Reason, Refusal};
 use marmot_agent_events::body::{
     AnswerVia, Answered, Approval, ApprovalAnswer, Asked, Change, ChangeKind, Choice, Command,
-    Context, Effect, Error, Message, Notice, NoticeKind, Offered, Plan, PlanEntry, PlanEntryState,
-    Question, Reasoning, Session, Setting, StartedBy, Tool, ToolKind, Turn, Usage,
+    Context, Effect, Error, Message, Offered, Plan, PlanEntry, PlanEntryState, Question, Reasoning,
+    Session, Setting, StartedBy, Tool, ToolKind, Turn, Usage,
 };
 use marmot_agent_events::{AgentEvent, Body, Header, Native, State};
 use serde::Deserialize;
@@ -1397,29 +1397,19 @@ impl Translator {
             let item = format!("error:{}:{}", show(owner.0.as_deref()), id_text(m.id));
             let message = reply.message.unwrap_or_default();
             let kind = format!("error response to {shown}");
-            let mut body = Body::Error(Error {
+            let body = Body::Error(Error {
                 request: method.clone(),
                 code: reply.code,
                 will_retry: None,
             });
-            let (mut state, mut title, mut text) = (
-                State::Failed,
-                "The agent refused a request",
-                message.as_str(),
-            );
+            let (mut title, mut text) = ("The agent refused a request", message.as_str());
             if self.harness == "openrig"
                 && method.as_deref() == Some("session/load")
                 && reply.code == Some(-32602)
             {
                 // OpenRig has no task of this session: it never had one, or OpenRig erased them.
-                // The driver starts a new session, and the chat is told (D-174, D-216).
-                body = Body::Notice(Notice {
-                    kind: NoticeKind::Warning,
-                    duration_ms: None,
-                    reason: None,
-                    liveness: None,
-                });
-                state = State::Done;
+                // The driver starts a new session. It stays an error, which every chat is sent, where a
+                // notice would go only to those with full activity (D-136, D-174, D-216).
                 title = "OpenRig has no tasks from this conversation";
                 text = "A new one starts with this message.";
             }
@@ -1428,7 +1418,7 @@ impl Translator {
                 owner,
                 &item,
                 body,
-                state,
+                State::Failed,
                 title,
                 text,
                 Some(native(&kind, error.get())),

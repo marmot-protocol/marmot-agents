@@ -1373,6 +1373,19 @@ class Install(unittest.TestCase):
         result = m.run("openrig", *args, "--to", "dev-build@shop")
         self.assertNotIn("not running", result.stderr)
         self.assertIn('"serve", "--to", "dev-build@shop"]', settings.read_text())
+        # The start script's OpenRig is the one checked here, not one the shell names.
+        env = (settings.parent / "service.env").read_text()
+        self.assertIn("OPENRIG_URL=''\nOPENRIG_HOME=''\n", env)
+        # A member written into the settings by hand stays, unless another is given: then the run stops,
+        # also for the member the agent was installed with.
+        edited = settings.read_text().replace("dev-build@shop", "dev-review@shop")
+        settings.write_text(edited)
+        result = m.run("openrig", *args, "--to", "dev-build@shop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("write dev-build@shop there yourself", result.stderr)
+        self.assertEqual(settings.read_text(), edited)
+        m.run("openrig", *args, "--to", "dev-review@shop")
+        self.assertEqual(settings.read_text(), edited)
 
     def test_an_older_harness_is_named(self):
         m = Machine(self)

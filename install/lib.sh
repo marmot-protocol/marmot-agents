@@ -2702,7 +2702,7 @@ plan_settings_update() {
             SET_OLD=$(toml_str "$old") SET_NEW=$(toml_str "$MODEL_KEY")
         fi
     fi
-    if [ -n "$TO_GIVEN" ] && [ "$(saved_choice TO)" != "$TO" ]; then
+    if [ -n "$TO_GIVEN" ] && ! grep -qF -- "\"--to\", $(toml_str "$TO")" "$MA_SETTINGS"; then
         old="\"--to\", $(toml_str "$(saved_choice TO)")"
         grep -qF -- "$old" "$MA_SETTINGS" ||
             die "$MA_SETTINGS does not name the team member the agent was installed with: write $TO there yourself"

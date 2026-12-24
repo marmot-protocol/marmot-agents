@@ -1781,14 +1781,14 @@ class Acp(Translator):
             err = m["error"] or {}
             if method == "session/load":
                 self.loading = None
-            shown = ("error", "failed", "The agent refused a request", err.get("message", ""),
-                     {"request": method, "code": err.get("code")})
+            title, text = "The agent refused a request", err.get("message", "")
             if self.harness == "openrig" and method == "session/load" and err.get("code") == -32602:
                 # OpenRig has no task of this session: it never had one, or OpenRig erased them.
-                # The driver starts a new session, and the chat is told (D-174, D-216).
-                shown = ("notice", "done", "OpenRig has no tasks from this conversation",
-                         "A new one starts with this message.", {"kind": "warning"})
-            ev = self.emit(f"error:{owner[0]}:{m.get('id')}", *shown, f"error response to {method}", err, owner=owner)
+                # The driver starts a new session. It stays an error, which every chat is sent, where a
+                # notice would go only to those with full activity (D-136, D-174, D-216).
+                title, text = "OpenRig has no tasks from this conversation", "A new one starts with this message."
+            ev = self.emit(f"error:{owner[0]}:{m.get('id')}", "error", "failed", title, text,
+                           {"request": method, "code": err.get("code")}, f"error response to {method}", err, owner=owner)
             self.later_requests = [r for r in self.later_requests if r != m.get("id")]
             if method == "session/prompt" and m.get("id") == self.turn_request:
                 self.end_turn("failed", err.get("message", ""), {}, f"error response to {method}", err)

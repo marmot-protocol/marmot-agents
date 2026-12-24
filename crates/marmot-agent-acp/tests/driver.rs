@@ -233,6 +233,10 @@ async fn an_approval_is_answered_and_an_interrupt_settled_by_the_turn_ending() {
 
 /// A stand-in over a pipe that holds only `buffer` bytes, so a write can be left waiting.
 async fn connected_with(buffer: usize) -> (Acp, Stand) {
+    connected_as("Stand In", buffer).await
+}
+
+async fn connected_as(name: &'static str, buffer: usize) -> (Acp, Stand) {
     let (driver_side, stand_side) = tokio::io::duplex(buffer);
     let (read, write) = tokio::io::split(stand_side);
     let mut stand = Stand {
@@ -243,7 +247,7 @@ async fn connected_with(buffer: usize) -> (Acp, Stand) {
     let greeting = tokio::spawn(async move {
         let hello = stand.next().await;
         let agent = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true},
-                           "agentInfo": {"name": "Stand In", "version": "1.0.0"}});
+                           "agentInfo": {"name": name, "version": "1.0.0"}});
         stand.reply(&hello, agent).await;
         stand
     });
@@ -1363,6 +1367,46 @@ async fn openrig_is_sent_a_held_message_after_a_stop() {
     agent.await.unwrap();
 }
 
+/// A held message goes out while the driver reads, with nobody waiting for it. If OpenRig has stopped
+/// reading by then, Stop ends the connection, as for any turn that hangs, and the turn with it.
+#[tokio::test]
+async fn a_stop_ends_a_held_message_openrig_never_reads() {
+    let (mut acp, mut stand) = connected_as("openrig", 1024).await;
+    acp.set_patience(Duration::from_millis(200));
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let first = stand.next().await;
+        (stand, first)
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    let mut long = prompt_in("c-1", "m-2", None);
+    long.text = "x".repeat(4096);
+    acp.prompt(long).await.unwrap();
+    let (mut stand, first) = agent.await.unwrap();
+    stand.reply(&first, json!({"stopReason": "end_turn"})).await;
+    assert_eq!(turn_ended(&mut acp).await.prompts, vec!["m-1".into()]);
+    let turn = loop {
+        let header = event(&mut acp).await.event.header().clone();
+        if header.state == State::Running
+            && let Some(turn) = header.turn
+        {
+            break turn;
+        }
+    };
+    let stop = Control {
+        request: RequestId::from("r-1"),
+        by: person(),
+        action: Action::Interrupt {
+            turn,
+            subagent: None,
+        },
+    };
+    assert!(acp.control(stop).await.is_err());
+    assert_eq!(turn_ended(&mut acp).await.prompts, vec!["m-2".into()]);
+    assert!(acp.next_event().await.is_none(), "the connection has ended");
+}
+
 /// When OpenRig's process ends, the interrupted turn names the messages it was holding too, so
 /// none of them looks as if it is still to come.
 #[tokio::test]
@@ -1410,7 +1454,8 @@ async fn a_session_openrig_does_not_have_is_replaced_by_a_new_one() {
     while seen.len() < 4 {
         seen.push(event(&mut acp).await);
     }
-    assert!(matches!(seen[0].event.body(), Body::Notice(_)));
+    // An error, since a chat without full activity is not sent a notice that settles nothing.
+    assert!(matches!(seen[0].event.body(), Body::Error(_)));
     let said = &seen[0].event.header().title;
     assert_eq!(said, "OpenRig has no tasks from this conversation");
     assert!(matches!(seen[1].event.body(), Body::Session(_)));
