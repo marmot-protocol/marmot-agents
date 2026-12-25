@@ -730,6 +730,11 @@ a rerun passes. To fix a flake, start from the named test and the job's log, mak
 load (many copies at once, or the process stopped for a moment again and again), and fix what it waits on, not its
 timeout.
 
+A test that the issue names does not freeze `master` when it fails in hourly `canary`: the bisect agent starts up to
+three more runs of the commit and names the test on the canary issue
+([D-217](../decisions.md#d-217-known-flaky-tests-do-not-freeze-master)). A flaky test that it does not name yet still
+does. Rerun the failed jobs of the run it failed in, not a new run, and the tracker names it from then on.
+
 ## In what order
 
 1. **Fix what is known**, each with its failing test first. This also starts the "sends that survive a crash"

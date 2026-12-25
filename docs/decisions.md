@@ -3932,6 +3932,10 @@ to watch completed `.github/workflows/canary.yml` runs on `master`:
   `canary.yml` run genuinely advances `canary` to cover `master` (ignoring skipped runs), the agent
   automatically resets `tree-state` back to `"green"`.
 
+Replaced in part by [D-217](#d-217-known-flaky-tests-do-not-freeze-master): a run in which only known flaky
+tests failed does not lead to Meltdown Mode, also when the `canary` baseline is broken. It is tried again, up to a
+limit. Every other failure is handled as above.
+
 **Why.** Moving team pull requests onto a fast gate (Phase 3) requires an always-on automated safety net
 that isolates deterministic regressions by revert-only bisection, avoids reverting on flakes or infra blips,
 and freezes `master` loudly rather than silently piling commits onto a broken tree (Phase 2 of #222).
@@ -5253,3 +5257,40 @@ a short 2–6 word topic in the user's language with no quotes, punctuation, pat
 flags confirmed that headless SDK `query()` sessions do not emit `system / session_title_changed`
 automatically. A separate ephemeral one-shot call gives both harnesses automatic titles without injecting
 synthetic tools or prompt instructions into the user's thread ([D-214](#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)).
+
+## D-217 Known flaky tests do not freeze `master`
+
+Decided 2026-12-24 by the project owner. Replaces part of
+[D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode).
+
+**Decision.** When only known flaky tests failed in a canary run, the bisect agent starts another run, names the
+tests on the canary issue, and leaves `tree-state` as it is. Every other failure freezes `master` as before.
+
+- **A known flaky test** is one that the open "Flaky job tracker" names in the same job, whichever workflow it
+  flaked in. The agent reads which tests failed from the run's JUnit results, as the tracker does
+  ([D-171](#d-171-the-flaky-tracker-names-individual-tests-from-machine-readable-junit-results)). A test that is
+  not on the tracker is a new failure, also in a job that has flaky tests. When the names cannot be read, the
+  agent goes by the job, as before.
+- **The agent runs the job locally first**, as before. When it fails on the new commit and passes on the last good
+  one, the break is real, and the agent bisects and reverts it. No other local result freezes `master`. That
+  includes a broken baseline: a job that fails on the last good commit too says nothing about the new one.
+- **The limit is four such runs of one commit**, the first and three more. After the fourth the agent says on the
+  canary issue that it stops. It counts these runs apart, so they do not use up the one retry that another failure
+  of the commit gets.
+- **After that, nothing tries the commit again.** `canary.yml` skips a commit that failed twice, unless it is
+  started with `force`, as the agent does ([D-163](#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches)).
+  Until a run passes, `canary` stays at the last good commit, and with it the nightly run and the release
+  candidates ([D-164](#d-164-nightly-verification-runs-against-the-verified-canary-branch),
+  [D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)). The hourly run
+  tries the next commit on `master`.
+
+**Why.** A known flaky test says nothing about the commit, and a frozen `master` stops everybody. On 2026-12-25 a
+commit that changed only the agents' skills failed two canary runs, each on another known flaky test. The job also
+failed locally on the last good commit, so the agent froze `master` at once. The next run passed. Up to that day,
+two of six further tries after a flaky failure failed again. At that rate, one flaky failure in 27 is followed by
+three more. A run takes about 11 minutes.
+
+**Limits.** The tracker still counts only a job that failed and then passed within the same run
+([D-143](#d-143-one-issue-tracks-the-ci-jobs-that-flake)). A flaky test that it does not name yet freezes `master`
+as before. To have it counted, rerun the failed jobs of that run instead of starting a new run. A test that was
+fixed stays known until the tracker is closed, which starts a new count.

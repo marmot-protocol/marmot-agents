@@ -587,8 +587,8 @@ def record_test(state, workflow, run, job, test_name):
     _bump_entry(entry, when, event, latest)
 
 
-def _failed_tests_for_job(github, run_artifacts, run_id, job):
-    """Fetch and parse the JUnit artifact for one flaky job attempt; empty list on any fallback."""
+def failed_tests_for_job(github, run_artifacts, run_id, job):
+    """Fetch and parse the JUnit artifact for one failed job attempt; empty list on any fallback."""
     wanted = artifact_name(job["name"], job.get("run_attempt", 1))
     matches = [a for a in run_artifacts
                if isinstance(a, dict) and a.get("name") == wanted and not a.get("expired")]
@@ -674,7 +674,7 @@ def collect(github, state, since, trusted, repo, workflows=WORKFLOWS):
                 record(state, workflow, run, job, trusted)
                 counted.add(job["id"])
                 if run_artifacts and job["name"] in trusted_jobs:
-                    failed_tests = _failed_tests_for_job(github, run_artifacts, run["id"], job)
+                    failed_tests = failed_tests_for_job(github, run_artifacts, run["id"], job)
                     if len(failed_tests) > MAX_TESTS_PER_ATTEMPT:
                         print(f"warning: skipping {len(failed_tests)} failed tests for run "
                               f"{run['id']} job {job['id']} (exceeds cap {MAX_TESTS_PER_ATTEMPT})",
