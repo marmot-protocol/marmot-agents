@@ -2045,6 +2045,28 @@ fn the_saved_state_number_moves_with_a_change() {
     assert_ne!(talk.saved_state(), before, "a new item is a change");
 }
 
+// Contract (#469, #461): what the core does again when nothing is new, for every chat after a
+// change of one group and on each tick with the update check off, leaves the state number as it
+// is, so no save makes the state again. Someone who may prompt joining moves it. Regression: a
+// write of what is there already, which counts as a change.
+#[test]
+fn doing_again_what_changes_nothing_leaves_the_saved_state_number() {
+    let mut talk = conversation(Saved::default());
+    let g = group().group;
+    let read_again = |talk: &mut Conversation, members: &[&str]| {
+        talk.members_now(&g, None);
+        talk.chat_members(&g, keys(members)).len()
+    };
+    assert_eq!(read_again(&mut talk, &[AGENT, OWNER]), 1, "its first item");
+    let before = talk.saved_state();
+    assert_eq!(read_again(&mut talk, &[AGENT, OWNER]), 0);
+    assert_eq!(talk.saved_state(), before, "the same members");
+    talk.forget_releases();
+    assert_eq!(talk.saved_state(), before, "no release to forget");
+    assert_eq!(read_again(&mut talk, &[AGENT, OWNER, FRIEND]), 1);
+    assert_ne!(talk.saved_state(), before, "someone who may prompt joined");
+}
+
 // A state file from before kept finished items whole: they are made small as the conversation
 // starts, so its first save is small too, and what the core goes by is as it was. An item left
 // open is closed by the restart with all it showed (D-070).
@@ -3750,7 +3772,7 @@ fn a_restart_sends_the_session_item_again_only_when_the_settings_changed() {
 }
 
 // D-175: a chat the agent was in before this core, with a session, has that session's item
-// edited to show the rights, and is sent no second one.
+// edited to show the rights, and is sent no second one, also once that session has ended.
 #[test]
 fn a_chat_from_before_has_its_session_item_edited() {
     let (mut talk, prompt) = started();
@@ -3760,12 +3782,19 @@ fn a_chat_from_before_has_its_session_item_edited() {
     before.as_object_mut().unwrap().remove("current");
     let mut talk = conversation(serde_json::from_value(before).unwrap());
     let g = GroupKey::from("g-direct");
-    let (_, _, edit) = the_item(&mut talk, |t| t.chat_members(&g, keys(&[AGENT, OWNER])));
+    let (_, key, edit) = the_item(&mut talk, |t| t.chat_members(&g, keys(&[AGENT, OWNER])));
     assert_eq!(
         (edit.first.clone(), edit.version),
         (Some(EventKey::from("es")), 2)
     );
     assert!(session_of(&edit).rights.is_some());
+    talk.sent(&key, EventKey::from("es2"));
+    let ended = event("s", State::Done, Body::Session(session_item(false)));
+    sent(&mut talk, &prompt.chat.id.0, ended, "es3");
+    let (_, again, edit) = the_item(&mut talk, |t| {
+        t.chat_members(&g, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    assert_eq!((again, edit.first), (key, Some(EventKey::from("es"))));
 }
 
 // D-175: a member that sent a session item is an agent. Its messages are not prompts, even with

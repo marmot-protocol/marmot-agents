@@ -61,11 +61,20 @@ enum Members {
 
 struct MdkState {
     members: Members,
+    /// The agent's other chats, each with who is in it.
+    others: Vec<(GroupKey, Members)>,
     /// Answers and controls stored in the chat, each read as the one at its place, from 1.
     asked: Vec<HeardRequest>,
     status_busy: bool,
-    sent: Vec<(EventKey, Sending)>,
+    sent: Vec<(GroupKey, EventKey, Sending)>,
     next_event: u64,
+}
+
+impl MdkState {
+    fn members_of(&self, group: &GroupKey) -> &Members {
+        (self.others.iter().find(|(other, _)| other == group))
+            .map_or(&self.members, |(_, members)| members)
+    }
 }
 
 #[derive(Clone)]
@@ -75,6 +84,7 @@ impl Mdk {
     fn new(members: Members) -> Self {
         Self(Arc::new(Mutex::new(MdkState {
             members,
+            others: Vec::new(),
             asked: Vec::new(),
             status_busy: false,
             sent: Vec::new(),
@@ -89,7 +99,7 @@ impl Mdk {
     /// Every status notice sent, with its event id, version, edit target, state, text, and liveness.
     fn statuses(&self) -> Vec<(EventKey, u64, Option<EventKey>, State, String, Liveness)> {
         (self.0.lock().unwrap().sent.iter())
-            .filter_map(|(event, sending)| {
+            .filter_map(|(_, event, sending)| {
                 let Sending::Item { item, .. } = sending else {
                     return None;
                 };
@@ -132,6 +142,22 @@ impl Mdk {
             })
             .collect()
     }
+
+    /// What each session item sent to `group` showed the update check as, in order: `None` for
+    /// one without that setting.
+    fn update_checks(&self, group: &GroupKey) -> Vec<Option<String>> {
+        let mut shown = Vec::new();
+        for (to, _, sending) in &self.0.lock().unwrap().sent {
+            if to == group
+                && let Sending::Item { item, .. } = sending
+                && let Body::Session(session) = item.event.body()
+            {
+                let setting = session.settings.iter().find(|s| s.id == "update_check");
+                shown.push(setting.and_then(|s| s.value.clone()));
+            }
+        }
+        shown
+    }
 }
 
 impl Side for Mdk {
@@ -168,19 +194,21 @@ impl Side for Mdk {
     }
 
     fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-        Ok(vec![chat()])
+        let mut groups = vec![chat()];
+        groups.extend((self.0.lock().unwrap().others.iter()).map(|(other, _)| other.clone()));
+        Ok(groups)
     }
 
-    fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-        Ok(match self.0.lock().unwrap().members {
+    fn two_people(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+        Ok(match self.0.lock().unwrap().members_of(group) {
             Members::Owners => Some(vec![agent(), owner()]),
             Members::Someone => Some(vec![agent(), someone()]),
             Members::Group => None,
         })
     }
 
-    async fn members(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-        Ok(Some(match self.0.lock().unwrap().members {
+    async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+        Ok(Some(match self.0.lock().unwrap().members_of(group) {
             Members::Owners => vec![agent(), owner()],
             Members::Someone => vec![agent(), someone()],
             Members::Group => vec![agent(), owner(), someone()],
@@ -188,7 +216,11 @@ impl Side for Mdk {
     }
 
     fn stored(&self, group: &GroupKey, after: i64, _limit: usize) -> Result<Page, NotNow> {
-        let stored = self.0.lock().unwrap().asked.len() as i64;
+        let stored = if *group == chat() {
+            self.0.lock().unwrap().asked.len() as i64
+        } else {
+            0
+        };
         let messages: Vec<Message> = ((after.max(0) + 1)..=stored)
             .map(|order| Message {
                 group: group.clone(),
@@ -214,7 +246,7 @@ impl Side for Mdk {
 
     async fn send(
         &self,
-        _group: &GroupKey,
+        group: &GroupKey,
         what: &Sending,
         _token: &Token,
     ) -> Result<EventKey, SendFailed> {
@@ -230,7 +262,7 @@ impl Side for Mdk {
         }
         state.next_event += 1;
         let event = EventKey(format!("{:064x}", state.next_event));
-        state.sent.push((event.clone(), what.clone()));
+        (state.sent).push((group.clone(), event.clone(), what.clone()));
         Ok(event)
     }
 
@@ -662,6 +694,27 @@ const CHECK_ON: &str = "update_check = true\n";
 /// The core's own version, which a release is newer than or not.
 const CORE: &str = env!("CARGO_PKG_VERSION");
 
+/// The owner's `set` of the update check to `value`, in [`chat`].
+fn set_check(value: &str) -> HeardRequest {
+    HeardRequest {
+        chat: Where {
+            group: chat(),
+            name: None,
+            direct: true,
+            members: 2,
+        },
+        event: EventKey(format!("{:064x}", 0xfeed)),
+        author: owner(),
+        author_name: String::new(),
+        age_secs: 0,
+        target: None,
+        asked: Ok(Asked::Set {
+            setting: "update_check".into(),
+            value: value.into(),
+        }),
+    }
+}
+
 /// How the core's status names a newer release of `name`.
 fn update(name: &str, running: &str, newest: &str) -> Update {
     Update {
@@ -836,25 +889,7 @@ async fn turning_the_check_off_stops_one_under_way() {
     );
 
     // The owner turns it off; the next tick reads the `set`.
-    mdk.set(|s| {
-        s.asked.push(HeardRequest {
-            chat: Where {
-                group: chat(),
-                name: None,
-                direct: true,
-                members: 2,
-            },
-            event: EventKey(format!("{:064x}", 0xfeed)),
-            author: owner(),
-            author_name: String::new(),
-            age_secs: 0,
-            target: None,
-            asked: Ok(Asked::Set {
-                setting: "update_check".into(),
-                value: "off".into(),
-            }),
-        })
-    });
+    mdk.set(|s| s.asked.push(set_check("off")));
     tokio::time::sleep(Duration::from_secs(11)).await;
     open.send(true).unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -865,4 +900,35 @@ async fn turning_the_check_off_stops_one_under_way() {
         "no page after the check was turned off"
     );
     assert!(mdk.statuses().iter().all(|s| s.5.updates.is_empty()));
+}
+
+// Contract (D-210): the update check is one setting for the whole agent, so when the owner has
+// several two-person chats with it, each shows a change made in one, by the core's next tick. Who
+// is in them is read again for that: one that someone has just joined, which MDK has not announced
+// yet, is not sent the owner's setting. Regression: the other chats left at the old value, which
+// followed only because each received message had the core look at every chat (#469), or edited by
+// who was in them before.
+#[tokio::test(start_paused = true)]
+async fn the_update_check_set_in_one_of_the_owners_chats_shows_in_the_others() {
+    let mdk = Mdk::new(Members::Owners);
+    let [other, joined] = [2, 3].map(|n| GroupKey(format!("6c{n:062x}")));
+    mdk.set(|s| {
+        s.others = vec![
+            (other.clone(), Members::Owners),
+            (joined.clone(), Members::Owners),
+        ]
+    });
+    let state = tempfile::tempdir().unwrap();
+    let core = Running::start(&mdk, state.path(), false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    mdk.set(|s| {
+        s.others[1].1 = Members::Group;
+        s.asked.push(set_check("on"));
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    core.stop().await;
+    let [before, on] = ["default", "on"].map(|value| Some(value.to_string()));
+    assert_eq!(mdk.update_checks(&chat()), [before.clone(), on.clone()]);
+    assert_eq!(mdk.update_checks(&other), [before.clone(), on]);
+    assert_eq!(mdk.update_checks(&joined), [before, None]);
 }

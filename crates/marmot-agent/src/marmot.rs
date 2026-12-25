@@ -13,6 +13,7 @@ use crate::files::{Folders, Outgoing};
 use crate::groups::Listed;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use cgka_traits::GroupId;
+use cgka_traits::engine::GroupEvent;
 use marmot_account::{AccountHome, AccountSummary};
 use marmot_agent_driver::Refusal;
 use marmot_agent_events::TurnId;
@@ -1245,6 +1246,12 @@ impl Side for Marmot {
             {
                 Live::Message(Message::from(received.message))
             }
+            // MDK announces each message again among its group's events. It changes nothing about
+            // the group, and has reached the core as the message above.
+            Ok(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
+                event: GroupEvent::MessageReceived { .. },
+                ..
+            })) => Live::Other,
             Ok(
                 MarmotAppEvent::GroupJoined { account_id_hex, .. }
                 | MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
@@ -1463,6 +1470,84 @@ fn upload_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cgka_traits::engine::GroupStateChange;
+    use cgka_traits::{EpochId, MemberId, MessageId};
+
+    // Contract (#469): MDK announces each message it receives twice, as itself and among its
+    // group's events, and the second is no change of the group, which has the core look at every
+    // chat again. Every other event of a group is one, and so is a group joined (D-175, D-176).
+    // Regression: each message taken for a change of its group, or a change of one missed.
+    #[tokio::test]
+    async fn a_message_among_a_groups_events_is_no_change_of_the_group() {
+        let home = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay(home.path(), "wss://relay.invalid");
+        let side = Marmot {
+            runtime: MarmotAppRuntime::new(app.clone()),
+            app,
+            label: "agent".into(),
+            agent: PubKey::from("a9"),
+            faults: Faults::default(),
+        };
+        let group_id = GroupId::new([0x6c]);
+        let member = MemberId::new([0x5e]);
+        let of_group = |event| {
+            MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
+                account_id_hex: "a9".into(),
+                account_label: "agent".into(),
+                event,
+            })
+        };
+        let changed = |change| {
+            of_group(GroupEvent::GroupStateChanged {
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                actor: None,
+                change,
+                origin_commit_id: None,
+            })
+        };
+        let message = of_group(GroupEvent::MessageReceived {
+            group_id: group_id.clone(),
+            message_id: MessageId::new([1]),
+            sender: member.clone(),
+            sender_leaf_index: None,
+            epoch: EpochId(1),
+            payload: Vec::new(),
+            retention: None,
+            authority: None,
+            encrypted_media_secret: None,
+        });
+        let changes = [
+            changed(GroupStateChange::MemberAdded {
+                member: member.clone(),
+            }),
+            changed(GroupStateChange::MemberRemoved {
+                member: member.clone(),
+            }),
+            changed(GroupStateChange::AdminAdded { member }),
+            of_group(GroupEvent::EpochChanged {
+                group_id: group_id.clone(),
+                from: EpochId(1),
+                to: EpochId(2),
+            }),
+            MarmotAppEvent::GroupJoined {
+                account_id_hex: "a9".into(),
+                account_label: "agent".into(),
+                group_id,
+            },
+        ];
+        let (announce, mut events) = tokio::sync::broadcast::channel(1);
+        announce.send(message).unwrap();
+        assert!(matches!(side.next(&mut events).await, Live::Other));
+        for change in changes {
+            let what = format!("{change:?}");
+            announce.send(change).unwrap();
+            assert!(
+                matches!(side.next(&mut events).await, Live::Groups),
+                "{what}"
+            );
+        }
+    }
 
     // #429. A file past the old 128 MiB limit goes to MDK as the core's private copy, by its path
     // and exact size, for MDK to read a piece at a time; its bytes are never in the request.
