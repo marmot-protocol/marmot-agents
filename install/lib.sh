@@ -37,6 +37,9 @@ fi
 MA_DEFAULT_RELAYS="wss://relay.eu.whitenoise.chat
 wss://relay.us.whitenoise.chat"
 # There is no default model endpoint or model (D-100): a person brings their own.
+# How many seconds a service has to stop before systemd or launchd kills it. The core ends by itself long
+# before that, and also before the 5 seconds launchd gives a service whose file names no limit (D-220).
+MA_STOP_WAIT=30
 
 # What a harness script sets before calling `main`:
 #   HARNESS            its id, such as codex; the default agent name
@@ -1340,8 +1343,9 @@ services_stop() {
 
 # Stops a macOS LaunchAgent and waits until launchd finishes unloading it: `launchctl bootout`
 # returns before teardown finishes, so an immediate `launchctl bootstrap` can fail with EIO (5).
+# One that does not stop by itself is killed after MA_STOP_WAIT seconds, and is waited for a little longer.
 launchd_bootout() {
-    local target until=$((SECONDS + ${MA_BOOTOUT_WAIT:-10}))
+    local target until=$((SECONDS + ${MA_BOOTOUT_WAIT:-$((MA_STOP_WAIT + 5))}))
     target="gui/$(id -u)/$1"
     launchctl bootout "$target" >/dev/null 2>&1 9>&- || true
     while launchctl print "$target" >/dev/null 2>&1 9>&-; do
@@ -2179,7 +2183,7 @@ systemd_units() {
         say "# Started again however it ends, as when its harness stops, unless systemd stopped it."
         say "Restart=always"
         say "RestartSec=5"
-        say "TimeoutStopSec=30"
+        say "TimeoutStopSec=$MA_STOP_WAIT"
         say ""
         say "[Install]"
         say "WantedBy=default.target"
@@ -2198,7 +2202,7 @@ systemd_units() {
             say "WorkingDirectory=$(systemd_path "$MA_AGENT_DIR")"
             say "Restart=always"
             say "RestartSec=5"
-            say "TimeoutStopSec=30"
+            say "TimeoutStopSec=$MA_STOP_WAIT"
             say ""
             say "[Install]"
             say "WantedBy=$MA_UNIT.service"
@@ -2222,6 +2226,7 @@ launchd_plist() {
     say '    <key>RunAtLoad</key><true/>'
     say '    <key>KeepAlive</key><true/>'
     say '    <key>ThrottleInterval</key><integer>10</integer>'
+    say "    <key>ExitTimeOut</key><integer>$MA_STOP_WAIT</integer>"
     say "    <key>StandardOutPath</key><string>$(xml_escape "$log")</string>"
     say "    <key>StandardErrorPath</key><string>$(xml_escape "$log")</string>"
     say '</dict>'

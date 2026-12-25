@@ -19,6 +19,7 @@ use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::run::{Core, Prepared, Store, serve};
 use marmot_agent::socket::Endpoint;
+use marmot_agent::stop::Stop;
 use marmot_agent_acp::Acp;
 use marmot_agent_codex::Codex;
 use marmot_agent_pi::Pi;
@@ -65,7 +66,21 @@ fn main() -> ExitCode {
     };
     let outcome = match command.as_str() {
         "init" => runtime.block_on(init(&config)),
-        "run" => runtime.block_on(run(&config)),
+        "run" => {
+            // Listen for SIGTERM first, so a service manager's stop during start-up is heard too.
+            let stop = {
+                let _context = runtime.enter();
+                Stop::listen()
+            };
+            let ran = runtime.block_on(run(&config, &stop));
+            // Why it failed is said first: the program may end with its runtime.
+            if let Err(why) = &ran {
+                let _ = fail(why);
+            }
+            let status = u8::from(ran.is_err());
+            stop.end(runtime, status);
+            return ExitCode::from(status);
+        }
         "groups" => runtime.block_on(groups(&config)),
         _ => return usage(),
     };
@@ -144,17 +159,18 @@ async fn groups(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-async fn run(config: &Config) -> Result<(), String> {
-    // Listen for SIGTERM first, so a service manager's stop during start-up is heard too, and
-    // ends start-up: a harness that is slow to start is not waited for.
-    let mut stop = Box::pin(stopped());
+/// Runs the agent until it is asked to stop or its harness ends. A stop ends start-up too, so an
+/// MDK or a harness that is slow to start is not waited for, and it ends MDK in the time it has
+/// left (D-220).
+async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
     let (home, app, runtime) = marmot::open(config)?;
     let account = marmot::identity(&home)?;
     // Subscribe before starting, so what MDK delivers while it starts is not missed, and before
     // the harness starts, so what arrives while it starts is not taken as history.
     let live = marmot::subscribe(&runtime);
-    let Some(started) = unless_stopped(&mut stop, runtime.start()).await else {
-        runtime.shutdown().await;
+    let Some(started) = stop.unless_asked(runtime.start()).await else {
+        stop.shut_down(async move { runtime.shutdown().await })
+            .await;
         return Ok(());
     };
     started.map_err(|_| "MDK could not start the account")?;
@@ -169,12 +185,12 @@ async fn run(config: &Config) -> Result<(), String> {
     let ran = match (&config.codex, &config.acp, config.pi_setup()) {
         (Some(codex), _, _) => {
             let setup = config.setup().map_err(|e| e.to_string())?;
-            match unless_stopped(&mut stop, Codex::start(&codex.program, setup)).await {
+            match (stop.unless_asked(Codex::start(&codex.program, setup))).await {
                 Some(driver) => {
                     let driver = driver.map_err(|_| "Codex could not be started")?;
                     let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
                     ready();
-                    core.run(live, stop).await
+                    core.run(live, stop.asked()).await
                 }
                 None => Ok(()),
             }
@@ -188,22 +204,22 @@ async fn run(config: &Config) -> Result<(), String> {
                 }
                 Ok::<_, std::io::Error>(driver)
             };
-            match unless_stopped(&mut stop, starting).await {
+            match stop.unless_asked(starting).await {
                 Some(driver) => {
                     let driver = driver.map_err(|_| "the ACP agent could not be started")?;
                     let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
                     ready();
-                    core.run(live, stop).await
+                    core.run(live, stop.asked()).await
                 }
                 None => Ok(()),
             }
         }
-        (None, None, Some(setup)) => match unless_stopped(&mut stop, Pi::start(setup)).await {
+        (None, None, Some(setup)) => match stop.unless_asked(Pi::start(setup)).await {
             Some(driver) => {
                 let driver = driver.map_err(|_| "Pi could not be started")?;
                 let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
                 ready();
-                core.run(live, stop).await
+                core.run(live, stop.asked()).await
             }
             None => Ok(()),
         },
@@ -219,10 +235,12 @@ async fn run(config: &Config) -> Result<(), String> {
                 .map_err(|_| "the socket could not be opened")?;
             // A connector can connect from now on: the core is ready, whether or not one has.
             ready();
+            let stop = stop.asked();
             serve(marmot, config, &config.home, listener, token, since, stop).await
         }
     };
-    runtime.shutdown().await;
+    stop.shut_down(async move { runtime.shutdown().await })
+        .await;
     ran
 }
 
@@ -232,39 +250,6 @@ async fn run(config: &Config) -> Result<(), String> {
 fn ready() {
     if let Err(why) = marmot_agent::ready::tell() {
         eprintln!("marmot-agent: {why}");
-    }
-}
-
-/// What `work` gives, or nothing when the core is asked to stop first; `work` is then dropped.
-async fn unless_stopped<T>(
-    stop: &mut (impl std::future::Future<Output = ()> + Unpin),
-    work: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    tokio::select! {
-        done = work => Some(done),
-        () = stop => None,
-    }
-}
-
-/// Ends when the core is asked to stop: Ctrl-C in a terminal, or SIGTERM, which is how systemd
-/// and launchd stop a service. Both are listened for from the call, not from the first poll.
-fn stopped() -> impl std::future::Future<Output = ()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let term = signal(SignalKind::terminate()).ok();
-    let interrupt = signal(SignalKind::interrupt()).ok();
-    async move {
-        let next = |s: Option<tokio::signal::unix::Signal>| async move {
-            match s {
-                Some(mut s) => {
-                    s.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            _ = next(term) => {}
-            _ = next(interrupt) => {}
-        }
     }
 }
 

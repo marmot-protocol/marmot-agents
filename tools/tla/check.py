@@ -196,6 +196,7 @@ CASES = [
     probe("NeverSentAfterDrop"),
     probe("NeverDeliveredInCatchUp"),
     probe("NeverPromptAfterNewSession"),
+    probe("NeverGivenUp"),
     # Nothing is refused or given up in the fair configuration; MDK refuses every send here.
     probe("NeverDropped", "CoreLifecycle.gone.cfg"),
     probe("NeverTold", REFUSE, "NeverTold-refused", **NO_PROMPT),

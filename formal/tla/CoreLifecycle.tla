@@ -12,7 +12,8 @@
 (* with the reading by insertion order of MDK #3606 (branch                *)
 (* mdk-insertion-paging, 2026-11-22): a live message only wakes its       *)
 (* chat's reader, which reads from the mark, and the core's tick reads    *)
-(* every chat from its mark.                                               *)
+(* every chat from its mark; and with a stop that waits for nothing        *)
+(* (D-220, 2026-12-25).                                                    *)
 (*                                                                         *)
 (* Action names are the ones the simulator uses, so a trace from here can  *)
 (* drive it (docs/design/verification.md, step 5): Hear, Store, CatchUp,   *)
@@ -656,26 +657,34 @@ Crash ==
     /\ UNCHANGED <<order, nextOrder, early, mdkTok, mdkRefused, mdkDropped, sv, drvEmits, delivered,
                    shown, iposts, dropped, told, resettled, deduped, ambig, rejects, readFails>>
 
-\* The driver ends, or the core is told to stop: everything open is closed and every pending
-\* request settled as failed, all queued and saved before any of it is sent (run.rs, after the
-\* loop). The sends go out while the core stops; what is left goes when it starts again.
-StopWith ==
-    /\ cv' = Ended(cv)
+\* The driver ends, or the core is told to stop: everything open in s is closed and every
+\* pending request settled as failed, all queued and saved before any of it is sent (run.rs
+\* `close`). The sends go out while the core stops; what is left goes when it starts again.
+StopWith(s) ==
+    /\ cv' = Ended(s)
     /\ phase' = "stopping"
-    /\ taken' = {} /\ deadline' = {} /\ unread' = {} /\ live' = <<>>
+    /\ taken' = {} /\ deadline' = {} /\ unread' = {} /\ live' = <<>> /\ inflight' = NoAct
     /\ DriverGone
     /\ downs' = downs + 1
-    /\ UNCHANGED <<order, nextOrder, early, mdkTok, mdkRefused, mdkDropped, sv, acts, inflight,
-                   delivered, shown, iposts, dropped, told, resettled, deduped, ambig, rejects,
-                   readFails>>
+    /\ UNCHANGED <<order, nextOrder, early, mdkTok, mdkRefused, mdkDropped, sv, acts, delivered,
+                   shown, iposts, dropped, told, resettled, deduped, ambig, rejects, readFails>>
 \* The driver ends.
 DriverStops ==
     /\ phase = "run" /\ Idle /\ downs < MaxDowns
-    /\ StopWith
-\* The core is told to stop.
+    /\ StopWith(cv)
+\* The core gives up the request the driver has not answered, with the driver: the sender of a
+\* prompt is told that it may not have arrived (D-037, D-129). A request is pending, and settled
+\* with the others.
+GivenUp(s) ==
+    IF inflight.k = "prompt"
+    THEN Queue(s, Notice(<<"given-up", inflight.x>>, ChatOf(inflight.x), {}))
+    ELSE s
+\* The core is told to stop (D-220). It drops what it waits for: at start too, and also a driver
+\* that has not answered. Dropping a send MDK has not answered is an unknown outcome of Send,
+\* and then this. Never between a save and what it was for: the code waits for nothing there.
 Stop ==
-    /\ phase = "run" /\ Idle /\ downs < MaxDowns
-    /\ StopWith
+    /\ phase \in {"start", "run"} /\ acts = <<>> /\ ~Dirty /\ downs < MaxDowns
+    /\ StopWith(GivenUp(cv))
 
 \* The core starts again from the state file: what was handed to MDK may have gone out, and is
 \* tried again under the token it was saved with; what was left open is closed and what was
@@ -877,6 +886,8 @@ NeverResettled == ~resettled
 NeverReadFailed == unread = {}
 \* A message MDK handed over before storing it is dropped, and stored after.
 NeverDroppedEarly == \A m \in early : order[m] = 0
+\* A stop gives up a prompt the driver has not answered, and tells its sender.
+NeverGivenUp == \A t \in mdkTok : t[1][1] # "given-up"
 \* A prompt reaches the driver after it took a new-session control for the chat.
 NeverPromptAfterNewSession ==
     ~(inflight.k = "prompt" /\ \E r \in NewSession \cap drvReqs : ChatOf(r) = ChatOf(inflight.x))

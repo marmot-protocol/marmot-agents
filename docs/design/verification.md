@@ -274,14 +274,16 @@ dropped. Besides those:
 - **How often a send is tried.** One whose outcome is not known is tried again under the same token with no
   limit, a little later each time up to ten seconds; one MDK took and dropped is tried again under a new token,
   and given up, with a `failed` notice, after ten such tries. MDK is asked once per try whether its engine has
-  taken a send; while MDK has it queued the group asks again a little later each time, up to half a second, and
-  a stop waits up to a minute in all for what MDK has queued. A send MDK no longer knows the token of, once the
-  group's messages have disappeared since its first try, is given up with a `failed` notice that says
-  "Something the agent sent may not have been delivered to the chat."
+  taken a send; while MDK has it queued the group asks again a little later each time, up to half a second. A
+  core whose driver ended waits up to a minute in all for what MDK has queued; one that is asked to stop sends for
+  2.5 seconds, and leaves the rest for the next start
+  ([D-220](../decisions.md#d-220-the-core-ends-a-stop-by-itself-within-4-seconds)). A send MDK no longer knows
+  the token of, once the group's messages have disappeared since its first try, is given up with a `failed` notice
+  that says "Something the agent sent may not have been delivered to the chat."
 - **A state file with sends handed to MDK and no salt stops the core at start**, saying to move it away.
 - **A group's read mark is saved before the agent accepts the group.**
 - **One chat sends at most eight events in each turn of the core's loop**, then the others go; a stop sends all
-  it can.
+  it can in its time.
 
 ## The layers
 

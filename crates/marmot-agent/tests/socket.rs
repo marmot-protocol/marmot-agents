@@ -50,6 +50,7 @@ async fn a_connector_on_the_socket_drives_the_agent() {
     let task = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         };
         serve(marmot, &config, &store, listener, served_token, now(), stop).await
     });
@@ -300,6 +301,7 @@ impl Away {
             let _home = home;
             let stop = async {
                 let _ = stopped.await;
+                tokio::time::Instant::now()
             };
             serve(marmot, &config, &store, listener, served_token, now(), stop).await
         });
@@ -455,6 +457,7 @@ async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
                 now(),
                 async {
                     let _ = stopped.await;
+                    tokio::time::Instant::now()
                 },
             ),
         )
@@ -489,6 +492,7 @@ async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
                 now(),
                 async {
                     let _ = stopped.await;
+                    tokio::time::Instant::now()
                 },
             )
             .await

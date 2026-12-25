@@ -192,6 +192,7 @@ async fn imported(answers: bool) {
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(core.run(live, async {
         let _ = stopped.await;
+        tokio::time::Instant::now()
     }));
 
     // On its first start the core reads nothing already stored as a prompt: it marks where

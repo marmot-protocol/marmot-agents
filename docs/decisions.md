@@ -1950,7 +1950,8 @@ token-based local sends):
   core reads the group's period as it is now, so a period made longer after a send went out, while its outcome was
   not known, can let that send go out twice.
 - **Timings.** On a stop, the core waits up to 60 seconds in all for sends MDK still holds. It asks again after a
-  held send at most every 500 ms.
+  held send at most every 500 ms. *(The 60 seconds are replaced by
+  [D-220](#d-220-the-core-ends-a-stop-by-itself-within-4-seconds).)*
 - **A state file from before tokens,** whose outbox holds sends already tried, stops the core at start.
 - **Files** keep no token until MDK's token form for an upload carries a message's tags, which the project asks MDK
   for.
@@ -2001,6 +2002,9 @@ messages that were stored before it started, and it must not act on old messages
 in whole seconds, so a message in the start second cannot be told from one just before it. Missing one new message
 in a rare case (no mark, at start) is better than acting on history. The project owner accepted the
 recommendation.
+
+[D-220](#d-220-the-core-ends-a-stop-by-itself-within-4-seconds) adds which start counts when a stop came before the
+core had read the group: the first one that found it.
 
 Decided 2026-11-22. The project owner decided.
 
@@ -3105,6 +3109,9 @@ because an agent often sends a few in one turn and no harness tries a refused on
 costs only its path. Issue #150.
 
 Decided 2026-11-24 by the builder, under the project owner's instruction to decide minor points.
+
+Replaced in part by [D-220](#d-220-the-core-ends-a-stop-by-itself-within-4-seconds): a read that is still
+going when a stop's time is over ends with the program.
 
 ## D-146 The Hermes plugin answers a request to confirm a command by its id
 
@@ -5394,3 +5401,49 @@ turn or outside it. It never loses one or shows it twice, unless chats share a s
 - More of what the operator starts is refused: `openclaw agent` in the main session or with `--session-id`, a job in a
   session with a name of its own, a new chat in OpenClaw's own interface, and the run of `BOOT.md`.
 - `openclaw message send` runs in a process of its own, where the plugin has no core. It now fails and says so.
+
+## D-220 The core ends a stop by itself within 4 seconds
+
+**Decision.** A stop has one deadline for the whole program: 4 seconds after the signal. The core has ended by then,
+whatever MDK, the harness or a file is doing, so no service manager has to kill it. This replaces the 60 seconds of
+[D-109](#d-109-how-the-cores-sends-survive-a-crash-as-built). There is no setting for it.
+
+- **The core stops waiting at once,** also while it starts or reads what arrived while it was down. What the stop
+  closes is queued and saved first, as before, and that is never cut short.
+- **In a chat the core has never read,** what arrived before the first start that found the chat is its history
+  ([D-111](#d-111-a-group-the-core-has-never-read-starts-after-what-arrived-before-the-core-did)). The core saves
+  that time before it waits for anything. So a stop that comes before the core has read the chat loses nothing that
+  arrived since.
+- **A request the driver has not answered yet** gets one more second. Then the core gives up the request and the
+  driver together ([D-066](#d-066-the-core-finishes-every-request-it-starts)). An answer or a control is settled as
+  failed. The sender of a message is told that it may not have been passed to the agent
+  ([D-129](#d-129-a-prompt-whose-answer-a-dropped-connection-lost-is-told-as-perhaps-not-delivered)), and it is not
+  handed over again ([D-037](#d-037-a-prompt-is-delivered-at-most-once)).
+- **Sending** ends 2.5 seconds after the signal, and MDK's shutdown 3.5 seconds after it. The last half second is for
+  work that is still under way on a thread.
+- **What was not sent waits for the next start,** and goes out once, under its token. The "Stopped" of
+  [D-199](#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat) is the last thing
+  the core queues, so it can be among that.
+- **A file that is still being read** at the deadline ends with the program, and reaches no MDK.
+- **The log** gets one line when the time was over: what the stop was at, and how many sends are left, unless the
+  core had ended by then ([D-071](#d-071-what-may-be-logged)).
+- **The service files** allow a stop 30 seconds: systemd's unit as before, and now launchd's file too. A test of the
+  installer fails when the deadline reaches those, or the 5 seconds below.
+
+**Why.** A relay that does not answer held a stop up for over a minute: in a measurement the program took 65.6
+seconds, and systemd kills it after 30. Now it took 3.7 seconds, and once started again it sent all that was left,
+each thing once. A stop that nothing holds up took 0.3 seconds with the agent at work in four chats. About 40 sends
+fit into the 2.5 seconds, with a relay on the same machine.
+
+The number comes from macOS. When launchd's file names no limit, as in every install so far, a recent macOS kills a
+program 5 seconds after the signal. Others report that; we have no Mac to try it on. An upgrade writes the file of
+one agent, while every agent on that machine then runs the new core. So the deadline has to be under 5 seconds, and
+it is the same on both systems.
+
+**The cost.** A chat can show a turn as running until the core starts again, because its end was not sent in time. A
+message that the harness was slow to take can be told as perhaps lost, though the harness has it. The deadline does
+not cover what the core does on its own disk, which is to open or upgrade its store at start and to save its state:
+a stop waits for that.
+
+Decided 2026-12-25. The project owner gave the go-ahead to build
+[#472](https://github.com/marmot-protocol/marmot-agents/issues/472). The builder chose the numbers.

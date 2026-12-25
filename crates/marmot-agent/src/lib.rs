@@ -16,6 +16,7 @@
 //! - [`import`]: taking over one of today's connector installs (D-089).
 //! - [`welcome`]: the message the agent sends its owner once (D-192).
 //! - [`updates`]: the update check, which the owner turns on (D-210).
+//! - [`stop`]: how long the program's stop may take (D-220).
 
 pub mod activity;
 pub mod answers;
@@ -32,6 +33,7 @@ pub mod ready;
 pub mod rights;
 pub mod run;
 pub mod socket;
+pub mod stop;
 pub mod updates;
 pub mod welcome;
 

@@ -4,10 +4,12 @@
 //! whichever comes first, a group message or a driver event, hands it to the conversation, and
 //! carries out the acts that come back one at a time, telling the conversation how each went. A
 //! driver request is always awaited to the end (D-066); only the wait for the driver's next event
-//! is dropped when a group message comes first, which the trait allows (D-058). The one piece of
-//! work done on the side is a file the agent sends (D-090): uploading it can take long, so it runs
-//! as a task of its own, a few at once, and how it went comes back to this one, which tells the
-//! driver. The core owns those tasks, and none outlives it (D-145).
+//! is dropped when a group message comes first, which the trait allows (D-058). A stop drops the
+//! task at whatever else it waits for, and gives a request a moment to end before it gives up the
+//! request and the driver together, so the core ends before its service manager kills it (D-220).
+//! The one piece of work done on the side is a file the agent sends (D-090): uploading it can take
+//! long, so it runs as a task of its own, a few at once, and how it went comes back to this one,
+//! which tells the driver. The core owns those tasks, and none outlives it (D-145).
 //!
 //! What the core keeps across a restart is one file: the conversation's state, what it means to
 //! send, and for each group how far it has read, in the order messages arrived on this machine.
@@ -40,18 +42,21 @@ use crate::marmot::{
     Side, Subscribed,
 };
 use crate::socket::SocketDriver;
+use crate::stop::{self, Stop, Stopping};
 use crate::updates::{self, Failed, GitHub, Releases};
 use crate::welcome::Welcome;
-use marmot_agent_driver::{Action, Driver, Output, Prompt, Reason, Refusal, SendFile};
+use marmot_agent_driver::{
+    Action, Answer, Control, Driver, Output, Prompt, Reason, Refusal, SendFile,
+};
 use marmot_agent_events::body::LivenessStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -75,8 +80,9 @@ const DOWNLOADS_AT_ONCE: usize = 4;
 /// How long one inbound attachment download may take before timing out.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long a stop waits, in all, for MDK to take into its engine the sends it has queued.
-const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How long a core whose driver ended waits, in all, for MDK to take into its engine the sends it
+/// has queued. One that is asked to stop has less time ([`stop::CORE`]).
+const ENDED_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a newly started core stays up before sending its first `Running` liveness update
 /// (D-197): a harness that fails immediately on every start never announces `Running`, so its
@@ -174,6 +180,8 @@ struct Files {
     /// Which file each upload is.
     running: HashMap<tokio::task::Id, (String, marmot_agent_driver::ChatId)>,
     waiting: VecDeque<Waiting>,
+    /// How each file went that the driver has not heard of yet, by its id.
+    untold: VecDeque<(String, Result<(), Refusal>)>,
     /// One for each file that may be read at once. A read holds one until it has returned, even
     /// after its upload was stopped, since a read on its own thread cannot be stopped.
     reads: Arc<tokio::sync::Semaphore>,
@@ -189,6 +197,7 @@ impl Default for Files {
             uploading: tokio::task::JoinSet::new(),
             running: HashMap::new(),
             waiting: VecDeque::new(),
+            untold: VecDeque::new(),
             reads: Arc::new(tokio::sync::Semaphore::new(FILES_AT_ONCE)),
             owns_reads: true,
         }
@@ -228,16 +237,23 @@ impl Files {
         Some(Uploaded { id, chat, result })
     }
 
-    /// Stops every upload, waits for each to end, and, if the core owns the reads, for every
-    /// read they started. It saves nothing, so it ends the files whether or not a save can be
-    /// made. Gives how each upload went, and whether it was stopped, for the driver and the chat.
-    async fn stop(&mut self) -> Vec<(Uploaded, bool)> {
+    /// Stops every upload, and waits for each to end. It saves nothing, so it ends the files
+    /// whether or not a save can be made. Gives how each upload went, and whether it was stopped,
+    /// for the driver and the chat.
+    async fn stop<S>(&mut self, stop: &mut Stopping<S>) -> Vec<(Uploaded, bool)>
+    where
+        S: Future<Output = Instant> + Unpin,
+    {
+        const STOPPED: &str = "The agent stopped while the file was being sent.";
         self.uploading.abort_all();
         let mut ended = Vec::new();
-        while let Some(done) = self.uploading.join_next_with_id().await {
+        while let Some(Some(done)) = {
+            let next = self.uploading.join_next_with_id();
+            stop.within(stop::CORE, "while uploads ended", next).await
+        } {
             let stopped = matches!(&done, Err(error) if error.is_cancelled());
             let detail = if stopped {
-                "The agent stopped while the file was being sent."
+                STOPPED
             } else {
                 "It could not be uploaded or sent."
             };
@@ -245,14 +261,23 @@ impl Files {
                 ended.push((done, stopped));
             }
         }
-        // A read of a file whose upload was stopped goes on on its own thread until it returns:
-        // it is waited for, so none goes on after the core. Its file reaches no MDK, since the
-        // task that would have sent it is gone.
-        if self.owns_reads {
-            drop(self.reads.acquire_many(FILES_AT_ONCE as u32).await);
+        // One that has not ended when the stop's time is over ends with the program.
+        for (_, (id, chat)) in self.running.drain() {
+            let result = Err(Refusal {
+                detail: Some(STOPPED.into()),
+                ..Refusal::new(Reason::Failed)
+            });
+            ended.push((Uploaded { id, chat, result }, true));
         }
         ended
     }
+}
+
+/// Ends once every read of a file has returned. The read of a file whose upload was stopped goes
+/// on on its own thread until it returns, and its file reaches no MDK, since the task that would
+/// have sent it is gone (D-145).
+async fn reads_returned(reads: &tokio::sync::Semaphore) {
+    drop(reads.acquire_many(FILES_AT_ONCE as u32).await);
 }
 
 /// How an upload's task ended.
@@ -333,9 +358,9 @@ pub struct Kept {
     pub conversation: Saved,
     /// For each group, the place in storage order of the last message read.
     pub read: BTreeMap<GroupKey, i64>,
-    /// For each group the core had no mark for when it first read it, the second it had
-    /// subscribed in then: what arrived by then is the group's history (D-111). Saved with the
-    /// group's first mark, so it holds after a restart too.
+    /// For each group the core had no mark for when it started, the second it had subscribed in
+    /// then: what arrived by then is the group's history (D-111). Saved before the core waits for
+    /// anything, so it holds after a restart too, also one that comes before the group is read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history: BTreeMap<GroupKey, u64>,
 }
@@ -592,22 +617,138 @@ enum Woke {
     Marmot(Live),
     /// The update check ended (D-210).
     Checked(Checked),
-    /// The core is asked to stop.
-    Stop,
 }
 
+/// What a stop's time may be over at, for the log line (D-220).
+const REQUEST: &str = "while the harness took a request";
+const READING: &str = "while a file was read";
+
 /// How many things the core's loop waits for: the variants of [`Woke`].
-const WAITS: usize = 8;
+const WAITS: usize = 7;
 
 /// How an update check ended: the newest stable release by tag prefix, or why there is none, or
 /// the task's end when it was stopped.
 type Checked = Result<Result<BTreeMap<String, String>, Failed>, tokio::task::JoinError>;
 
+/// The core's driver, and the request it has not answered yet.
+///
+/// A request is never dropped with the driver kept (D-066). A stop drops whatever else the core
+/// waits for, so it looks here first. It gives a request under way a moment, and then gives up the
+/// request and the driver together (D-220).
+struct Driven<D> {
+    /// `None` once the core gave it up.
+    driver: Option<D>,
+    under_way: UnderWay,
+}
+
+/// A request to the driver.
+enum Request {
+    /// A prompt, whose sender is told if the core gives it up.
+    Prompt(Box<Prompt>),
+    /// An answer or a control, which is pending in the state file, or how a file went.
+    Other,
+}
+
+/// The request the driver has not answered yet, if any. The core's loop notes it, and its stop
+/// reads it.
+#[derive(Clone, Default)]
+struct UnderWay(Arc<Mutex<Option<Request>>>);
+
+impl UnderWay {
+    fn lock(&self) -> MutexGuard<'_, Option<Request>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the driver's `answer` to `request`, which is under way until it comes.
+    async fn until<T>(&self, request: Request, answer: impl Future<Output = T>) -> T {
+        *self.lock() = Some(request);
+        let answer = answer.await;
+        *self.lock() = None;
+        answer
+    }
+
+    /// Runs the core's loop on until the driver has answered the request under way, and from
+    /// there to the next thing it waits for. What the loop gave, if it ended meanwhile.
+    async fn over<T>(&self, mut looping: Pin<&mut impl Future<Output = T>>) -> Option<T> {
+        std::future::poll_fn(|cx| {
+            if self.lock().is_none() {
+                return Poll::Ready(None);
+            }
+            match looping.as_mut().poll(cx) {
+                Poll::Ready(ended) => Poll::Ready(Some(ended)),
+                Poll::Pending if self.lock().is_some() => Poll::Pending,
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await
+    }
+}
+
+impl<D: Driver> Driven<D> {
+    fn new(driver: D) -> Self {
+        Self {
+            driver: Some(driver),
+            under_way: UnderWay::default(),
+        }
+    }
+
+    /// What a request to a driver the core gave up comes back with: it was never given.
+    fn gone() -> Refusal {
+        Refusal {
+            ended: true,
+            ..Refusal::new(Reason::Failed)
+        }
+    }
+
+    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
+        let driver = self.driver.as_mut().ok_or_else(Self::gone)?;
+        let request = Request::Prompt(Box::new(prompt.clone()));
+        self.under_way.until(request, driver.prompt(prompt)).await
+    }
+
+    async fn answer(&mut self, answer: Answer) -> Result<(), Refusal> {
+        let driver = self.driver.as_mut().ok_or_else(Self::gone)?;
+        (self.under_way)
+            .until(Request::Other, driver.answer(answer))
+            .await
+    }
+
+    async fn control(&mut self, control: Control) -> Result<(), Refusal> {
+        let driver = self.driver.as_mut().ok_or_else(Self::gone)?;
+        (self.under_way)
+            .until(Request::Other, driver.control(control))
+            .await
+    }
+
+    async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
+        if let Some(driver) = &mut self.driver {
+            (self.under_way)
+                .until(Request::Other, driver.file_sent(id, result))
+                .await;
+        }
+    }
+
+    async fn next_event(&mut self) -> Option<Output> {
+        self.driver.as_mut()?.next_event().await
+    }
+
+    fn arrived(&self) -> Option<std::time::Instant> {
+        self.driver.as_ref()?.arrived()
+    }
+
+    /// Gives up the driver with the request it has not answered, if there is one: that request.
+    fn give_up(&mut self) -> Option<Request> {
+        let request = self.under_way.lock().take()?;
+        self.driver = None;
+        Some(request)
+    }
+}
+
 /// The core: MDK, a driver, and the conversation. It reaches MDK through [`Side`], which
 /// [`Marmot`] is, so a simulator can stand in for MDK.
 pub struct Core<D: Driver, M: Side = Marmot> {
     marmot: M,
-    driver: D,
+    driver: Driven<D>,
     conversation: Conversation,
     read: BTreeMap<GroupKey, i64>,
     store: Store,
@@ -627,16 +768,16 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// heartbeat is due on the core's monotonic clock (D-197). In order, so heartbeats and clean
     /// shutdown iterate groups deterministically.
     next_heartbeat: BTreeMap<GroupKey, Instant>,
-    /// Whether the loop ended because `stop` resolved (a clean shutdown), rather than because the
-    /// driver ended or MDK's live stream closed: only a clean shutdown sends `Stopped` (D-197).
-    clean_stop: bool,
+    /// Whether the core is ending: everything it closes is queued and saved before any of it is
+    /// sent, and before the driver hears how its files went.
+    closing: bool,
     /// When this core subscribed to MDK's live events ([`Subscribed`]), by the machine's clock,
     /// in whole seconds as MDK gives the time a message arrived; zero until it runs.
     since: u64,
-    /// For each group the core had no read mark for when it first read it, as on an imported
-    /// account's first run or after a lost state file, the second the core had subscribed in
-    /// then: what arrived in it by that second is its history, marked read and never handed on,
-    /// in this run and every one after (L3, D-111). Kept with the marks.
+    /// For each group the core had no read mark for when it started, as on an imported account's
+    /// first run or after a lost state file, the second the core had subscribed in then: what
+    /// arrived in it by that second is its history, marked read and never handed on, in this run
+    /// and every one after (L3, D-111). Kept with the marks ([`Core::note_history`]).
     history: BTreeMap<GroupKey, u64>,
     /// The groups with more stored after their marks than one turn of the core's loop reads:
     /// each is read on from its mark in the next turn, so a long catch-up holds up nothing else.
@@ -789,7 +930,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         };
         Self {
             marmot,
-            driver,
+            driver: Driven::new(driver),
             conversation,
             read: kept.read,
             history: kept.history,
@@ -801,7 +942,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             config: config.clone(),
             started: Instant::now(),
             next_heartbeat: BTreeMap::new(),
-            clean_stop: false,
+            closing: false,
             since: 0,
             behind: BTreeSet::new(),
             retry: HashMap::new(),
@@ -860,70 +1001,137 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// Runs until the driver ends or `stop` resolves. MDK's runtime must already have been
     /// subscribed to (`live`, as [`crate::marmot::subscribe`] does) and started, so nothing that
     /// arrives during start-up is missed; and subscribed to before the harness started, since
-    /// what a group with no read mark received by then is its history. An error when the state
-    /// file could not be written: the core stopped where it was.
+    /// what a group with no read mark received by then is its history. `stop` gives when the stop
+    /// was asked for: the core then ends within its part of the time from there, whatever it waits
+    /// for (D-220). An error when the state file could not be written: the core stopped where it
+    /// was.
     pub async fn run(
         mut self,
         live: Subscribed<M::Events>,
-        stop: impl Future<Output = ()>,
+        stop: impl Future<Output = Instant>,
     ) -> Result<(), String> {
         self.since = live.since;
-        self.run_until(live.events, stop).await.map_err(|Unsaved| {
+        let stop = pin!(stop);
+        let mut stop = Stopping::new(stop);
+        let ran = self.run_until(live.events, &mut stop).await;
+        ran.map_err(|Unsaved| {
             eprintln!("marmot-agent: {UNSAVED}");
             UNSAVED.to_string()
         })
     }
 
-    async fn run_until(
+    async fn run_until<S>(
         &mut self,
         events: M::Events,
-        stop: impl Future<Output = ()>,
-    ) -> Result<(), Unsaved> {
+        stop: &mut Stopping<S>,
+    ) -> Result<(), Unsaved>
+    where
+        S: Future<Output = Instant> + Unpin,
+    {
+        self.note_history()?;
         // The agent's name goes out beside everything else, as a task the core ends when it stops.
         let _naming = (self.config.name.clone()).map(|name| {
             let (marmot, relays) = (self.marmot.clone(), self.config.relays.clone());
             Ending(tokio::spawn(publish_name(marmot, name, relays)))
         });
-        if let Err(unsaved) = self.run_loop(events, stop).await {
-            // The core stops where it was, but its files end first: no upload or read it started
-            // goes on after it, whether or not what they did can be saved (D-145).
-            self.downloads.stop().await;
-            self.files.stop().await;
-            return Err(unsaved);
+        // A stop drops the loop at whatever it waits for, at start too. The loop waits only where
+        // a crash loses nothing: a message is not marked read before the wait for what it is, and
+        // a send goes on in MDK, under the token on disk (D-109). Only a request to the driver is
+        // not dropped at once: the driver has a moment to answer it (D-066).
+        let under_way = self.driver.under_way.clone();
+        let ended = {
+            let mut looping = pin!(self.run_loop(events));
+            match stop.unless_asked(looping.as_mut()).await {
+                Some(ended) => Some(ended),
+                None => {
+                    let answered = under_way.over(looping);
+                    (stop.within(stop::DRIVER, REQUEST, answered).await).flatten()
+                }
+            }
+        };
+        self.closing = true;
+        let mut closed = match ended {
+            Some(Err(Unsaved)) => Err(Unsaved),
+            Some(Ok(())) | None => self.close(stop).await,
+        };
+        if closed.is_err() {
+            // The core stops where it was and saves nothing more, but no upload it started goes on
+            // after it (D-145).
+            self.stop_files(stop).await;
+        }
+        let told = stop.within(stop::DRIVER, REQUEST, self.tell_files()).await;
+        if told.is_none() {
+            self.driver.give_up();
+        }
+        if closed.is_ok() {
+            let sending = self.send_what_is_left();
+            if let Some(sent) = stop.within(stop::CORE, "while sending", sending).await {
+                closed = sent;
+            }
+        }
+        // No read goes on after the core, unless the cores after it share them, or the stop's time
+        // is over: then it ends with the program.
+        if self.files.owns_reads {
+            let returned = reads_returned(&self.files.reads);
+            stop.within(stop::CORE, READING, returned).await;
+        }
+        if let Some(doing) = stop.out_of_time() {
+            stop::out_of_time(doing, Some(self.conversation.sends_queued()));
+        }
+        closed
+    }
+
+    /// Closes what the core has open, and queues and saves all of it before any of it is sent: a
+    /// crash after that sends what is left when the core starts again, and closes nothing twice.
+    /// A stop never cuts it short, and it waits for nothing but the uploads it ends (D-220).
+    async fn close<S>(&mut self, stop: &mut Stopping<S>) -> Result<(), Unsaved>
+    where
+        S: Future<Output = Instant> + Unpin,
+    {
+        let mut acts = Vec::new();
+        // The harness may have the prompt the core gave up on, so it is never handed over again,
+        // and its sender is told that it may not have arrived (D-037, D-129). An answer or a
+        // control is pending, and is settled with what is open.
+        if let Some(Request::Prompt(prompt)) = self.driver.give_up() {
+            let unanswered = Refusal {
+                unanswered: true,
+                ..Refusal::new(Reason::Failed)
+            };
+            acts.extend(self.conversation.prompted(&prompt, Err(unanswered)));
         }
         // What the core took from the driver to look at is read before the stop, so a file it asks
-        // to send is answered with the others (D-145). A save that fails meanwhile ends the files
-        // as the loop's does.
-        if let Some((output, _)) = self.early.take()
-            && let Err(unsaved) = self.take(output).await
-        {
-            self.downloads.stop().await;
-            self.files.stop().await;
-            return Err(unsaved);
+        // to send is answered with the others (D-145).
+        if let Some((output, _)) = self.early.take() {
+            self.take(output).await?;
         }
-        self.downloads.stop().await;
-        self.end_files().await?;
-        // Everything the stop closes is queued and saved at once, before any of it is sent: a
-        // crash in between sends what is left when the core starts again, and closes nothing
-        // twice.
-        let ended = self.conversation.ended();
-        self.retry.clear();
-        self.bounded = false;
-        self.carry_out(ended).await?;
-        if self.clean_stop {
-            let groups: Vec<GroupKey> = self.next_heartbeat.keys().cloned().collect();
-            for group in groups {
+        for done in self.stop_files(stop).await {
+            acts.extend(self.file_refused(&done));
+        }
+        acts.extend(self.conversation.ended());
+        self.carry_out(acts).await?;
+        // Only a core that is asked to stop says so, not one whose driver ended, and wherever its
+        // status shows (D-199): it may be stopped before it has looked at who is in its chats.
+        if stop.is_asked().await {
+            for group in self.conversation.known_groups() {
                 if self.conversation.has_status(&group) {
                     self.send_liveness(&group, LivenessStatus::Stopped, false)
                         .await?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Sends what is queued. What MDK has queued is asked after until its engine takes it, for a
+    /// while, and what comes after it is sent then. What MDK is busy for waits for the next start.
+    async fn send_what_is_left(&mut self) -> Result<(), Unsaved> {
+        // A stop whose time is over by now is looked at first: then nothing more is sent.
+        tokio::task::yield_now().await;
+        self.retry.clear();
+        self.bounded = false;
         self.flush_all().await?;
-        // What MDK has queued is asked after until its engine takes it, for a while, and what
-        // comes after it is sent then. What MDK is busy for waits for the next start.
-        let stopped = Instant::now();
-        while !self.queued.is_empty() && stopped.elapsed() < STOP_WAIT {
+        let began = Instant::now();
+        while !self.queued.is_empty() && began.elapsed() < ENDED_WAIT {
             let next = (self.queued.iter())
                 .filter_map(|g| self.retry.get(g).map(|(at, _)| *at))
                 .min();
@@ -935,14 +1143,32 @@ impl<D: Driver, M: Side> Core<D, M> {
         Ok(())
     }
 
-    /// Runs until the driver ends or `stop` resolves, or a save fails.
-    async fn run_loop(
-        &mut self,
-        mut events: M::Events,
-        stop: impl Future<Output = ()>,
-    ) -> Result<(), Unsaved> {
-        // Rebind any groups MDK replaced via ReInit while stopped before flushing or recovering.
-        let _ = self.reconcile_reinit()?;
+    /// Notes, for each group with no read mark, what is its history: what arrived by the time this
+    /// core subscribed, unless an earlier core noted a time of its own. It is saved before the core
+    /// waits for anything, as a stop or a crash can come at any wait: the next core subscribes
+    /// later, and would take what arrived in between as history too (D-111, D-220).
+    fn note_history(&mut self) -> Result<(), Unsaved> {
+        // First any group MDK replaced via ReInit while the core was stopped gets the marks of the
+        // one it replaced, before anything is sent there. While MDK cannot say which those are, a
+        // group with no mark may be one of them, and nothing is noted.
+        if !self.reconcile_reinit()? {
+            return Ok(());
+        }
+        for group in self.marmot.groups().unwrap_or_default() {
+            if !self.read.contains_key(&group) {
+                self.history.entry(group).or_insert(self.since);
+            }
+        }
+        self.save()
+    }
+
+    /// The second by which what arrived in `group`, which has no read mark, is its history.
+    fn history_until(&self, group: &GroupKey) -> u64 {
+        self.history.get(group).copied().unwrap_or(self.since)
+    }
+
+    /// Runs until the driver ends, or a save fails. A stop drops it at what it waits for.
+    async fn run_loop(&mut self, mut events: M::Events) -> Result<(), Unsaved> {
         // What a stopped core left queued goes first, then what it left open is closed.
         self.flush_all().await?;
         let recovered = self.conversation.recover();
@@ -950,9 +1176,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.reconcile_invitations().await?;
         self.show_rights().await?;
         self.catch_up().await?;
-        tokio::pin!(stop);
         let mut clock = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
+            // A turn waits for nothing while everything has more ready: a stop is looked at here.
+            tokio::task::yield_now().await;
             // Each group may send a few more events in this turn.
             self.drained.clear();
             let sends = self.retry.values().map(|(at, _)| *at);
@@ -996,7 +1223,6 @@ impl<D: Driver, M: Side> Core<D, M> {
                 let downloads = &mut self.downloads.running;
                 let checking = &mut self.checking;
                 let mut live = pin!(self.marmot.next(&mut events));
-                let mut stop = stop.as_mut();
                 // A wait that used up tokio's budget for the task leaves the waits after it none
                 // to look with, until the task is polled again: then the next one looks first, so
                 // a driver that always has more to read, and gives nothing, holds up no other.
@@ -1017,11 +1243,10 @@ impl<D: Driver, M: Side> Core<D, M> {
                                 _ => Poll::Pending,
                             },
                             5 => live.as_mut().poll(cx).map(Woke::Marmot),
-                            6 => match checking.poll_join_next(cx) {
+                            _ => match checking.poll_join_next(cx) {
                                 Poll::Ready(Some(done)) => Poll::Ready(Woke::Checked(done)),
                                 _ => Poll::Pending,
                             },
-                            _ => stop.as_mut().poll(cx).map(|()| Woke::Stop),
                         };
                         if woke.is_ready() {
                             return woke;
@@ -1079,10 +1304,6 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
                 Woke::Marmot(Live::Closed) => break,
                 Woke::Checked(checked) => self.checked(checked).await?,
-                Woke::Stop => {
-                    self.clean_stop = true;
-                    break;
-                }
             }
         }
         Ok(())
@@ -1160,39 +1381,33 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
     }
 
-    /// Ends the files the core holds as it stops, or as its driver ends, so no upload outlives
-    /// it (D-145). One uploading is stopped, and the driver hears it failed; MDK may have taken it
-    /// already, so the chat is told nothing it may not be true of. One that ended meanwhile is told
-    /// as it went. One waiting was never offered to MDK: the chat is told it was not sent.
-    /// Every upload and read has ended before any of it is told, so a save that fails while it
-    /// is told leaves none going. After a save that fails, the chat is told nothing more, but the
-    /// driver still hears of every file, and then the save's error is the core's.
-    async fn end_files(&mut self) -> Result<(), Unsaved> {
-        let mut unsaved = None;
-        let mut ended = Vec::new();
-        for (done, stopped) in self.files.stop().await {
-            ended.push((done, !stopped));
-        }
-        for file in std::mem::take(&mut self.files.waiting) {
-            let result = Err(Refusal {
-                reason: Reason::Failed,
-                detail: Some("The agent stopped before it was sent.".into()),
-                unanswered: false,
-                ended: false,
-            });
-            let (id, chat) = (file.id, file.chat);
-            ended.push((Uploaded { id, chat, result }, true));
-        }
-        for (done, tell_chat) in ended {
-            if tell_chat && unsaved.is_none() {
-                if let Err(error) = self.file_done(done).await {
-                    unsaved = Some(error);
-                }
-            } else {
-                self.driver.file_sent(done.id, done.result).await;
+    /// Ends the downloads and the files the core holds as it stops, or as its driver ends, so none
+    /// outlives it (D-145), and gives those the chat is to be told of. A file uploading is stopped,
+    /// and the driver hears it failed; MDK may have taken it already, so the chat is told nothing
+    /// it may not be true of. One that ended meanwhile is told as it went. One waiting was never
+    /// offered to MDK: the chat is told it was not sent. The driver hears of every file, once the
+    /// core has closed, also after a save that failed ([`Core::tell_files`]).
+    async fn stop_files<S>(&mut self, stop: &mut Stopping<S>) -> Vec<Uploaded>
+    where
+        S: Future<Output = Instant> + Unpin,
+    {
+        (stop.within(stop::CORE, "while downloads ended", self.downloads.stop())).await;
+        let mut tell = Vec::new();
+        for (done, stopped) in self.files.stop(stop).await {
+            (self.files.untold).push_back((done.id.clone(), done.result.clone()));
+            if !stopped {
+                tell.push(done);
             }
         }
-        unsaved.map_or(Ok(()), Err)
+        for Waiting { id, chat, .. } in std::mem::take(&mut self.files.waiting) {
+            let result = Err(Refusal {
+                detail: Some("The agent stopped before it was sent.".into()),
+                ..Refusal::new(Reason::Failed)
+            });
+            (self.files.untold).push_back((id.clone(), result.clone()));
+            tell.push(Uploaded { id, chat, result });
+        }
+        tell
     }
 
     /// The folders a file from `chat` may come from (D-090): those the settings list, or else the
@@ -1208,18 +1423,38 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
     }
 
-    /// Tells the driver how a file went. A refusal is shown in the chat, naming no path (D-090).
-    /// The driver hears of it even when the notice cannot be saved.
+    /// Tells the chat of a refusal, and then the driver how the file went, also when the notice
+    /// cannot be saved. While the core closes, the driver hears of it once everything is closed.
     async fn file_done(&mut self, done: Uploaded) -> Result<(), Unsaved> {
-        let mut saved = Ok(());
-        if let Err(refusal) = &done.result {
-            // Its kind only: a path or a file name is never logged (D-071).
-            eprintln!("marmot-agent: a file was not sent ({:?})", refusal.reason);
-            let acts = self.conversation.file_refused(&done.chat, refusal);
-            saved = self.carry_out(acts).await;
+        // Kept first: a stop that comes as the notice goes out leaves it for the driver to hear of.
+        (self.files.untold).push_back((done.id.clone(), done.result.clone()));
+        let acts = self.file_refused(&done);
+        let saved = if acts.is_empty() {
+            Ok(())
+        } else {
+            self.carry_out(acts).await
+        };
+        if !self.closing {
+            self.tell_files().await;
         }
-        self.driver.file_sent(done.id, done.result).await;
         saved
+    }
+
+    /// Queues the notice of a file that was not sent, naming no path (D-090).
+    fn file_refused(&mut self, done: &Uploaded) -> Vec<Act> {
+        let Err(refusal) = &done.result else {
+            return Vec::new();
+        };
+        // Its kind only: a path or a file name is never logged (D-071).
+        eprintln!("marmot-agent: a file was not sent ({:?})", refusal.reason);
+        self.conversation.file_refused(&done.chat, refusal)
+    }
+
+    /// Tells the driver how each file went that it has not heard of.
+    async fn tell_files(&mut self) {
+        while let Some((id, result)) = self.files.untold.pop_front() {
+            self.driver.file_sent(id, result).await;
+        }
     }
 
     /// Seconds on the core's clock.
@@ -1749,7 +1984,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.read_later(&group);
                     return Ok(());
                 } else {
-                    match self.start_of(&group)? {
+                    match self.start_of(&group).await? {
                         Some(start) => start,
                         None => return Ok(()),
                     }
@@ -1891,18 +2126,21 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Where a group with no mark starts, saved with the mark: what arrived by the time the core
-    /// subscribed is its history, marked read, and the group starts just before the first
-    /// message that arrived after, so neither is its history read as prompts nor is anything new
-    /// skipped (L3). Any peer whose valid session item sits in that history is recorded as an
-    /// agent with the mark (D-175). MDK gives that time in whole seconds, so a message that
-    /// arrived in the second the core subscribed is history too. Which messages are history is
-    /// never told by where MDK says the group ends, nor by which message is heard first: MDK
-    /// stores a message some time after it arrived, and announces a sync's messages only once it
-    /// has stored them all. `None` when MDK could not be read: the group waits to be read again.
-    fn start_of(&mut self, group: &GroupKey) -> Result<Option<i64>, Unsaved> {
-        let since = self.since;
+    /// subscribed ([`Core::note_history`]) is its history, marked read, and the group starts just
+    /// before the first message that arrived after, so neither is its history read as prompts nor
+    /// is anything new skipped (L3). Any peer whose valid session item sits in that history is
+    /// recorded as an agent with the mark (D-175). MDK gives that time in whole seconds, so a
+    /// message that arrived in the second the core subscribed is history too. Which messages are
+    /// history is never told by where MDK says the group ends, nor by which message is heard
+    /// first: MDK stores a message some time after it arrived, and announces a sync's messages
+    /// only once it has stored them all. `None` when MDK could not be read: the group waits to be
+    /// read again.
+    async fn start_of(&mut self, group: &GroupKey) -> Result<Option<i64>, Unsaved> {
+        let since = self.history_until(group);
         let (mut after, mut start, mut agents) = (i64::MIN, None, Vec::new());
         loop {
+            // A long history is read a page at a time: a stop is looked at between two.
+            tokio::task::yield_now().await;
             let Ok(page) = self.marmot.stored(group, after, PAGE) else {
                 self.read_later(group);
                 return Ok(None);
@@ -1961,7 +2199,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if self.waits(&group) {
             return Ok(());
         }
-        if !self.read.contains_key(&group) && message.received_at <= self.since {
+        if !self.read.contains_key(&group) && message.received_at <= self.history_until(&group) {
             return Ok(());
         }
         self.catch_up_group(group).await
@@ -1979,6 +2217,9 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// later: it is marked read and never handed on (L3), except that a valid session item still
     /// records its sender as an agent (D-175).
     async fn handle(&mut self, message: Message) -> Result<(), Unsaved> {
+        // Before anything is made of the message, a stop is looked at: what is not read by then
+        // waits for the next start.
+        tokio::task::yield_now().await;
         let group = message.group.clone();
         if self.downloads.is_group_busy(&group) {
             return Ok(());
@@ -2115,6 +2356,8 @@ impl<D: Driver, M: Side> Core<D, M> {
                 let result = self.driver.control(control).await;
                 self.conversation.requested(&request, result, self.clock())
             }
+            // Sent once everything is closed and saved.
+            Act::Send { .. } if self.closing => Vec::new(),
             Act::Send { group } => {
                 self.flush(&group).await?;
                 Vec::new()
@@ -2643,15 +2886,17 @@ async fn upload(
     })
 }
 
-/// Serves connectors on the socket, one at a time, until `stop` resolves. Each connector that
-/// gives a good hello drives the agent until it goes; then the core closes what it left open, as
-/// for any driver that ends (D-058), and waits for the next. What arrives in between is stored by
-/// MDK, and read when the next connector has come. `since` is when the program subscribed to MDK
-/// ([`Subscribed`]), before any connector came: what arrives while one starts is not history.
+/// Serves connectors on the socket, one at a time, until `stop` resolves, which gives when the stop
+/// was asked for. Each connector that gives a good hello drives the agent until it goes; then the
+/// core closes what it left open, as for any driver that ends (D-058), and waits for the next. What
+/// arrives in between is stored by MDK, and read when the next connector has come. `since` is when
+/// the program subscribed to MDK ([`Subscribed`]), before any connector came: what arrives while
+/// one starts is not history.
 ///
 /// The files being read are bounded across connectors: a read a connector's core left going, as
 /// one stalled on a slow folder, holds up no next connector, and keeps its permit until it
-/// returns. Its file reaches no MDK. Every read has returned before this does (D-145).
+/// returns. Its file reaches no MDK. Every read has returned before this does (D-145), unless the
+/// stop's time is over first (D-220).
 pub async fn serve(
     marmot: Marmot,
     config: &Config,
@@ -2659,11 +2904,19 @@ pub async fn serve(
     listener: tokio::net::UnixListener,
     token: String,
     since: u64,
-    stop: impl std::future::Future<Output = ()>,
+    stop: impl Future<Output = Instant>,
 ) -> Result<(), String> {
+    let stop = pin!(stop);
+    let mut stop = Stopping::new(stop);
     let reads = Arc::new(tokio::sync::Semaphore::new(FILES_AT_ONCE));
-    let served = serve_on(marmot, config, store, listener, token, since, &reads, stop).await;
-    drop(reads.acquire_many(FILES_AT_ONCE as u32).await);
+    let served = serve_on(
+        marmot, config, store, listener, token, since, &reads, &mut stop,
+    )
+    .await;
+    (stop.within(stop::CORE, READING, reads_returned(&reads))).await;
+    if let Some(doing) = stop.out_of_time() {
+        stop::out_of_time(doing, None);
+    }
     served
 }
 
@@ -2677,20 +2930,20 @@ async fn serve_on(
     token: String,
     since: u64,
     reads: &Arc<tokio::sync::Semaphore>,
-    stop: impl std::future::Future<Output = ()>,
+    stop: &mut Stopping<impl Future<Output = Instant> + Unpin>,
 ) -> Result<(), String> {
     // Reject bad config or saved state before accepting any connector.
     Prepared::load(config, Store::new(store))?;
-    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    // Each core is told of the stop, and when it was asked for.
+    let (tell, asked) = tokio::sync::watch::channel(None);
     let agent = config.name.clone().unwrap_or_else(|| "agent".into());
-    tokio::pin!(stop);
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => stream,
                 Err(_) => continue,
             },
-            () = &mut stop => return Ok(()),
+            _ = stop.asked() => return Ok(()),
         };
         // Load and validate state before acknowledging the connector's hello, so a connector
         // never receives welcome (or signals readiness) when the core cannot start (#284).
@@ -2701,7 +2954,7 @@ async fn serve_on(
         let last = prepared.kept.conversation.last_numbers();
         let greeted = tokio::select! {
             greeted = SocketDriver::greet(stream, &token, &agent) => greeted,
-            () = &mut stop => return Ok(()),
+            _ = stop.asked() => return Ok(()),
         };
         let driver = match greeted {
             Ok(driver) => driver.numbered_after(last),
@@ -2717,15 +2970,12 @@ async fn serve_on(
         };
         let core = Core::from_prepared(marmot.clone(), driver, config, prepared)
             .sharing_reads(reads.clone());
-        let mut until = stopped.clone();
-        let running = core.run(live, async move {
-            let _ = until.wait_for(|stopping| *stopping).await;
-        });
+        let running = core.run(live, Stop(asked.clone()).asked());
         tokio::pin!(running);
         tokio::select! {
             ran = &mut running => ran?,
-            () = &mut stop => {
-                let _ = stopping.send(true);
+            at = stop.asked() => {
+                let _ = tell.send(Some(at));
                 return running.await;
             }
         }
@@ -2831,13 +3081,14 @@ mod tests {
     }
 
     /// A stand-in for MDK with one group, whose `messages` were stored while the core was down,
-    /// each read as nothing for the agent, and noted in `read`, by its place. Nothing arrives
-    /// live, and nothing is sent.
+    /// each read as nothing for the agent, and noted in `read`, by its place. It counts the
+    /// `pages` of them it gave. Nothing arrives live, and nothing is sent.
     #[derive(Clone)]
     struct Backlog {
         agent: PubKey,
         messages: u32,
         read: Arc<Mutex<Vec<i64>>>,
+        pages: Arc<Mutex<u32>>,
     }
 
     impl Side for Backlog {
@@ -2877,6 +3128,7 @@ mod tests {
         }
 
         fn stored(&self, group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
+            *self.pages.lock().unwrap() += 1;
             let messages: Vec<Message> = (1..=i64::from(self.messages))
                 .filter(|&order| order > after)
                 .take(limit)
@@ -2985,58 +3237,114 @@ mod tests {
     }
 
     /// A core with `stored` messages waiting in its one group, and a driver with `ready` outputs
-    /// waiting, run until `stop`. What MDK was asked to read, by place, and how many of the
-    /// driver's outputs the core took.
+    /// waiting, run until `stop`, which is handed what is given back: what MDK was asked to read,
+    /// by place, and how many of the driver's outputs the core took.
     async fn catch_up_with_a_burst(
         stored: u32,
         ready: u32,
-        stop: impl FnOnce(Arc<Mutex<Vec<i64>>>) -> std::pin::Pin<Box<dyn Future<Output = ()>>>,
+        stop: impl FnOnce(
+            Arc<Mutex<Vec<i64>>>,
+            Arc<Mutex<u32>>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()>>>,
     ) -> (Vec<i64>, u32) {
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::new(Mutex::new(0));
+        let driver = Burst {
+            ready,
+            told: told.clone(),
+        };
+        let stop = stop(read.clone(), told.clone());
+        run_behind(stored, read.clone(), Arc::default(), driver, 0, stop).await;
+        let read = read.lock().unwrap().clone();
+        let told = *told.lock().unwrap();
+        (read, told)
+    }
+
+    /// Runs a core with `stored` messages waiting in its one group, which it subscribed to at
+    /// `since`, until `stop`. What it reads of them is noted in `read` and `pages`.
+    async fn run_behind(
+        stored: u32,
+        read: Arc<Mutex<Vec<i64>>>,
+        pages: Arc<Mutex<u32>>,
+        driver: Burst,
+        since: u64,
+        stop: impl Future<Output = ()>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let settings = format!(
             "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n[connector]\n",
             "ab".repeat(32)
         );
         let config = Config::parse(&settings).unwrap();
-        let read = Arc::new(Mutex::new(Vec::new()));
         let side = Backlog {
             agent: PubKey::from("agent"),
             messages: stored,
-            read: read.clone(),
-        };
-        let told = Arc::new(Mutex::new(0));
-        let driver = Burst {
-            ready,
-            told: told.clone(),
+            read,
+            pages,
         };
         let core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
-        let live = Subscribed {
-            events: (),
-            since: 0,
+        let live = Subscribed { events: (), since };
+        let stop = async {
+            stop.await;
+            Instant::now()
         };
-        core.run(live, stop(read.clone())).await.unwrap();
-        let read = read.lock().unwrap().clone();
-        let told = *told.lock().unwrap();
-        (read, told)
+        core.run(live, stop).await.unwrap();
     }
 
-    // What the driver gives while the core reads what was stored is taken in the loop's turns, as
-    // the rest of what is ready, not all of it first: a stop already there waits behind a few of
-    // a burst, not the whole of it. Each turn takes one thing at most, starting one further on.
+    /// A stop that comes the moment `begun` holds, though the core may wait for nothing then.
+    fn once(begun: impl Fn() -> bool) -> impl Future<Output = ()> {
+        std::future::poll_fn(move |cx| {
+            if begun() {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+    }
+
+    // A burst the driver has ready holds up no stop: the core takes it one at a time, in the
+    // loop's turns, and looks at the stop between two, though it waits for nothing meanwhile. A
+    // stop that comes with the first of the burst finds at most one more taken (#472).
     #[tokio::test(start_paused = true)]
-    async fn a_burst_found_while_catching_up_waits_its_turns() {
-        let (_, told) = catch_up_with_a_burst(20, 50, |_| Box::pin(std::future::ready(()))).await;
-        assert!(
-            told <= WAITS as u32,
-            "{told} of the burst went before the stop"
-        );
+    async fn a_stop_that_comes_in_a_burst_waits_for_no_more_of_it() {
+        let (_, told) = catch_up_with_a_burst(1, 50, |_, told| {
+            Box::pin(once(move || *told.lock().unwrap() > 0))
+        })
+        .await;
+        assert!((1..=2).contains(&told), "{told} of the burst were taken");
+    }
+
+    // Nor does a long catch-up: the core looks at the stop before each message it reads (#472).
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_comes_in_a_catch_up_waits_for_no_more_of_it() {
+        let (read, _) = catch_up_with_a_burst(1000, 0, |read, _| {
+            Box::pin(once(move || !read.lock().unwrap().is_empty()))
+        })
+        .await;
+        assert!((1..=2).contains(&read.len()), "{} were read", read.len());
+    }
+
+    // Nor does the long history of a chat the core sees for the first time, as after an import:
+    // the core looks at the stop before each page of it (#472).
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_comes_in_a_long_history_waits_for_no_more_of_it() {
+        let pages = Arc::new(Mutex::new(0));
+        let driver = Burst {
+            ready: 0,
+            told: Arc::default(),
+        };
+        let begun = pages.clone();
+        let stop = once(move || *begun.lock().unwrap() > 0);
+        run_behind(100_000, Arc::default(), pages.clone(), driver, 1, stop).await;
+        let pages = *pages.lock().unwrap();
+        assert!((1..=2).contains(&pages), "{pages} pages were read");
     }
 
     // The catch-up that stopped for the driver's output reads on from its mark once the loop has
     // taken it: every stored message is read, once and in order, and all of the burst is taken.
     #[tokio::test(start_paused = true)]
     async fn a_catch_up_stopped_for_the_driver_reads_on_from_its_mark() {
-        let (read, told) = catch_up_with_a_burst(20, 50, |read| {
+        let (read, told) = catch_up_with_a_burst(20, 50, |read, _| {
             Box::pin(async move {
                 for _ in 0..10_000 {
                     if read.lock().unwrap().len() >= 20 {
@@ -3056,7 +3364,7 @@ mod tests {
     // still waits, each within a round of the loop's waits (#167).
     #[tokio::test(start_paused = true)]
     async fn a_driver_that_keeps_output_ready_does_not_hold_up_the_catch_up() {
-        let (read, told) = catch_up_with_a_burst(20, 1000, |read| {
+        let (read, told) = catch_up_with_a_burst(20, 1000, |read, _| {
             let mut polls = 0u32;
             Box::pin(std::future::poll_fn(move |cx| {
                 polls += 1;
@@ -3091,6 +3399,7 @@ mod tests {
             agent: PubKey::from("agent"),
             messages: 40,
             read: read.clone(),
+            pages: Arc::default(),
         };
         let driver = Burst {
             ready: 0,
@@ -3309,17 +3618,30 @@ mod tests {
         assert!(failed.load(SeqCst));
     }
 
-    /// A stand-in for MDK with one group, the owner's chat with the agent, holding what the test
-    /// stores there. Each file offered waits until the test opens the gate, counting how many
-    /// wait at once; a wait that is dropped counts as ended. Every send is taken, and the text of
-    /// each notice sent is kept. Reading a file to send waits while the test holds reads, and is
+    /// A stand-in for MDK whose groups, one unless the test says otherwise, are each the owner's
+    /// chat with the agent, holding what the test stores there. Each file offered waits until the
+    /// test opens the gate, counting how many wait at once; a wait that is dropped counts as
+    /// ended. Every send is taken, unless the test has it do otherwise, and the text of each
+    /// notice sent is kept. Reading a file to send waits while the test holds reads, and is
     /// counted too.
     #[derive(Clone)]
     struct Desk {
         agent: PubKey,
         owner: PubKey,
+        groups: Arc<Mutex<Vec<&'static str>>>,
         stored: Arc<Mutex<Vec<Message>>>,
         stored_now: Arc<tokio::sync::Notify>,
+        /// The second it is, as MDK tells the time: a core that starts now subscribes in it, and
+        /// what is said now arrives in the one after it.
+        second: Arc<AtomicU64>,
+        /// What it does with each send.
+        sends: Arc<Mutex<Sends>>,
+        /// What was posted, in order: the group, the token, and what it was.
+        posted: Arc<Mutex<Vec<(GroupKey, String, String)>>>,
+        /// Whether it never says what a message is.
+        unreadable: Arc<AtomicBool>,
+        /// Whether it says who is in each chat, so the core sends the chat its session and status.
+        says_members: Arc<AtomicBool>,
         gate: tokio::sync::watch::Receiver<bool>,
         uploading: Arc<Mutex<(usize, usize)>>,
         offers: Arc<Mutex<u32>>,
@@ -3327,6 +3649,18 @@ mod tests {
         /// Whether reads may go on, and the files being read now, and in all.
         reads_open: Arc<(Mutex<bool>, std::sync::Condvar)>,
         reading: Arc<Mutex<(usize, usize)>>,
+    }
+
+    /// What a [`Desk`] does with a send.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sends {
+        /// It posts it.
+        Post,
+        /// It keeps it under its token, and its engine does not take it, as when the account is
+        /// not ready.
+        Queue,
+        /// It does not answer.
+        Silent,
     }
 
     /// One read of a file under way, for as long as it lives.
@@ -3357,12 +3691,43 @@ mod tests {
     }
 
     impl Desk {
+        /// One that holds nothing yet, for `agent` and its `owner`.
+        fn new(agent: PubKey, owner: PubKey, gate: tokio::sync::watch::Receiver<bool>) -> Self {
+            Self {
+                agent,
+                owner,
+                groups: Arc::new(Mutex::new(vec!["g"])),
+                stored: Arc::default(),
+                stored_now: Arc::default(),
+                second: Arc::default(),
+                sends: Arc::new(Mutex::new(Sends::Post)),
+                posted: Arc::default(),
+                unreadable: Arc::default(),
+                says_members: Arc::default(),
+                gate,
+                uploading: Arc::default(),
+                offers: Arc::default(),
+                notices: Arc::default(),
+                reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
+                reading: Arc::default(),
+            }
+        }
+
         /// The owner says `text` in the chat.
         fn say(&self, text: &str) {
+            self.say_in("g", text);
+        }
+
+        /// The owner says `text` in the chat `group`.
+        fn say_in(&self, group: &'static str, text: &str) {
             let mut stored = self.stored.lock().unwrap();
             let order = stored.len() as i64 + 1;
+            let mut groups = self.groups.lock().unwrap();
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
             stored.push(Message {
-                group: GroupKey::from("g"),
+                group: GroupKey::from(group),
                 event: EventKey::from(format!("m{order}").as_str()),
                 sender: self.owner.clone(),
                 sender_name: None,
@@ -3370,7 +3735,7 @@ mod tests {
                 content: text.into(),
                 tags: Vec::new(),
                 recorded_at: 1,
-                received_at: 1,
+                received_at: self.second.load(SeqCst) + 1,
                 order: Some(order),
                 source_epoch: None,
             });
@@ -3380,6 +3745,32 @@ mod tests {
         /// How many files are uploading now, and the most that were at once.
         fn uploading(&self) -> (usize, usize) {
             *self.uploading.lock().unwrap()
+        }
+
+        /// What it does with each send from now on.
+        fn sends(&self, how: Sends) {
+            *self.sends.lock().unwrap() = how;
+        }
+
+        /// What was posted in `group`, in order.
+        fn posted_in(&self, group: &str) -> Vec<String> {
+            (self.posted.lock().unwrap().iter())
+                .filter(|(g, ..)| g.as_str() == group)
+                .map(|(_, _, what)| what.clone())
+                .collect()
+        }
+
+        /// Waits until a file is being read. The read runs on a thread of its own, which the
+        /// paused clock does not wait for.
+        async fn a_read_begins(&self) {
+            for _ in 0..5_000 {
+                if self.reading().0 == 1 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("no file is being read");
         }
 
         /// How many files are being read now, and how many reads started in all.
@@ -3445,6 +3836,9 @@ mod tests {
         }
 
         async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
+            if self.unreadable.load(SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let chat = crate::conversation::Where {
                 group: message.group,
                 name: None,
@@ -3485,11 +3879,20 @@ mod tests {
         }
 
         fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-            Ok(vec![GroupKey::from("g")])
+            let groups = self.groups.lock().unwrap();
+            Ok(groups.iter().map(|g| GroupKey::from(*g)).collect())
         }
 
         fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
             Ok(Some(vec![self.agent.clone(), self.owner.clone()]))
+        }
+
+        async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+            if self.says_members.load(SeqCst) {
+                self.two_people(group)
+            } else {
+                Ok(None)
+            }
         }
 
         // Every send went at once, as the event named after its token.
@@ -3497,10 +3900,10 @@ mod tests {
             Ok(Outcome::Went(EventKey::from(token.mdk.as_str())))
         }
 
-        fn stored(&self, _group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
+        fn stored(&self, group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
             let stored = self.stored.lock().unwrap();
             let messages: Vec<Message> = (stored.iter())
-                .filter(|m| m.order > Some(after))
+                .filter(|m| m.group == *group && m.order > Some(after))
                 .take(limit)
                 .cloned()
                 .collect();
@@ -3515,19 +3918,35 @@ mod tests {
 
         async fn send(
             &self,
-            _group: &GroupKey,
+            group: &GroupKey,
             what: &Sending,
             token: &crate::Token,
         ) -> Result<EventKey, SendFailed> {
+            let event = EventKey::from(format!("sent-{}", token.mdk).as_str());
+            let how = *self.sends.lock().unwrap();
+            match how {
+                Sends::Post => {}
+                Sends::Queue => return Err(SendFailed::Pending(event)),
+                Sends::Silent => return std::future::pending().await,
+            }
             if let Sending::Item { item, .. } = what
                 && matches!(item.event.body(), marmot_agent_events::Body::Notice(_))
             {
                 let text = item.event.header().text.clone();
                 self.notices.lock().unwrap().push(text);
             }
+            let said = match what {
+                Sending::Item { item, .. } => {
+                    let header = item.event.header();
+                    let item = header.item.as_str();
+                    format!("{item} {:?}: {}", header.state, header.text)
+                }
+                Sending::Words { text, .. } => format!("words: {text}"),
+            };
+            (self.posted.lock().unwrap()).push((group.clone(), token.mdk.clone(), said));
             // A send to MDK waits on its engine, and lets other tasks run meanwhile.
             tokio::task::yield_now().await;
-            Ok(EventKey::from(format!("sent-{}", token.mdk).as_str()))
+            Ok(event)
         }
 
         async fn send_file(
@@ -3620,7 +4039,7 @@ mod tests {
         outputs: mpsc::UnboundedSender<Output>,
         prompts: mpsc::UnboundedReceiver<marmot_agent_driver::Prompt>,
         told: Told,
-        stop: tokio::sync::oneshot::Sender<()>,
+        stop: tokio::sync::oneshot::Sender<Instant>,
         running: tokio::task::JoinHandle<Result<(), String>>,
         folder: tempfile::TempDir,
         state: tempfile::TempDir,
@@ -3632,7 +4051,7 @@ mod tests {
     struct OnDesk {
         side: Desk,
         open: tokio::sync::watch::Sender<bool>,
-        stop: tokio::sync::oneshot::Sender<()>,
+        stop: tokio::sync::oneshot::Sender<Instant>,
         running: tokio::task::JoinHandle<Result<(), String>>,
         folder: tempfile::TempDir,
         state: tempfile::TempDir,
@@ -3649,7 +4068,7 @@ mod tests {
         driver: impl Driver + 'static,
         reads: Option<Arc<tokio::sync::Semaphore>>,
     ) -> (
-        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Sender<Instant>,
         tokio::task::JoinHandle<Result<(), String>>,
     ) {
         let core = Core::new(side.clone(), driver, config, store).unwrap();
@@ -3657,13 +4076,13 @@ mod tests {
             Some(reads) => core.sharing_reads(reads),
             None => core,
         };
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         let live = Subscribed {
             events: (),
-            since: 0,
+            since: side.second.load(SeqCst),
         };
         let running = tokio::spawn(core.run(live, async {
-            let _ = stopped.await;
+            stopped.await.unwrap_or_else(|_| Instant::now())
         }));
         (stop, running)
     }
@@ -3693,18 +4112,8 @@ mod tests {
             );
             let config = Config::parse(&settings).unwrap();
             let (open, gate) = tokio::sync::watch::channel(false);
-            let side = Desk {
-                agent: PubKey::from("cd".repeat(32).as_str()),
-                owner: PubKey::from(owner.as_str()),
-                stored: Arc::default(),
-                stored_now: Arc::default(),
-                gate,
-                uploading: Arc::default(),
-                offers: Arc::default(),
-                notices: Arc::default(),
-                reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
-                reading: Arc::default(),
-            };
+            let agent = PubKey::from("cd".repeat(32).as_str());
+            let side = Desk::new(agent, PubKey::from(owner.as_str()), gate);
             let (stop, running) = run_on_desk(&side, &config, store(state.path()), driver, reads);
             Self {
                 side,
@@ -3876,7 +4285,7 @@ mod tests {
         let sent = told.iter().filter(|(_, r)| r.is_ok()).count();
         assert_eq!(sent, FILES_HELD, "every file held went");
         assert_eq!(desk.side.uploading(), (0, FILES_AT_ONCE));
-        let _ = desk.stop.send(());
+        let _ = desk.stop.send(Instant::now());
         tokio::time::timeout(Duration::from_secs(5), desk.running)
             .await
             .expect("the core ends in time")
@@ -3898,7 +4307,7 @@ mod tests {
             if driver_ends {
                 drop(desk.outputs);
             } else {
-                let _ = desk.stop.send(());
+                let _ = desk.stop.send(Instant::now());
             }
             tokio::time::timeout(Duration::from_secs(5), desk.running)
                 .await
@@ -3940,7 +4349,7 @@ mod tests {
         desk.send_files(&chat, 0, asked);
         until(|| (desk.side.uploading().0 == FILES_AT_ONCE).then_some(())).await;
         failing.store(true, SeqCst);
-        let _ = desk.stop.send(());
+        let _ = desk.stop.send(Instant::now());
         let ran = tokio::time::timeout(Duration::from_secs(5), desk.running)
             .await
             .expect("the core ends at once")
@@ -3970,7 +4379,7 @@ mod tests {
             if driver_ends {
                 drop(desk.outputs);
             } else {
-                let _ = desk.stop.send(());
+                let _ = desk.stop.send(Instant::now());
             }
             let side = desk.side.clone();
             let slow_disk = tokio::spawn(async move {
@@ -4087,7 +4496,7 @@ mod tests {
         let told = desk.told(1).await;
         assert!(told[0].1.is_ok(), "its file was sent: {told:?}");
         assert_eq!(desk.side.offers(), 1);
-        let _ = desk.stop.send(());
+        let _ = desk.stop.send(Instant::now());
         tokio::time::timeout(Duration::from_secs(5), desk.running)
             .await
             .expect("the core ends in time")
@@ -4236,7 +4645,8 @@ mod tests {
 
     /// A driver that takes every control at once, and each prompt but `go` at once too, which it
     /// takes only after `slow`. It hands the core what the test gives it, and counts the files
-    /// among them it handed over. It says each output reached it at `at`, if given.
+    /// among them it handed over. It says each output reached it at `at`, if given. A `deaf` one
+    /// never takes how a file went.
     struct Slowed {
         outputs: mpsc::UnboundedReceiver<Output>,
         slow: Duration,
@@ -4244,6 +4654,7 @@ mod tests {
         seen: mpsc::UnboundedSender<(&'static str, Option<marmot_agent_driver::ChatId>)>,
         handed: Arc<Mutex<usize>>,
         told: Told,
+        deaf: bool,
         at: Option<std::time::Instant>,
     }
 
@@ -4298,6 +4709,9 @@ mod tests {
 
         async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
             self.told.lock().unwrap().push((id, result));
+            if self.deaf {
+                std::future::pending::<()>().await;
+            }
         }
 
         fn arrived(&self) -> Option<std::time::Instant> {
@@ -4309,22 +4723,27 @@ mod tests {
     // ready, to read before it settled, and a stop that came then dropped the files among them:
     // the driver was never told how they went, nor the chat that they were not sent (D-145).
     // Here a control waits past its deadline while a prompt holds the core, the agent asks to
-    // send files meanwhile, and the core is asked to stop. The prompts before shift where in the
-    // loop's turn the core comes out of the slow prompt, so the tick, the driver's files and the
-    // stop meet in each order. Every file the driver handed over is answered.
+    // send files meanwhile, and the core is asked to stop a few of its waits after the prompt. The
+    // prompts before shift where in the loop's turn the core comes out of the slow prompt, so the
+    // tick, the driver's files and the stop meet in many orders: the core has none of the files
+    // yet, or a few, with or without one it took to look at. Every file the driver handed over is
+    // answered.
     #[tokio::test(start_paused = true)]
     async fn a_stop_as_the_net_looks_answers_every_file_handed_over() {
         let asked = FILES_AT_ONCE + 3;
-        for before in 0..2 * WAITS {
+        let slow = Duration::from_secs(150);
+        for after in 0..2 * WAITS {
+            let before = after % WAITS;
             let (outputs, outputs_in) = mpsc::unbounded_channel();
             let (seen_out, mut seen) = mpsc::unbounded_channel();
             let (handed, told) = (Arc::new(Mutex::new(0)), Told::default());
             let driver = Slowed {
                 outputs: outputs_in,
-                slow: Duration::from_secs(150),
+                slow,
                 seen: seen_out,
                 handed: handed.clone(),
                 told: told.clone(),
+                deaf: false,
                 at: None,
             };
             let desk = OnDesk::start(driver);
@@ -4345,24 +4764,27 @@ mod tests {
                 };
                 outputs.send(Output::SendFile(file)).unwrap();
             }
-            let _ = desk.stop.send(());
-            tokio::time::timeout(Duration::from_secs(600), desk.running)
-                .await
-                .expect("the core ends in time")
-                .unwrap()
-                .unwrap();
+            tokio::time::sleep(slow).await;
+            for _ in 0..after {
+                tokio::task::yield_now().await;
+            }
+            let took = stopped(desk.stop, desk.running).await;
+            assert!(
+                took <= stop::CORE,
+                "{before} before, {after} after: {took:?}"
+            );
             let handed = *handed.lock().unwrap();
             let told = told.lock().unwrap().clone();
             assert_eq!(
                 told.len(),
                 handed,
-                "{before} before: each file handed over is answered: {told:?}"
+                "{before} before, {after} after: each file handed over is answered: {told:?}"
             );
             assert!(told.iter().all(|(_, r)| r.is_err()), "none was sent");
             assert_eq!(
                 desk.side.not_sent(),
                 handed - desk.side.offers(),
-                "{before} before: the chat hears of each file never offered"
+                "{before} before, {after} after: the chat hears of each file never offered"
             );
             drop(outputs);
         }
@@ -4394,22 +4816,28 @@ mod tests {
     // failed then returned at once, before the files were ended, so a file being read went on after
     // the core (D-145). Here a file is being read, a control waits past its deadline while a prompt
     // holds the core, the agent says something meanwhile, which reached the driver in time, the
-    // disk fills, and the core is asked to stop. The prompts before shift where in the loop's turn
-    // the core comes out of the slow prompt, as above. However it ends, no read goes on after it.
+    // disk fills, and the core is asked to stop a few of its waits after the prompt, in many orders
+    // as above. However it ends, it waits for the read, the read's file reaches no MDK, and the
+    // driver hears that it was not sent.
     #[tokio::test(start_paused = true)]
     async fn a_failed_save_of_what_the_net_held_as_the_core_stops_still_ends_every_read() {
-        for before in 1..=2 * WAITS {
+        let slow = Duration::from_secs(150);
+        let mut full = 0;
+        for after in 0..2 * WAITS {
+            let before = 1 + after % WAITS;
             // The disk fills as the agent's words are kept: only taking them fails.
             let words_kept = |kept: &Kept| serde_json::to_string(kept).unwrap().contains("\"w1\"");
             let store = move |dir: &Path| Store::failing_when(dir, words_kept).0;
             let (outputs, outputs_in) = mpsc::unbounded_channel();
             let (seen_out, mut seen) = mpsc::unbounded_channel();
+            let told = Told::default();
             let driver = Slowed {
                 outputs: outputs_in,
-                slow: Duration::from_secs(150),
+                slow,
                 seen: seen_out,
                 handed: Arc::default(),
-                told: Told::default(),
+                told: told.clone(),
+                deaf: false,
                 at: Some(Instant::now().into_std()),
             };
             let desk = OnDesk::start_with(driver, store, None);
@@ -4424,15 +4852,7 @@ mod tests {
                 path: desk.notes(),
             };
             outputs.send(Output::SendFile(file)).unwrap();
-            // The read runs on a thread of its own, which the paused clock does not wait for.
-            for _ in 0..5_000 {
-                if desk.side.reading().0 == 1 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(desk.side.reading().0, 1, "the file is being read");
+            desk.side.a_read_begins().await;
             for n in 1..before {
                 desk.side.say(&format!("hi {n}"));
                 assert_eq!(recv_in_time(&mut seen).await.0, "prompt");
@@ -4444,31 +4864,443 @@ mod tests {
             // The net takes the second to look at once the core has read the first.
             outputs.send(words(chat.clone(), 2)).unwrap();
             outputs.send(words(chat, 1)).unwrap();
-            let _ = desk.stop.send(());
             // A read under way keeps the paused clock from moving on by itself.
-            let mut running = desk.running;
-            for _ in 0..400 {
-                if running.is_finished() {
-                    break;
-                }
-                tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::advance(slow).await;
+            for _ in 0..after {
+                tokio::task::yield_now().await;
             }
-            let (ended, reading) = (running.is_finished(), desk.side.reading().0);
+            let _ = desk.stop.send(Instant::now());
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !desk.running.is_finished(),
+                "{before} before, {after} after: a read went on after the core"
+            );
             drop(reads);
-            let ran = tokio::time::timeout(Duration::from_secs(600), &mut running)
+            let ran = tokio::time::timeout(stop::LIMIT, desk.running)
                 .await
                 .expect("the core ends in time")
                 .unwrap();
             assert!(
-                !ended || reading == 0,
-                "{before} before: a read went on after the core"
-            );
-            assert!(
                 ran.is_ok() || ran == Err(UNSAVED.to_string()),
-                "{before} before: {ran:?}"
+                "{before} before, {after} after: {ran:?}"
+            );
+            full += usize::from(ran.is_err());
+            assert_eq!(desk.side.reading().0, 0, "the read has returned");
+            assert_eq!(desk.side.offers(), 0, "its file reaches no MDK");
+            let told = told.lock().unwrap().clone();
+            assert!(
+                matches!(told.as_slice(), [(_, Err(_))]),
+                "{before} before, {after} after: the driver hears that it was not sent: {told:?}"
             );
             drop(outputs);
         }
+        assert!(full > 0, "a save failed as the core stopped");
+    }
+
+    /// Asks a core to stop, waits for it to end, for no longer than the whole stop may take, and
+    /// says how long it took.
+    async fn stopped(
+        stop: tokio::sync::oneshot::Sender<Instant>,
+        running: tokio::task::JoinHandle<Result<(), String>>,
+    ) -> Duration {
+        let asked = Instant::now();
+        let _ = stop.send(Instant::now());
+        tokio::time::timeout(stop::LIMIT, running)
+            .await
+            .expect("the core ends in time")
+            .unwrap()
+            .unwrap();
+        asked.elapsed()
+    }
+
+    /// A turn the agent works on in `chat`, as a driver hands it over.
+    fn working(chat: &marmot_agent_driver::ChatId) -> Output {
+        let header = marmot_agent_events::Header {
+            harness: "test".into(),
+            session: Some("s1".into()),
+            turn: Some("t1".into()),
+            subagent: None,
+            item: "t1".into(),
+            seq: 1,
+            state: marmot_agent_events::State::Running,
+            title: "turn".into(),
+            text: "at work".into(),
+        };
+        let body = marmot_agent_events::Body::Turn(marmot_agent_events::body::Turn {
+            started_by: marmot_agent_events::body::StartedBy::User,
+            duration_ms: None,
+            usage: None,
+        });
+        Output::Event(marmot_agent_driver::Emitted {
+            event: marmot_agent_events::AgentEvent::new(header, body, None).unwrap(),
+            chat: Some(chat.clone()),
+            prompts: Vec::new(),
+            settles: Vec::new(),
+        })
+    }
+
+    /// What the next core on `side`, with its state in `dir`, hands its driver within a second.
+    async fn handed_next(side: &Desk, config: &Config, dir: &Path) -> Vec<String> {
+        let (driver, _outputs, mut prompts, _) = hand();
+        let (stop, running) = run_on_desk(side, config, Store::new(dir), driver, None);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stopped(stop, running).await;
+        let mut handed = Vec::new();
+        while let Some(prompt) = prompts.recv().await {
+            handed.push(prompt.text);
+        }
+        handed
+    }
+
+    /// How many sends the state in `dir` holds for the next start.
+    fn left_on_disk(dir: &Path) -> usize {
+        let kept = serde_json::to_value(Store::new(dir).load().unwrap()).unwrap();
+        kept["conversation"]["outbox"].as_array().unwrap().len()
+    }
+
+    // #472. The core ends in its part of the stop's time though MDK takes none of its sends,
+    // whether it keeps them queued or never answers, in several chats at once. What the stop
+    // closes is saved before the core ends, and the next start sends all that was left, once and
+    // in order.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_in_time_with_sends_mdk_never_takes() {
+        const CHATS: [&str; 3] = ["a", "b", "c"];
+        for how in [Sends::Queue, Sends::Silent] {
+            let mut desk = Desked::start();
+            let mut chats = Vec::new();
+            for group in CHATS {
+                desk.side.say_in(group, "go");
+                let chat = desk.prompted().await.chat.id;
+                desk.outputs.send(working(&chat)).unwrap();
+                chats.push(chat);
+            }
+            let posted = |side: &Desk, n| CHATS.iter().all(|g| side.posted_in(g).len() == n);
+            until(|| posted(&desk.side, 1).then_some(())).await;
+            desk.side.sends(Sends::Queue);
+            for chat in &chats {
+                desk.outputs.send(words(chat.clone(), 2)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            desk.side.sends(how);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let took = stopped(desk.stop, desk.running).await;
+            assert!(took <= stop::CORE, "{how:?}: {took:?}");
+            assert!(posted(&desk.side, 1), "{how:?}: MDK took nothing more");
+            assert_eq!(
+                left_on_disk(desk.state.path()),
+                2 * CHATS.len(),
+                "{how:?}: the words and the close of each chat's turn are saved"
+            );
+
+            desk.side.sends(Sends::Post);
+            let store = Store::new(desk.state.path());
+            let (driver, _outputs, _prompts, _) = hand();
+            let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let took = stopped(stop, running).await;
+            assert_eq!(took, Duration::ZERO, "{how:?}: nothing holds it up");
+            assert_eq!(left_on_disk(desk.state.path()), 0, "{how:?}: nothing left");
+            for group in CHATS {
+                assert_eq!(
+                    desk.side.posted_in(group),
+                    [
+                        "t1 Running: at work",
+                        "words: word 2",
+                        "t1 Cancelled: at work"
+                    ],
+                    "{how:?}: each once, in order"
+                );
+            }
+            let posted = desk.side.posted.lock().unwrap();
+            let tokens: HashSet<&String> = posted.iter().map(|(_, token, _)| token).collect();
+            assert_eq!(tokens.len(), posted.len(), "{how:?}: no token twice");
+        }
+    }
+
+    // #472. A stop while the core still reads what arrived as it was down ends it at once, though
+    // MDK never says what the first of those messages is. What the core had not read waits for
+    // the next start, which hands each message over once.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_first_catch_up_ends_in_time() {
+        let mut desk = Desked::start();
+        for group in ["a", "b"] {
+            desk.side.say_in(group, "go");
+            assert_eq!(desk.prompted().await.text, "go");
+        }
+        stopped(desk.stop, desk.running).await;
+        desk.side.say_in("a", "one");
+        desk.side.say_in("b", "two");
+
+        desk.side.unreadable.store(true, SeqCst);
+        let store = Store::new(desk.state.path());
+        let (driver, _outputs, mut prompts, _) = hand();
+        let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(stopped(stop, running).await, Duration::ZERO);
+        assert!(prompts.recv().await.is_none(), "nothing was handed over");
+
+        desk.side.unreadable.store(false, SeqCst);
+        let handed = handed_next(&desk.side, &desk.config, desk.state.path()).await;
+        assert_eq!(handed, ["one", "two"]);
+    }
+
+    // #472. A stop may come before the core has read a chat it has no mark for, as after an
+    // import, or before it has read anything. What is history there stays what it was when that
+    // core subscribed: the next one hands over what arrived since, once, and nothing older
+    // (D-111).
+    #[tokio::test(start_paused = true)]
+    async fn what_an_early_stop_leaves_unread_is_not_taken_for_history() {
+        for reads in [false, true] {
+            let desk = Desked::start();
+            stopped(desk.stop, desk.running).await;
+            for group in ["a", "b"] {
+                desk.side.say_in(group, "old");
+            }
+
+            desk.side.second.store(5, SeqCst);
+            desk.side.unreadable.store(true, SeqCst);
+            let store = Store::new(desk.state.path());
+            let (driver, _outputs, mut prompts, _) = hand();
+            let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+            desk.side.say_in("a", "one");
+            desk.side.say_in("b", "two");
+            if reads {
+                // It is at the first new message, and has not looked at the second chat.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            stopped(stop, running).await;
+            assert!(prompts.recv().await.is_none(), "nothing was handed over");
+
+            desk.side.second.store(9, SeqCst);
+            desk.side.unreadable.store(false, SeqCst);
+            let handed = handed_next(&desk.side, &desk.config, desk.state.path()).await;
+            assert_eq!(handed, ["one", "two"], "stopped as it reads: {reads}");
+        }
+    }
+
+    // #472. A core that sees its stop when the time is over, as after a save on a slow disk, still
+    // closes and saves what is open, but begins no send: that waits for the next start.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_seen_when_its_time_is_over_begins_no_send() {
+        let mut desk = Desked::start();
+        desk.side.say("go");
+        let chat = desk.prompted().await.chat.id;
+        desk.outputs.send(working(&chat)).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = desk.side.posted_in("g");
+
+        let _ = desk.stop.send(Instant::now() - stop::CORE);
+        desk.running.await.unwrap().unwrap();
+        assert_eq!(desk.side.posted_in("g"), before);
+        assert_eq!(left_on_disk(desk.state.path()), 1, "the turn's end");
+
+        let handed = handed_next(&desk.side, &desk.config, desk.state.path()).await;
+        assert!(handed.is_empty(), "{handed:?} was handed over again");
+        let after = desk.side.posted_in("g").split_off(before.len());
+        assert_eq!(after, ["t1 Cancelled: at work"]);
+    }
+
+    // #472. A stop waits a moment for a request the driver has not answered yet. One answered in
+    // that time was taken, and nobody is told anything. After it the core gives up the request and
+    // the driver together (D-066), and tells the sender that the message may not have arrived.
+    // Either way the core ends in time, reads nothing more for the driver, and never hands that
+    // message over again (D-037).
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_a_moment_for_a_request_and_gives_it_up_with_the_driver() {
+        let moment = Duration::from_millis(500);
+        for (slow, takes) in [
+            (moment, moment),
+            (Duration::from_secs(86_400), stop::DRIVER),
+        ] {
+            let (_outputs, outputs_in) = mpsc::unbounded_channel();
+            let (seen_out, mut seen) = mpsc::unbounded_channel();
+            let desk = OnDesk::start(Slowed {
+                outputs: outputs_in,
+                slow,
+                seen: seen_out,
+                handed: Arc::default(),
+                told: Told::default(),
+                deaf: false,
+                at: None,
+            });
+            desk.side.say("go");
+            assert_eq!(recv_in_time(&mut seen).await.0, "slow");
+            desk.side.say("next");
+            assert_eq!(stopped(desk.stop, desk.running).await, takes);
+            assert!(seen.recv().await.is_none(), "the driver is given no more");
+            let told = desk.side.notices.lock().unwrap().clone();
+            let lost = |n: &String| n.starts_with("Your message may not have been passed");
+            assert_eq!(told.iter().filter(|n| lost(n)).count(), told.len());
+            assert_eq!(told.len(), usize::from(slow > moment), "{told:?}");
+
+            let store = Store::new(desk.state.path());
+            let (driver, _outputs, mut prompts, _) = hand();
+            let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+            assert_eq!(recv_in_time(&mut prompts).await.text, "next");
+            stopped(stop, running).await;
+            assert!(prompts.recv().await.is_none(), "and nothing else");
+        }
+    }
+
+    // #472. A driver that never takes how a file went is given up with that request a moment later
+    // (D-066), and the core goes on to send what is left in the time it still has.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_gives_up_a_driver_that_never_takes_how_a_file_went() {
+        let (outputs, outputs_in) = mpsc::unbounded_channel();
+        let (seen_out, mut seen) = mpsc::unbounded_channel();
+        let desk = OnDesk::start(Slowed {
+            outputs: outputs_in,
+            slow: Duration::ZERO,
+            seen: seen_out,
+            handed: Arc::default(),
+            told: Told::default(),
+            deaf: true,
+            at: None,
+        });
+        desk.side.say("hi");
+        let chat = recv_in_time(&mut seen).await.1.unwrap();
+        outputs.send(working(&chat)).unwrap();
+        let file = SendFile {
+            id: "f0".into(),
+            chat,
+            path: desk.notes(),
+        };
+        outputs.send(Output::SendFile(file)).unwrap();
+        until(|| (desk.side.offers() == 1).then_some(())).await;
+        desk.side.sends(Sends::Queue);
+
+        let asked = Instant::now();
+        let _ = desk.stop.send(Instant::now());
+        assert_eq!(seen.recv().await, None, "the driver is given up");
+        assert_eq!(asked.elapsed(), stop::DRIVER);
+        assert!(!desk.running.is_finished(), "the core still sends");
+        desk.side.sends(Sends::Post);
+        let ran = tokio::time::timeout(stop::CORE, desk.running).await;
+        ran.expect("the core ends in time").unwrap().unwrap();
+        assert_eq!(
+            desk.side.posted_in("g"),
+            ["t1 Running: at work", "t1 Cancelled: at work"]
+        );
+    }
+
+    // #472, D-199. When nothing holds it up, a stop takes no time, and "Stopped" goes out before
+    // the core ends, after what the stop closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_nothing_holds_up_says_stopped_last() {
+        let mut desk = Desked::start();
+        desk.side.says_members.store(true, SeqCst);
+        desk.side.say("go");
+        let chat = desk.prompted().await.chat.id;
+        desk.outputs.send(working(&chat)).unwrap();
+        tokio::time::sleep(2 * START_GRACE).await;
+        assert_eq!(stopped(desk.stop, desk.running).await, Duration::ZERO);
+        let posted = desk.side.posted_in("g");
+        let [.., closed, last] = posted.as_slice() else {
+            panic!("{posted:?}");
+        };
+        assert_eq!(closed, "t1 Cancelled: at work");
+        assert!(last.ends_with(" Done: Stopped"), "{posted:?}");
+    }
+
+    // #472, D-199. A core that crashed leaves its chat showing it as running. The next one is
+    // stopped as it starts, while MDK holds up its first send, so before it has looked at who is in
+    // its chats. "Stopped" is kept for that chat all the same, and goes out at the start after.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_as_the_core_starts_says_stopped_where_it_shows_as_running() {
+        let mut desk = Desked::start();
+        desk.side.says_members.store(true, SeqCst);
+        desk.side.say("go");
+        let chat = desk.prompted().await.chat.id;
+        tokio::time::sleep(2 * START_GRACE).await;
+        desk.side.sends(Sends::Queue);
+        desk.outputs.send(words(chat, 1)).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        desk.running.abort();
+        assert!(desk.running.await.is_err(), "it crashed");
+
+        desk.side.sends(Sends::Silent);
+        let store = Store::new(desk.state.path());
+        let (driver, _outputs, _prompts, _) = hand();
+        let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(stopped(stop, running).await, stop::CORE);
+
+        desk.side.sends(Sends::Post);
+        let store = Store::new(desk.state.path());
+        let (driver, _outputs, _prompts, _) = hand();
+        let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let posted = desk.side.posted_in("g");
+        let [.., running_said, said, last] = posted.as_slice() else {
+            panic!("{posted:?}");
+        };
+        assert!(running_said.ends_with(" Done: Running"), "{posted:?}");
+        assert_eq!(said, "words: word 1");
+        assert!(last.ends_with(" Done: Stopped"), "{posted:?}");
+        stopped(stop, running).await;
+    }
+
+    // D-199. A core whose driver ended by itself was not stopped, and does not say it was: its
+    // status goes stale.
+    #[tokio::test(start_paused = true)]
+    async fn a_core_whose_driver_ended_does_not_say_stopped() {
+        let mut desk = Desked::start();
+        desk.side.says_members.store(true, SeqCst);
+        desk.side.say("go");
+        desk.prompted().await;
+        tokio::time::sleep(2 * START_GRACE).await;
+        drop(desk.outputs);
+        let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
+        ran.expect("the core ends").unwrap().unwrap();
+        let posted = desk.side.posted_in("g");
+        let last = posted.last().unwrap();
+        assert!(last.ends_with(" Done: Running"), "{posted:?}");
+    }
+
+    // #472. A core whose driver ended by itself goes on sending what is left for a while. A stop
+    // that comes meanwhile ends that in its time, too.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_in_time_after_the_driver_ended() {
+        let mut desk = Desked::start();
+        desk.side.say("go");
+        let chat = desk.prompted().await.chat.id;
+        desk.outputs.send(working(&chat)).unwrap();
+        until(|| (desk.side.posted_in("g").len() == 1).then_some(())).await;
+        desk.side.sends(Sends::Queue);
+        drop(desk.outputs);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!desk.running.is_finished(), "MDK may take it yet");
+        let took = stopped(desk.stop, desk.running).await;
+        assert!(took <= stop::CORE, "{took:?}");
+        assert_eq!(left_on_disk(desk.state.path()), 1, "the turn's close");
+    }
+
+    // #472. A read of a file that never returns, as from a folder whose disk is gone, does not
+    // hold the core past the stop's time: it ends with the program. The driver still hears that
+    // the file was not sent, and the read's file reaches no MDK (D-145).
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_in_time_with_a_read_that_never_returns() {
+        let mut desk = Desked::start();
+        desk.side.say("go");
+        let chat = desk.prompted().await.chat.id;
+        let _reads = desk.side.reads_held();
+        desk.send_files(&chat, 0, 1);
+        desk.side.a_read_begins().await;
+        let asked = Instant::now();
+        let _ = desk.stop.send(Instant::now());
+        // A read under way keeps the paused clock from moving on by itself.
+        while !desk.running.is_finished() && asked.elapsed() < stop::LIMIT {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(desk.running.is_finished(), "the core ends in time");
+        assert!(asked.elapsed() <= stop::CORE + Duration::from_millis(200));
+        assert_eq!(desk.side.reading().0, 1, "the read still goes on");
+        let told = desk.told.lock().unwrap().clone();
+        assert!(matches!(told.as_slice(), [(_, Err(_))]), "{told:?}");
+        assert_eq!(desk.side.offers(), 0);
     }
 
     /// A driver that takes every control at once, and, once a control names a chat, reads lines
@@ -4586,7 +5418,7 @@ mod tests {
                     // A stop is heard while the driver reads on.
                     noisy.store(true, SeqCst);
                     tokio::time::advance(Duration::from_secs(1)).await;
-                    let _ = desk.stop.send(());
+                    let _ = desk.stop.send(Instant::now());
                     desk.running.await.unwrap().unwrap();
                 });
             }
@@ -4804,18 +5636,8 @@ mod tests {
                 );
                 let config = Config::parse(&settings).unwrap();
                 let (_open, gate) = tokio::sync::watch::channel(false);
-                let side = Desk {
-                    agent,
-                    owner,
-                    stored: Arc::new(Mutex::new(stored)),
-                    stored_now: Arc::default(),
-                    gate,
-                    uploading: Arc::default(),
-                    offers: Arc::default(),
-                    notices: Arc::default(),
-                    reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
-                    reading: Arc::default(),
-                };
+                let side = Desk::new(agent, owner, gate);
+                *side.stored.lock().unwrap() = stored;
                 let (_tx_out, outputs) = mpsc::unbounded_channel();
                 let (prompts_tx, mut prompts_rx) = mpsc::unbounded_channel();
                 let driver = Hand {
