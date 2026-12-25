@@ -4943,6 +4943,11 @@ branches need the same protection as the trunk.
 Decided 2026-12-11 by the project owner: auto-merge for bumps that pass CI, letting Actions open pull requests, and
 protecting release branches. Which bumps count as having nothing to finish is the builder's, and provisional.
 
+Clarified 2026-12-25, after GitHub had refused to merge a bump that passed: the ruleset requires `CI passed`, and
+GitHub does not count that job in a run that `workflow_dispatch` started, as the bump's full tier is. The pull
+request's own run would count, but GitHub holds it until a person approves it. So once the full tier has passed, the
+workflow reports that on the commit as a commit status named `CI passed`, and then merges.
+
 ## D-206 The owner sets each chat to the agent's full activity or the reduced set, from its session item
 
 **Decision.** How much of the agent's activity a chat is sent is an owner-only setting the core owns on the chat's
