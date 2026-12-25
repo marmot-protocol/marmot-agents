@@ -5260,7 +5260,9 @@ synthetic tools or prompt instructions into the user's thread ([D-214](#d-214-dr
 
 ## D-217 Known flaky tests do not freeze `master`
 
-Decided 2026-12-24 by the project owner. Replaces part of
+Decided 2026-12-24 by the project owner: a known flaky test must not freeze `master`, and the agent tries the
+commit again and records it. The builder chose the rest on 2026-12-25, such as the limit, and that a broken
+baseline does not freeze `master` either. Replaces part of
 [D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode).
 
 **Decision.** When only known flaky tests failed in a canary run, the bisect agent starts another run, names the
@@ -5269,8 +5271,9 @@ tests on the canary issue, and leaves `tree-state` as it is. Every other failure
 - **A known flaky test** is one that the open "Flaky job tracker" names in the same job, whichever workflow it
   flaked in. The agent reads which tests failed from the run's JUnit results, as the tracker does
   ([D-171](#d-171-the-flaky-tracker-names-individual-tests-from-machine-readable-junit-results)). A test that is
-  not on the tracker is a new failure, also in a job that has flaky tests. When the names cannot be read, the
-  agent goes by the job, as before.
+  not on the tracker is a new failure, also in a job that has flaky tests.
+- **One other failure in the run is enough** for the agent to handle the whole run as before. So is a failure that
+  no test's name stands for, such as a job that broke off at its time limit.
 - **The agent runs the job locally first**, as before. When it fails on the new commit and passes on the last good
   one, the break is real, and the agent bisects and reverts it. No other local result freezes `master`. That
   includes a broken baseline: a job that fails on the last good commit too says nothing about the new one.
@@ -5293,4 +5296,5 @@ three more. A run takes about 11 minutes.
 **Limits.** The tracker still counts only a job that failed and then passed within the same run
 ([D-143](#d-143-one-issue-tracks-the-ci-jobs-that-flake)). A flaky test that it does not name yet freezes `master`
 as before. To have it counted, rerun the failed jobs of that run instead of starting a new run. A test that was
-fixed stays known until the tracker is closed, which starts a new count.
+fixed stays known while the tracker is open. When the tracker is closed, the next one counts the runs of the last
+14 days again, so it names the test again if it flaked in that time.

@@ -2,7 +2,7 @@
 """Always-on revert-only Bisect Agent for marmot-protocol/marmot-agents (D-168, #222).
 
 Watches completed `.github/workflows/canary.yml` runs on `master`, classifies failures into
-buckets (such as `infra`, `known_flake`, `suspected_race`, `deterministic_regression`),
+four buckets (`infra`, `known_flake`, `suspected_race`, `deterministic_regression`),
 bisects deterministic regressions over `canary..tip` by exporting each commit via
 `git archive` and running checks inside a `bwrap` (bubblewrap) read-only-root + PID/IPC/mount
 namespace sandbox with bot credentials and the control checkout masked out, opens a signed
@@ -10,10 +10,9 @@ namespace sandbox with bot credentials and the control checkout masked out, open
 Meltdown Mode (`tree-state` = `"red"` + White Noise / Marmot alert) whenever automated
 recovery cannot safely fix `master`.
 
-A run in which only known flaky tests failed (`known_flaky_test`: the Flaky job tracker names every
-test that its JUnit results name) does not enter Meltdown Mode, unless the local check shows a real
-break. The commit is tried again, up to `KNOWN_FLAKE_RUNS` runs, and each such run is recorded on the
-canary issue (D-217).
+A run in which only known flaky tests failed (the Flaky job tracker names every test that its JUnit
+results name) does not enter Meltdown Mode, unless the local check shows a real break. The commit is
+tried again, up to `KNOWN_FLAKE_RUNS` runs, and each such run is recorded on the canary issue (D-217).
 
 When `tree-state` is `"red"` and a completed `canary.yml` run genuinely advanced `canary`
 to cover `master` (ignoring skipped runs), automatically resets `tree-state` back to `"green"`.
@@ -379,8 +378,16 @@ class FailedJob:
     conclusion: str
     html_url: str
     log_tail: str = ""
-    # The tests its JUnit results name; empty when they cannot be read.
+    # The tests that failed in it, from its JUnit results; empty unless those name every one.
     failed_tests: list[str] = field(default_factory=list)
+
+
+def is_known_flake(job: FailedJob, flaky_names: set[str], flaky_tests: set[tuple[str, str]]) -> bool:
+    """Whether the tracker names every test that failed in the job or, when they have no names, the job."""
+    name = normalize_job_name(job.name)
+    if job.failed_tests:
+        return all((name, test) in flaky_tests for test in job.failed_tests)
+    return job.name in flaky_names or name in flaky_names
 
 
 @dataclass
@@ -493,7 +500,10 @@ class GitHubClient:
                 idx += 1
 
         junit = flake_report.GitHub(self.repo, run=self._run)
-        artifacts = self._junit_artifacts(junit, run_id)
+        # A job cancelled at its time limit is not among the failed ones and leaves no results, so
+        # what the other jobs left does not name every failure of the run.
+        cut_short = any(j.get("conclusion") == "cancelled" for j in jobs)
+        artifacts = [] if cut_short else self._junit_artifacts(junit, run_id)
         inner_failed: list[FailedJob] = []
         gate_failed: list[FailedJob] = []
         for j in jobs:
@@ -509,7 +519,7 @@ class GitHubClient:
                 conclusion=conclusion,
                 html_url=str(j.get("html_url") or ""),
                 log_tail=self.job_log_tail(int(j["id"])),
-                failed_tests=flake_report.failed_tests_for_job(junit, artifacts, run_id, j),
+                failed_tests=flake_report.failed_tests_for_job(junit, artifacts, run_id, j, all_or_none=True),
             )
             if name in GATE_JOBS:
                 gate_failed.append(fj)
@@ -1105,34 +1115,14 @@ class BisectAgent:
         return passes, fails, timeouts, last_tail
 
     def _classify_job(
-        self,
-        job: FailedJob,
-        run_info: RunInfo,
-        canary_sha: str,
-        flaky_names: set[str],
-        flaky_tests: set[tuple[str, str]],
+        self, job: FailedJob, run_info: RunInfo, canary_sha: str, is_known_flake: bool, only_known_flakes: bool
     ) -> JobClassification:
-        norm_name = normalize_job_name(job.name)
-        if job.failed_tests and all((norm_name, test) in flaky_tests for test in job.failed_tests):
-            # The names say what failed, so the log is not searched for signs of an outage. A real
-            # break in a known flaky test still shows locally. Every other local result, a broken
-            # baseline too, says nothing about the commit (D-217).
-            c = self._check_locally(job, run_info, canary_sha, is_known_flake=True)
-            if c.bucket != "deterministic_regression":
-                c.bucket = "known_flaky_test"
-            return c
-
-        infra_reason = is_infra_failure(job.conclusion, job.log_tail)
+        # When the names say that only known flaky tests failed in the run, the log is not searched for
+        # signs of an outage, so that a real break in such a test still shows in the local run (D-217).
+        infra_reason = None if only_known_flakes else is_infra_failure(job.conclusion, job.log_tail)
         if infra_reason is not None:
             return JobClassification(job=job, bucket="infra", reason=infra_reason)
-        # A job on the tracker is a known flake only while the tests that failed in it have no names.
-        is_known_flake = not job.failed_tests and (job.name in flaky_names or norm_name in flaky_names)
-        return self._check_locally(job, run_info, canary_sha, is_known_flake)
 
-    def _check_locally(
-        self, job: FailedJob, run_info: RunInfo, canary_sha: str, is_known_flake: bool
-    ) -> JobClassification:
-        """Run the job's check on the failed commit, and on the last good one if it fails there."""
         spec = self.job_specs.get(normalize_job_name(job.name))
         can_run, missing_bins = self._can_run_locally(spec) if spec else (False, [])
 
@@ -1508,7 +1498,7 @@ class BisectAgent:
         action = "retry_canary" if again else "report_known_flakes"
         return AgentResult(
             action=action if done else f"{action}_failed",
-            bucket="known_flaky_test",
+            bucket="known_flake",
             dry_run=self.dry_run,
             run_id=run_info.run_id,
             head_sha=run_info.head_sha,
@@ -1729,6 +1719,10 @@ class BisectAgent:
         # Classify failed jobs, stopping early as soon as a deterministic regression is confirmed
         # so a compile error breaking multiple Rust jobs does not run redundant builds.
         flaky_names, flaky_tests = self.gh.flaky_tracker()
+        # One other failure, or one without a name, and the whole run is handled as before (D-217).
+        only_known_flakes = all(
+            job.failed_tests and is_known_flake(job, flaky_names, flaky_tests) for job in failed_jobs
+        )
         classifications: list[JobClassification] = []
         # Check cheap/infra/non-flaky jobs first so a deterministic regression surfaces quickly.
         ordered_jobs = sorted(
@@ -1739,7 +1733,8 @@ class BisectAgent:
             ),
         )
         for job in ordered_jobs:
-            c = self._classify_job(job, run_info, canary_sha, flaky_names, flaky_tests)
+            known_flake = is_known_flake(job, flaky_names, flaky_tests)
+            c = self._classify_job(job, run_info, canary_sha, known_flake, only_known_flakes)
             classifications.append(c)
             if c.bucket == "deterministic_regression":
                 break
@@ -1749,14 +1744,13 @@ class BisectAgent:
             "baseline_broken": 1,
             "suspected_race": 2,
             "unmapped": 3,
-            "known_flake": 4,
-            "infra": 5,
-            "known_flaky_test": 6,
+            "infra": 4,
+            "known_flake": 5,  # last, so that an alert names what else failed
         }
         chosen = min(classifications, key=lambda c: priority.get(c.bucket, 99))
 
-        if chosen.bucket == "known_flaky_test":
-            # The last in the order above, so nothing else failed in this run.
+        if only_known_flakes and chosen.bucket != "deterministic_regression":
+            # Not even a broken baseline freezes `master` here: it says nothing about the commit.
             return self._handle_known_flakes(state, run_info, canary_sha, tree_state, prev_count, classifications)
 
         if chosen.bucket in {"infra", "known_flake", "suspected_race", "unmapped"}:

@@ -186,7 +186,7 @@ class FakeGh:
         for n, (name, result) in enumerate({**failed, "CI passed": "a job this gate needs failed"}.items()):
             job_id, log = run_id * 10 + n, result
             if isinstance(result, list):
-                size = self._upload(artifact_id + n, result)
+                size = self.upload(artifact_id + n, result)
                 artifacts.append({"id": artifact_id + n, "name": fr.artifact_name(name, 1), "expired": False, "size_in_bytes": size})
                 # The end of a real log: nextest's result, then the upload of the JUnit results.
                 log = (
@@ -200,7 +200,8 @@ class FakeGh:
         self.api[f"actions/runs/{run_id}/jobs"] = {"jobs": jobs}
         self.api[f"actions/runs/{run_id}/artifacts"] = {"artifacts": artifacts}
 
-    def _upload(self, artifact_id: int, tests: list[str]) -> int:
+    def upload(self, artifact_id: int, tests: list[str]) -> int:
+        """The JUnit results of one job, which name the tests that failed; returns their size."""
         cases = "".join(
             f"<testcase classname={quoteattr(test.rpartition('::')[0])} name={quoteattr(test.rpartition('::')[2])}><failure/></testcase>"
             for test in tests
@@ -860,24 +861,27 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         self.assertEqual((res.action, res.bucket), ("dry_run_revert_verified", "deterministic_regression"))
         self.assertEqual(res.culprit_sha, culprit)
 
-    def test_any_other_failure_beside_a_known_flaky_test_freezes_master_at_the_second_run(self):
+    def test_any_other_failure_beside_a_known_flaky_test_freezes_master_as_before(self):
+        second_run, at_once = ["retry_canary", "meltdown"], ["meltdown"]
+        two_jobs = {RUST_JOB: [CODEX_TEST], "Simulator": "HTTP 503 Service Unavailable"}
         same_name = "every event is one the core reads"
-        for case, failed, named in (
-            ("a new test in the same job", {RUST_JOB: [CODEX_TEST, NEW_TEST]}, RUST_JOB),
-            ("another job", {RUST_JOB: [CODEX_TEST], "Simulator": "HTTP 503 Service Unavailable"}, "Simulator"),
-            ("a test of the same name in another package", {"TypeScript (openclaw)": [same_name]}, "TypeScript (openclaw)"),
+        for case, failed, command, actions, frozen_by in (
+            ("a new test in the same job", {RUST_JOB: [CODEX_TEST, NEW_TEST]}, "exit 0", second_run, RUST_JOB),
+            ("another job", two_jobs, "exit 0", second_run, "Simulator"),
+            ("another job, and a broken baseline", two_jobs, "exit 1", at_once, RUST_JOB),
+            ("a test of the same name in another package", {"TypeScript (openclaw)": [same_name]}, "exit 0", second_run, "TypeScript (openclaw)"),
         ):
             with self.subTest(case):
                 _, origin, work, repo, worktrees, state_dir, _ = self.make_repo()
                 tip = self._push(work, "guide.md", "Only words.\n")
                 gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST), ("ci.yml", "TypeScript (claude-code)", same_name)])
                 results = []
-                for run_id in (1, 2):
+                for run_id, _ in enumerate(actions, 1):
                     gh.canary_fails(run_id, tip, failed)
-                    results.append(self._tick(gh, repo, worktrees, state_dir, "exit 0"))
-                self.assertEqual([r.action for r in results], ["retry_canary", "meltdown"])
-                self.assertNotIn("known_flake", results[1].bucket)
-                self.assertEqual(results[1].failed_job, f"CI / {named}")
+                    results.append(self._tick(gh, repo, worktrees, state_dir, command))
+                self.assertEqual([r.action for r in results], actions)
+                self.assertNotEqual(results[-1].bucket, "known_flake")
+                self.assertEqual(results[-1].failed_job, f"CI / {frozen_by}")
                 self.assertEqual(self._tree_state(origin), "red")
 
     def test_a_known_flaky_test_neither_uses_up_nor_renews_another_failures_retry(self):
@@ -897,13 +901,26 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         def no_listing(gh, run_id):
             del gh.api[f"actions/runs/{run_id}/artifacts"]
 
+        def one_name_too_long(gh, run_id):
+            gh.upload(7000, [CODEX_TEST, "marmot-agent::socket::" + "x" * fr.MAX_TEST_NAME_LEN])
+
+        def another_job_over_its_time_limit(gh, run_id):
+            gh.api[f"actions/runs/{run_id}/jobs"]["jobs"].append({"id": 9, "name": "CI / Kani proofs", "conclusion": "cancelled"})
+
         def from_a_fork(gh, run_id):
             gh.runs[0]["head_repository"] = {"id": 43, "full_name": "somebody/marmot-agents", "fork": True}
 
         def tracker_by_somebody_else(gh, run_id):
             gh.tracker.update(user={"login": "somebody"}, labels=[])
 
-        for spoil in (no_results, no_listing, from_a_fork, tracker_by_somebody_else):
+        for spoil in (
+            no_results,
+            no_listing,
+            one_name_too_long,
+            another_job_over_its_time_limit,
+            from_a_fork,
+            tracker_by_somebody_else,
+        ):
             with self.subTest(spoil.__name__):
                 _, origin, work, repo, worktrees, state_dir, _ = self.make_repo()
                 tip = self._push(work, "guide.md", "Only words.\n")
