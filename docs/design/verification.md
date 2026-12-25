@@ -682,6 +682,27 @@ owner's chat, and the bench times those 600 events.
 | Before | 21.7 MB | 7.7 | 130 ms | 3 | 65 MB |
 | After | 1.0 MB | 130 | 7.7 ms | 3 | 3.3 MB |
 
+### Many chats (#469)
+
+MDK announces each message it receives twice: as the message, and among its group's events. The core took the second
+for a change of the group. So each message had it read again who is in every chat, and make its state into JSON
+once per chat. Now only a change of a group has it look at every chat, and it makes JSON only when something in the
+state changed.
+
+Measured on 2026-12-25 by the same `events_per_second`. It then puts the agent in more chats, and times 20 messages
+in one of them and 20 changes of its group that no chat shows, one at a time. Each time is the median, from MDK's
+announcement to the core waiting for the next one. The machine is that of issue #155, at a load average of 20 to 40
+from other work. The state, 1.1 to 1.4 MB, was in memory (`/dev/shm`), so a busy disk does not count.
+
+| Chats | Received message, before | After | Change of a group, before | After |
+| --- | --- | --- | --- | --- |
+| 3 | 3.7 ms | 1.9 ms | 1.5 ms | 0.2 ms |
+| 62 (three runs) | 88 to 140 ms | 1.8 to 2.1 ms | 78 to 95 ms | 0.4 ms |
+| 242 | 1,070 ms | 3.6 ms | 1,080 ms | 4.2 ms |
+
+What a message still costs is one write of the state. On a busy disk, two runs with 62 chats took 96 and 185 ms
+before, and 17 and 28 ms after.
+
 ## In CI
 
 Pull requests keep CI fast, by running independent checks as parallel jobs

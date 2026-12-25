@@ -2926,8 +2926,11 @@ impl Conversation {
         let Some(key) = self.current_session(&chat) else {
             return self.join(&chat);
         };
-        // Kept, so a session of a state from before stays the chat's once it ends.
-        self.saved.current.insert(chat.clone(), key.clone());
+        // Kept, so a session of a state from before stays the chat's once it ends. Not written
+        // again when it is there: a write is a change to save, and this runs for every chat.
+        if self.saved.current.get(&chat) != Some(&key) {
+            self.saved.current.insert(chat.clone(), key.clone());
+        }
         let record = &self.saved.items[&key];
         let base = record.held_session.as_ref().unwrap_or(&record.last);
         let Body::Session(was) = base.body() else {
@@ -3200,6 +3203,12 @@ impl Conversation {
         self.saved.update_check.unwrap_or(self.update_check)
     }
 
+    /// What the owner chose for the update check, if anything: one choice for the whole agent,
+    /// which each of their two-person chats shows (D-210).
+    pub fn update_check_chosen(&self) -> Option<bool> {
+        self.saved.update_check
+    }
+
     /// The release tags the update check looks at, by prefix: the core's, and the connector's
     /// when one runs (D-210).
     pub fn update_tracks(&self) -> Vec<&'static str> {
@@ -3222,9 +3231,12 @@ impl Conversation {
         self.saved.newest = newest;
     }
 
-    /// Forgets the releases the last check found, as the check is off (D-210).
+    /// Forgets the releases the last check found, as the check is off (D-210). Asked on every
+    /// tick: with none kept, the state stays as it is.
     pub fn forget_releases(&mut self) {
-        self.saved.newest.clear();
+        if !self.saved.newest.is_empty() {
+            self.saved.newest.clear();
+        }
     }
 
     /// What has a newer stable release than the one running, while the update check is on.

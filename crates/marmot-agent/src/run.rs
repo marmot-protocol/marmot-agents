@@ -671,7 +671,8 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     early: Option<(Output, u64)>,
     /// Whether the driver has ended: the loop ends, and nothing more is read for it.
     ended: bool,
-    /// Whether the chats' members are to be read again, as MDK could not list them last time
+    /// Whether the chats' members are to be read again on the next tick, as MDK could not list
+    /// them last time, or as the owner changed what each of their chats shows
     /// ([`Core::show_rights`]).
     members_again: bool,
     /// The welcome the owner is to be sent in their two-person chat, until it is queued (D-192).
@@ -1316,7 +1317,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// Hands the conversation who is in each group now, so each chat's session item shows who
     /// may prompt and approve there: sent now to a chat that has none, as one just joined, and
     /// edited where that changed (D-175, D-176). On a start, on a group's change, and on the
-    /// tick after MDK could not say.
+    /// tick after MDK could not say, or after the owner changed what each of their chats shows.
     async fn show_rights(&mut self) -> Result<(), Unsaved> {
         if !self.reconcile_reinit()? {
             self.members_again = true;
@@ -1998,7 +1999,12 @@ impl<D: Driver, M: Side> Core<D, M> {
         let acts = match self.marmot.incoming(message).await {
             Ok(Some(Incoming::Heard(heard))) => self.conversation.heard(heard),
             Ok(Some(Incoming::Asked(asked))) => {
+                let chosen = self.conversation.update_check_chosen();
                 let acts = self.conversation.asked(asked);
+                // Each of the owner's two-person chats shows it, not this one alone (D-210).
+                if self.conversation.update_check_chosen() != chosen {
+                    self.members_again = true;
+                }
                 // A check the owner just turned off stops now, before the `set` is settled, so no
                 // page of it is asked for after (D-210).
                 if !self.conversation.checks_updates() {
