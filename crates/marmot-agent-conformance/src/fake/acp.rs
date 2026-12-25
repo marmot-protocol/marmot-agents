@@ -1,7 +1,7 @@
 //! A fake ACP agent, grown from the in-memory agent in the ACP driver's tests: JSON-RPC over
 //! lines, in the shapes `fixtures/recordings/acp` holds. One process serves every session.
 //!
-//! It comes in three flavours where the recorded agents differ:
+//! It comes in five flavours where the recorded agents differ:
 //!
 //! - **OpenCode** offers `session/resume`, which replays nothing, and takes a message into a running
 //!   turn with `_session/steering`.
@@ -10,8 +10,12 @@
 //!   itself, after a load, with a turn a crash cut off, until it is cancelled.
 //! - **Cursor** offers only `session/load`, gives no name or version, and asks the client to take
 //!   its to-do list (`cursor/update_todos`) naming only the tool call.
+//! - **Antigravity** offers `session/resume`, says nothing of MCP servers yet takes them, and asks
+//!   questions with a tool of its own.
+//! - **OpenRig** offers only `session/load`, which refuses a session that has had no task, takes one
+//!   prompt at a time, and has no settings and no MCP servers.
 //!
-//! Each takes MCP servers over HTTP from the client, as the real ones do, and calls the driver's
+//! Each but OpenRig takes MCP servers over HTTP from the client, as the real ones do, and calls the driver's
 //! `send_file` on `#file` the way each was seen to (2026-11-22): **OpenCode** keeps one server of a
 //! name for every session in a folder, the one handed over last, and names the calling session in
 //! `_meta["ai.opencode/sessionID"]`; **Goose** keeps the servers of each session and names it in
@@ -30,6 +34,7 @@ pub enum Flavor {
     Goose,
     Cursor,
     Antigravity,
+    OpenRig,
 }
 
 /// What outlives one agent process: each session's past, and the sessions whose turn a crash cut.
@@ -153,7 +158,7 @@ impl Acp {
         let meta = match self.flavor {
             Flavor::OpenCode => Some(json!({"ai.opencode/sessionID": session, "progressToken": 2})),
             Flavor::Goose => Some(json!({"agent-session-id": session})),
-            Flavor::Cursor => None,
+            Flavor::Cursor | Flavor::OpenRig => None,
             Flavor::Antigravity => Some(json!({"antigravity.google/conversation_id": session})),
         };
         self.filing.insert(session.to_string(), false);
@@ -254,6 +259,7 @@ impl Acp {
             Flavor::Goose => format!("20261122_{}", store.counter),
             Flavor::Cursor => fresh("cursor"),
             Flavor::Antigravity => fresh("agy"),
+            Flavor::OpenRig => fresh("acp"),
         };
         store.sessions.insert(session.clone(), Vec::new());
         session
@@ -465,6 +471,10 @@ impl Protocol for Acp {
                             "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
                             "sessionCapabilities": {"resume": {}, "load": {}, "list": {}, "close": {}}},
                         "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.18-fake"}}),
+                    Flavor::OpenRig => json!({"protocolVersion": 1,
+                        "agentCapabilities": {"loadSession": true, "mcpCapabilities": {"http": false, "sse": false},
+                            "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true}},
+                        "agentInfo": {"name": "openrig", "version": "0.0.0-fake"}}),
                 };
                 Self::reply(id, result, out);
             }
@@ -478,11 +488,11 @@ impl Protocol for Acp {
                 let session = self.new_session();
                 self.sessions.insert(session.clone(), None);
                 self.keep_servers(&session, params);
-                Self::reply(
-                    id,
-                    json!({"sessionId": session, "configOptions": config("m1")}),
-                    out,
-                );
+                let result = match self.flavor {
+                    Flavor::OpenRig => json!({"sessionId": session}),
+                    _ => json!({"sessionId": session, "configOptions": config("m1")}),
+                };
+                Self::reply(id, result, out);
                 heard.push(Heard::Opened {
                     session,
                     resumed: false,
@@ -495,6 +505,8 @@ impl Protocol for Acp {
                     _ => method == "session/load",
                 };
                 let past = self.store.lock().unwrap().sessions.get(&session).cloned();
+                // OpenRig knows a session only by the tasks in it.
+                let past = past.filter(|p| self.flavor != Flavor::OpenRig || !p.is_empty());
                 let (true, Some(past)) = (offered, past) else {
                     return Self::refuse(id, out);
                 };
@@ -519,7 +531,11 @@ impl Protocol for Acp {
                     self.own_runs.insert(session.clone());
                     self.run(&session, true, out);
                 }
-                Self::reply(id, json!({"configOptions": config("m1")}), out);
+                let result = match self.flavor {
+                    Flavor::OpenRig => json!({}),
+                    _ => json!({"configOptions": config("m1")}),
+                };
+                Self::reply(id, result, out);
                 heard.push(Heard::Opened {
                     session,
                     resumed: true,

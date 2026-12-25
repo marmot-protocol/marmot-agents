@@ -1,5 +1,5 @@
 //! The ACP driver against the conformance suite, on a fake agent shaped like each recorded one:
-//! OpenCode, Goose, Cursor and Antigravity.
+//! OpenCode, Goose, Cursor, Antigravity and OpenRig.
 
 use marmot_agent_acp::Acp;
 use marmot_agent_conformance::fake::acp::{self, Flavor};
@@ -51,7 +51,11 @@ impl Subject for OnFake {
             .expect("the fake greets the driver");
         // File sending is switched on, as the settings do with `send_files = true`.
         let served = acp.serve_files().await.expect("the driver serves its tool");
-        assert!(served, "every flavour takes MCP servers over HTTP");
+        assert_eq!(
+            served,
+            self.sends_files(),
+            "who takes MCP servers over HTTP"
+        );
         // The suite waits five seconds for a request; the driver gives up on the agent sooner.
         acp.set_patience(Duration::from_secs(2));
         acp
@@ -70,7 +74,7 @@ impl Subject for OnFake {
     }
 
     fn sends_files(&self) -> bool {
-        true
+        self.flavor != Flavor::OpenRig
     }
 
     fn setting(&self) -> (String, String) {
@@ -189,6 +193,29 @@ conformance!(Antigravity:
     ]
 );
 
+// OpenRig takes one prompt at a time, and refuses to load a session that has had no task. It asks for
+// no approval, has no settings, and takes no MCP servers.
+conformance!(OpenRig:
+    run: [one_turn, two_chats, restart, new_session, new_session_unnamed, inbound_attachments];
+    left_out: [
+        answered_once,
+        answer_after_death,
+        answer_after_interrupt,
+        dies_mid_turn,
+        dies_with_requests_pending,
+        dropped_waits,
+        slow_and_out_of_order,
+        partial_frames,
+        never_answers,
+        stops_reading,
+        late_replies,
+        folder,
+        send_file,
+        settings,
+        context,
+    ]
+);
+
 fn recording(folder: &str, name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/recordings/acp")
@@ -199,13 +226,16 @@ fn recording(folder: &str, name: &str) -> String {
 
 #[tokio::test]
 async fn replays_recordings() {
-    for (flavor, folder) in [
-        (Flavor::OpenCode, "opencode"),
-        (Flavor::Goose, "goose"),
-        (Flavor::Cursor, "cursor"),
-        (Flavor::Antigravity, "antigravity"),
+    let all = &["simple.jsonl", "approval_allowed.jsonl"][..];
+    for (flavor, folder, names) in [
+        (Flavor::OpenCode, "opencode", all),
+        (Flavor::Goose, "goose", all),
+        (Flavor::Cursor, "cursor", all),
+        (Flavor::Antigravity, "antigravity", all),
+        // OpenRig asks for no approval over ACP.
+        (Flavor::OpenRig, "openrig", &["simple.jsonl"][..]),
     ] {
-        for name in ["simple.jsonl", "approval_allowed.jsonl"] {
+        for name in names {
             let progress = std::sync::Arc::new(Progress::default());
             let subject = OnFake {
                 recording: Some(recording(folder, name)),

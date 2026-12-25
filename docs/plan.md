@@ -14,8 +14,9 @@ a driver per harness, and agent activity as durable items that are edited as the
 ## What has to be true for the swap
 
 - **Every harness MDK connects today has a replacement here**: Claude Code, Codex, OpenCode, Pi, Goose, Hermes
-  and OpenClaw. Cursor and Antigravity are new
-  ([D-170](decisions.md#d-170-google-antigravity-cli-is-driven-through-acp)).
+  and OpenClaw. Cursor, Antigravity and OpenRig are new
+  ([D-170](decisions.md#d-170-google-antigravity-cli-is-driven-through-acp),
+  [D-216](decisions.md#d-216-openrig-is-driven-through-acp-and-a-message-during-a-turn-waits-in-the-driver)).
 - **Nothing that works today is lost**: a separate identity per connector, the invite allow-list, outbound
   media read only from allowed folders, sends that are not repeated after a crash, catching up on messages
   missed while offline, installers, and an agent sending a file to the chat

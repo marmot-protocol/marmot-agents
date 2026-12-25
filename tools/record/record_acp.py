@@ -383,6 +383,21 @@ def fold_refused(a: Agent, cwd: str):
 fold_refused.ask = True
 
 
+def prompt_refused(a: Agent, cwd: str):
+    """A second `session/prompt` is sent while the first is still running, to an agent that takes one at a time
+    (OpenRig), which refuses it; the first turn goes on to its end."""
+    a.initialize()
+    s = a.new_session(cwd)
+    rid, mark = a.start_prompt(s, "Run `sleep 20` and then tell me it finished.")
+    a.wait_for(lambda m: update_of(m, "tool_call") is not None, timeout=120, start=mark)
+    time.sleep(2)
+    second, _ = a.start_prompt(s, "When it has finished, also tell me what 2 + 2 is.")
+    refused = a.wait_response(second, timeout=60)
+    if "error" not in refused:
+        raise RuntimeError("the agent took a prompt during a turn")
+    a.wait_response(rid, timeout=TURN_TIMEOUT)
+
+
 def question(a: Agent, cwd: str):
     """The agent is asked to put a multiple-choice question to the user with its question tool. The client
     says it can show forms, which OpenCode needs before it asks."""
@@ -435,6 +450,17 @@ def load(a: Agent, cwd: str):
     a.prompt(s, "What did the command print? Reply with just its output.")
 
 
+def load_unused(a: Agent, cwd: str):
+    """A session that never had a prompt is loaded after the agent restarts. OpenRig, which keeps a session as its
+    tasks, refuses it; a new session takes its place."""
+    a.initialize()
+    s = a.new_session(cwd)
+    a.restart()
+    a.initialize()
+    a.request("session/load", {"sessionId": s, "cwd": cwd, "mcpServers": []})
+    a.prompt(a.new_session(cwd), "Reply with exactly: Hello from the recording.")
+
+
 def restart_mid_turn(a: Agent, cwd: str):
     """The agent is killed while a command runs; the session is loaded, anything the agent took up on its own
     is cancelled, and the session carries on."""
@@ -472,11 +498,13 @@ SCENARIOS = {
         steer,
         fold,
         fold_refused,
+        prompt_refused,
         question,
         failing_command,
         new_session,
         resume,
         load,
+        load_unused,
         restart_mid_turn,
     ]
 }

@@ -32,6 +32,7 @@ const AGENTS: &[(&str, usize)] = &[
     ("goose", 13),
     ("cursor", 11),
     ("antigravity", 13),
+    ("openrig", 9),
 ];
 
 fn folder(agent: &str) -> PathBuf {
@@ -195,6 +196,30 @@ fn a_question_is_one_item() {
             "{agent}: the question tool is not a tool item"
         );
     }
+}
+
+/// A question of an OpenRig team is one question item too, which says who asks and why: OpenRig
+/// gives the one in the form's message and the other in the tool call beside it.
+#[test]
+fn a_teams_question_says_who_asks_and_why() {
+    let events = replay(&folder("openrig").join("question.jsonl"));
+    let question = events
+        .iter()
+        .find_map(|e| match e.body() {
+            Body::Question(q) => Some(q),
+            _ => None,
+        })
+        .expect("a question");
+    assert_eq!(
+        question.questions()[0].text,
+        "dev-build@demo asks: Which greeting should greet.py use?\n\nI need this before I start."
+    );
+    let tools: HashSet<&str> = events
+        .iter()
+        .filter(|e| matches!(e.body(), Body::Tool(_)))
+        .map(|e| e.header().item.as_str())
+        .collect();
+    assert_eq!(tools.len(), 1, "the task alone is a tool item: {tools:?}");
 }
 
 /// A command that exits with an error is failed, with its exit code, though ACP calls it completed.

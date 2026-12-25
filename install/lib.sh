@@ -46,9 +46,11 @@ wss://relay.us.whitenoise.chat"
 #                      own gateway, connects to the socket: the gateway is theirs to run, and has a
 #                      workspace of its own, so no work folder is asked for)
 #   HARNESS_OPTIONS    the options of its own it takes, of: container model-key model model-url
-#                      permission-mode goose-mode replace-plugin
+#                      permission-mode goose-mode replace-plugin to
 #   HARNESS_SUPPORT    the folders of the support files (support_paths) it uses, such as tools/pi;
 #                      harness_check may change it
+#   HARNESS_OWN_FOLDER (optional) 1 when the harness works in a folder of its own, so the work folder,
+#                      which its settings still name, is not asked for
 # and these functions:
 #   harness_check      checks what the harness needs; `need` and `missing` report
 #   harness_prepare    builds its images or installs its packages, from its support files in $MA_STAGE
@@ -1929,7 +1931,7 @@ install_core() {
 
 write_settings() {
     if [ -f "$MA_SETTINGS" ]; then
-        if [ "$SET_CWD" -eq 1 ] || [ -n "$SET_KEY" ]; then
+        if [ "$SET_CWD" -eq 1 ] || [ -n "$SET_OLD" ]; then
             update_settings
         else
             say "keeping the settings in $MA_SETTINGS (edit them there, or remove the agent's folder to start again)"
@@ -1967,14 +1969,10 @@ EOF
 # Writes a work folder or a model key file given again into the settings that are kept, in place of
 # the one they name, and changes nothing else in them. plan_settings_update has checked that it can.
 update_settings() {
-    local cwd_line="" old="" new=""
+    local cwd_line=""
     [ "$SET_CWD" -eq 0 ] || cwd_line="cwd = $(toml_str "$CWD")"
-    if [ -n "$SET_KEY" ]; then
-        old=$(toml_str "$SET_KEY")
-        new=$(toml_str "$MODEL_KEY")
-    fi
-    say "keeping the settings in $MA_SETTINGS, with the work folder or the model key file given now"
-    CWD_LINE=$cwd_line OLD=$old NEW=$new awk '
+    say "keeping the settings in $MA_SETTINGS, with what was given now changed"
+    CWD_LINE=$cwd_line OLD=$SET_OLD NEW=$SET_NEW awk '
         ENVIRON["CWD_LINE"] != "" && /^cwd = / { print ENVIRON["CWD_LINE"]; next }
         ENVIRON["OLD"] == "" { print; next }
         {
@@ -2362,7 +2360,7 @@ Options:
   --owner KEY          your public key, in hex or as an npub: only you may prompt and approve (asked
                        when not given)
 EOF
-    [ "$HARNESS_KIND" = plugin ] || cat <<EOF
+    [ "$HARNESS_KIND" = plugin ] || [ "${HARNESS_OWN_FOLDER:-0}" = 1 ] || cat <<EOF
   --cwd FOLDER         the folder $HARNESS_TITLE works in (asked; default ~/marmot-agent/NAME)
 EOF
     cat <<EOF
@@ -2405,6 +2403,10 @@ EOF
                        auto, which asks nothing
 EOF
     esac
+    case " $HARNESS_OPTIONS " in *" to "*) cat <<EOF
+  --to MEMBER@TEAM     the team member who receives your messages (asked when not given)
+EOF
+    esac
     if [ -n "${CONNECTOR_TRACK:-}" ]; then cat <<EOF
   --connector-version TAG
                        install this $CONNECTOR_TRACK connector release (default: latest compatible)
@@ -2439,13 +2441,13 @@ takes() {
 parse_args() {
     DRY_RUN=0 ASSUME_YES=0 NO_SERVICE=0 NO_START=0 UNINSTALL=0 FROM_SOURCE=0
     BINARY_FROM="" VERSION="" CHANNEL="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" OWNER_GIVEN="" RELAYS="" LOCAL_RELAY="" CWD=""
-    MODEL_KEY="" MODEL="" MODEL_URL="" PERMISSION_MODE="" GOOSE_MODE="" SET_CWD=0 SET_KEY=""
+    MODEL_KEY="" MODEL="" MODEL_URL="" PERMISSION_MODE="" GOOSE_MODE="" TO="" SET_CWD=0 SET_OLD="" SET_NEW=""
     CONTAINER="" REPLACE_PLUGIN=0 CWD_WHAT=""
     while [ $# -gt 0 ]; do
         case $1 in
             --owner | --cwd | --name | --display-name | --relay | --local-relay | --version | \
                 --connector-version | --channel | --binary | --model-key | --model | --model-url | \
-                --permission-mode | --goose-mode)
+                --permission-mode | --goose-mode | --to)
                 [ $# -ge 2 ] || die "$1 needs a value"
                 no_control "$1" "$2"
                 case $1 in
@@ -2468,6 +2470,7 @@ parse_args() {
                     --model-url) takes model-url; MODEL_URL=$2 ;;
                     --permission-mode) takes permission-mode; PERMISSION_MODE=$2 ;;
                     --goose-mode) takes goose-mode; GOOSE_MODE=$2 ;;
+                    --to) takes to; TO=$2 ;;
                 esac
                 shift 2
                 ;;
@@ -2514,7 +2517,7 @@ parse_args() {
         die "$HARNESS_TITLE works in the workspace it manages itself, so it takes no --cwd"
     fi
     # What this run was given, before the saved choices fill in the rest.
-    CWD_GIVEN=$CWD MODEL_KEY_GIVEN=$MODEL_KEY CONTAINER_GIVEN=$CONTAINER
+    CWD_GIVEN=$CWD MODEL_KEY_GIVEN=$MODEL_KEY CONTAINER_GIVEN=$CONTAINER TO_GIVEN=$TO
 }
 
 # An absolute path, without needing the file to exist.
@@ -2555,7 +2558,7 @@ set_paths() {
 
 # What was chosen when the agent was installed, and is not in its settings: kept beside them, so that
 # running the script again changes only what it is given.
-CHOICES="CWD MODEL_KEY MODEL MODEL_URL PERMISSION_MODE GOOSE_MODE CONTAINER"
+CHOICES="CWD MODEL_KEY MODEL MODEL_URL PERMISSION_MODE GOOSE_MODE CONTAINER TO"
 
 load_choices() {
     [ -f "$MA_AGENT_DIR/choices" ] || return 0
@@ -2667,7 +2670,7 @@ settle_values() {
     # In hex, an npub's checksum checked: a mistyped key stops the dry run, before anything is built.
     OWNER=$(key_hex "$OWNER") || die "--owner must be a public key in hex (64 characters) or an npub"
     [ "$HARNESS_KIND" != plugin ] || return 0
-    if [ -z "$CWD" ] && can_ask; then
+    if [ -z "$CWD" ] && [ "${HARNESS_OWN_FOLDER:-0}" != 1 ] && can_ask; then
         CWD=$(ask "The folder $HARNESS_TITLE works in" "$HOME/marmot-agent/$NAME")
     fi
     [ -n "$CWD" ] || CWD=$HOME/marmot-agent/$NAME
@@ -2696,8 +2699,14 @@ plan_settings_update() {
             if [ -z "$old" ] || ! grep -qF -- "$(toml_str "$old")" "$MA_SETTINGS"; then
                 die "$MA_SETTINGS does not name the model key file the agent was installed with: write $MODEL_KEY there yourself"
             fi
-            SET_KEY=$old
+            SET_OLD=$(toml_str "$old") SET_NEW=$(toml_str "$MODEL_KEY")
         fi
+    fi
+    if [ -n "$TO_GIVEN" ] && ! grep -qF -- "\"--to\", $(toml_str "$TO")" "$MA_SETTINGS"; then
+        old="\"--to\", $(toml_str "$(saved_choice TO)")"
+        grep -qF -- "$old" "$MA_SETTINGS" ||
+            die "$MA_SETTINGS does not name the team member the agent was installed with: write $TO there yourself"
+        SET_OLD=$old SET_NEW="\"--to\", $(toml_str "$TO")"
     fi
 }
 

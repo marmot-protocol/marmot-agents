@@ -124,7 +124,7 @@ with the same checks.
 | Fake | From | Shapes | What differs |
 | --- | --- | --- | --- |
 | Codex | the stand-in in `crates/marmot-agent-codex/tests/driver.rs` | threads, turns, `commandExecution`, approvals, `requestUserInput`, the driver's `send_file` dynamic tool (`item/tool/call`, only on a thread started with it), steer, interrupt, settings, resume, subagents (`subAgentActivity`, `collabAgentToolCall`, `rootTurnId`; an interrupt leaves a turn's subagents running) | one process for every chat |
-| ACP | the agent in `crates/marmot-agent-acp/tests/driver.rs` | sessions, prompts, tool calls, `request_permission` (with `#twice`, two at once for one tool call; with `#garbled`, one naming no tool call), `elicitation/create` (with `#garbled`, a form at a web address), a turn that goes on without what the client refused, cancel, config options, MCP servers over HTTP (`src/fake/mcp.rs` is the client: `initialize`, `tools/list`, `tools/call`) | **OpenCode**: `session/resume`; one tool server of a name for every session in a folder, the last handed over, the calling session named in `_meta["ai.opencode/sessionID"]`. **Goose**: `session/load` with a replay, sessions numbered by day, `activeRunId`, and after a crash a run of its own until cancelled; servers kept per session, the caller named in `_meta["agent-session-id"]`. **Cursor**: `session/load`, no name, `cursor/update_todos` naming only its tool call; servers kept per session, the caller not named. **Antigravity**: `session/resume`, omits `mcpCapabilities` in `initialize` while keeping HTTP servers per session and naming the caller in `_meta["antigravity.google/conversation_id"]`, puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other` and string JSON-RPC ids. Each holds a cancelled turn open while its tool call is out. The driver is run with file sending switched on (`serve_files`, as `send_files = true` does) |
+| ACP | the agent in `crates/marmot-agent-acp/tests/driver.rs` | sessions, prompts, tool calls, `request_permission` (with `#twice`, two at once for one tool call; with `#garbled`, one naming no tool call), `elicitation/create` (with `#garbled`, a form at a web address), a turn that goes on without what the client refused, cancel, config options, MCP servers over HTTP (`src/fake/mcp.rs` is the client: `initialize`, `tools/list`, `tools/call`) | **OpenCode**: `session/resume`; one tool server of a name for every session in a folder, the last handed over, the calling session named in `_meta["ai.opencode/sessionID"]`. **Goose**: `session/load` with a replay, sessions numbered by day, `activeRunId`, and after a crash a run of its own until cancelled; servers kept per session, the caller named in `_meta["agent-session-id"]`. **Cursor**: `session/load`, no name, `cursor/update_todos` naming only its tool call; servers kept per session, the caller not named. **Antigravity**: `session/resume`, omits `mcpCapabilities` in `initialize` while keeping HTTP servers per session and naming the caller in `_meta["antigravity.google/conversation_id"]`, puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other` and string JSON-RPC ids. **OpenRig**: `session/load` only, a session with no task refused, one prompt at a time, no MCP servers over HTTP, the caller not named, no approvals. Each holds a cancelled turn open while its tool call is out. The driver is run with file sending switched on (`serve_files`, as `send_files = true` does) |
 | Pi | `crates/marmot-agent-pi/tests/fake_pi.py` | Pi's records, extension dialogs, the driver's `send_file` tool (only with the driver's extension loaded, asking in its dialog), steering, abort, a session's file written once it holds a message | one process per chat: the driver runs `src/fake/relay.py`, which connects its standard input and output to a socket the test serves, so each Pi is scripted in Rust |
 
 The faults, set as `Knobs` and changeable between steps: frames written in pieces; replies late; replies after the
@@ -152,6 +152,7 @@ nothing.
 | ACP, OpenCode-shaped | all, `dies_at_every_step` (3) | `simple`, `approval_allowed` | `PromptTwice` and the five for files |
 | ACP, Goose-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `dies_mid_turn`, `restart`, `new_session`, `new_session_unnamed`, `folder`, `send_file`, `dies_at_every_step` (3) | `simple`, `approval_allowed` | the five for files |
 | ACP, Cursor-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `restart`, `send_file`, `dies_at_every_step` (4) | `simple`, `approval_allowed` | the five for files |
+| ACP, OpenRig-shaped | `one_turn`, `two_chats`, `restart`, `new_session`, `new_session_unnamed`, `inbound_attachments`, `dies_at_every_step` (3) | `simple` | none |
 | Pi | all, `dies_at_every_step` (6) | `gate_allowed`, `command` | 13: those that turn on a harness for each chat, `TakeUnhanded`, `SwallowPrompt` and the five for files |
 
 The faults (`src/faults.rs`), each caught as the property it breaks, by the scenario named. Where more than one check
@@ -240,7 +241,7 @@ Not covered yet, and why:
   starts with `compaction_end`, failed or not, before it responds, is read in `fixtures/recordings/pi/compact.jsonl`
   and Pi 1.6.0's `AgentSession.compact`, not shown by a fake; the Pi driver's own tests
   (`one_compaction_at_a_time_settled_by_its_own_end`) check what it does with both ends.
-- **Goose, Cursor and Antigravity** run only the scenarios where they differ from OpenCode.
+- **Goose, Cursor, Antigravity and OpenRig** run only the scenarios where they differ from OpenCode.
 
 ## Running it
 
@@ -255,7 +256,7 @@ request's fast gate ([D-169](../../docs/decisions.md#d-169-team-pull-requests-us
 
 The scenarios are listed once, in `with_scenarios!` (`src/scenarios.rs`). A driver that runs them all makes one test
 for each from that list, as `tests/codex.rs` does, so a scenario added there is run at once. A driver that runs only
-some (Goose, Cursor and Antigravity) names those it runs and those it leaves out, with the reason; its
+some (Goose, Cursor, Antigravity and OpenRig) names those it runs and those it leaves out, with the reason; its
 `every_scenario_is_run_or_left_out` fails unless the two name every scenario once, and a name that is no scenario does
 not compile.
 

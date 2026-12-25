@@ -642,6 +642,8 @@ as does OpenCode through its steering extension
 ([D-186](#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one))
 and Antigravity through a second `session/prompt`
 ([D-213](#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)).
+For OpenRig, which refuses a prompt during a turn, the ACP driver keeps the message until the turn ends
+([D-216](#d-216-openrig-is-driven-through-acp-and-a-message-during-a-turn-waits-in-the-driver)).
 
 Each connector states which of these its harness does, so an app can say what will happen before the message
 is sent.
@@ -5253,3 +5255,45 @@ a short 2–6 word topic in the user's language with no quotes, punctuation, pat
 flags confirmed that headless SDK `query()` sessions do not emit `system / session_title_changed`
 automatically. A separate ephemeral one-shot call gives both harnesses automatic titles without injecting
 synthetic tools or prompt instructions into the user's thread ([D-214](#d-214-drivers-do-not-inject-a-title-tool-into-a-users-turn)).
+
+## D-216 OpenRig is driven through ACP, and a message during a turn waits in the driver
+
+**Decision.** The shared ACP driver drives OpenRig over `rig acp serve`. The member that receives the
+messages is kept in the agent's own settings and passed as `--to`. A message sent during a turn waits in
+the driver, which sends it, in order, once the turn ends, also when Stop ended it. The driver states this
+as `queue`. OpenRig cannot load a session it has no tasks of, so the driver starts a new one in its place and
+the chat is told. The welcome says that Stop does not stop the team.
+
+**Why.** OpenRig takes one prompt at a time per session and refuses a second one during a turn, so the
+message has to wait somewhere. Keeping it in the driver leaves
+[D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness) as it is: the core still passes
+the message on at once and keeps no queue. The member is in the agent's own settings so that two agents on
+one machine can reach two members. OpenRig gives the same error for a session that never had a task and for
+one whose tasks were erased, so the driver cannot tell a lost history from none. Telling the chat each time keeps
+[D-174](#d-174-the-pi-driver-remembers-across-a-restart-which-sessions-held-a-message)'s rule, that a history
+is not lost without a word, with no record of the driver's own.
+
+**What was considered.**
+
+- Sending the second prompt and showing OpenRig's refusal. People would have to watch for the end of the
+  turn and send the message again.
+- Cancelling and prompting again, as for other ACP agents. OpenRig would drop the first task's result while
+  the team still works on it.
+- A second ACP session for each message. The tasks would no longer share a session, and the core has one
+  session for a chat.
+- OpenRig's own `acp.to` setting for the receiving member. It is one value for the whole machine, so two
+  agents could not reach two members.
+- A full connector package over the socket. It could also show work the team starts itself. It is larger,
+  and can follow without changing this decision.
+
+**The cost.**
+
+- Kept messages are in memory only. If the connector restarts first, they are lost and must be sent again.
+- After Stop, or a connector restart in the middle of a task, the team goes on and its result is not sent
+  to the chat later.
+- A question that has no choices or was filed without the task's session tag is only named in the chat, and has
+  to be answered in OpenRig.
+- The member gets no `send_file` tool.
+- Work the team starts itself does not reach the chat.
+
+Proposed 2026-12-23.

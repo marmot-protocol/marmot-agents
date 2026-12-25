@@ -3,8 +3,8 @@
 Talk to the coding agent on your own computer from your phone, your desktop or the web, in an end-to-end
 encrypted chat.
 
-You already run an agent harness: Claude Code, Codex, OpenCode, Goose, Pi, Hermes, OpenClaw, Cursor or
-Antigravity. This project connects it to an end-to-end encrypted
+You already run an agent harness: Claude Code, Codex, OpenCode, Goose, Pi, Hermes, OpenClaw, Cursor,
+Antigravity or OpenRig. This project connects it to an end-to-end encrypted
 [Marmot](https://github.com/marmot-protocol/marmot) group. From [White Noise](https://www.whitenoise.chat) on your
 phone, your desktop or the web, you and the people you choose can give it work, see what it is doing, answer
 what it asks, stop it, and change the settings its harness offers, such as its model or mode.
@@ -63,6 +63,7 @@ welcomes you once in your two-person chat. [Using your agent](docs/using.md) say
 | Cursor | Built-in ACP driver | [`install/cursor.sh`](install/cursor.sh) |
 | Antigravity | Built-in ACP driver | [`install/antigravity.sh`](install/antigravity.sh) |
 | Goose | Built-in ACP driver | [`install/goose.sh`](install/goose.sh) |
+| OpenRig, a team of agents | Built-in ACP driver | [`install/openrig.sh`](install/openrig.sh) |
 | Pi | Driver built into the core, over `pi --mode rpc` | [`install/pi.sh`](install/pi.sh) |
 | Hermes | Channel plugin inside the Hermes gateway | [`install/hermes.sh`](install/hermes.sh) |
 | OpenClaw | Channel plugin inside the OpenClaw gateway | [`install/openclaw.sh`](install/openclaw.sh) |
@@ -93,16 +94,16 @@ by hand, read on.
 ### Before you start
 
 Each harness has an install script in [`install/`](install): `codex.sh`, `claude-code.sh`, `opencode.sh`,
-`cursor.sh`, `antigravity.sh`, `goose.sh`, `pi.sh`, `openclaw.sh` and `hermes.sh`. They work the same on Linux,
-on x86_64 or arm64, and on macOS with Apple silicon. Intel Macs are not supported: there is no release of the
-core for them.
+`cursor.sh`, `antigravity.sh`, `goose.sh`, `openrig.sh`, `pi.sh`, `openclaw.sh` and `hermes.sh`. They work the
+same on Linux, on x86_64 or arm64, and on macOS with Apple silicon. Intel Macs are not supported: there is no
+release of the core for them.
 
 A script never installs the harness: it uses the one you already have, set up with your own model and sign-in.
 Codex, Claude Code, OpenCode, Cursor, Antigravity (tested with `agy` 1.5.18, signed in with `agy acp --login` or
 `agy`), Goose and Pi must be on your `PATH`; Hermes and OpenClaw installed, as `hermes` and `openclaw`. If one is
-missing, the script says how to get it and stops. Claude Code must be signed in on your account (run `claude`,
-then `/login`): an `ANTHROPIC_API_KEY` in your shell does not reach the service, and the script refuses to rely
-on one.
+missing, the script says how to get it and stops. OpenRig needs `rig` 0.8.4 or later and a running team. Claude
+Code must be signed in on your account (run `claude`, then `/login`): an `ANTHROPIC_API_KEY` in your shell does
+not reach the service, and the script refuses to rely on one.
 
 ### Running the script
 

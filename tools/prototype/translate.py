@@ -1622,9 +1622,9 @@ class Acp(Translator):
         t.update({k: v for k, v in u.items() if k not in ("sessionUpdate", "toolCallId") and v is not None})
         if (self.harness == "opencode" and t.get("name") == "question") or (
             self.harness == "antigravity-acp-server" and t.get("name") == "ask_question"
-        ):
+        ) or (self.harness == "openrig" and "#" in tid and t.get("status") != "failed"):
             # OpenCode's `question` and Antigravity's `ask_question` ask through a form, which
-            # becomes the one question item (rule 4).
+            # becomes the one question item (rule 4). So does an OpenRig team's, `<task>#<question>`.
             return self.skip(f"tool call that is really a question ({t.get('name')})")
         if self.harness == "cursor" and (t.get("rawInput") or {}).get("_toolName") == "updateTodos":
             # Cursor's to-do tool: its list comes in `cursor/update_todos`, which becomes the plan (rule 4).
@@ -1723,6 +1723,11 @@ class Acp(Translator):
                            "multiple": many, "allow_text": not offered or name in custom,
                            "options": [{"id": f"o{k}", "label": o.get("title") or o.get("const"),
                                         "description": o.get("description")} for k, o in enumerate(offered)]})
+            if self.harness == "openrig" and qs:
+                # It names who asks in the message only, and why in the tool call only.
+                why = [c["content"].get("text") for c in self.tools.get(p.get("toolCallId"), {}).get("content") or []
+                       if (c.get("content") or {}).get("type") == "text"]
+                qs[0]["text"] = "\n\n".join([p.get("message") or "", *why])
             subject = f"{p.get('sessionId')}:{p['toolCallId']}" if p.get("toolCallId") else None  # the tool item
             item = self.fresh("question", subject or f"{self.turn}:{rid}", rid)
             self.pending[("s", rid)] = {"item": item, "values": values, "custom": custom}
@@ -1776,9 +1781,14 @@ class Acp(Translator):
             err = m["error"] or {}
             if method == "session/load":
                 self.loading = None
-            ev = self.emit(f"error:{owner[0]}:{m.get('id')}", "error", "failed", "The agent refused a request",
-                           err.get("message", ""), {"request": method, "code": err.get("code")},
-                           f"error response to {method}", err, owner=owner)
+            title, text = "The agent refused a request", err.get("message", "")
+            if self.harness == "openrig" and method == "session/load" and err.get("code") == -32602:
+                # OpenRig has no task of this session: it never had one, or OpenRig erased them.
+                # The driver starts a new session. It stays an error, which every chat is sent, where a
+                # notice would go only to those with full activity (D-136, D-174, D-216).
+                title, text = "OpenRig has no tasks from this conversation", "A new one starts with this message."
+            ev = self.emit(f"error:{owner[0]}:{m.get('id')}", "error", "failed", title, text,
+                           {"request": method, "code": err.get("code")}, f"error response to {method}", err, owner=owner)
             self.later_requests = [r for r in self.later_requests if r != m.get("id")]
             if method == "session/prompt" and m.get("id") == self.turn_request:
                 self.end_turn("failed", err.get("message", ""), {}, f"error response to {method}", err)
@@ -3690,7 +3700,7 @@ def crate_shape(value, key=None):
 # The harnesses whose drivers are tested against the prototype's events (D-074).
 DRIVEN = {
     "codex": "Codex", "claude": "Claude Code", "opencode": "OpenCode", "goose": "Goose", "cursor": "Cursor",
-    "antigravity-acp-server": "Antigravity", "pi": "Pi", "openclaw": "OpenClaw", "hermes": "Hermes",
+    "antigravity-acp-server": "Antigravity", "openrig": "OpenRig", "pi": "Pi", "openclaw": "OpenClaw", "hermes": "Hermes",
 }
 
 

@@ -60,6 +60,7 @@ fn recordings() -> &'static [Recording] {
             (Harness::Acp("goose"), root.join("acp/goose")),
             (Harness::Acp("cursor"), root.join("acp/cursor")),
             (Harness::Acp("antigravity"), root.join("acp/antigravity")),
+            (Harness::Acp("openrig"), root.join("acp/openrig")),
             (Harness::Pi, root.join("pi")),
         ] {
             for path in files(&folder) {

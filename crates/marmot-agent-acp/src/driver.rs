@@ -28,7 +28,7 @@ use marmot_agent_driver::{
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -81,6 +81,10 @@ struct Chat {
     picking: Option<String>,
     opening: Option<String>,
     cwd: Option<String>,
+    /// Messages held until the running turn ends, oldest first (OpenRig, D-216).
+    held: VecDeque<(MessageId, Vec<acp::ContentBlock>)>,
+    /// OpenRig has no task of the session it was asked to load: a new one takes its place.
+    unknown: bool,
 }
 
 /// Which chats a token for the driver's MCP server may send for.
@@ -150,6 +154,10 @@ pub struct Acp {
     /// Whether the agent takes a second `session/prompt` into the running turn (Antigravity from
     /// 1.5.28, D-213).
     folds: bool,
+    /// Whether the agent is OpenRig. It refuses a prompt while a turn runs and never sends the
+    /// result of a turn it was asked to cancel, so a message during a turn is held until the turn
+    /// ends; and it has no session that never had a task (D-216).
+    openrig: bool,
     /// Messages for a session no chat has yet, each with that session, as it was found by its
     /// name or its tool call, kept while a session is being picked.
     early: Vec<(String, String)>,
@@ -269,6 +277,7 @@ impl Acp {
             steers: false,
             steered: HashSet::new(),
             folds: false,
+            openrig: false,
             early: Vec::new(),
             ready: Ready::default(),
             gone: false,
@@ -345,6 +354,7 @@ impl Acp {
             .as_bool()
             .unwrap_or(is_antigravity);
         acp.folds = is_antigravity && acp.version.as_deref().is_some_and(folds_prompts);
+        acp.openrig = name.eq_ignore_ascii_case("openrig");
         if name.eq_ignore_ascii_case("opencode") {
             acp.scope = Scope::Folder;
             acp.list_titles =
@@ -495,6 +505,33 @@ impl Acp {
         self.requests.retain(|_, (owner, purpose)| {
             owner != chat || !matches!(purpose, Purpose::Title { .. })
         });
+    }
+
+    /// Sends the oldest message held for a chat, once no turn runs in it. Called while reading, in
+    /// a future the core may drop, so it is handed over, not waited for.
+    async fn send_held(&mut self, chat: &ChatId) {
+        let Some(c) = self.chats.get_mut(chat) else {
+            return;
+        };
+        if c.translator.turn().is_some() {
+            return;
+        }
+        let Some((message, blocks)) = c.held.pop_front() else {
+            return;
+        };
+        let params = json!({"sessionId": c.translator.session(), "prompt": blocks});
+        let id = self.id();
+        let text =
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params})
+                .to_string();
+        let id = id.to_string();
+        self.starting.insert(id.clone(), message.clone());
+        self.requests
+            .insert(id, (chat.clone(), Purpose::Prompt(message)));
+        self.feed(chat, Direction::Out, &text, Vec::new());
+        if self.write(&text).await.is_err() {
+            self.stopped();
+        }
     }
 
     /// Queue the request without waiting for the writer or the reply. The turn has already
@@ -810,8 +847,10 @@ impl Acp {
             if !refused && opened.is_some() {
                 c.cwd = opened;
             }
+            c.unknown = self.openrig && message["error"]["code"] == -32602;
         }
         self.feed(&chat, Direction::In, line, settles);
+        self.send_held(&chat).await;
         if lookup {
             self.lookup_title(&chat, false).await;
         }
@@ -962,10 +1001,16 @@ impl Acp {
         self.gone = true;
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
-            let events = match self.chats.get_mut(&chat) {
-                Some(c) => c.translator.harness_stopped(),
-                None => continue,
+            let Some(c) = self.chats.get_mut(&chat) else {
+                continue;
             };
+            // The interrupted turn names the messages held for it too: they will not be sent.
+            if let Some(turn) = c.translator.turn()
+                && let Some(prompts) = self.prompts.get_mut(&(chat.clone(), turn.to_string()))
+            {
+                prompts.extend(c.held.drain(..).map(|(message, _)| message));
+            }
+            let events = c.translator.harness_stopped();
             for event in events {
                 self.ready_event(&chat, event, Vec::new(), false, None);
             }
@@ -1061,6 +1106,8 @@ impl Acp {
                 picking: None,
                 opening: None,
                 cwd: None,
+                held: VecDeque::new(),
+                unknown: false,
             },
         );
     }
@@ -1142,6 +1189,9 @@ impl Acp {
                 self.sessions.remove(wanted);
                 if self.translator(chat).and_then(Translator::session) != Some(wanted) {
                     self.owners.remove(wanted);
+                }
+                if (self.chats.get_mut(chat)).is_some_and(|c| std::mem::take(&mut c.unknown)) {
+                    return Box::pin(self.pick(chat, None, folder)).await;
                 }
                 Err(Refusal::new(Reason::Failed)) // the agent refused it; the chat shows why
             }
@@ -1305,6 +1355,8 @@ impl Driver for Acp {
             // unless the agent takes one with its steering extension.
             mid_turn: if self.steers || self.folds {
                 MidTurn::Fold
+            } else if self.openrig {
+                MidTurn::Queue
             } else {
                 MidTurn::Restart
             },
@@ -1344,6 +1396,13 @@ impl Driver for Acp {
             return Ok(());
         }
         if self.folds && self.fold(&chat, &prompt, &blocks).await? {
+            return Ok(());
+        }
+        if self.openrig
+            && let Some(c) = self.chats.get_mut(&chat)
+            && c.translator.turn().is_some()
+        {
+            c.held.push_back((prompt.message, blocks));
             return Ok(());
         }
         // A message during a turn restarts it (`mid_turn: restart`). A turn waiting on the core's

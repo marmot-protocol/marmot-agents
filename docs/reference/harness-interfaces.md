@@ -40,6 +40,7 @@ research.
 | OpenClaw | Channel plugin interface (TypeScript) | Built in: `openclaw acp` | Vendor | Plugin |
 | Cursor | Cursor SDK (TypeScript) | Built in: `cursor-agent acp` | Vendor | ACP |
 | Antigravity | Not examined | Built in: `agy acp` | Vendor | ACP |
+| OpenRig | Its daemon's HTTP interface and the `rig` command; not examined as a way in | Built in: `rig acp serve` | Vendor | ACP |
 
 ## Per harness
 
@@ -200,6 +201,30 @@ documentation in its npm package and the source of `pi-codes` 1.6.0. The recordi
   `agy acp` connects to client-given HTTP MCP servers per session and names the caller in
   `_meta["antigravity.google/conversation_id"]`; shell commands arrive in `rawInput.CommandLine`; its question
   tool is `ask_question` with `<name>_other` free-text fields and string JSON-RPC request ids.
+
+### OpenRig
+
+- **ACP.** `rig acp serve --to MEMBER@TEAM` speaks ACP v1 on stdio. Each chat message becomes one task for
+  that member, which may hand parts to other members. Each task's state arrives as a tool call, the result
+  as the reply, and a member's question as `elicitation/create`. `session/load` is offered,
+  `session/resume` is not.
+- **Checked** on 2026-12-23 with `@openrig/cli` 0.8.4, its daemon and two-member teams. What it sent is in
+  [`harness-messages.md`](harness-messages.md#acp-openrig).
+- **Minimum / tested version.** 0.8.4 / 0.8.4.
+- **Controls that work in chat.** Stop, which ends only the wait: the team goes on with the task. A question
+  filed under the task's session tag (`acp-session:...`) arrives with its choices and can be answered in the
+  chat.
+- **A message during a turn.** OpenRig refuses a second prompt during a turn. The driver keeps the message
+  and sends it, in order, once the turn ends (`queue`). Stop ends only the running turn, so the next
+  kept message goes then. Kept messages are lost if the connector restarts first.
+- **Not available over ACP.**
+  - Approvals. Each member runs with the permissions its own team file gives it.
+  - Images and audio in prompts.
+  - HTTP MCP servers (`mcpCapabilities.http` is `false`), so the member gets no `send_file` tool.
+  - The result of a task after Stop, or after a connector restart in the middle of it.
+  - Answering a question that has no choices or was filed without the session tag. It is only named in the chat,
+    and has to be answered in OpenRig.
+  - Work the team starts on its own.
 
 ## About ACP itself
 

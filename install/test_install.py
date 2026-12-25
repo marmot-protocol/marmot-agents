@@ -31,7 +31,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-HARNESSES = ["codex", "claude-code", "opencode", "goose", "cursor", "antigravity", "pi", "openclaw", "hermes"]
+HARNESSES = ["codex", "claude-code", "opencode", "goose", "cursor", "antigravity", "openrig", "pi", "openclaw", "hermes"]
 # A connector of ours, as a service beside the core's.
 SOCKET = {"claude-code"}
 # Our plugin, in the person's own gateway.
@@ -39,7 +39,7 @@ PLUGIN = {"openclaw", "hermes"}
 # What may run in a container instead, with --container.
 CONTAINER = {"goose", "pi"}
 # Each harness's program, as the stand-ins on PATH provide it.
-PROGRAMS = ("codex", "opencode", "cursor-agent", "agy", "goose", "pi", "openclaw", "hermes")
+PROGRAMS = ("codex", "opencode", "cursor-agent", "agy", "rig", "goose", "pi", "openclaw", "hermes")
 REAL_NODE = shutil.which("node")
 OWNER = "ab" * 32
 AGENT_KEY = "cd" * 32
@@ -205,6 +205,19 @@ echo "node $*" >> "$FAKE_LOG"
 FAKE_VERSIONED = """#!/bin/sh
 [ "$1" = --version ] && {{ echo "${{FAKE_VERSION:-{version}}}"; exit 0; }}
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
+"""
+# A stand-in for `rig`: a team of two, of which the second is not running.
+FAKE_RIG = """#!/bin/sh
+team='{"canonicalSessionName":"dev-build@shop","sessionStatus":"running"}, { "canonicalSessionName": "dev-review@shop", "sessionStatus": "exited" }'
+[ -z "$FAKE_RIG_EMPTY" ] || team=""
+case "$*" in
+    --version) echo "${FAKE_VERSION:-0.8.4 (4df4f284)}" ;;
+    "ps --nodes -A --json --limit 1000 --fields canonicalSessionName,sessionStatus")
+        [ -z "$FAKE_RIG_DOWN" ] || exit 1
+        printf '{"entries":[%s],"totalNodes":2,"truncated":false}\\n' "$team" ;;
+    "config get acp.to") echo "$FAKE_RIG_TO" ;;
+    *) echo "rig $*" >> "$FAKE_LOG" ;;
+esac
 """
 FAKE_OPENCLAW = r'''#!/usr/bin/env python3
 """A stand-in for `openclaw`: the commands the installer runs, on a JSON file as OpenClaw keeps it."""
@@ -557,7 +570,7 @@ class Machine:
         for name in ("systemctl", "launchctl", "docker", *programs):
             self.write(self.bin / name, FAKE_LOGGER)
         stand_ins = {"goose": FAKE_VERSIONED.format(version=" 1.59.2"), "pi": FAKE_VERSIONED.format(version="1.6.0"),
-                     "agy": FAKE_VERSIONED.format(version="1.5.18"),
+                     "agy": FAKE_VERSIONED.format(version="1.5.18"), "rig": FAKE_RIG,
                      "openclaw": FAKE_OPENCLAW, "hermes": FAKE_HERMES}
         for name in programs:
             if name in stand_ins:
@@ -636,6 +649,8 @@ class Machine:
         args = ["--yes", "--owner", OWNER]
         if harness not in PLUGIN:
             args += ["--cwd", str(self.home / "work")]
+        if harness == "openrig":
+            args += ["--to", "dev-build@shop"]
         if container:
             args += ["--container", "--model-key", str(self.key), *MODEL]
         return args + list(more)
@@ -771,6 +786,7 @@ class DryRun(unittest.TestCase):
             "opencode": ["[acp]", 'name = "opencode"', f'command = ["{m.bin}/opencode", "acp"]'],
             "cursor": ["[acp]", 'name = "cursor"', f'command = ["{m.bin}/cursor-agent", "acp"]'],
             "antigravity": ["[acp]", 'name = "antigravity"', f'command = ["{m.bin}/agy", "acp"]'],
+            "openrig": ["[acp]", 'name = "openrig"', f'command = ["{m.bin}/rig", "acp", "serve", "--to", "dev-build@shop"]'],
             "goose": ["[acp]", 'name = "goose"', f'command = ["{m.bin}/goose", "acp"]'],
             "pi": ["[pi]", f'program = "{m.bin}/pi"'],
         }
@@ -1312,6 +1328,7 @@ class Install(unittest.TestCase):
     def test_each_missing_harness_says_how_to_get_it(self):
         hints = {"goose": ("missing: Goose", "goose configure"),
                  "antigravity": ("missing: the Antigravity CLI (agy)", "agy acp --login"),
+                 "openrig": ("missing: OpenRig (rig)", "npm install -g @openrig/cli"),
                  "pi": ("missing: Pi", "npm install -g @earendil-works/pi-coding-agent"),
                  "openclaw": ("missing: OpenClaw", "openclaw onboard"),
                  "hermes": ("missing: Hermes", "hermes setup")}
@@ -1327,6 +1344,49 @@ class Install(unittest.TestCase):
                 self.assertEqual(m.files(), [])
                 self.assertEqual(m.calls(), [])
 
+    def test_openrig_needs_a_team_member_it_has(self):
+        m = Machine(self)
+        args = ["--yes", "--owner", OWNER, "--binary", str(m.core), "--no-service"]
+        shop = ("dev-build@shop", "dev-review@shop")
+        for env, more, said in [
+            ({"FAKE_RIG_DOWN": "1"}, [], ("missing: a running OpenRig", "rig up starter")),
+            ({"FAKE_RIG_EMPTY": "1"}, [], ("missing: an OpenRig team", "rig up starter")),
+            ({}, [], ("missing: the team member who receives your messages", "--to", *shop)),
+            ({}, ["--to", "build@shop"], ("missing: a team member called build@shop", *shop)),
+        ]:
+            with self.subTest(env=env, more=more):
+                result = m.run("openrig", *args, *more, env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                for text in said:
+                    self.assertIn(text, result.stderr)
+                self.assertEqual(m.files(), [])
+        # The one OpenRig is set to is taken when none is given; one that is not running is named.
+        result = m.run("openrig", *args, env={"FAKE_RIG_TO": "dev-review@shop"})
+        self.assertIn("dev-review@shop is not running", result.stderr)
+        self.assertIn("rig up shop --existing", result.stderr)
+        settings = m.data / "agents/openrig/settings.toml"
+        self.assertIn('"serve", "--to", "dev-review@shop"]', settings.read_text())
+        self.assertIn("What you send goes to one member of your OpenRig team", (settings.parent / "welcome.md").read_text())
+        # An update keeps the member, with OpenRig stopped too, and one given then is written in.
+        m.run("openrig", *args, env={"FAKE_RIG_DOWN": "1"})
+        self.assertIn('"serve", "--to", "dev-review@shop"]', settings.read_text())
+        result = m.run("openrig", *args, "--to", "dev-build@shop")
+        self.assertNotIn("not running", result.stderr)
+        self.assertIn('"serve", "--to", "dev-build@shop"]', settings.read_text())
+        # The start script's OpenRig is the one checked here, not one the shell names.
+        env = (settings.parent / "service.env").read_text()
+        self.assertIn("OPENRIG_URL=''\nOPENRIG_HOME=''\n", env)
+        # A member written into the settings by hand stays, unless another is given: then the run stops,
+        # also for the member the agent was installed with.
+        edited = settings.read_text().replace("dev-build@shop", "dev-review@shop")
+        settings.write_text(edited)
+        result = m.run("openrig", *args, "--to", "dev-build@shop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("write dev-build@shop there yourself", result.stderr)
+        self.assertEqual(settings.read_text(), edited)
+        m.run("openrig", *args, "--to", "dev-review@shop")
+        self.assertEqual(settings.read_text(), edited)
+
     def test_an_older_harness_is_named(self):
         m = Machine(self)
         result = m.run("pi", *m.args("pi", "--binary", str(m.core), "--dry-run"), env={"FAKE_VERSION": "1.5.9"})
@@ -1336,6 +1396,8 @@ class Install(unittest.TestCase):
         result = m.run("antigravity", *m.args("antigravity", "--binary", str(m.core), "--dry-run"),
                        env={"FAKE_VERSION": "1.5.10"})
         self.assertIn("Antigravity 1.5.10 is older than 1.5.18", result.stderr)
+        result = m.run("openrig", *m.args("openrig", "--binary", str(m.core), "--dry-run"), env={"FAKE_VERSION": "0.8.3"})
+        self.assertIn("OpenRig 0.8.3 is older than 0.8.4", result.stderr)
         # OpenClaw refuses a plugin for a newer release than itself, so an older one is missing.
         result = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core)),
                        env={"FAKE_OPENCLAW_VERSION": "2026.10.10"}, check=False)
@@ -1570,7 +1632,7 @@ class Boundaries(unittest.TestCase):
         key.chmod(0o600)
         out = m.run("pi", "--yes", "--binary", str(m.core), "--no-service", "--cwd", str(m.dir / "elsewhere"),
                     "--model-key", str(key)).stdout
-        self.assertIn("with the work folder or the model key file given now", out)
+        self.assertIn("with what was given now changed", out)
         expected = edited.replace(f'cwd = "{m.home}/work"', f'cwd = "{m.dir}/elsewhere"').replace(
             f'"{m.key}"', f'"{key}"')
         self.assertNotEqual(expected, edited)

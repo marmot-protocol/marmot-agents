@@ -1,7 +1,7 @@
 # Reference: what Codex, Claude Code, ACP agents and Pi actually send
 
 This page is detailed on purpose. It records what two harnesses send over their native interfaces, what
-OpenCode, Goose, Cursor and Antigravity send over ACP, and what Pi sends over its RPC mode, taken from real
+OpenCode, Goose, Cursor, Antigravity and OpenRig send over ACP, and what Pi sends over its RPC mode, taken from real
 sessions, and how each message relates to the proposed [event model](../design/event-model.md). Pi was added on
 2026-11-21, in [its own section](#pi).
 
@@ -17,6 +17,7 @@ sessions, and how each message relates to the proposed [event model](../design/e
 | [`fixtures/recordings/acp/goose`](../../fixtures/recordings/README.md#acp-goose) | The 12 of 2026-11-21 with Goose 1.59.2, in a container, and `restart_mid_turn`, recorded on 2026-11-21 | Read in full, for the [Goose section](#acp-goose) only |
 | [`fixtures/recordings/acp/cursor`](../../fixtures/recordings/README.md#acp-cursor) | 11 of them with the Cursor Agent CLI 2026.11.19, recorded on 2026-11-21 | Read in full, for the [Cursor section](#acp-cursor) only |
 | [`fixtures/recordings/acp/antigravity`](../../fixtures/recordings/README.md#acp-antigravity) | 11 with Google Antigravity CLI 1.5.18, recorded on 2026-11-26, and `fold` and `fold_refused` with 1.5.30, recorded on 2026-12-12 | Read in full, for the [Antigravity section](#acp-antigravity) only |
+| [`fixtures/recordings/acp/openrig`](../../fixtures/recordings/README.md#acp-openrig) | 9 with OpenRig 0.8.4 and a scripted team member, recorded on 2026-12-23 | Read in full, for the [OpenRig section](#acp-openrig) only |
 | [`tools/prototype/translate.py`](../../tools/prototype/translate.py) | A prototype that turns every recording into proposed agent events, except the subagent recordings: it follows one thread, and showing several is the Codex driver's transport's work ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them)) | To check that nothing is left without a home |
 
 Limits of this evidence:
@@ -719,6 +720,36 @@ is written here.
   `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`). `session_info_update` sends a title,
   once or twice per session, which becomes the session item's ([a session's title](#a-sessions-title)), and
   `usage_update` reports context-window size, which is not sent to the chat.
+
+## ACP: OpenRig
+
+Read on 2026-12-23 from the nine recordings in
+[`fixtures/recordings/acp/openrig`](../../fixtures/recordings/acp/openrig), made that day with
+[`tools/record/record_acp.py`](../../tools/record/record_acp.py) against OpenRig 0.8.4 (`rig acp serve --to MEMBER@TEAM`,
+ACP protocol version 1) and its daemon, with a script as the team's member. Where a point was read in OpenRig's source
+instead, it says so. Only what differs from OpenCode is written here.
+
+- **Identity and capabilities.** `agentInfo` is `openrig`, with the version and commit. It declares `loadSession`,
+  `promptCapabilities.embeddedContext` and `sessionCapabilities.list`; no `resume`, no images or audio, and no MCP
+  servers (`mcpCapabilities.http` and `sse` are `false`). `session/new` returns the `sessionId` alone, with no settings.
+- **A prompt is a task.** It becomes a row in OpenRig's queue, shown as one tool call (`kind: "other"`) whose id is the
+  row's, `qitem-...`. Each `tool_call_update` puts the latest step in the title and all of them, with their times, in
+  `content`. What the member runs is not reported.
+- **The reply** is one `agent_message_chunk` with no `messageId`: "`dev-build@demo` closed `qitem-...` done." and then the
+  member's closing note. The turn ends with `stopReason: "end_turn"`.
+- **Questions.** One with choices, filed under the session's tag, comes as a tool call named `<row>#<question>` and
+  as `elicitation/create` with that `toolCallId`. The form's fields hold the question and the labels of its
+  choices as an `enum`; who asks is in `message` only, and the member's explanation in the tool call only. The
+  translators show one question item, with both in its text, and the tool item only if OpenRig could not record the
+  answer (rule 4). A question with no choices, or without the tag, comes as a message that names it and says to answer
+  in OpenRig (read in the source; the untagged one seen on 2026-12-23).
+- **A second prompt during a turn** is refused at once with error -32602 ("This session already has a turn running;
+  wait for it or cancel it first"), and the first is untouched.
+- **`session/cancel`** resolves the prompt with `stopReason: "cancelled"`, after a message that says the row is still
+  pending with the member and the team goes on.
+- **`session/load`** replays the session's prompts, tasks and replies, and works across restarts of `rig acp serve`. OpenRig
+  keeps a session only as the rows it made, so one with no prompt yet, or whose rows were erased, is refused with error
+  -32602 ("No session ... on this machine").
 
 ## Pi
 
