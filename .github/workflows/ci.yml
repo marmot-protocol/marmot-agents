@@ -620,14 +620,14 @@ jobs:
       - name: The model double reads and writes each wire format
         run: python3 tools/ci/unittest_junit.py --junit "${RUNNER_TEMP}/junit/model-double.xml" -s tools/model_double -p 'test_*.py'
 
-      # A report, not a check (D-127): a cassette older than 14 days is a warning here. It fails only
-      # the nightly run, which runs the same script with --strict (nightly.yml).
+      # A report, not a check (D-221): a cassette older than 14 days is a warning. One whose replay no
+      # longer matches fails the core's tests, in the full tier.
       # A folder that is not there fails this step (exit 2), hence pipefail.
-      - name: Report the model double's cassettes that are due to be recorded again
+      - name: Report the model double's cassettes that are over 14 days old
         run: |
           set -o pipefail
           python3 tools/model_double/check_cassettes.py fixtures/cassettes --offline |
-            while IFS= read -r line; do echo "::warning title=Cassette due::$line"; done
+            while IFS= read -r line; do echo "::warning title=Old cassette::$line"; done
 
       - name: Every native message has a rule in the prototype
         run: >

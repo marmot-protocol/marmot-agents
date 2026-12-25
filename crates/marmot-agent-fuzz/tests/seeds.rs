@@ -52,6 +52,18 @@ fn translator_fuzz_checks_handle_chunk_suffix_in_command_or_method() {
     );
 }
 
+/// The input of #394, made small: a turn that opens before Pi names its session, and then a session
+/// whose id is empty. The driver numbers the two apart, so both start at 1.
+#[test]
+fn no_session_and_an_empty_session_id_are_two_sessions() {
+    marmot_agent_fuzz::pi(
+        br#"1{"type":"agent_start"}
+1{"type":"message_start","message":{"role":"user"}}
+1{"type":"response","command":"get_state","success":true,"data":{"sessionId":""}}
+"#,
+    );
+}
+
 /// cargo-fuzz takes every program of the package for a fuzz target, and the nightly job fuzzes
 /// each one it lists, so the package's programs are the targets and nothing else: one that is
 /// not, such as what writes the seeds, would be run as a fuzzer and pass without fuzzing.

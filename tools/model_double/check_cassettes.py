@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reports the model double's cassettes that are due to be recorded again.
+"""Reports how old the model double's cassettes are, and which harnesses have moved on since.
 
 Usage:
-    check_cassettes.py <folder> [--max-age DAYS] [--offline] [--strict] [--today YYYY-MM-DD]
+    check_cassettes.py <folder> [--max-age DAYS] [--offline] [--today YYYY-MM-DD]
 
 It reads the first line of every `*.jsonl` under `<folder>` (`{"cassette": 1, "harness", "version",
 "recorded"}`), and reports:
@@ -11,11 +11,9 @@ It reads the first line of every `*.jsonl` under `<folder>` (`{"cassette": 1, "h
 - a harness with a release newer than the version a cassette was recorded with, looked up in the npm registry
   (unless `--offline`). A harness it has no lookup for is reported once, so the list stays complete.
 
-It prints one line per finding. It exits 0 whatever it finds, so a pull request is told and not held up,
-and with `--strict` exits 1 when a cassette is stale, so a nightly job can fail and open an issue with the output.
-A newer release alone is reported and does not fail (D-127): drift shows as a request the cassette cannot
-match, not as a forced recording, which needs a key, on every release.
-A `<folder>` that is not there is an error, exit 2, with or without `--strict`.
+It prints one line per finding, and exits 0 whatever it finds (D-221): neither age nor a newer release says that a
+cassette is wrong. A cassette fails where it is replayed, when the harness makes a request it does not hold.
+A `<folder>` that is not there is an error, exit 2.
 It needs no key: the lookups are public. It uses the standard library only.
 """
 
@@ -65,7 +63,7 @@ def check(folder: Path, today: datetime.date, max_age: int, latest=None) -> list
         recorded = datetime.date.fromisoformat(header["recorded"])
         age = (today - recorded).days
         if age > max_age:
-            found.append(f"stale: {name} was recorded {age} days ago, on {recorded}; record it again")
+            found.append(f"old: {name} was recorded {age} days ago, on {recorded}")
         versions.setdefault(header["harness"], set()).add(header["version"])
     if latest is None:
         return found
@@ -89,16 +87,13 @@ def main() -> int:
     ap.add_argument("folder", type=Path)
     ap.add_argument("--max-age", type=int, default=14)
     ap.add_argument("--offline", action="store_true", help="do not look up releases")
-    ap.add_argument("--strict", action="store_true", help="exit 1 when a cassette is stale")
     ap.add_argument("--today", type=datetime.date.fromisoformat, default=datetime.date.today())
     args = ap.parse_args()
     if not args.folder.is_dir():
         ap.error(f"{args.folder} is not a folder")
-    found = check(args.folder, args.today, args.max_age, None if args.offline else npm_latest)
-    for line in found:
+    for line in check(args.folder, args.today, args.max_age, None if args.offline else npm_latest):
         print(line)
-    # Only a stale cassette fails a `--strict` run (D-127).
-    return 1 if args.strict and any(line.startswith("stale:") for line in found) else 0
+    return 0
 
 
 if __name__ == "__main__":
