@@ -26,7 +26,7 @@ use crate::messages::{
     ThreadNameUpdated, ThreadSettingsUpdated, ThreadStarted, TokenUsageUpdated, Tokens, TurnNote,
 };
 use crate::send::{self, Setup};
-use marmot_agent_driver::{Action as DriverAction, Prompt, Reason, Refusal};
+use marmot_agent_driver::{Action as DriverAction, MessageId, Prompt, Reason, Refusal};
 use marmot_agent_events::body::{
     AnswerVia, Context, Error, Notice, NoticeKind, Session, StartedBy, Task, Turn, Usage,
 };
@@ -395,6 +395,16 @@ impl Translator {
         self.starts.clear();
         self.usage.clear();
         self.turn = None;
+        out
+    }
+
+    /// An error the driver makes for a message that is lost, which nothing Codex sends says: it
+    /// carries no record of Codex's. Named after the message, it is an item of its own.
+    pub fn lost(&mut self, message: &MessageId, title: &str, text: &str) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        let item = format!("lost:{}", message.0);
+        let body = Body::Error(Error::default());
+        self.emit(&mut out, &item, body, State::Failed, title, text, None);
         out
     }
 
@@ -1235,18 +1245,22 @@ impl Translator {
         }
     }
 
-    /// Whether a request that starts a turn, picks the session or changes a setting is waiting
-    /// for Codex: a wait that ends without anyone in the chat doing anything. Until Codex answers, what the translator knows of the session may be out of
-    /// date, so it builds nothing but replies to Codex's requests and interrupts; the driver holds
-    /// the rest and asks again.
     /// Whether a request to start or resume a session is waiting for Codex, whoever sent it.
     pub fn picking(&self) -> bool {
         (self.requests.values())
             .any(|sent| matches!(sent.method.as_str(), "thread/start" | "thread/resume"))
     }
 
+    /// Whether a request that starts a turn, adds a message to one, picks the session or changes a
+    /// setting is waiting for Codex: a wait that ends without anyone in the chat doing anything.
+    /// Until Codex answers, what the translator knows of the session may be out of date, so it
+    /// builds nothing but replies to Codex's requests and interrupts; the driver holds the rest
+    /// and asks again.
     pub fn waiting_on_codex(&self) -> bool {
-        self.picking() || !self.starts.is_empty() || !self.asked_settings.is_empty()
+        self.picking()
+            || self.requests.values().any(|s| s.method == "turn/steer")
+            || !self.starts.is_empty()
+            || !self.asked_settings.is_empty()
     }
 
     fn session_named(&self, session: &str) -> Result<&str, Refusal> {

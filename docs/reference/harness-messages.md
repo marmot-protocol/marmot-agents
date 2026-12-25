@@ -13,6 +13,7 @@ sessions, and how each message relates to the proposed [event model](../design/e
 | [`data/claude-sdk-message-structures.txt`](data/claude-sdk-message-structures.txt) | The structure of 176,652 Claude Agent SDK messages from four days of real use on one developer's machine | Counts and field names only. No content was read or kept |
 | Codex's generated protocol schema | `codex app-server generate-json-schema`, codex-cli 0.169.0 | The list of methods |
 | Codex's generated protocol schema, again | The same, codex-cli 0.171.0, read on 2026-11-23 | The fields for subagents that no recording holds, in [what 0.171.0's schema adds](#subagents) |
+| Codex 0.180.0 on the [model double](../../tools/model_double/README.md) | Asked by hand on 2026-12-25, with a scripted model. No recording was kept | [What Codex answers when it refuses a message](#a-message-codex-refuses), and nothing else |
 | [`fixtures/recordings/acp/opencode`](../../fixtures/recordings/README.md#acp-opencode) | 13 scripted sessions with OpenCode 2.3.2 over ACP, recorded on 2026-11-21 (`steer` on 2026-11-27) | Read in full, for the [ACP section](#acp-opencode) only |
 | [`fixtures/recordings/acp/goose`](../../fixtures/recordings/README.md#acp-goose) | The 12 of 2026-11-21 with Goose 1.59.2, in a container, and `restart_mid_turn`, recorded on 2026-11-21 | Read in full, for the [Goose section](#acp-goose) only |
 | [`fixtures/recordings/acp/cursor`](../../fixtures/recordings/README.md#acp-cursor) | 11 of them with the Cursor Agent CLI 2026.11.19, recorded on 2026-11-21 | Read in full, for the [Cursor section](#acp-cursor) only |
@@ -145,7 +146,7 @@ From `approval_allowed`, bookkeeping left out:
 | Control | What happened |
 | --- | --- |
 | Interrupt | `turn/interrupt` returned at once, and `turn/completed` arrived with status `interrupted`. **The running command never got an `item/completed`.** |
-| Steer | `turn/steer` returned at once. The new message appeared as a `userMessage` item inside the same turn, and the agent took it into account before finishing |
+| Steer | `turn/steer` returned at once. The new message appeared as a `userMessage` item inside the same turn, and the agent took it into account before finishing. Codex can also [refuse it](#a-message-codex-refuses) |
 | Second turn | `turn/start` on the same thread |
 | Resume | After the app server was restarted, `thread/resume` with the thread id; the next turn remembered the earlier one |
 | Compact | `thread/compact/start` ran as **a turn of its own**, with one `contextCompaction` item and no user message |
@@ -157,6 +158,23 @@ From `approval_allowed`, bookkeeping left out:
 | Change a setting during a turn | `turn/settings/update` was refused: "turn settings updates require the step_model_switching feature" |
 | New session | A second `thread/start`. The new thread did not remember the first. `thread/unsubscribe` on the first returned `{"status": "unsubscribed"}`, and no message said the thread was over |
 | Resume, with the settings sent again | `thread/resume` with `approvalPolicy` and `sandbox`. The thread came back with the sandbox it started with |
+
+#### A message Codex refuses
+
+Codex 0.180.0 answered `turn/steer` within milliseconds, whatever the turn was doing: while an approval waited, it
+took the message. It refused the message in these cases:
+
+| When | Code | Message |
+| --- | --- | --- |
+| The running turn compacts the thread | -32600 | "cannot steer a compact turn". In the error's `data`, `codexErrorInfo.activeTurnNotSteerable.turnKind` is `compact` |
+| The turn has ended, and no other runs | -32600 | "no active turn to steer" |
+| Another turn runs than the one `expectedTurnId` names | -32600 | "expected active turn id … but found …" |
+| The message is longer than 1,048,576 characters | -32602 | "Input exceeds the maximum length of 1048576 characters." |
+
+`turn/start` is refused during a compaction too, with -32603. Sent after the compaction's `turn/completed`, the same
+message got a turn of its own. During any other turn `turn/start` is taken into that turn: the reply names it, and
+no `turn/started` follows. A compaction that is interrupted ends with `turn/completed`, and its `contextCompaction`
+item is never completed.
 
 **A resumed thread does not keep its sandbox.** In `resume` and `restart_mid_turn` the thread was started with
 a sandbox limited to the project, and `thread/resume` was sent without one. The thread came back with full

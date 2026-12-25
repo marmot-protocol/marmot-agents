@@ -642,6 +642,8 @@ as does OpenCode through its steering extension
 ([D-186](#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one))
 and Antigravity through a second `session/prompt`
 ([D-213](#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)).
+A message Codex refuses gets a turn of its own
+([D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)).
 
 Each connector states which of these its harness does, so an app can say what will happen before the message
 is sent.
@@ -1066,6 +1068,9 @@ Extended by [D-123](#d-123-stop-and-writing-in-a-subagents-thread) and
 [D-124](#d-124-what-keeps-subagents-reliable-closes-harnesses-that-do-not-tell-them-apart-and-late-joiners): a
 driver states two more flags, whether a person can write to a running subagent and whether its harness tells
 subagents apart. Both are named when built.
+
+Narrowed by [D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one):
+the Codex driver takes a message sent after one that Codex refused before Codex has it.
 
 Decided 2026-11-19. The project owner accepted the trait, and then the seven flags.
 
@@ -5298,3 +5303,39 @@ three more. A run takes about 11 minutes.
 as before. To have it counted, rerun the failed jobs of that run instead of starting a new run. A test that was
 fixed stays known while the tracker is open. When the tracker is closed, the next one counts the runs of the last
 14 days again, so it names the test again if it flaked in that time.
+
+## D-218 A message Codex refuses gets a turn of its own, and the chat is told of a lost one
+
+**Decision.** Codex can refuse a message that the driver adds to the running turn: while it compacts the chat, or
+when that turn has just ended. It does not have the message then, so sending it again keeps to
+[D-037](#d-037-a-prompt-is-delivered-at-most-once). The driver keeps the message and sends it once that turn has
+ended, as a turn of its own.
+
+- **Messages keep their order.** One sent after a refused one waits behind it, in the driver; the core still keeps
+  no queue ([D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). So the driver takes a message
+  that Codex does not have yet, which narrows [D-058](#d-058-the-driver-trait-and-the-capability-flags): "A request
+  is taken once the driver has handed it to the harness."
+- **A Stop stops the turn it names.** A waiting message is not part of that turn, so it still gets its own.
+- **The chat is told of each message that is lost.** One that Codex starts no turn for either, or that still waited
+  when Codex stopped, was not passed to the agent. One written to Codex, which stopped before it answered or
+  started on it, may not have been passed
+  ([D-129](#d-129-a-prompt-whose-answer-a-dropped-connection-lost-is-told-as-perhaps-not-delivered)). None is sent
+  again.
+
+**Why.** The driver used to drop a refused message. The chat showed Codex's error, and nothing said that the message
+had to be sent again. To cancel the turn and send the message then, as the ACP driver does when an agent refuses one
+([D-186](#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)),
+would throw away the compaction that somebody asked for. Claude Code too starts a new turn for a message that the
+running turn had no step left for ([D-212](#d-212-claude-code-folds-a-message-sent-during-a-turn-into-it)). The
+driver does not hold the request until the turn ends: a compaction took seven seconds in a recording, the core waits
+for each request ([D-066](#d-066-the-core-finishes-every-request-it-starts)), and so every other chat and a Stop would
+have waited too.
+
+**The cost.** If the core itself stops while a message waits, the message is lost and nobody is told, as today for
+one whose turn has not started. A notice says that a message was lost, and not which one.
+[#466](https://github.com/marmot-protocol/marmot-agents/issues/466) is about both.
+
+Decided 2026-12-25. The project owner accepted on 2026-12-24 that a driver may take a message at once and refuse it
+later ([#466](https://github.com/marmot-protocol/marmot-agents/issues/466)), and gave the go-ahead on 2026-12-25 to
+build [#482](https://github.com/marmot-protocol/marmot-agents/issues/482) as it proposes. That later messages wait
+their turn, and what a Stop does, are the builder's choices.

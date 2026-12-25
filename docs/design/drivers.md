@@ -382,7 +382,10 @@ the last, or as failed by Codex's refusal to stop one that runs on. A Stop in a 
 subagent, and the driver says it can stop one (`stop_subagent`): it interrupts that subagent's turn and those of
 the subagents it started, and nothing else
 ([D-149](../decisions.md#d-149-stop-in-a-subagents-thread-stops-that-subagent-alone)). A turn is interrupted once however many
-Stops wait for it: a later Stop joins the interrupt already sent. Item ids the driver makes up name a
+Stops wait for it: a later Stop joins the interrupt already sent. A message sent during a turn is added to it
+(`turn/steer`). One that Codex refuses, as while it compacts the chat, waits in the driver until that turn has ended
+and then gets a turn of its own. What is sent after it waits behind it, and the chat is told of a message that is lost
+([D-218](../decisions.md#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)). Item ids the driver makes up name a
 subagent's thread, since every translator of a chat counts from 0. When the chat's session is replaced, its
 subagents are interrupted; their open items close then, and when Codex stops. One that a Stop is waiting for
 is followed until Codex says whether it stopped, which settles the Stop, and its items close then

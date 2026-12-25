@@ -11,6 +11,12 @@
 //! anyone in the chat doing anything: Codex has yet to answer a request before it. Otherwise the
 //! request is refused as busy, so the core can go on, for instance to answer an approval.
 //!
+//! A message sent during a turn is added to it, and Codex can refuse that: while it compacts the
+//! chat, or when the turn has just ended. Codex then said it does not have the message, so it
+//! waits in the driver and goes again once that turn has ended, with a turn of its own (#482).
+//! What is sent meanwhile waits behind it. A message Codex starts no turn for either, or had not
+//! started on when it stopped, is lost, and the driver tells the chat.
+//!
 //! Every session the driver starts is given one tool of the driver's own, `send_file`, so the
 //! agent can send a file to the chat (D-090). When Codex calls it, the driver hands the core the
 //! file to send, and replies to Codex once the core says how it went.
@@ -55,6 +61,12 @@ type Reader = Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>;
 /// what the driver writes, to pick a session, or to answer a request before it; and how long
 /// start-up waits for Codex to reply to its greeting.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// What the chat is told of a message Codex does not have, and will not be sent again (D-037).
+const LOST: &str = "A message was not passed to the agent. It is not sent again.";
+/// The same, of one written to Codex, which may have reached it (D-129).
+const PERHAPS_LOST: &str = "A message may not have been passed to the agent. It is not sent again.";
+
 type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// What a request the driver sent is for.
@@ -66,8 +78,9 @@ enum Purpose {
     ModelList,
     /// A `thread/name/set` sent from a completed one-shot title call; replies are ignored (D-215).
     SetName,
-    /// A prompt: a new turn, or, with the turn, one joined to a running turn.
-    Prompt(MessageId, Option<String>),
+    /// A prompt: a new turn, or, with the turn, one joined to a running turn. It is kept whole,
+    /// to send again if that turn does not take it.
+    Prompt(Box<Prompt>, Option<String>),
     /// A control, settled by its effect or by Codex refusing it; with the effect, until the
     /// message is written and the effect starts to be watched for.
     Control(RequestId, Option<Effect>),
@@ -158,6 +171,11 @@ struct Chat {
     /// only for what Codex says of its interrupt and of its turn's end, which settle the Stop.
     leaving: HashMap<String, Translator>,
     folder: Option<PathBuf>,
+    /// Messages for Codex that it does not have, oldest first: one it refused to add to a turn,
+    /// and those sent after it. Each leaves the list once it is written.
+    waiting: VecDeque<Prompt>,
+    /// The turn that refused the first of them, which is not sent again while that turn runs.
+    refused_by: Option<String>,
 }
 
 impl Chat {
@@ -251,9 +269,10 @@ pub struct Codex {
     /// The driver's requests Codex has not answered: the chat each is for, the subagent's thread
     /// if it is for one, and what for.
     requests: HashMap<i64, (ChatId, Option<String>, Purpose)>,
-    /// The prompt behind each `turn/start` sent, until its turn starts or Codex refuses it. It is
-    /// kept from the moment it is sent: Codex can announce the turn before it replies.
-    starting: HashMap<i64, MessageId>,
+    /// The prompt behind each `turn/start` sent, and its chat, until its turn starts or Codex
+    /// refuses it. It is kept from the moment it is sent: Codex can announce the turn before it
+    /// replies.
+    starting: HashMap<i64, (ChatId, MessageId)>,
     /// The prompts each running turn responds to.
     prompts: HashMap<(ChatId, String), Vec<MessageId>>,
     /// Messages naming a thread no chat has had, oldest first: a session being picked, or a
@@ -487,9 +506,15 @@ impl Codex {
         } = then;
         if let Some((id, mut purpose)) = request {
             match &mut purpose {
-                // Codex can announce the turn before it replies: its prompt is kept from now.
-                Purpose::Prompt(message, None) => {
-                    self.starting.insert(id, message.clone());
+                Purpose::Prompt(prompt, turn) => {
+                    let message = &prompt.message;
+                    // One that waited is on its way: it waits no longer.
+                    let waiting = &mut self.chats.entry(chat.clone()).or_default().waiting;
+                    waiting.pop_front_if(|w| w.message == *message);
+                    // Codex can announce the turn before it replies: its prompt is kept from now.
+                    if turn.is_none() {
+                        self.starting.insert(id, (chat.clone(), message.clone()));
+                    }
                 }
                 Purpose::Control(request, effect) => {
                     if let Some(effect) = effect.take() {
@@ -575,6 +600,7 @@ impl Codex {
                     match line {
                         Ok(Some(line)) => {
                             self.route(&line);
+                            self.send_waiting();
                             return true;
                         }
                         Ok(None) | Err(_) => {
@@ -692,7 +718,7 @@ impl Codex {
             self.unrouted += 1;
             return;
         };
-        let refused = message.get("error").is_some();
+        let refused = !message["error"].is_null();
         if !refused
             && let Some(tid) = message["result"]["thread"]["id"].as_str()
             && let Some(provider) = message["result"]["modelProvider"]
@@ -704,6 +730,7 @@ impl Codex {
         }
         let mut settles = Vec::new();
         let mut refused_stop = None;
+        let mut lost = None;
         match purpose {
             Purpose::Plain => {}
             Purpose::ModelList => {
@@ -720,14 +747,20 @@ impl Codex {
                 }
             }
             Purpose::SetName => return,
-            Purpose::Prompt(_, None) if refused => {
+            Purpose::Prompt(prompt, None) if refused => {
                 self.starting.remove(&id.expect("a numbered reply")); // no turn will start
+                lost = Some(prompt.message);
             }
-            Purpose::Prompt(..) if refused => {}
+            // Codex does not have it: it goes again once that turn has ended.
+            Purpose::Prompt(prompt, Some(turn)) if refused => {
+                let c = self.chats.entry(chat.clone()).or_default();
+                c.waiting.push_front(*prompt);
+                c.refused_by = Some(turn);
+            }
             // A prompt joins a running turn only once Codex has taken it.
             Purpose::Prompt(prompt, Some(turn)) => {
                 if let Some(prompts) = self.prompts.get_mut(&(chat.clone(), turn)) {
-                    prompts.push(prompt);
+                    prompts.push(prompt.message);
                 }
             }
             Purpose::Prompt(_, None) => {} // its turn takes it from `starting`
@@ -766,8 +799,52 @@ impl Codex {
             });
             self.refusal_shown(&chat, &part, shown);
         }
+        if let Some(message) = lost {
+            self.tell_lost(&chat, &message, "Codex refused a message", LOST);
+        }
         self.let_leaving_go();
         self.release();
+    }
+
+    /// Sends each chat's first waiting message again, once Codex can take it: when the turn that
+    /// refused it has ended, and Codex has answered what was sent before. It starts a turn, or
+    /// joins one running by then, as what waits behind it joins the turn it starts.
+    fn send_waiting(&mut self) {
+        let chats: Vec<ChatId> = (self.chats.iter())
+            .filter(|(_, c)| !c.waiting.is_empty())
+            .map(|(chat, _)| chat.clone())
+            .collect();
+        for chat in chats {
+            let id = self.next_id;
+            let c = &self.chats[&chat];
+            let turn = c.translator.turn().map(String::from);
+            if turn.is_some() && turn == c.refused_by {
+                continue;
+            }
+            // Refused only as busy, until Codex answers another request: each was checked when it
+            // came, and no other session takes this one's place while a message waits.
+            let Ok(text) = c.translator.prompt(id, &c.waiting[0]) else {
+                continue;
+            };
+            let purpose = Purpose::Prompt(Box::new(c.waiting[0].clone()), turn);
+            self.next_id += 1;
+            let then = Written {
+                chat,
+                who: None,
+                text: text.clone(),
+                request: Some((id, purpose)),
+                settles: Vec::new(),
+            };
+            self.queue(&text, Some(then));
+        }
+    }
+
+    /// Tells the chat that a message Codex was to have is lost, in the driver's own words.
+    fn tell_lost(&mut self, chat: &ChatId, message: &MessageId, title: &str, text: &str) {
+        let c = self.chats.get_mut(chat).expect("a chat that was fed");
+        for event in c.translator.lost(message, title, text) {
+            self.ready_event(chat, event, Vec::new(), false, None);
+        }
     }
 
     /// The chat a thread is shown in, and the subagent's thread if it is one's.
@@ -1340,6 +1417,7 @@ impl Codex {
                 if !self.prompts.contains_key(&key) {
                     let started = c.translator.turn_request(&key.1);
                     let prompt = started.and_then(|r| self.starting.remove(&r));
+                    let prompt = prompt.map(|(_, message)| message);
                     self.prompts
                         .insert(key.clone(), prompt.into_iter().collect());
                 }
@@ -1392,9 +1470,30 @@ impl Codex {
         for task in self.title_tasks.drain(..) {
             task.abort();
         }
+        // A message written whole may have reached Codex, also when flushing it failed.
+        let sent: Vec<MessageId> = (self.unflushed.drain(..))
+            .filter_map(|then| match then.request {
+                Some((_, Purpose::Prompt(prompt, _))) => Some(prompt.message),
+                _ => None,
+            })
+            .collect();
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
+            // The messages Codex had not started on, oldest first: those written to it, then those
+            // that waited.
+            let starting = (self.starting.values()).filter(|(c, _)| *c == chat);
+            let steered = self.requests.values().filter_map(|request| match request {
+                (c, _, Purpose::Prompt(prompt, Some(_))) if *c == chat => Some(&prompt.message),
+                _ => None,
+            });
+            let written = starting.map(|(_, message)| message).chain(steered);
+            let mut lost: Vec<(MessageId, &str)> =
+                written.map(|m| (m.clone(), PERHAPS_LOST)).collect();
             let c = self.chats.get_mut(&chat).expect("a chat");
+            lost.extend(c.waiting.drain(..).map(|p| {
+                let sent = sent.contains(&p.message);
+                (p.message, if sent { PERHAPS_LOST } else { LOST })
+            }));
             let mut events = c.translator.harness_stopped();
             for translator in c.subagents.values_mut() {
                 events.extend(translator.harness_stopped());
@@ -1406,6 +1505,9 @@ impl Codex {
             for event in events {
                 self.ready_event(&chat, event, Vec::new(), false, None);
             }
+            for (message, text) in lost {
+                self.tell_lost(&chat, &message, "Codex stopped", text);
+            }
         }
         self.requests.clear();
         self.starting.clear();
@@ -1414,7 +1516,6 @@ impl Codex {
         self.leaving.clear();
         self.calls.clear(); // a reply has nobody to go to
         self.unwritten.clear(); // never written: nothing follows from them
-        self.unflushed.clear();
     }
 }
 
@@ -1891,9 +1992,9 @@ impl Driver for Codex {
             return Err(Refusal::new(Reason::Invalid));
         }
         self.chat(&chat).await?;
-        // A session being picked, by a control or an earlier prompt, is waited for before deciding
-        // whether this prompt needs one.
-        while self.chats[&chat].translator.picking() {
+        // Codex first answers what was sent before: only then is it known whether this prompt needs
+        // a session, and whether an earlier message waits, which goes before it.
+        while self.chats[&chat].translator.waiting_on_codex() {
             if !self.read_in_time().await {
                 return Err(Refusal::new(Reason::Failed));
             }
@@ -1904,12 +2005,18 @@ impl Driver for Codex {
             self.pick(&chat, wanted.as_deref(), folder.as_deref())
                 .await?;
         }
-        // Built during a turn, it joins that turn: the translator builds it that way.
-        let message = prompt.message.clone();
-        let purpose =
-            |t: &Translator, _| Purpose::Prompt(message.clone(), t.turn().map(String::from));
-        self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
-            .await?;
+        if self.chats[&chat].waiting.is_empty() {
+            // Built during a turn, it joins that turn: the translator builds it that way.
+            let purpose = |t: &Translator, _| {
+                Purpose::Prompt(Box::new(prompt.clone()), t.turn().map(String::from))
+            };
+            self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
+                .await?;
+        } else {
+            let c = self.chats.get_mut(&chat).expect("a chat");
+            c.translator.prompt(self.next_id, &prompt)?; // one it could never send is refused now
+            c.waiting.push_back(prompt.clone());
+        }
         self.maybe_name_session(&chat, &prompt.text);
         Ok(())
     }
