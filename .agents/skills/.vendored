@@ -1,0 +1,9 @@
+# Exact copies from https://github.com/erskingardner/agent-tools, made by its
+# scripts/vendor-skills.sh. Do not edit them here: this repository's own rules
+# for a skill go in .agents/<skill>.md.
+commit 80797c830921a203a33b27480c808f889f664c7f
+skill close-out
+skill gh-create-pr
+skill land-change
+skill review-local
+skill test-audit
