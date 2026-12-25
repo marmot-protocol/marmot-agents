@@ -65,15 +65,15 @@ request body: only each request's key and the model's reply.
 
 ## Staleness
 
-`check_cassettes.py` reports every cassette older than 14 days and every harness with a release newer than the
-one a cassette was recorded with. It needs no key. A pull request runs it offline, and its findings are
-warnings that do not fail it. The nightly run (`.github/workflows/nightly.yml`) adds `--strict`, which exits 1
-when a cassette is stale, and then opens an issue with the output, newer releases included. A newer release alone
-fails nothing: Claude Code ships most days, and each recording needs a key, so drift shows instead as a replay
-that cannot match. On a night with no stale cassette, the job passes and its findings stay in the run's log
-([D-127](../../docs/decisions.md#d-127-real-harnesses-run-in-ci-on-the-model-double-with-no-model-key)). A folder that is not there is an error, exit 2, in either.
+`tools/model_double/check_cassettes.py` reports cassettes older than 14 days and newer harness releases. It needs
+no model key. On a pull request, the `Recordings` job runs it offline and warns when a cassette is over 14 days
+old. The nightly run also looks up releases and prints both in its summary.
+
+The script exits 0 whatever it finds, so nothing it reports fails a run ([D-221](../../docs/decisions.md#d-221-an-old-cassette-is-reported-and-fails-only-when-its-replay-no-longer-matches)). A missing
+folder is still an error, exit 2. Drift fails the replay test `claude_code_replays_a_recorded_turn`
+(`crates/marmot-agent/tests/claude.rs`) instead.
 
 ```sh
 python3 tools/model_double/check_cassettes.py fixtures/cassettes --offline   # as a pull request runs it
-python3 tools/model_double/check_cassettes.py fixtures/cassettes --strict    # as the nightly run does
+python3 tools/model_double/check_cassettes.py fixtures/cassettes              # as the nightly run does
 ```

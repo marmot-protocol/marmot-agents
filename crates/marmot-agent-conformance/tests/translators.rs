@@ -233,7 +233,7 @@ struct Checked {
     arrived: Arrived,
     /// Each item's last state, by its id; a session's own item apart.
     items: BTreeMap<String, (State, bool)>,
-    seq: BTreeMap<String, u64>,
+    seq: BTreeMap<Option<String>, u64>,
 }
 
 impl Checked {
@@ -243,7 +243,7 @@ impl Checked {
         let session_item = matches!(event.body(), Body::Session(_));
         self.arrived.check(event, stopped)?;
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
-        let last = self.seq.entry(session.unwrap_or_default()).or_insert(0);
+        let last = self.seq.entry(session).or_insert(0);
         if header.seq <= *last {
             return Err(format!(
                 "SEQ: item {id} has seq {} after {}",
@@ -349,6 +349,28 @@ fn a_codex_reply_with_no_result_makes_up_no_native_message() {
     let mut lines = recorded.lines[..=asked].to_vec();
     lines.push(message(false, r#"{"id":0}"#));
     assert_eq!(run(recorded, &lines, false), Ok(()));
+}
+
+// Pi's turn opens before Pi names its session, and the name it then gives is empty (#394). An event
+// with no session and one with an empty session id are numbered apart.
+#[test]
+fn no_session_and_an_empty_session_id_are_numbered_apart() {
+    let message = |text: &str| Line::Message {
+        into: true,
+        text: text.to_string(),
+    };
+    let pi = Recording {
+        harness: Harness::Pi,
+        name: "an empty session id".into(),
+        lines: vec![
+            message(r#"{"type":"agent_start"}"#),
+            message(r#"{"type":"message_start","message":{"role":"user"}}"#),
+            message(
+                r#"{"type":"response","command":"get_state","success":true,"data":{"sessionId":""}}"#,
+            ),
+        ],
+    };
+    assert_eq!(run(&pi, &pi.lines, false), Ok(()));
 }
 
 proptest! {

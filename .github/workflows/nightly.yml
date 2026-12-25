@@ -3,7 +3,7 @@ name: Nightly
 # The long checks (D-094, D-130, D-164), on the verified `canary` branch once a night (and on the
 # dispatched ref by hand): the simulator on many new seeds, the property tests at high counts and
 # every fuzz target (D-144), TLC on larger bounds, a coverage report, one shard of the core's
-# mutants, and the model double's cassettes against their age and the harnesses' releases (D-127).
+# mutants, and a report of the model double's cassettes' age and the harnesses' releases (D-221).
 # Scheduled runs execute master's nightly.yml against canary's checkout (so a change to nightly.yml
 # that depends on new repo code takes effect once canary advances). Nothing here gates a pull
 # request; a job that fails opens an issue, or adds to the one it opened before.
@@ -557,36 +557,23 @@ jobs:
   cassettes:
     name: The model double's cassettes
     needs: resolve
-    # D-127: a cassette older than 14 days fails the nightly run, which means it is time to record
-    # it again; that needs a key and is done by hand (tools/model_double/README.md). A harness with
-    # a release newer than the one a cassette was recorded with, which the script looks up in npm's
-    # registry, is printed and fails nothing: drift shows as a replay that cannot match. Its findings
-    # are cassettes' names, dates and versions; they go to the issue when a stale cassette fails the job.
+    # A report, not a check (D-221): neither a cassette's age nor a harness release newer than the one
+    # it was recorded with, looked up in npm's registry, fails the run. A cassette the harness has
+    # moved away from fails its replay (crates/marmot-agent/tests/claude.rs), in the coverage job
+    # here and in ci.yml's core tests.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs:
-      findings: ${{ steps.check.outputs.findings }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
-      - name: Each cassette is younger than 14 days; newer harness releases are reported
-        id: check
+      - name: Report each cassette older than 14 days, and newer harness releases
         run: |
           set -euo pipefail
-          status=0
-          python3 tools/model_double/check_cassettes.py fixtures/cassettes --strict > "${RUNNER_TEMP}/findings.txt" || status=$?
-          cat "${RUNNER_TEMP}/findings.txt"
-          if [ -s "${RUNNER_TEMP}/findings.txt" ]; then
-            {
-              echo "findings<<END_OF_FINDINGS"
-              sed 's/^/- /' "${RUNNER_TEMP}/findings.txt"
-              echo "END_OF_FINDINGS"
-            } >> "${GITHUB_OUTPUT}"
-          fi
-          exit "${status}"
+          python3 tools/model_double/check_cassettes.py fixtures/cassettes |
+            sed 's/^/- /' | tee -a "${GITHUB_STEP_SUMMARY}"
 
   release-candidates:
     name: Cut release candidates
@@ -642,7 +629,7 @@ jobs:
     steps:
       - name: Open or add to one issue per failed job
         # The issue holds the job's name, the run's link, the commit and the date, and what a job
-        # gives as its `findings` (the timeouts, the cassettes due), nothing else from the logs:
+        # gives as its `findings` (the timeouts), nothing else from the logs:
         # they stay behind the link, as CI printed them. Missed mutants go to a separate report-only
         # tracking issue ("Nightly: Missed mutants", D-193).
         env:

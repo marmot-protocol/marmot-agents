@@ -2521,6 +2521,11 @@ so only the model is fake:
 - **The gateways (Hermes and OpenClaw) stay on scripted mode** until the matching rule ignores the timestamps and
   session ids they put in a prompt; until then a cassette of theirs would never match.
 
+Replaced in part by
+[D-221](#d-221-an-old-cassette-is-reported-and-fails-only-when-its-replay-no-longer-matches): cassette age is
+reported and fails nothing; a cassette fails only when its replay no longer matches. The rest of this decision
+stands.
+
 **Why.** Claude Code and Codex have no free model, and a key in CI can reach code nobody reviewed. The double runs
 the real harness on every pull request, with nothing to keep secret. Recording through a non-vendor model proves
 the wire formats and the harness's own loop, not the vendor model's choices; that is what these tests need. A
@@ -5452,3 +5457,31 @@ a stop waits for that.
 
 Decided 2026-12-25. The project owner gave the go-ahead to build
 [#472](https://github.com/marmot-protocol/marmot-agents/issues/472). The builder chose the numbers.
+
+## D-221 An old cassette is reported and fails only when its replay no longer matches
+
+**Decision.** Cassette age is reported and fails nothing. A cassette fails only when its replay no longer matches.
+This replaces the age rule of [D-127](#d-127-real-harnesses-run-in-ci-on-the-model-double-with-no-model-key); the
+rest of D-127 stands (no model key in CI, scripted gateways, and a newer version does not fail a replay by itself).
+
+- When a cassette is over 14 days old, the offline `Recordings` job warns on a pull request and the nightly run
+  adds a line to its summary, with newer harness releases. `tools/model_double/check_cassettes.py` prints both
+  and exits 0 whatever it finds. Its `--strict` option is gone; a missing folder is still an error, exit 2.
+- A mismatch fails `claude_code_replays_a_recorded_turn` (`crates/marmot-agent/tests/claude.rs`). The test runs
+  the Claude Code pinned by the driver's packages on `fixtures/cassettes/claude/approval.jsonl` and fails when
+  Claude Code makes a request the cassette has no exchange for, when an exchange is never asked for, or when the
+  chat does not get the recorded reply.
+- That test runs in `Rust tests (core)` in the hourly canary run, and on external pull requests and those labelled
+  `ci:full`. It also runs every night in `Coverage report`.
+
+**Why.** D-127 failed the nightly run when a cassette was older than 14 days so it would not drift unnoticed.
+The cassette job failed every night from 2026-12-09 for age alone, while the replay itself passed. Recording
+needs a model key that only the owner's machine has, so a person had to act every two weeks. A run that is
+always red hides new failures.
+
+**The cost.** A team pull request on the fast gate does not run the replay, so one that bumps Claude Code learns
+of a mismatch from the hourly canary run (or with the `ci:full` label). The replay also uses the pinned Claude
+Code, so it says nothing about a newer release until the driver moves to it.
+
+Decided 2026-12-25. The project owner accepted this in
+[#493](https://github.com/marmot-protocol/marmot-agents/issues/493).

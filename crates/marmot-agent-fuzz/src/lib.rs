@@ -109,7 +109,8 @@ pub fn socket_hello(data: &[u8]) {
 }
 
 /// A good hello, then whatever the connector writes. Every event the core takes from it carries
-/// the connector's harness and the next `seq` of its session.
+/// the connector's harness and the next `seq` of its session. The core numbers events with no
+/// session and those with an empty session id together.
 pub fn socket_connector(data: &[u8]) {
     let mut write = hello().into_bytes();
     write.extend_from_slice(data);
@@ -332,12 +333,13 @@ fn harness_lines(data: &[u8]) -> Vec<(bool, &str)> {
 
 /// What a translator made, checked: every native message arrived, as
 /// [`Arrived`](marmot_agent_conformance::native::Arrived) checks (D-007), and `seq` rises in each
-/// session.
+/// session. Events with no session count apart from those with an empty session id, as in the
+/// translators.
 fn translated(
     arrived: &Arrived,
     events: &[AgentEvent],
     stopped: bool,
-    seq: &mut HashMap<String, u64>,
+    seq: &mut HashMap<Option<String>, u64>,
 ) {
     for event in events {
         if let Err(why) = arrived.check(event, stopped) {
@@ -345,7 +347,7 @@ fn translated(
         }
         let header = event.header();
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
-        let last = seq.entry(session.unwrap_or_default()).or_insert(0);
+        let last = seq.entry(session).or_insert(0);
         assert!(header.seq > *last, "seq rises in a session");
         *last = header.seq;
     }

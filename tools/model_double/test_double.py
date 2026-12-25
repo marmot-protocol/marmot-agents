@@ -387,48 +387,32 @@ class Staleness(unittest.TestCase):
             latest = {"@anthropic-ai/claude-code": "2.1.330", "@openai/codex": "0.171.0"}.__getitem__
             found = check_cassettes.check(Path(folder), datetime.date(2026, 11, 23), 14, latest)
         self.assertEqual(found, [
-            "stale: a.jsonl was recorded 22 days ago, on 2026-11-01; record it again",
+            "old: a.jsonl was recorded 22 days ago, on 2026-11-01",
             "newer: claude-code 2.1.330 is out; cassettes were recorded with 2.1.326",
             "unknown: no release lookup for hermes; check it by hand",
         ])
 
-    def test_it_fails_only_when_asked_to(self):
-        # A pull request reports what it finds; the nightly run, with --strict, fails on it.
+    def test_an_old_cassette_is_reported_and_fails_nothing(self):
+        # Neither a pull request nor the nightly run fails on age (D-221): a harness that drifts fails its replay.
         script = Path(__file__).parent / "check_cassettes.py"
         with tempfile.TemporaryDirectory() as folder:
-            header = {"cassette": 1, "harness": "claude-code", "version": "0", "recorded": "2026-11-01"}
+            header = {"cassette": 1, "harness": "hermes", "version": "1.0", "recorded": "2026-11-01"}
             (Path(folder) / "a.jsonl").write_text(json.dumps(header) + "\n")
-            run = [sys.executable, script, folder, "--offline", "--today", "2026-11-23"]
-            report = subprocess.run(run, capture_output=True, text=True)
-            strict = subprocess.run(run + ["--strict"], capture_output=True, text=True)
-            fresh = subprocess.run(run[:-1] + ["2026-11-02", "--strict"], capture_output=True, text=True)
-        self.assertEqual(report.returncode, 0)
-        self.assertIn("stale: a.jsonl", report.stdout)
-        self.assertEqual((strict.returncode, strict.stdout), (1, report.stdout))
-        self.assertEqual((fresh.returncode, fresh.stdout), (0, ""))
-
-    def test_only_a_stale_cassette_fails_the_nightly_run(self):
-        # A finding that is not about age is printed and fails nothing, under --strict too: a harness
-        # that drifts fails its replay (D-127). A harness with no release lookup needs no network.
-        script = Path(__file__).parent / "check_cassettes.py"
-        with tempfile.TemporaryDirectory() as folder:
-            header = {"cassette": 1, "harness": "hermes", "version": "1.0", "recorded": "2026-11-20"}
-            (Path(folder) / "a.jsonl").write_text(json.dumps(header) + "\n")
-            run = [sys.executable, script, folder, "--strict", "--today"]
-            fresh = subprocess.run(run + ["2026-11-23"], capture_output=True, text=True)
-            stale = subprocess.run(run + ["2026-12-23"], capture_output=True, text=True)
-        self.assertEqual(fresh.returncode, 0)
-        self.assertIn("unknown: no release lookup for hermes", fresh.stdout)
-        self.assertEqual(stale.returncode, 1)
-        self.assertIn("stale: a.jsonl", stale.stdout)
+            # As the nightly run asks, releases included: hermes has no lookup, so it needs no network.
+            run = subprocess.run([sys.executable, script, folder, "--today", "2026-12-25"],
+                                 capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stdout.splitlines()), (0, [
+            "old: a.jsonl was recorded 54 days ago, on 2026-11-01",
+            "unknown: no release lookup for hermes; check it by hand",
+        ]))
 
     def test_a_folder_that_is_not_there_fails(self):
-        # A mistyped folder is an error, even without --strict; an empty one finds nothing.
+        # A mistyped folder is an error; an empty one finds nothing.
         script = Path(__file__).parent / "check_cassettes.py"
         with tempfile.TemporaryDirectory() as folder:
             missing = subprocess.run([sys.executable, script, f"{folder}/nothing", "--offline"],
                                      capture_output=True, text=True)
-            empty = subprocess.run([sys.executable, script, folder, "--offline", "--strict"],
+            empty = subprocess.run([sys.executable, script, folder, "--offline"],
                                    capture_output=True, text=True)
         self.assertEqual(missing.returncode, 2)
         self.assertIn("not a folder", missing.stderr)
