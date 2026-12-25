@@ -363,12 +363,13 @@ def format_test_name(classname, name):
     return full
 
 
-def parse_junit_xml(data):
+def parse_junit_xml(data, all_or_none=False):
     """Extract sorted failing test names from one JUnit XML report.
 
     Reads only `<testcase>` `classname` and `name` when a `<failure>` or `<error>` child exists.
     Never reads stdout, stderr, stack traces, or failure messages. Requires valid UTF-8 and
-    rejects DTD/ENTITY declarations before parsing.
+    rejects DTD/ENTITY declarations before parsing. A failed test without a usable name is left
+    out; with `all_or_none` it raises, for a caller that must not take a part for the whole.
     """
     if len(data) > MAX_XML_FILE_BYTES:
         raise MalformedArtifact("JUnit XML exceeds size limit")
@@ -393,10 +394,12 @@ def parse_junit_xml(data):
         test_name = format_test_name(case.get("classname"), case.get("name"))
         if test_name is not None:
             failed.add(test_name)
+        elif all_or_none:
+            raise MalformedArtifact("a failed test has no usable name")
     return sorted(failed)
 
 
-def extract_failed_tests(archive):
+def extract_failed_tests(archive, all_or_none=False):
     """Read JUnit XML files from an artifact zip with strict zip-bomb bounds."""
     if len(archive) > MAX_ARTIFACT_ZIP_BYTES:
         raise MalformedArtifact("artifact zip exceeds size limit")
@@ -424,7 +427,7 @@ def extract_failed_tests(archive):
             if len(data) > budget:
                 raise MalformedArtifact("decompressed JUnit XML exceeds size limit")
             total_bytes += len(data)
-            failed.update(parse_junit_xml(data))
+            failed.update(parse_junit_xml(data, all_or_none))
     return sorted(failed)
 
 
@@ -587,8 +590,11 @@ def record_test(state, workflow, run, job, test_name):
     _bump_entry(entry, when, event, latest)
 
 
-def _failed_tests_for_job(github, run_artifacts, run_id, job):
-    """Fetch and parse the JUnit artifact for one flaky job attempt; empty list on any fallback."""
+def failed_tests_for_job(github, run_artifacts, run_id, job, all_or_none=False):
+    """Fetch and parse the JUnit artifact for one failed job attempt; empty list on any fallback.
+
+    With `all_or_none`, a failed test without a usable name is a fallback too.
+    """
     wanted = artifact_name(job["name"], job.get("run_attempt", 1))
     matches = [a for a in run_artifacts
                if isinstance(a, dict) and a.get("name") == wanted and not a.get("expired")]
@@ -602,7 +608,7 @@ def _failed_tests_for_job(github, run_artifacts, run_id, job):
         return []
     try:
         archive = github.artifact_zip(chosen["id"])
-        return extract_failed_tests(archive)
+        return extract_failed_tests(archive, all_or_none)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, MalformedArtifact, OSError, ValueError) as error:
         print(f"warning: could not read JUnit artifact {chosen.get('id')} for run {run_id}: {error}",
               file=sys.stderr)
@@ -674,7 +680,7 @@ def collect(github, state, since, trusted, repo, workflows=WORKFLOWS):
                 record(state, workflow, run, job, trusted)
                 counted.add(job["id"])
                 if run_artifacts and job["name"] in trusted_jobs:
-                    failed_tests = _failed_tests_for_job(github, run_artifacts, run["id"], job)
+                    failed_tests = failed_tests_for_job(github, run_artifacts, run["id"], job)
                     if len(failed_tests) > MAX_TESTS_PER_ATTEMPT:
                         print(f"warning: skipping {len(failed_tests)} failed tests for run "
                               f"{run['id']} job {job['id']} (exceeds cap {MAX_TESTS_PER_ATTEMPT})",

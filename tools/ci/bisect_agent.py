@@ -10,6 +10,10 @@ namespace sandbox with bot credentials and the control checkout masked out, open
 Meltdown Mode (`tree-state` = `"red"` + White Noise / Marmot alert) whenever automated
 recovery cannot safely fix `master`.
 
+A run in which only known flaky tests failed (the Flaky job tracker names every test that its JUnit
+results name) does not enter Meltdown Mode, unless the local check shows a real break. The commit is
+tried again, up to `KNOWN_FLAKE_RUNS` runs, and each such run is recorded on the canary issue (D-217).
+
 When `tree-state` is `"red"` and a completed `canary.yml` run genuinely advanced `canary`
 to cover `master` (ignoring skipped runs), automatically resets `tree-state` back to `"green"`.
 
@@ -40,7 +44,11 @@ import flake_report  # noqa: E402
 DEFAULT_REPO = "marmot-protocol/marmot-agents"
 CANARY_WORKFLOW = "canary.yml"
 CANARY_ISSUE_TITLE = "Canary: full gate failed"
-FLAKE_ISSUE_TITLE = flake_report.TITLE
+FLAKE_ISSUE_LABEL = "flaky-tracker"
+FLAKE_ISSUE_AUTHOR = "github-actions[bot]"
+# How many runs of one commit may fail only on known flaky tests before the agent stops trying (D-217):
+# the first and three more. So far one further try in three has failed again.
+KNOWN_FLAKE_RUNS = 4
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 # Jobs that never indicate an independent code failure on their own.
@@ -295,6 +303,19 @@ def parse_flake_tracker_jobs(issue_body: str) -> set[str]:
     return flaky
 
 
+def parse_flake_tracker_tests(issue_body: str) -> set[tuple[str, str]]:
+    """The tests the `Flaky job tracker` names (D-171), each as `(job, test)`.
+
+    Its workflow is left out, because canary runs the jobs of `ci.yml`. The job stays: the two
+    TypeScript packages have tests of the same name, and nightly runs its tests on other inputs.
+    """
+    try:
+        tests = flake_report.read_state(issue_body)["tests"]
+    except flake_report.StateError:
+        return set()
+    return {(normalize_job_name(entry["job"]), entry["test"]) for entry in tests}
+
+
 def is_infra_failure(conclusion: str, log_tail: str) -> Optional[str]:
     """Return the matched infra reason if log/conclusion looks like infrastructure failure.
 
@@ -357,6 +378,16 @@ class FailedJob:
     conclusion: str
     html_url: str
     log_tail: str = ""
+    # The tests that failed in it, from its JUnit results; empty unless those name every one.
+    failed_tests: list[str] = field(default_factory=list)
+
+
+def is_known_flake(job: FailedJob, flaky_names: set[str], flaky_tests: set[tuple[str, str]]) -> bool:
+    """Whether the tracker names every test that failed in the job or, when they have no names, the job."""
+    name = normalize_job_name(job.name)
+    if job.failed_tests:
+        return all((name, test) in flaky_tests for test in job.failed_tests)
+    return job.name in flaky_names or name in flaky_names
 
 
 @dataclass
@@ -468,6 +499,11 @@ class GitHubClient:
             while idx < len(s) and s[idx].isspace():
                 idx += 1
 
+        junit = flake_report.GitHub(self.repo, run=self._run)
+        # A job cancelled at its time limit is not among the failed ones and leaves no results, so
+        # what the other jobs left does not name every failure of the run.
+        cut_short = any(j.get("conclusion") == "cancelled" for j in jobs)
+        artifacts = [] if cut_short else self._junit_artifacts(junit, run_id)
         inner_failed: list[FailedJob] = []
         gate_failed: list[FailedJob] = []
         for j in jobs:
@@ -483,12 +519,22 @@ class GitHubClient:
                 conclusion=conclusion,
                 html_url=str(j.get("html_url") or ""),
                 log_tail=self.job_log_tail(int(j["id"])),
+                failed_tests=flake_report.failed_tests_for_job(junit, artifacts, run_id, j, all_or_none=True),
             )
             if name in GATE_JOBS:
                 gate_failed.append(fj)
             else:
                 inner_failed.append(fj)
         return inner_failed if inner_failed else gate_failed
+
+    def _junit_artifacts(self, junit: flake_report.GitHub, run_id: int) -> list[dict]:
+        """The artifacts of a run of this repository itself; none when GitHub does not list them."""
+        try:
+            run = json.loads(junit.call(f"repos/{self.repo}/actions/runs/{run_id}"))
+            return junit.artifacts(run_id) if flake_report.is_trusted_run(run, self.repo) else []
+        except (subprocess.SubprocessError, flake_report.ListingTooLong, OSError, ValueError) as exc:
+            print(f"bisect_agent: warning: could not list the artifacts of run {run_id}: {exc}", file=sys.stderr)
+            return []
 
     def job_log_tail(self, job_id: int, max_chars: int = 16000) -> str:
         proc = self._gh(["api", f"repos/{self.repo}/actions/jobs/{job_id}/logs"], check=False)
@@ -497,30 +543,33 @@ class GitHubClient:
         text = proc.stdout or ""
         return text[-max_chars:] if len(text) > max_chars else text
 
-    def flaky_job_names(self) -> set[str]:
+    def flaky_tracker(self) -> tuple[set[str], set[tuple[str, str]]]:
+        """The jobs, and the tests as `(job, test)`, that the open `Flaky job tracker` names.
+
+        It is found as flake-report.yml finds it, by who opened it and its label. Anybody can open an
+        issue under its title, and what the tracker names keeps `master` open (D-217).
+        """
         proc = self._gh(
             [
-                "issue",
-                "list",
-                "--repo",
-                self.repo,
-                "--state",
-                "open",
-                "--search",
-                f'"{FLAKE_ISSUE_TITLE}" in:title',
-                "--json",
-                "title,body",
-                "--limit",
-                "5",
+                "api",
+                f"repos/{self.repo}/issues?state=open&creator=github-actions%5Bbot%5D"
+                f"&labels={FLAKE_ISSUE_LABEL}&per_page=100",
             ],
             check=False,
         )
         if proc.returncode != 0:
-            return set()
-        for item in json.loads(proc.stdout or "[]"):
-            if item.get("title") == FLAKE_ISSUE_TITLE:
-                return parse_flake_tracker_jobs(item.get("body") or "")
-        return set()
+            return set(), set()
+        trackers = [
+            issue
+            for issue in json.loads(proc.stdout or "[]")
+            if "pull_request" not in issue
+            and (issue.get("user") or {}).get("login") == FLAKE_ISSUE_AUTHOR
+            and any(label.get("name") == FLAKE_ISSUE_LABEL for label in issue.get("labels") or [])
+        ]
+        if not trackers:
+            return set(), set()
+        body = min(trackers, key=lambda issue: issue["number"]).get("body") or ""
+        return parse_flake_tracker_jobs(body), parse_flake_tracker_tests(body)
 
     def open_revert_pr_for_sha(self, culprit_sha: str) -> Optional[dict]:
         short = culprit_sha[:9]
@@ -1065,15 +1114,17 @@ class BisectAgent:
                 fails += 1
         return passes, fails, timeouts, last_tail
 
-    def _classify_job(self, job: FailedJob, run_info: RunInfo, canary_sha: str, flaky_names: set[str]) -> JobClassification:
-        norm_name = normalize_job_name(job.name)
-        infra_reason = is_infra_failure(job.conclusion, job.log_tail)
+    def _classify_job(
+        self, job: FailedJob, run_info: RunInfo, canary_sha: str, is_known_flake: bool, only_known_flakes: bool
+    ) -> JobClassification:
+        # When the names say that only known flaky tests failed in the run, the log is not searched for
+        # signs of an outage, so that a real break in such a test still shows in the local run (D-217).
+        infra_reason = None if only_known_flakes else is_infra_failure(job.conclusion, job.log_tail)
         if infra_reason is not None:
             return JobClassification(job=job, bucket="infra", reason=infra_reason)
 
-        spec = self.job_specs.get(norm_name)
+        spec = self.job_specs.get(normalize_job_name(job.name))
         can_run, missing_bins = self._can_run_locally(spec) if spec else (False, [])
-        is_known_flake = (job.name in flaky_names) or (norm_name in flaky_names)
 
         if not spec or not can_run:
             if is_known_flake:
@@ -1388,6 +1439,75 @@ class BisectAgent:
             True,
         )
 
+    def _on_github(self, call: Callable, argument) -> bool:
+        """Make a call that a dry run leaves out. Returns False when GitHub refuses it."""
+        if self.dry_run:
+            return True
+        try:
+            call(argument)
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"bisect_agent: warning: GitHub refused a call: {exc}", file=sys.stderr)
+            return False
+        return True
+
+    def _handle_known_flakes(
+        self,
+        state: dict,
+        run_info: RunInfo,
+        canary_sha: str,
+        tree_state: str,
+        other_failures: int,
+        classifications: list[JobClassification],
+    ) -> AgentResult:
+        """Try a commit again on which only known flaky tests failed, up to `KNOWN_FLAKE_RUNS` runs, and
+        record each run on the canary issue. `tree-state` stays as it is (D-217).
+
+        These runs have a count of their own, so they do not use up the one retry that another failure
+        of the commit gets. When GitHub refuses the retry, or the comment that there is no further
+        one, the run stays unhandled, and the next tick takes it up again.
+        """
+        runs = state["known_flake_runs"] = int(state.get("known_flake_runs", 0)) + 1
+        again = runs < KNOWN_FLAKE_RUNS
+        failed = "".join(
+            f"- `{c.job.name}`: {', '.join(map(flake_report.code, c.job.failed_tests))}. Local check: {c.reason}.\n"
+            for c in classifications
+        )
+        if again:
+            then = f"Canary is tried again. This was run {runs} of at most {KNOWN_FLAKE_RUNS} of this commit."
+        else:
+            then = (
+                f"The agent does not try this commit again, because {runs} runs of it failed like this. "
+                f"`tree-state` stays `{tree_state}`. Until a run passes, `canary` stays at `{canary_sha[:9]}`, "
+                f"and the nightly run goes on testing that commit. The hourly run tries the next commit on "
+                f"`master`. To start a run now: `gh workflow run {CANARY_WORKFLOW} --ref master -f force=true`"
+            )
+        comment = (
+            f"### Only known flaky tests failed\n\n"
+            f"In {run_info.html_url} on `{run_info.head_sha[:9]}`:\n\n{failed}\n{then}"
+        )
+
+        if again:
+            done = self._on_github(self.gh.dispatch_canary, True)
+        else:
+            done = self._on_github(self.gh.comment_canary_issue, comment)
+        if done:
+            self._record_handled(state, run_info.run_id, other_failures, run_info.head_sha)
+            if again:
+                # Only now, so that a comment GitHub refuses cannot start another run.
+                self._on_github(self.gh.comment_canary_issue, comment)
+        action = "retry_canary" if again else "report_known_flakes"
+        return AgentResult(
+            action=action if done else f"{action}_failed",
+            bucket="known_flake",
+            dry_run=self.dry_run,
+            run_id=run_info.run_id,
+            head_sha=run_info.head_sha,
+            canary_sha=canary_sha,
+            failed_job=classifications[0].job.name,
+            tree_state=tree_state,
+            details={"reason": classifications[0].reason},
+        )
+
     def _select_actionable_run(self, canary_sha: str) -> tuple[Optional[RunInfo], bool]:
         """Find the newest non-skipped completed canary run (walking past skipped successes).
 
@@ -1567,10 +1687,11 @@ class BisectAgent:
                 tree_state=tree_state,
             )
 
-        # Reset per-SHA failure count whenever the failed SHA changes (D-168: 1 retry per SHA).
+        # Reset the per-SHA counts whenever the failed SHA changes (D-168: 1 retry per SHA; D-217).
         prev_count = int(state.get("consecutive_failures", 0))
         if state.get("last_failed_sha") != run_info.head_sha:
             prev_count = 0
+            state["known_flake_runs"] = 0
         consecutive = prev_count + 1
 
         failed_jobs = self.gh.failed_jobs_for_run(run_info.run_id)
@@ -1597,7 +1718,11 @@ class BisectAgent:
 
         # Classify failed jobs, stopping early as soon as a deterministic regression is confirmed
         # so a compile error breaking multiple Rust jobs does not run redundant builds.
-        flaky_names = self.gh.flaky_job_names()
+        flaky_names, flaky_tests = self.gh.flaky_tracker()
+        # One other failure, or one without a name, and the whole run is handled as before (D-217).
+        only_known_flakes = all(
+            job.failed_tests and is_known_flake(job, flaky_names, flaky_tests) for job in failed_jobs
+        )
         classifications: list[JobClassification] = []
         # Check cheap/infra/non-flaky jobs first so a deterministic regression surfaces quickly.
         ordered_jobs = sorted(
@@ -1608,7 +1733,8 @@ class BisectAgent:
             ),
         )
         for job in ordered_jobs:
-            c = self._classify_job(job, run_info, canary_sha, flaky_names)
+            known_flake = is_known_flake(job, flaky_names, flaky_tests)
+            c = self._classify_job(job, run_info, canary_sha, known_flake, only_known_flakes)
             classifications.append(c)
             if c.bucket == "deterministic_regression":
                 break
@@ -1618,10 +1744,14 @@ class BisectAgent:
             "baseline_broken": 1,
             "suspected_race": 2,
             "unmapped": 3,
-            "known_flake": 4,
-            "infra": 5,
+            "infra": 4,
+            "known_flake": 5,  # last, so that an alert names what else failed
         }
         chosen = min(classifications, key=lambda c: priority.get(c.bucket, 99))
+
+        if only_known_flakes and chosen.bucket != "deterministic_regression":
+            # Not even a broken baseline freezes `master` here: it says nothing about the commit.
+            return self._handle_known_flakes(state, run_info, canary_sha, tree_state, prev_count, classifications)
 
         if chosen.bucket in {"infra", "known_flake", "suspected_race", "unmapped"}:
             if consecutive < 2:

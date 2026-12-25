@@ -11,19 +11,27 @@ and `tree-state` red->green auto-recovery.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bisect_agent as ba  # noqa: E402
 import flake_report as fr  # noqa: E402
 
 SANDBOX_BACKEND = ba.detect_sandbox_backend()
+
+RUST_JOB = "Rust tests (core)"
+CODEX_TEST = "marmot-agent::codex::codex_on_the_model_double"
+CLAUDE_TEST = "marmot-agent::claude::claude_code_on_the_model_double"
+NEW_TEST = "marmot-agent::socket::a_test_that_never_failed_before"
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -91,8 +99,8 @@ class FakeGitHub:
         gates = [j for j in self._failed_jobs if j.name in ba.GATE_JOBS]
         return inner if inner else gates
 
-    def flaky_job_names(self):
-        return set(self._flaky_jobs)
+    def flaky_tracker(self):
+        return set(self._flaky_jobs), set()
 
     def open_revert_pr_for_sha(self, culprit_sha: str):
         return self._existing_revert_pr
@@ -127,6 +135,110 @@ class FakeGitHub:
         url = f"https://github.com/{self.repo}/pull/999"
         self.opened_prs.append({"branch": branch, "title": title, "body": body, "url": url})
         return url, self.enable_auto_merge(url)
+
+
+class FakeGh:
+    """The `gh` program as the real GitHubClient runs it: canary runs that failed, the JUnit results
+    they left, the flaky job tracker and the canary issue."""
+
+    repo = "marmot-protocol/marmot-agents"
+
+    def __init__(self, known_tests: list[tuple[str, str, str]]):
+        state = fr.empty_state()
+        for n, (workflow, job, test) in enumerate(known_tests, 1):
+            run = {"id": n, "created_at": "2026-12-01T00:00:00Z", "event": "pull_request"}
+            failed = {"id": n, "name": job, "started_at": "2026-12-01T00:01:00Z"}
+            fr.record(state, workflow, run, failed, {workflow: {job}})
+            fr.record_test(state, workflow, run, failed, test)
+        self.tracker = {
+            "number": 192,
+            "title": fr.TITLE,
+            "user": {"login": "github-actions[bot]"},
+            "labels": [{"name": "flaky-tracker"}],
+            "body": f"# Flaky job tracker\n\n{fr.write_state(state)}",
+        }
+        canary_issue = {"number": 457, "title": ba.CANARY_ISSUE_TITLE, "user": {"login": "github-actions[bot]"}, "labels": [], "body": ""}
+        self.runs: list[dict] = []  # newest first, as GitHub lists them
+        # What GitHub answers for each path; a path it does not know is a 404, which `gh` ends with 1.
+        self.api: dict = {
+            "actions/workflows/canary.yml/runs": {"workflow_runs": self.runs},
+            "issues": [self.tracker, canary_issue],
+            "pulls": [],
+        }
+        self.refused = ""  # the start of a command that GitHub refuses, such as "issue comment"
+        self.comments: list[str] = []
+        self.forced_runs = 0
+
+    def canary_fails(self, run_id: int, sha: str, failed: dict[str, list[str] | str], artifact_id: int = 7000) -> None:
+        """Add a failed run. Each failed job comes with the tests its JUnit results name, or with its log
+        when it left no results."""
+        here = {"id": 42, "full_name": self.repo, "fork": False}
+        run = {
+            "id": run_id,
+            "head_sha": sha,
+            "conclusion": "failure",
+            "html_url": f"https://github.com/{self.repo}/actions/runs/{run_id}",
+            "head_repository": here,
+            "repository": here,
+        }
+        jobs, artifacts = [], []
+        # The gate fails with every inner job.
+        for n, (name, result) in enumerate({**failed, "CI passed": "a job this gate needs failed"}.items()):
+            job_id, log = run_id * 10 + n, result
+            if isinstance(result, list):
+                size = self.upload(artifact_id + n, result)
+                artifacts.append({"id": artifact_id + n, "name": fr.artifact_name(name, 1), "expired": False, "size_in_bytes": size})
+                # The end of a real log: nextest's result, then the upload of the JUnit results.
+                log = (
+                    "error: test run failed\n##[error]Process completed with exit code 100.\n"
+                    f"Artifact download URL: {run['html_url']}/artifacts/{artifact_id + n}\n"
+                )
+            jobs.append({"id": job_id, "name": f"CI / {name}", "conclusion": "failure", "run_attempt": 1})
+            self.api[f"actions/jobs/{job_id}/logs"] = log
+        self.runs.insert(0, run)
+        self.api[f"actions/runs/{run_id}"] = run
+        self.api[f"actions/runs/{run_id}/jobs"] = {"jobs": jobs}
+        self.api[f"actions/runs/{run_id}/artifacts"] = {"artifacts": artifacts}
+
+    def upload(self, artifact_id: int, tests: list[str]) -> int:
+        """The JUnit results of one job, which name the tests that failed; returns their size."""
+        cases = "".join(
+            f"<testcase classname={quoteattr(test.rpartition('::')[0])} name={quoteattr(test.rpartition('::')[2])}><failure/></testcase>"
+            for test in tests
+        )
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as bundle:
+            bundle.writestr("junit.xml", f"<testsuites><testsuite>{cases}</testsuite></testsuites>")
+        self.api[f"actions/artifacts/{artifact_id}/zip"] = packed.getvalue()
+        return len(packed.getvalue())
+
+    def __call__(self, cmd, text=False, check=False, **_):
+        args = cmd[1:]
+        out: object = ""
+        if self.refused and " ".join(args).startswith(self.refused):
+            out = None
+        elif args[0] == "api":
+            path = next(a for a in args if a.startswith("repos/")).split("?")[0]
+            out = self.api.get(path.removeprefix(f"repos/{self.repo}/"))
+        elif args[:2] == ["issue", "list"]:
+            out = [i for i in self.api["issues"] if i["title"] in args[args.index("--search") + 1]]
+        elif args[:2] == ["issue", "comment"]:
+            self.comments.append(args[args.index("--body") + 1])
+        elif args[:2] == ["workflow", "run"]:
+            self.forced_runs += "force=true" in args
+        elif args[:2] == ["pr", "list"]:
+            out = []
+        else:
+            raise AssertionError(f"unexpected gh call: {cmd}")
+        code = 1 if out is None else 0
+        if not isinstance(out, (str, bytes)):
+            out = "" if out is None else json.dumps(out)
+        if not text and isinstance(out, str):
+            out = out.encode()
+        proc = subprocess.CompletedProcess(cmd, code, out, "")
+        if check:
+            proc.check_returncode()
+        return proc
 
 
 class TempRepoMixin:
@@ -321,9 +433,11 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
                     json.dumps({"jobs": [{"id": 5001, "name": "CI / Python", "conclusion": "failure", "html_url": "https://example/jobs/5001"}]}),
                     "",
                 )
+            if "/runs/850" in arg_str:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")  # no JUnit results to read
             if "/jobs/5001/logs" in arg_str:
                 return subprocess.CompletedProcess(cmd, 0, "AssertionError: deterministic\n", "")
-            if "issue list" in arg_str or "pr list" in arg_str:
+            if "/issues?" in arg_str or "pr list" in arg_str:
                 return subprocess.CompletedProcess(cmd, 0, "[]", "")
             raise AssertionError(f"unexpected gh call: {cmd}")
 
@@ -657,6 +771,167 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         self.assertEqual(res.bucket, "deterministic_regression")
         self.assertEqual(res.failed_job, "CI / Python")
         self.assertEqual(res.culprit_sha, culprit)
+
+    def _push(self, work: Path, name: str, text: str) -> str:
+        """Commit one file to `master`; returns the commit."""
+        (work / name).write_text(text, encoding="utf-8")
+        _git(work, "add", name)
+        _git(work, "commit", "-m", f"Change {name}")
+        _git(work, "push", "origin", "master")
+        return _git(work, "rev-parse", "HEAD")
+
+    def _tick(self, gh: FakeGh, repo, worktrees, state_dir, command: str, dry_run=False, alerts=None) -> ba.AgentResult:
+        """One tick, as a process of its own, through the real GitHubClient; `command` is each job's local run."""
+        spec = ba.JobSpec(command=command, required_bins=("bash",))
+        client = ba.GitHubClient(gh.repo, run_fn=gh)
+        specs = {name: spec for name in (RUST_JOB, "TypeScript (openclaw)")}
+        return self._agent(repo, worktrees, state_dir, client, dry_run=dry_run, job_specs=specs, alerts=alerts).run_once()
+
+    def _tree_state(self, origin: Path) -> str:
+        return json.loads(_git(origin, "show", "tree-state:state.json"))["state"]
+
+    def test_different_known_flaky_tests_and_a_broken_baseline_do_not_freeze_master(self):
+        # 2026-12-25: canary failed twice on a commit that changed only the agents' skills, each time on
+        # another test of the tracker. The job also failed locally, on that commit and on the last good
+        # one, and `master` was frozen. The number of the first run's artifact holds "502", which reads
+        # like an outage.
+        _, origin, work, repo, worktrees, state_dir, _ = self.make_repo()
+        tip = self._push(work, "guide.md", "Only words.\n")
+        gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST), ("ci.yml", RUST_JOB, CLAUDE_TEST)])
+        alerts: list[tuple[str, bool]] = []
+
+        for run_id, test, artifact_id in (
+            (51753780044, CODEX_TEST, 17836502675),
+            (51755131484, CLAUDE_TEST, 17835964817),
+        ):
+            gh.canary_fails(run_id, tip, {RUST_JOB: [test]}, artifact_id)
+            res = self._tick(gh, repo, worktrees, state_dir, "exit 1", alerts=alerts)
+            self.assertEqual(res.action, "retry_canary", res.details)
+
+        self.assertEqual(gh.forced_runs, 2)
+        self.assertEqual(self._tree_state(origin), "green")
+        self.assertEqual(alerts, [])
+
+    def test_known_flaky_tests_are_tried_again_and_recorded_up_to_the_limit(self):
+        _, origin, work, repo, worktrees, state_dir, good = self.make_repo()
+        tip = self._push(work, "guide.md", "Only words.\n")
+        gh = FakeGh([("canary.yml", f"CI / {RUST_JOB}", CODEX_TEST), ("ci.yml", RUST_JOB, CLAUDE_TEST)])
+
+        for run_id, test in ((1, CODEX_TEST), (2, CLAUDE_TEST), (3, CODEX_TEST), (4, CLAUDE_TEST)):
+            gh.canary_fails(run_id, tip, {RUST_JOB: [test]})
+            res = self._tick(gh, repo, worktrees, state_dir, "exit 0")
+            self.assertEqual(res.action, "retry_canary" if run_id < 4 else "report_known_flakes")
+            self.assertEqual(self._tick(gh, repo, worktrees, state_dir, "exit 0").action, "noop_already_handled")
+            self.assertEqual((gh.forced_runs, len(gh.comments)), (min(run_id, 3), run_id))
+            for said in (f"/actions/runs/{run_id}", tip[:9], test):
+                self.assertIn(said, gh.comments[-1])
+        # The last comment also says where that leaves `master` and `canary`.
+        for said in ("`tree-state` stays `green`", good[:9]):
+            self.assertIn(said, gh.comments[-1])
+        self.assertEqual(self._tree_state(origin), "green")
+
+        # The next commit has all its tries again.
+        gh.canary_fails(5, self._push(work, "guide.md", "Other words.\n"), {RUST_JOB: [CODEX_TEST]})
+        self.assertEqual(self._tick(gh, repo, worktrees, state_dir, "exit 0").action, "retry_canary")
+
+    def test_a_call_github_refuses_loses_neither_a_retry_nor_the_last_comment(self):
+        _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
+        tip = self._push(work, "guide.md", "Only words.\n")
+        gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST)])
+        # For each run, the command that GitHub refuses, what the tick does, and what the next one does.
+        for run_id, refused, first, then in (
+            (1, "workflow run", "retry_canary_failed", "retry_canary"),
+            (2, "issue comment", "retry_canary", "noop_already_handled"),
+            (3, "", "retry_canary", "noop_already_handled"),
+            (4, "issue comment", "report_known_flakes_failed", "report_known_flakes"),
+        ):
+            gh.canary_fails(run_id, tip, {RUST_JOB: [CODEX_TEST]})
+            gh.refused = refused
+            self.assertEqual(self._tick(gh, repo, worktrees, state_dir, "exit 0").action, first)
+            gh.refused = ""
+            self.assertEqual(self._tick(gh, repo, worktrees, state_dir, "exit 0").action, then)
+        self.assertEqual((gh.forced_runs, len(gh.comments)), (3, 3))
+
+    def test_a_real_break_in_a_known_flaky_test_is_found_although_its_log_reads_like_an_outage(self):
+        _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
+        culprit = self._push(work, "check.sh", "#!/usr/bin/env bash\nexit 1\n")
+        gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST)])
+        gh.canary_fails(1, culprit, {RUST_JOB: [CODEX_TEST]}, artifact_id=17836502675)
+        res = self._tick(gh, repo, worktrees, state_dir, "bash check.sh", dry_run=True)
+        self.assertEqual((res.action, res.bucket), ("dry_run_revert_verified", "deterministic_regression"))
+        self.assertEqual(res.culprit_sha, culprit)
+
+    def test_any_other_failure_beside_a_known_flaky_test_freezes_master_as_before(self):
+        second_run, at_once = ["retry_canary", "meltdown"], ["meltdown"]
+        two_jobs = {RUST_JOB: [CODEX_TEST], "Simulator": "HTTP 503 Service Unavailable"}
+        same_name = "every event is one the core reads"
+        for case, failed, command, actions, frozen_by in (
+            ("a new test in the same job", {RUST_JOB: [CODEX_TEST, NEW_TEST]}, "exit 0", second_run, RUST_JOB),
+            ("another job", two_jobs, "exit 0", second_run, "Simulator"),
+            ("another job, and a broken baseline", two_jobs, "exit 1", at_once, RUST_JOB),
+            ("a test of the same name in another package", {"TypeScript (openclaw)": [same_name]}, "exit 0", second_run, "TypeScript (openclaw)"),
+        ):
+            with self.subTest(case):
+                _, origin, work, repo, worktrees, state_dir, _ = self.make_repo()
+                tip = self._push(work, "guide.md", "Only words.\n")
+                gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST), ("ci.yml", "TypeScript (claude-code)", same_name)])
+                results = []
+                for run_id, _ in enumerate(actions, 1):
+                    gh.canary_fails(run_id, tip, failed)
+                    results.append(self._tick(gh, repo, worktrees, state_dir, command))
+                self.assertEqual([r.action for r in results], actions)
+                self.assertNotEqual(results[-1].bucket, "known_flake")
+                self.assertEqual(results[-1].failed_job, f"CI / {frozen_by}")
+                self.assertEqual(self._tree_state(origin), "red")
+
+    def test_a_known_flaky_test_neither_uses_up_nor_renews_another_failures_retry(self):
+        _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
+        tip = self._push(work, "guide.md", "Only words.\n")
+        gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST)])
+        actions = []
+        for run_id, test in enumerate((CODEX_TEST, NEW_TEST, CODEX_TEST, NEW_TEST), 1):
+            gh.canary_fails(run_id, tip, {RUST_JOB: [test]})
+            actions.append(self._tick(gh, repo, worktrees, state_dir, "exit 0").action)
+        self.assertEqual(actions, ["retry_canary", "retry_canary", "retry_canary", "meltdown"])
+
+    def test_names_that_cannot_be_read_or_trusted_freeze_master_as_before(self):
+        def no_results(gh, run_id):
+            gh.api[f"actions/runs/{run_id}/artifacts"] = {"artifacts": []}
+
+        def no_listing(gh, run_id):
+            del gh.api[f"actions/runs/{run_id}/artifacts"]
+
+        def one_name_too_long(gh, run_id):
+            gh.upload(7000, [CODEX_TEST, "marmot-agent::socket::" + "x" * fr.MAX_TEST_NAME_LEN])
+
+        def another_job_over_its_time_limit(gh, run_id):
+            gh.api[f"actions/runs/{run_id}/jobs"]["jobs"].append({"id": 9, "name": "CI / Kani proofs", "conclusion": "cancelled"})
+
+        def from_a_fork(gh, run_id):
+            gh.runs[0]["head_repository"] = {"id": 43, "full_name": "somebody/marmot-agents", "fork": True}
+
+        def tracker_by_somebody_else(gh, run_id):
+            gh.tracker.update(user={"login": "somebody"}, labels=[])
+
+        for spoil in (
+            no_results,
+            no_listing,
+            one_name_too_long,
+            another_job_over_its_time_limit,
+            from_a_fork,
+            tracker_by_somebody_else,
+        ):
+            with self.subTest(spoil.__name__):
+                _, origin, work, repo, worktrees, state_dir, _ = self.make_repo()
+                tip = self._push(work, "guide.md", "Only words.\n")
+                gh = FakeGh([("ci.yml", RUST_JOB, CODEX_TEST)])
+                actions = []
+                for run_id in (1, 2):
+                    gh.canary_fails(run_id, tip, {RUST_JOB: [CODEX_TEST]})
+                    spoil(gh, run_id)
+                    actions.append(self._tick(gh, repo, worktrees, state_dir, "exit 0").action)
+                self.assertEqual(actions, ["retry_canary", "meltdown"])
+                self.assertEqual(self._tree_state(origin), "red")
 
     def test_standalone_ci_passed_failure_is_bisected(self):
         _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
