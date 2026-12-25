@@ -16,7 +16,7 @@
 mod common;
 mod model_double;
 
-use common::{Chat, TURN, World, files_sent, lines, within};
+use common::{Chat, TURN, World, files_sent, lines};
 use marmot_agent::carrier::Asked;
 use marmot_agent_codex::Codex;
 use marmot_agent_events::State;
@@ -141,7 +141,7 @@ async fn end_to_end(model: &Model) {
     // 1. A command that needs approval, approved once and run.
     let asked = chat.say(&format!("{only} `touch marker.txt`")).await;
     let allowed = chat.approve("touch marker.txt").await;
-    within(TURN, || {
+    chat.within("marker.txt", || {
         work.path().join("marker.txt").exists().then_some(())
     })
     .await;
@@ -157,7 +157,7 @@ async fn end_to_end(model: &Model) {
         .await;
     chat.approve("echo started >> started.txt && sleep 30")
         .await;
-    within(TURN, || {
+    chat.within("line in started.txt", || {
         (lines(&work.path().join("started.txt")) > 0).then_some(())
     })
     .await;
@@ -184,7 +184,8 @@ async fn end_to_end(model: &Model) {
         .say(&format!("{only} `echo ran >> runs.txt && sleep 20`"))
         .await;
     chat.approve("echo ran >> runs.txt && sleep 20").await;
-    within(TURN, || (lines(&runs) > 0).then_some(())).await;
+    chat.within("line in runs.txt", || (lines(&runs) > 0).then_some(()))
+        .await;
     let cut_off = chat.turn_for(&asked).await;
     core.crash().await;
     println!("crashed mid-turn");
@@ -232,7 +233,8 @@ async fn end_to_end(model: &Model) {
     assert_eq!(chat.folder_of(&session), Some(sub.display().to_string()));
     let asked = chat.say(&format!("{only} `touch moved.txt`")).await;
     chat.approve("touch moved.txt").await;
-    within(TURN, || sub.join("moved.txt").exists().then_some(())).await;
+    chat.within("moved.txt", || sub.join("moved.txt").exists().then_some(()))
+        .await;
     let turn = chat.turn_for(&asked).await;
     let done = chat.turn_at(&turn, State::Done).await;
     assert_eq!(done.item.event.header().session.as_ref(), Some(&session));

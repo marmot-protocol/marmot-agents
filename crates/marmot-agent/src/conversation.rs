@@ -1243,7 +1243,11 @@ impl Conversation {
             && target_key.is_some()
             && self.current_session(&chat.id.0) == target_key;
         let answers = target_key.clone().filter(|_| answering);
-        let target = target_key.map(|key| self.saved.items[&key].clone());
+        // Until the core learns that an item went out, its record has no thread: it goes in this one.
+        let target = target_key.map(|key| Record {
+            thread: self.thread_of(&key),
+            ..self.saved.items[&key].clone()
+        });
         // A Stop in a subagent's thread stops that subagent and those it started (D-149).
         let subagent = (target.as_ref())
             .filter(|_| matches!(asked, Asked::Interrupt))
@@ -2558,6 +2562,11 @@ impl Conversation {
         if record.first.is_some() {
             return record.thread.clone();
         }
+        // MDK may have its first event already: that went where it was placed then (D-142).
+        let queued = self.saved.outbox.iter().find(|q| q.what.key() == key);
+        if let Some(placed) = queued.and_then(|q| q.placed.as_ref()) {
+            return placed.thread.clone();
+        }
         if record.main_chat {
             return None;
         }
@@ -2708,11 +2717,18 @@ impl Conversation {
             .map(|(chat, _)| chat.clone())
     }
 
+    /// The item whose first event is `first`: one that went out, or one whose send MDK took and
+    /// said will be `first`, which the chat can show before the core learns that it went out.
     fn item_by_first(&self, group: &GroupKey, first: &EventKey) -> Option<String> {
-        self.saved
-            .items
-            .iter()
-            .find(|(_, r)| r.group == *group && r.first.as_ref() == Some(first))
+        let taken = (self.saved.outbox.iter())
+            .find(|q| q.event.as_ref() == Some(first))
+            .map(|q| q.what.key());
+        (self.saved.items.iter())
+            .filter(|(_, r)| r.group == *group)
+            .find(|(key, r)| match &r.first {
+                Some(sent) => sent == first,
+                None => taken == Some(key.as_str()),
+            })
             .map(|(key, _)| key.clone())
     }
 

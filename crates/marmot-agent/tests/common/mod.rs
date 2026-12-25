@@ -15,11 +15,12 @@ use marmot_agent_driver::{
     Answer, Capabilities, Control, Driver, Emitted, FilesIn, Harness, MidTurn, Output, Prompt,
     Refusal, Sessions,
 };
-use marmot_agent_events::body::{Body, Effect, Message, StartedBy, Turn};
+use marmot_agent_events::body::{Body, Effect, Message, NoticeKind, StartedBy, Turn};
 use marmot_agent_events::{AgentEvent, Header, SessionId, State, TurnId};
 use marmot_app::{
     AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,14 +33,20 @@ use tokio::task::JoinHandle;
 pub type Live = Subscribed<tokio::sync::broadcast::Receiver<marmot_app::MarmotAppEvent>>;
 
 /// Waits, up to `seconds`, for `found` to give something.
-pub async fn within<T>(seconds: u64, mut found: impl FnMut() -> Option<T>) -> T {
+pub async fn within<T>(seconds: u64, found: impl FnMut() -> Option<T>) -> T {
+    let found = found_within(seconds, found).await;
+    found.unwrap_or_else(|| panic!("not within {seconds} seconds"))
+}
+
+/// What `found` gives, if it gives something within `seconds`.
+async fn found_within<T>(seconds: u64, mut found: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..seconds * 10 {
         if let Some(value) = found() {
-            return value;
+            return Some(value);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("not within {seconds} seconds");
+    None
 }
 
 /// Waits, up to 30 seconds, for `found` to give something.
@@ -695,6 +702,30 @@ impl Chat<'_> {
         self.world.arrived(&self.group, event).await
     }
 
+    /// Waits, as long as the agent may take, for `found` to give `what`. A wait that runs out says
+    /// how many items of each type the person has, by their state now: no text and no ids (D-071),
+    /// and of a refusal the core's word for why.
+    pub async fn within<T>(&self, what: &str, found: impl FnMut() -> Option<T>) -> T {
+        if let Some(value) = found_within(self.turn, found).await {
+            return value;
+        }
+        let mut items = BTreeMap::new();
+        for (_, read) in self.latest() {
+            let event = &read.item.event;
+            let mut item = format!("{:?} {:?}", event.body(), event.header().state);
+            if let Body::Notice(notice) = event.body()
+                && let (NoticeKind::Refused, Some(why)) = (notice.kind, &notice.reason)
+            {
+                item += &format!(", refused: {why}");
+            }
+            *items.entry(item).or_insert(0) += 1;
+        }
+        panic!(
+            "no {what} in {} seconds: the person has {items:?}",
+            self.turn
+        );
+    }
+
     /// Every version of every item, oldest first, each with its own event's id.
     pub fn items(&self) -> Vec<(EventKey, Read)> {
         self.world.items(&self.hex)
@@ -730,25 +761,26 @@ impl Chat<'_> {
     /// event id. An approval for anything else is never answered.
     pub async fn approve(&self, command: &str) -> EventKey {
         println!("waiting for the approval of `{command}`");
-        let (target, read) = within(self.turn, || {
-            self.latest().into_iter().find(|(_, r)| {
-                let Body::Approval(approval) = r.item.event.body() else {
-                    return false;
-                };
-                let asks_for = approval
-                    .subject
-                    .as_ref()
-                    .and_then(|subject| self.command_of(subject.as_str()))
-                    .unwrap_or_else(|| r.item.event.header().text.clone());
-                // Exactly the command asked for: as typed, as Codex wraps it in a shell, or as
-                // Cursor quotes it.
-                let exact = asks_for == command
-                    || asks_for.ends_with(&format!(" -lc '{command}'"))
-                    || asks_for == format!("`{command}`");
-                r.item.event.header().state == State::Waiting && exact
+        let (target, read) = self
+            .within("approval of that command", || {
+                self.latest().into_iter().find(|(_, r)| {
+                    let Body::Approval(approval) = r.item.event.body() else {
+                        return false;
+                    };
+                    let asks_for = approval
+                        .subject
+                        .as_ref()
+                        .and_then(|subject| self.command_of(subject.as_str()))
+                        .unwrap_or_else(|| r.item.event.header().text.clone());
+                    // Exactly the command asked for: as typed, as Codex wraps it in a shell, or as
+                    // Cursor quotes it.
+                    let exact = asks_for == command
+                        || asks_for.ends_with(&format!(" -lc '{command}'"))
+                        || asks_for == format!("`{command}`");
+                    r.item.event.header().state == State::Waiting && exact
+                })
             })
-        })
-        .await;
+            .await;
         self.allow_once(&target, &read).await
     }
 
@@ -795,11 +827,12 @@ impl Chat<'_> {
     /// Waits for a request to be settled by its effect, never by a notice saying why it had none
     /// (D-028), and gives back the version that shows it.
     pub async fn effect_of(&self, request: &EventKey) -> Read {
-        let read = within(self.turn, || {
-            let items = self.items().into_iter().map(|(_, r)| r);
-            items.into_iter().find(|r| r.item.settles.contains(request))
-        })
-        .await;
+        let read = self
+            .within("reply to the request", || {
+                let items = self.items().into_iter().map(|(_, r)| r);
+                items.into_iter().find(|r| r.item.settles.contains(request))
+            })
+            .await;
         assert!(
             !matches!(read.item.event.body(), Body::Notice(_)),
             "refused: {}",
@@ -824,7 +857,7 @@ impl Chat<'_> {
 
     /// Waits for a turn's latest version to stand at `state`, and gives it back.
     pub async fn turn_at(&self, turn: &TurnId, state: State) -> Read {
-        within(self.turn, || {
+        self.within(&format!("turn that is {state:?}"), || {
             self.latest().into_iter().map(|(_, r)| r).find(|r| {
                 matches!(r.item.event.body(), Body::Turn(_))
                     && r.item.event.header().turn.as_ref() == Some(turn)
@@ -836,7 +869,10 @@ impl Chat<'_> {
 
     /// Waits for the turn a message started, and gives its id.
     pub async fn turn_for(&self, prompt: &EventKey) -> TurnId {
-        within(self.turn, || self.turns_for(prompt).into_iter().next()).await
+        self.within("turn for the message", || {
+            self.turns_for(prompt).into_iter().next()
+        })
+        .await
     }
 
     pub fn sessions(&self) -> Vec<SessionId> {
