@@ -1029,7 +1029,10 @@ does, and feeds it to the chat's translator:
   that core closes the items open in the chat and settles the requests it handed over
   ([D-070](../decisions.md#d-070-a-restart-closes-the-turn-as-interrupted)); the plugin then sends nothing
   more of those items, drops a turn's end it held, and forgets what waited for an effect, so the next core
-  hears only of what is new. A session item is still sent, with its next change.
+  hears only of what is new. A session item is still sent, with its next change. While no core is connected,
+  Hermes is told that a message or an approval card failed, as it is for a file, and that it may send it again.
+  A message it sends again once a core is back is shown, once, though its turn is closed
+  ([what Hermes sends again](../reference/hermes-messages.md#a-send-that-fails)).
 - The session item lists Hermes's commands, read once from Hermes's command registry, and the session's model,
   asked for once in each session.
 - Hermes can report a turn complete and start it again a moment later, for the first message of a session. The

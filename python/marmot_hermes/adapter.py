@@ -58,6 +58,7 @@ RECONNECT_SECONDS = 2.0
 # one it answers is one Hermes runs, even after a stall of a few seconds between the plugin's look and
 # Hermes's (`MarmotAdapter.resolve_confirm`).
 CONFIRM_MARGIN_SECONDS = 5.0
+NOT_CONNECTED = "The agent is not connected to its core."
 log = logging.getLogger("marmot_hermes")
 
 # Methods of the base adapter through which Hermes hands a platform something. Each is wrapped so that
@@ -165,10 +166,13 @@ def fit(event: dict) -> dict | None:
 
 
 def recorded(name, base_fn):
-    """Wraps a base-adapter method: record the call, run the base implementation, record the result."""
+    """Wraps a base-adapter method: record the call, run the base implementation, record the result. With no
+    core connected nothing is recorded, or the translator would believe that the chat was shown it."""
     signature = inspect.signature(base_fn)
 
     def describe(self, args, kwargs):
+        if not self.connected():
+            return None
         try:
             bound = signature.bind(self, *args, **kwargs)
             params = {k: jsonable(v) for k, v in bound.arguments.items() if k != "self"}
@@ -204,7 +208,7 @@ class MarmotAdapter(BasePlatformAdapter):
         hermes_home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
         self.connector = Connector(self, self.send_to_core, os.environ.get("HERMES_VERSION") or VERSION,
                                    generations=hermes_home / "marmot" / "sessions.json", warn=self.warn)
-        self.core: CoreConnection | None = None
+        self.core: CoreConnection | None = None  # once it answered the hello, until its connection goes
         self.loop: asyncio.AbstractEventLoop | None = None
         self.task = None
         self.reading: set[asyncio.Task] = set()  # reads of a session's model, kept until they end
@@ -236,6 +240,17 @@ class MarmotAdapter(BasePlatformAdapter):
         if core is None or fitted is None or not core.notify("event", fitted):
             self.warn(f"an event could not be sent ({event.get('type')})")
 
+    def connected(self) -> CoreConnection | None:
+        """The core that is there to take what Hermes sends, if one is."""
+        core = self.core  # read once, as Hermes calls from other threads too
+        return None if core is None or core.closed else core
+
+    def not_sent(self, what: str) -> SendResult:
+        """What Hermes is told of what it sends while no core is connected: it failed, and as no chat was
+        shown it, Hermes may send it again (`docs/reference/hermes-messages.md`, "A send that fails")."""
+        self.warn(f"{what} was not sent: no core is connected")
+        return SendResult(success=False, error=NOT_CONNECTED, retryable=True)
+
     # -- the core's socket
 
     async def run_core(self) -> None:
@@ -249,13 +264,13 @@ class MarmotAdapter(BasePlatformAdapter):
                 await asyncio.sleep(RECONNECT_SECONDS)
                 continue
             try:
-                self.core = core
                 await core.hello({
                     "connector": {"name": "marmot-agent-hermes", "version": PLUGIN_VERSION},
                     "harness": {"name": "hermes", "version": self.connector.version},
                     "token": token,
                     "capabilities": CAPABILITIES,
                 }, self.connector.serve)
+                self.core = core
                 log.info("marmot: connected to the core")
                 diagnose("connected to the core")
                 await core.done()
@@ -290,6 +305,8 @@ class MarmotAdapter(BasePlatformAdapter):
             self.core.close()
 
     async def send(self, chat_id, content, reply_to=None, metadata=None, **kwargs):
+        if not self.connected():
+            return self.not_sent("a message")
         self.n += 1
         result = SendResult(success=True, message_id=f"out-{self.n}")
         self.note({"dir": "in", "via": "hook", "msg": {"method": "send", "params": {
@@ -321,6 +338,8 @@ class MarmotAdapter(BasePlatformAdapter):
     async def _send_exec_approval_prompt(self, prompt):
         """Claims approval buttons, so that Hermes hands over an approval as a card, with an id for
         the request and its choices, instead of as text."""
+        if not self.connected():
+            return self.not_sent("an approval")
         params = {"prompt": jsonable(prompt)}
         chat = chat_of(params)
         self.note({"dir": "in", "via": "hook", "msg": {"method": "_send_exec_approval_prompt", "params": params}}, chat)
@@ -396,9 +415,9 @@ class MarmotAdapter(BasePlatformAdapter):
 
     async def ask_core(self, method: str, params: dict) -> None:
         """A request to the core, from whichever event loop Hermes calls on: it runs on the connection's."""
-        core = self.core
-        if core is None or core.closed:
-            raise Refused("failed", "The agent is not connected to its core.")
+        core = self.connected()
+        if core is None:
+            raise Refused("failed", NOT_CONNECTED)
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:

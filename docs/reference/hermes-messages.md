@@ -284,6 +284,36 @@ it is in [a gateway's files](../design/drivers.md#a-gateways-files).
   `MessageEvent` with `message_type=MessageType.TEXT` by setting `event.media_urls` (list of local file paths)
   and `event.media_types` (parallel list of MIME types).
 
+## A send that fails
+
+Read in Hermes's source at commit `40d1e95f` (v0.23.2) on 2026-12-25. What the table marks as seen happened in
+that Hermes the same day, in two runs of each case: in a container, on the scripted model double, with our plugin
+and a stand-in for the core that went away as a turn started and then came back.
+
+While no core is connected, as while one restarts, the plugin answers `send` and the approval card with
+`SendResult(success=False, retryable=True)`. To Hermes, `retryable` means that the message never reached the
+platform, so sending it again cannot show it twice. What Hermes does next depends on what it was sending:
+
+| What it was sending | What Hermes does | Seen | Where |
+| --- | --- | --- | --- |
+| The final reply of a turn | It sends the same text again after 2 to 3 seconds, and once more 4 to 5 seconds later. It stops when one succeeds. After the third failure it sends a notice that the delivery failed, at once, which fails too. The reply is also in Hermes's delivery ledger, which sends it 32 seconds after the third failure and, if that fails, 122 seconds later. One last try is left for Hermes's next start. A reply older than 24 hours is dropped | The second try, the notice that fails, and the ledger's first try | `_send_with_retry` and `send_final_ledgered` in `gateway/platforms/base.py`; `gateway/delivery_ledger.py`; `_redeliver_claimed_obligations` in `gateway/run_startup.py` |
+| The reply to a slash command, and a request to confirm one | The same three tries. The ledger does not hold it | No | `_dispatch_inline_reply` in `gateway/platforms/base.py`; `record_final_obligation` in `gateway/platforms/base_delivery_ledger.py`; `_request_slash_confirm` in `gateway/run_busy.py` |
+| What the agent says during a turn, and progress lines | Nothing. Each is sent once | A progress line | `_send_commentary` in `gateway/stream_consumer_fallback.py`; `_progress_send_or_edit` in `gateway/run_turn_progress.py` |
+| An approval card | It sends the approval once more, at once, as text. When that fails too, nobody is asked: the approval times out (`approvals.timeout`, 300 seconds), the command is not run, and Hermes says so in the chat | Yes | `_render_approval_sync` in `gateway/run_turn_runner.py`; `_approval_send_outcome` in `gateway/run.py` |
+| A question | It sends the question once more, at once, as text. When that fails too, it tells the agent that the question could not be delivered, and the agent goes on | Yes | `_clarify_send_then_wait` in `gateway/run_turn_runner_clarify_delivery.py` |
+| The notice that Hermes is back, after a `/restart` | Nothing. It is kept for later only when the error is `send_path_degraded` | No | `_deliver_restart_notification` in `gateway/run_notifications_restart.py` |
+
+- **A reply from the ledger looks different.** Hermes puts a line in front of it: "♻️ Recovered reply", and that it
+  may be a duplicate. Hermes sends it without the hint that marks a final reply (`notify`), so the plugin shows it
+  as a remark made during the turn (seen).
+- **A failure without `retryable` would be worse.** Hermes then sends a copy cut to 3,500 characters at once
+  (`_send_plain_fallback`), which fails as well, and tries nothing else before the ledger does.
+- **The error `send_path_degraded` would be worse too.** The ledger then sets no timer (`is_reconnect_only`). It
+  waits until Hermes connects the platform anew, or for its next start. Our plugin connects to the core again by
+  itself, which Hermes does not see.
+- **A send just before the core goes can still be lost.** The core does not confirm an event, so what the plugin
+  wrote to the socket counts as sent.
+
 ## Controls and sessions
 
 Added on 2026-11-18. The design gives every harness three shared controls: interrupt, new session, and set

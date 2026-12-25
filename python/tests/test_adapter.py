@@ -33,6 +33,10 @@ def stand_in_for_gateway():
             # Hermes's own: the address as text.
             return await self.send(chat_id=chat_id, content=image_url, reply_to=reply_to, metadata=metadata)
 
+        async def send_slash_confirm(self, chat_id, title, message, session_key, confirm_id, metadata=None):
+            # Hermes's own: a platform without buttons is sent the message as text instead.
+            return SendResult(success=False, error="Not supported")
+
     class MessageType(enum.Enum):
         TEXT = "text"
 
@@ -51,6 +55,7 @@ def stand_in_for_gateway():
         message_id: str | None = None
         error: str | None = None
         raw_response: object = None
+        retryable: bool = False
 
     config.Platform = Platform
     base.BasePlatformAdapter, base.MessageType, base.MessageEvent, base.SendResult = (
@@ -738,6 +743,126 @@ class Hello(unittest.IsolatedAsyncioTestCase):
                     running.cancel()
                     server.close()
             self.assertEqual((first, second), (0, 1))
+
+
+class CoreAway(unittest.IsolatedAsyncioTestCase):
+    """What Hermes sends while no core is connected, as while one restarts, reaches no chat. Hermes is told that
+    it failed and may be sent again, and what it sends again once a core is back is shown, once. The adapter
+    keeps its own connection here (`run_core`), to a stand-in core on a real Unix socket that comes and goes."""
+
+    async def asyncSetUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home = Path(folder.name)
+        (home / "socket").mkdir()
+        (home / "connector.token").write_text("a-token\n", encoding="utf-8")
+        self.path = str(home / "socket" / "marmot-agent.sock")
+        with mock.patch.dict("os.environ", {"HERMES_HOME": folder.name, "MARMOT_AGENT_HOME": folder.name}):
+            self.adapter = MarmotAdapter({})
+        self.adapter.loop = asyncio.get_running_loop()
+        self.logged, self.invalid = [], []
+        self.adapter.warn = self.logged.append
+        soon = mock.patch.object(adapter_module, "RECONNECT_SECONDS", 0.01)
+        soon.start()
+        self.addCleanup(soon.stop)
+        self.running = asyncio.ensure_future(self.adapter.run_core())
+        await self.core_starts()
+
+    async def asyncTearDown(self):
+        self.running.cancel()
+        await self.core_goes()
+        self.assertEqual(self.invalid, [], "every message is as the core's types say")
+
+    async def until(self, true):
+        async with asyncio.timeout(5):
+            while not true():
+                await asyncio.sleep(0.001)
+
+    async def core_starts(self, answers=True):
+        """A core starts, and has the adapter's hello. `heard` holds the events this one is sent."""
+        self.heard, greeted = [], asyncio.Event()
+
+        async def serve(reader, writer):
+            hello = json.loads(await reader.readline())
+            if answers:
+                writer.write(json.dumps({"jsonrpc": "2.0", "id": hello["id"], "result": {}}).encode() + b"\n")
+            greeted.set()
+            while line := await reader.readline():
+                m = json.loads(line)
+                self.invalid += problems("FromConnector", m)
+                self.heard.append(m["params"])
+            writer.close()
+
+        self.server = await asyncio.start_unix_server(serve, self.path)
+        await asyncio.wait_for(greeted.wait(), 5)
+        if answers:
+            await self.until(lambda: self.adapter.core is not None)
+
+    async def core_goes(self):
+        """The core stops, and the adapter has seen it go."""
+        self.server.close()
+        self.server.close_clients()
+        await self.server.wait_closed()
+        await self.until(lambda: self.adapter.core is None)
+
+    async def shown(self):
+        """All a chat was shown since the core started, but for the session items: up to a message sent now."""
+        await self.adapter.send(chat_id="c-1", content="The last message.")
+        await self.until(lambda: any(e["text"] == "The last message." for e in self.heard))
+        return [(e["type"], e["text"]) for e in self.heard if e["type"] != "session"][:-1]
+
+    async def test_a_message_sent_while_the_core_is_away_fails_and_is_shown_once_when_sent_again(self):
+        """Hermes sends a reply that failed once more, in the same words. The turn it answers is closed by then:
+        the core that went closed it (D-070)."""
+        asked = MessageEvent(text="hello", message_type=MessageType.TEXT, source=Source("c-1", "u-1"),
+                             message_id="m-1")
+        reply = {"chat_id": "c-1", "content": "The answer.", "reply_to": "m-1", "metadata": {"notify": True}}
+        await self.adapter.on_processing_start(asked)
+        await self.core_goes()
+        failed = await self.adapter.send(**reply)
+        self.assertEqual((failed.success, failed.retryable), (False, True))
+        self.assertIn("a message was not sent: no core is connected", self.logged)
+        self.assertNotIn("The answer.", " ".join(self.logged), "a log holds no message text (D-071)")
+        await self.core_starts()
+        self.assertTrue((await self.adapter.send(**reply)).success)
+        await self.adapter.on_processing_complete(asked, "success")
+        self.assertEqual(await self.shown(), [("message", "The answer.")])
+        self.assertEqual((self.heard[0]["turn"], self.heard[0]["body"]["phase"]), ("m-1", "final"))
+
+    async def test_a_core_is_there_from_its_answer_to_the_hello_until_its_connection_closes(self):
+        """A connection that just closed is no core, though the adapter has not taken note of it yet. Nor is an
+        open one enough: a core that cannot start closes it without an answer (#284)."""
+        self.adapter.core.close()
+        self.assertFalse((await self.adapter.send(chat_id="c-1", content="The answer.")).success)
+        await self.core_goes()
+        await self.core_starts(answers=False)
+        self.assertFalse((await self.adapter.send(chat_id="c-1", content="The answer.")).success)
+
+    async def test_an_approval_asked_while_the_core_is_away_fails_and_is_not_shown_later(self):
+        """A card nobody saw is not shown to the next core, not even as closed when its turn ends."""
+        asked = MessageEvent(text="hello", message_type=MessageType.TEXT, source=Source("c-1", "u-1"),
+                             message_id="m-1")
+        await self.adapter.on_processing_start(asked)
+        await self.core_goes()
+        failed = await self.adapter._send_exec_approval_prompt({
+            "chat_id": "c-1", "session_key": "agent:main:marmot:group:c-1:u-1", "command": "rm -rf build",
+            "request_id": "rq-1", "actions": [["Allow Once", "once", "primary"], ["Deny", "deny", "danger"]]})
+        self.assertFalse(failed.success)
+        await self.core_starts()
+        await self.adapter.on_processing_complete(asked, "success")
+        self.assertEqual(await self.shown(), [])
+
+    async def test_a_request_to_confirm_nobody_saw_is_shown_as_the_text_hermes_sends_again(self):
+        """Hermes hands over a request to confirm a command twice: as a request, and then as text, which the
+        plugin does not show beside it. When no core was there for the request, the text is all there is to show."""
+        await self.core_goes()
+        text = {"chat_id": "c-1", "content": "⚠️ **Confirm /new**", "reply_to": "n-1", "metadata": {"notify": True}}
+        await self.adapter.send_slash_confirm(chat_id="c-1", title="/new", message=text["content"],
+                                              session_key="agent:main:marmot:dm:c-1", confirm_id="k-1")
+        self.assertFalse((await self.adapter.send(**text)).success)
+        await self.core_starts()
+        self.assertTrue((await self.adapter.send(**text)).success)
+        self.assertEqual([words for _, words in await self.shown()], [text["content"]])
 
 
 class InboundAttachments(unittest.IsolatedAsyncioTestCase):

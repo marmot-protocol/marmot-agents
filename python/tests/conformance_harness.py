@@ -71,6 +71,7 @@ def stand_in_for_gateway():
         message_id: str | None = None
         error: str | None = None
         raw_response: object = None
+        retryable: bool = False
 
     class BasePlatformAdapter:
         def __init__(self, config, platform):
