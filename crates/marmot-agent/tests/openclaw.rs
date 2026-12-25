@@ -349,14 +349,7 @@ async fn openclaw_end_to_end() {
         .await;
     let turn = chat.turn_for(&asked).await;
     chat.turn_at(&turn, State::Done).await;
-    let mut files = Vec::new();
-    for _ in 0..TURN {
-        files = files_sent(&world, &chat.group).await;
-        if !files.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
+    let files = files_sent(&world, &chat.group, 1).await;
     assert_eq!(files.len(), 1, "one file sent");
     assert_eq!(files[0].0, "report.txt");
     assert_eq!(files[0].1, b"a report\n");

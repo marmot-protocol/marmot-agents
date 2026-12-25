@@ -128,11 +128,7 @@ async fn a_person_writes_to_the_agent_and_reads_its_answer() {
         .await
         .unwrap();
     let group_hex = world.joined(&group).await;
-    world
-        .runtime
-        .send_message(&world.person, &group, b"hello".to_vec())
-        .await
-        .unwrap();
+    world.say(&group, "hello").await;
 
     let words = world.words(&group_hex, "echo: hello").await;
     let relays = vec![cgka_traits::TransportEndpoint(world.relay.clone())];
@@ -171,6 +167,46 @@ async fn a_person_writes_to_the_agent_and_reads_its_answer() {
     world.runtime.shutdown().await;
 }
 
+// Messages sent one after the other reach the agent in that order, also within one second and
+// while it answers. A failure means that MDK changed the order in which it stores live messages,
+// as in MDK issue 4912: that is to be fixed there, and this test is not to be loosened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_sent_one_after_the_other_reach_the_agent_in_that_order() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let core = world.start(Echo::new(Arc::default()));
+    let group = (world.runtime)
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    let hex = world.joined(&group).await;
+    // The agent has answered in the chat, so its MDK follows it. In a new chat messages can swap.
+    world.say(&group, "hello").await;
+    world.words(&hex, "echo: hello").await;
+
+    let mut sent = vec!["hello".to_string()];
+    for n in 1..=10 {
+        let text = format!("message {n}");
+        // Not `World::say`, which waits until each message has arrived.
+        (world.runtime)
+            .send_message(&world.person, &group, text.clone().into_bytes())
+            .await
+            .unwrap();
+        sent.push(text);
+    }
+    // The core reads a chat in the order `stored` gives.
+    let chat = GroupKey(hex);
+    let stored = common::within(60, || {
+        let page = world.marmot.stored(&chat, 0, 100).unwrap();
+        (page.messages.len() == sent.len()).then_some(page.messages)
+    })
+    .await;
+    let stored: Vec<_> = stored.into_iter().map(|m| m.content).collect();
+    assert_eq!(stored, sent);
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
 // In a named group of two the agent answers only when addressed, as in any group (D-075); and a
 // restart reads what MDK stored while the core was stopped, once (D-037, MDK #3551).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -199,16 +235,8 @@ async fn a_named_group_of_two_is_a_group_and_a_restart_repeats_nothing() {
         .unwrap();
     let direct_hex = world.joined(&direct).await;
 
-    world
-        .runtime
-        .send_message(&world.person, &named, b"lunch, anyone?".to_vec())
-        .await
-        .unwrap();
-    world
-        .runtime
-        .send_message(&world.person, &direct, b"first".to_vec())
-        .await
-        .unwrap();
+    world.say(&named, "lunch, anyone?").await;
+    world.say(&direct, "first").await;
     world.words(&direct_hex, "echo: first").await;
     assert_eq!(
         prompts.load(Ordering::SeqCst),
@@ -220,11 +248,7 @@ async fn a_named_group_of_two_is_a_group_and_a_restart_repeats_nothing() {
     let group = GroupKey::from(direct_hex.as_str());
     let mark = Store::new(world.state.path()).load().unwrap().read[&group];
     let mut arrivals = world.runtime.subscribe();
-    world
-        .runtime
-        .send_message(&world.person, &direct, b"while away".to_vec())
-        .await
-        .unwrap();
+    world.say(&direct, "while away").await;
     // MDK can store the row before it broadcasts the notification. Observe both while the
     // core is stopped so its next subscription can only recover the message from storage.
     let gap_id = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -256,11 +280,7 @@ async fn a_named_group_of_two_is_a_group_and_a_restart_repeats_nothing() {
     core.stop().await;
 
     let core = world.start(Echo::new(prompts.clone()));
-    world
-        .runtime
-        .send_message(&world.person, &direct, b"second".to_vec())
-        .await
-        .unwrap();
+    world.say(&direct, "second").await;
     world.words(&direct_hex, "echo: second").await;
     core.stop().await;
     assert_eq!(prompts.load(Ordering::SeqCst), 3, "each prompt heard once");
@@ -1094,11 +1114,7 @@ async fn a_reply_to_the_agent_in_a_group_quotes_what_it_replies_to() {
     })
     .await;
 
-    world
-        .runtime
-        .send_message(&world.person, &named, b"lunch, anyone?".to_vec())
-        .await
-        .unwrap();
+    world.say(&named, "lunch, anyone?").await;
     world
         .runtime
         .reply_to_message(&world.person, &named, agents.as_str(), "about that")
@@ -1138,13 +1154,7 @@ async fn a_quote_of_a_deleted_message_has_no_text_and_an_edited_one_its_new_text
         let prompts = prompts.clone();
         eventually(move || prompts.lock().unwrap().get(n).cloned())
     };
-    let said = |text: &'static str| async {
-        let sent = (world.runtime)
-            .send_message(&world.person, &chat, text.as_bytes().to_vec())
-            .await
-            .unwrap();
-        sent.message_ids[0].clone()
-    };
+    let said = async |text: &str| world.say(&chat, text).await.0;
     let shown = |id: String| {
         (world.runtime)
             .message_target(&world.marmot.label, &group, &id)
@@ -1821,10 +1831,7 @@ async fn a_subagents_work_reaches_a_person_in_its_thread() {
     }
     assert!(accepted, "the late joiner accepted the invitation");
     // Its copy of the group must have the agent's next edits: wait for a message of the person's.
-    (world.runtime)
-        .send_message(&world.person, &team.group, b"welcome".to_vec())
-        .await
-        .unwrap();
+    world.say(&team.group, "welcome").await;
     eventually(|| {
         (team.timeline(&late).iter())
             .any(|m| m.plaintext == "welcome")
@@ -2093,23 +2100,10 @@ async fn a_joined_group_is_sent_its_rights_and_another_agent_is_not_prompted_by(
             }
         }
     }
-    sent.expect("MDK took the send").expect("it went out");
-    let mention = |text: &str| {
-        (
-            text.to_string(),
-            vec![vec!["p".to_string(), world.agent.clone()]],
-        )
-    };
-    let (text, tags) = mention("you, do this");
-    (world.runtime)
-        .send_tagged_text(&other, &named, text, tags)
-        .await
-        .unwrap();
-    let (text, tags) = mention("and you, this");
-    (world.runtime)
-        .send_tagged_text(&world.person, &named, text, tags)
-        .await
-        .unwrap();
+    let sent = sent.expect("MDK took the send").expect("it went out");
+    world.arrived(&named, sent).await;
+    world.mention(&other, &named, "you, do this").await;
+    world.mention(&world.person, &named, "and you, this").await;
     let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
     assert_eq!(prompt.text, "and you, this");
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2397,21 +2391,10 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
             }
         }
     }
-    sent.expect("MDK took the send").expect("it went out");
-
+    let sent = sent.expect("MDK took the send").expect("it went out");
     // Wait until the receiving account's storage holds the peer's session item before starting
     // the core, so it is part of local history when the core opens the group for the first time.
-    eventually(|| {
-        let page = world.marmot.stored(&group, i64::MIN, 50).ok()?;
-        page.messages
-            .iter()
-            .any(|m| {
-                m.sender.as_str() == other
-                    && marmot_agent::carrier::is_session_item(m.kind, &m.tags)
-            })
-            .then_some(())
-    })
-    .await;
+    world.arrived(&named, sent).await;
 
     let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let core = world.start(Listener {
@@ -2428,33 +2411,10 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
     .await;
     at_a_new_second().await;
 
-    let mention = |text: &str| {
-        (
-            text.to_string(),
-            vec![vec!["p".to_string(), world.agent.clone()]],
-        )
-    };
-    let (text, tags) = mention("you, do this");
-    (world.runtime)
-        .send_tagged_text(&other, &named, text, tags)
-        .await
-        .unwrap();
-    // Wait until the peer's mention is stored before the owner sends theirs, so storage order
-    // guarantees the core processes the peer's mention before the owner's prompt reaches the
-    // harness.
-    eventually(|| {
-        let page = world.marmot.stored(&group, i64::MIN, 50).ok()?;
-        page.messages
-            .iter()
-            .any(|m| m.sender.as_str() == other && m.content == "you, do this")
-            .then_some(())
-    })
-    .await;
-    let (text, tags) = mention("and you, this");
-    (world.runtime)
-        .send_tagged_text(&world.person, &named, text, tags)
-        .await
-        .unwrap();
+    // The peer's mention arrives before the owner sends theirs, so the core reads the peer's
+    // before the owner's prompt reaches the harness.
+    world.mention(&other, &named, "you, do this").await;
+    world.mention(&world.person, &named, "and you, this").await;
 
     let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
     assert_eq!(prompt.text, "and you, this");
@@ -2506,11 +2466,7 @@ async fn a_new_chat_with_an_agent_is_post_quantum() {
         "agent must join the post-quantum group on 0x0020"
     );
 
-    world
-        .runtime
-        .send_tagged_text(&world.person, &group, "hello pq".into(), Vec::new())
-        .await
-        .unwrap();
+    world.say(&group, "hello pq").await;
     let reply = eventually(|| {
         world
             .sent_by_agent(&hex, 9)
