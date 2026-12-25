@@ -61,6 +61,22 @@ def _canary_run(run_id: int, sha: str, conclusion: str, **other) -> dict:
     }
 
 
+def _pull_request(number: int, **other) -> dict:
+    """An open pull request of this repository into `master` as `gh pr list` gives it; `other` replaces fields of it."""
+    return {
+        "url": f"https://github.com/marmot-protocol/marmot-agents/pull/{number}",
+        "state": "OPEN",
+        "headRefName": "fix/something",
+        "baseRefName": "master",
+        "isCrossRepository": False,
+        "body": "",
+        "autoMergeRequest": None,
+        "mergeable": "MERGEABLE",
+        "statusCheckRollup": [],
+        **other,
+    }
+
+
 class FakeGitHub:
     """In-memory stand-in for GitHubClient."""
 
@@ -155,7 +171,7 @@ class FakeGitHub:
 
 class FakeGh:
     """The `gh` program as the real GitHubClient runs it: canary runs that failed, the JUnit results
-    they left, the flaky job tracker and the canary issue."""
+    they left, the flaky job tracker, the canary issue and open pull requests."""
 
     repo = "marmot-protocol/marmot-agents"
 
@@ -175,6 +191,7 @@ class FakeGh:
         }
         canary_issue = {"number": 457, "title": ba.CANARY_ISSUE_TITLE, "user": {"login": "github-actions[bot]"}, "labels": [], "body": ""}
         self.runs: list[dict] = []  # newest first, as GitHub lists them
+        self.pull_requests: list[dict] = []  # the open ones, newest first
         # What GitHub answers for each path; a path it does not know is a 404, which `gh` ends with 1.
         self.api: dict = {
             "issues": [self.tracker, canary_issue],
@@ -243,7 +260,8 @@ class FakeGh:
         elif args[:2] == ["workflow", "run"]:
             self.forced_runs += "force=true" in args
         elif args[:2] == ["pr", "list"]:
-            out = []
+            fields = args[args.index("--json") + 1].split(",")
+            out = [{field: pr[field] for field in fields} for pr in self.pull_requests]
         else:
             raise AssertionError(f"unexpected gh call: {cmd}")
         code = 1 if out is None else 0
@@ -427,6 +445,40 @@ class CanarysOwnRunsTests(unittest.TestCase):
         self.assertEqual([job.failed_tests for job in client.failed_jobs_for_run(1)], [[CODEX_TEST]])
         gh.runs[0]["head_repository"] = self.elsewhere
         self.assertEqual([job.failed_tests for job in client.failed_jobs_for_run(1)], [[]])
+
+
+class OwnRevertPullRequestTests(unittest.TestCase):
+    """The real GitHubClient looks for an open revert among this repository's own pull requests into `master`."""
+
+    culprit = "c" * 40
+    # What shows that a pull request reverts the culprit: its branch, or the commit in its text.
+    reverts = {
+        "by its branch": {"headRefName": f"bisect/revert-{culprit[:9]}"},
+        "by the commit in its text": {"headRefName": "bisect/revert-again", "body": f"Reverts {culprit}."},
+    }
+
+    def _found(self, *pull_requests: dict) -> str | None:
+        gh = FakeGh([])
+        gh.pull_requests += pull_requests
+        found = ba.GitHubClient(gh.repo, run_fn=gh).open_revert_pr_for_sha(self.culprit)
+        return found and found["url"]
+
+    def test_only_this_repositorys_own_into_master_is_found(self):
+        # This repository's own as well, but one only names the commit and one reverts another.
+        bystanders = [
+            _pull_request(4, headRefName="fix/something", body=f"Repairs what {self.culprit} broke."),
+            _pull_request(3, headRefName="bisect/revert-ddddddddd", body=f"Reverts {'d' * 40}."),
+        ]
+        for how, revert in self.reverts.items():
+            own = _pull_request(1, **revert)
+            for kind, other in (
+                ("from another repository", {"isCrossRepository": True}),
+                ("into another branch", {"baseRefName": "canary"}),
+            ):
+                with self.subTest(f"{kind}, {how}"):
+                    elsewhere = _pull_request(2, **revert, **other)
+                    self.assertIsNone(self._found(*bystanders, elsewhere))
+                    self.assertEqual(self._found(*bystanders, elsewhere, own), own["url"])
 
 
 class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):

@@ -566,6 +566,7 @@ class GitHubClient:
         return parse_flake_tracker_jobs(body), parse_flake_tracker_tests(body)
 
     def open_revert_pr_for_sha(self, culprit_sha: str) -> Optional[dict]:
+        """The open revert of `culprit_sha`, looked for only among this repository's own pull requests into `master`."""
         short = culprit_sha[:9]
         expected_branch = f"bisect/revert-{short}"
         proc = self._gh(
@@ -577,7 +578,7 @@ class GitHubClient:
                 "--state",
                 "open",
                 "--json",
-                "url,state,headRefName,body,autoMergeRequest,mergeable,statusCheckRollup",
+                "url,state,headRefName,baseRefName,isCrossRepository,body,autoMergeRequest,mergeable,statusCheckRollup",
                 "--limit",
                 "100",
             ],
@@ -586,6 +587,8 @@ class GitHubClient:
         if proc.returncode != 0:
             return None
         for pr in json.loads(proc.stdout or "[]"):
+            if pr.get("isCrossRepository") is not False or pr.get("baseRefName") != "master":
+                continue
             ref = pr.get("headRefName") or ""
             body = pr.get("body") or ""
             if ref == expected_branch or (ref.startswith("bisect/revert-") and culprit_sha in body):
