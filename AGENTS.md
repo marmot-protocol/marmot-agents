@@ -117,6 +117,11 @@ the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over w
   [`.agents/skills/review-local`](.agents/skills/review-local/SKILL.md) and
   [`.agents/skills/land-change`](.agents/skills/land-change/SKILL.md)). Fix blockers, and check again only if the
   fix is large. Fix lesser findings when cheap; otherwise open an issue. Decisions and documents need none.
+- **The skills listed in [`.agents/skills/.vendored`](.agents/skills/.vendored) are exact copies** from
+  [agent-tools](https://github.com/erskingardner/agent-tools), so do not edit them here. What we do differently goes
+  in `.agents/<skill>.md`, such as [`.agents/land-change.md`](.agents/land-change.md): each skill reads that file
+  first, and it wins. What should change for every repository goes to agent-tools; its `scripts/vendor-skills.sh` then
+  updates the copies.
 - **Record commit trailers on the final signed commit**
   ([D-162](docs/decisions.md#d-162-pull-requests-record-verification-review-and-release-impact-trailers-on-the-tip-commit),
   preserved on `master` under GitHub's `COMMIT_MESSAGES` squash setting), and verify them locally with
