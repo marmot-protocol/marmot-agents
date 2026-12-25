@@ -309,8 +309,11 @@ export interface TranslatorOptions {
    * after the connector reconnects (`docs/design/socket-protocol.md`). Replays leave it empty.
    */
   ids?: string;
-  /** How many sessions each session key has named, as a plugin that restarted last knew it. */
-  generations?: Iterable<[string, number]>;
+  /**
+   * How many sessions each session key has named, as a plugin that restarted last knew it. The translator
+   * counts in this map itself, so the chats of a plugin share one, and none goes on from an old number.
+   */
+  generations?: Map<string, number>;
 }
 
 /**
@@ -374,7 +377,7 @@ export class Translator {
   /** The session key of the last route OpenClaw gave. */
   private routeKey: string | null = null;
   /** Session key -> how many sessions it has named. */
-  private readonly generation = new Map<string, number>();
+  private readonly generation: Map<string, number>;
   /** Session name -> setting id -> the setting. */
   private readonly known = new Map<string, Map<string, Json>>();
   /** Sessions OpenClaw has started afresh. */
@@ -394,7 +397,7 @@ export class Translator {
   constructor(options: TranslatorOptions = {}) {
     this.version = options.version ?? RECORDED_VERSION;
     this.ids = options.ids ?? "";
-    for (const [key, n] of options.generations ?? []) this.generation.set(key, n);
+    this.generation = options.generations ?? new Map();
   }
 
   /** The turn that is running, as the events name it, or null between turns. */
@@ -405,11 +408,6 @@ export class Translator {
   /** The session the events name. */
   get currentSession(): string | null {
     return this.session;
-  }
-
-  /** How many sessions each session key has named: what a plugin keeps across a restart. */
-  get generations(): [string, number][] {
-    return [...this.generation];
   }
 
   feed(line: Line): AgentEvent[] {
