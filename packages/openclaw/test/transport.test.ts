@@ -370,6 +370,55 @@ test("a new session is /new, settled by the session's end, and its count outlive
   assert.equal(again.events.find((e) => e.type === "turn")!.session, `${KEY}#2`);
 });
 
+test("a chat's session count never goes down when another chat is active, so a restart brings back no old name", async () => {
+  const other = { id: "c-2", group: true, name: "Work" };
+  // The chat used /new once before the plugin started. Both chats are active.
+  const { openclaw, connector, saved } = setUp([[KEY, 2]]);
+  await connector.serve("prompt", { ...prompt("m-1", "hello"), chat: other });
+  await connector.serve("prompt", prompt("m-2", "hello"));
+  await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
+  openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
+  assert.deepEqual(saved.at(-1), [[KEY, 3]]);
+
+  await connector.serve("prompt", { ...prompt("m-3", "hello again"), chat: other });
+  assert.deepEqual(saved.at(-1), [[KEY, 3]]);
+
+  const again = setUp(saved.at(-1));
+  await again.connector.serve("prompt", prompt("m-4", "hello again"));
+  again.openclaw.last().start("r-1");
+  assert.equal(again.events.find((e) => e.type === "turn")!.session, `${KEY}#3`);
+});
+
+test("a new session's number is saved before the core hears of the session", async () => {
+  let heard: boolean | null = null;
+  const { openclaw, events, connector } = setUp([], {
+    saveGenerations: () => {
+      heard = events.some((e) => e.session === `${KEY}#2`);
+    },
+  });
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
+  openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
+  assert.equal(heard, false);
+  assert.ok(events.some((e) => e.session === `${KEY}#2`));
+});
+
+test("two chats that OpenClaw keeps in one session count its sessions together", async () => {
+  const { openclaw, events, connector } = setUp();
+  // What OpenClaw answers for every group when `session.groupScope` is `main`.
+  openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: "agent:main:main" });
+  const chats = [chat, { id: "c-2", group: true, name: "Work" }];
+  for (const c of chats) await connector.serve("prompt", { ...prompt(`m-${c.id}`, "hello"), chat: c });
+  for (const c of chats) {
+    await connector.serve("control", { request: `r-${c.id}`, by: alice, action: { type: "new_session", chat: c } });
+    openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
+  }
+  assert.deepEqual(
+    events.filter((e) => e.type === "session" && e.state === "running").map((e) => [e.chat, e.session]),
+    [["c-1", "agent:main:main#2"], ["c-2", "agent:main:main#3"]],
+  );
+});
+
 test("a run that fails ends its turn as cancelled", async () => {
   const { openclaw, events, connector } = setUp();
   await connector.serve("prompt", prompt("m-1", "hello"));

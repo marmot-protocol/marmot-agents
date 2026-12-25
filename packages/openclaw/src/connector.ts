@@ -308,6 +308,7 @@ class Chat {
 export class Connector {
   private readonly chats = new Map<string, Chat>();
   private readonly options: ConnectorOptions;
+  /** How many sessions each session key has named. Every chat's translator counts in this one map. */
   private readonly generations: Map<string, number>;
   /** Approvals and questions that wait, by item. */
   private readonly asking = new Map<string, Asking>();
@@ -896,15 +897,11 @@ export class Connector {
    * keeps the notices it makes, and `settle` names a request the first fitting event settles.
    */
   private feed(chat: Chat, line: Line, from: string | null = null, hold: AgentEvent[] | null = null, settle: Settle | null = null): void {
-    this.dispatch(chat, chat.translator.feed(line), from, hold, settle, line.run ?? null);
-    let changed = false;
-    for (const [key, n] of chat.translator.generations) {
-      if (this.generations.get(key) !== n) {
-        this.generations.set(key, n);
-        changed = true;
-      }
-    }
-    if (changed) this.options.saveGenerations?.([...this.generations]);
+    const before = new Map(this.generations);
+    const events = chat.translator.feed(line);
+    // Saved before the core hears of a new session, so a restart cannot give its name to another.
+    if ([...this.generations].some(([key, n]) => n !== before.get(key))) this.options.saveGenerations?.([...this.generations]);
+    this.dispatch(chat, events, from, hold, settle, line.run ?? null);
   }
 
   /**
