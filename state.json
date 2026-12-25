@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "state": "green",
-  "updated_at": "2026-12-17T13:50:27Z",
-  "reason": "canary verified a6216e058",
-  "run_url": "https://github.com/marmot-protocol/marmot-agents/actions/runs/50062961294"
+  "state": "red",
+  "updated_at": "2026-12-25T08:37:22Z",
+  "reason": "baseline canary 6570df2d0 also fails `CI / Rust tests (core)` locally (environmental or upstream breakage)",
+  "run_url": "https://github.com/marmot-protocol/marmot-agents/actions/runs/51755131484"
 }
