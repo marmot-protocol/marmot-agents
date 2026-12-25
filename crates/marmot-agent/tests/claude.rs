@@ -19,7 +19,7 @@
 mod common;
 mod model_double;
 
-use common::{Chat, TURN, World, files_sent, lines, within};
+use common::{Chat, TURN, World, files_sent, lines};
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::now;
 use marmot_agent::run::serve;
@@ -323,7 +323,7 @@ async fn end_to_end(model: &Model) {
     // 1. A command that needs approval, approved once and run.
     let asked = chat.say(&format!("{only} `touch marker.txt`")).await;
     let allowed = chat.approve("touch marker.txt").await;
-    within(TURN, || {
+    chat.within("marker.txt", || {
         work.path().join("marker.txt").exists().then_some(())
     })
     .await;
@@ -335,7 +335,7 @@ async fn end_to_end(model: &Model) {
 
     // 2. A turn interrupted while it waits for an approval, which then never runs.
     let asked = chat.say(&format!("{only} `touch never.txt`")).await;
-    within(TURN, || {
+    chat.within("waiting approval", || {
         chat.latest().into_iter().find(|(_, r)| {
             matches!(r.item.event.body(), Body::Approval(_))
                 && r.item.event.header().state == State::Waiting
@@ -376,7 +376,8 @@ async fn end_to_end(model: &Model) {
         .say(&format!("{only} `echo ran >> runs.txt && sleep 20`"))
         .await;
     chat.approve("echo ran >> runs.txt && sleep 20").await;
-    within(TURN, || (lines(&runs) > 0).then_some(())).await;
+    chat.within("line in runs.txt", || (lines(&runs) > 0).then_some(()))
+        .await;
     let cut_off = chat.turn_for(&asked).await;
     claude.kill().await.unwrap();
     println!("crashed mid-turn");
@@ -422,7 +423,8 @@ async fn end_to_end(model: &Model) {
     assert!(matches!(ended.item.event.body(), Body::Session(_)));
     let asked = chat.say(&format!("{only} `touch moved.txt`")).await;
     chat.approve("touch moved.txt").await;
-    within(TURN, || sub.join("moved.txt").exists().then_some(())).await;
+    chat.within("moved.txt", || sub.join("moved.txt").exists().then_some(()))
+        .await;
     let turn = chat.turn_for(&asked).await;
     let done = chat.turn_at(&turn, State::Done).await;
     let moved_to = done.item.event.header().session.clone().unwrap();

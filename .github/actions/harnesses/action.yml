@@ -18,21 +18,24 @@ runs:
       # The Codex scenario on the model double (crates/marmot-agent/tests/codex.rs) runs the real
       # `codex app-server`. To move to another release, change the version and the checksum
       # together: the checksum is the sha256 of the release's
-      # codex-x86_64-unknown-linux-musl.tar.gz. Codex runs commands in bubblewrap, which needs the
-      # user namespaces Ubuntu 24.04 keeps from unprivileged programs unless this is switched off.
+      # codex-package-x86_64-unknown-linux-musl.tar.gz. Codex runs commands in bubblewrap, which
+      # comes with the package and not with the program alone, and which needs the user namespaces
+      # Ubuntu 24.04 keeps from unprivileged programs unless this is switched off. The last line
+      # fails when Codex cannot sandbox a command: it runs an approved one again without the
+      # sandbox, but only if the first try failed within 150 ms (#491).
       shell: bash
       env:
         CODEX_VERSION: 0.171.0
-        CODEX_SHA256: 01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d
+        CODEX_SHA256: 8391d67757496bfd14893eca6cbf0c96994bf2627566ff1f018f70600c9ef6b3
       run: |
         set -euo pipefail
-        name="codex-x86_64-unknown-linux-musl"
+        name="codex-package-x86_64-unknown-linux-musl"
         curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
           --output "${RUNNER_TEMP}/${name}.tar.gz" \
           "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/${name}.tar.gz"
         echo "${CODEX_SHA256}  ${RUNNER_TEMP}/${name}.tar.gz" | sha256sum --check
         mkdir -p "${RUNNER_TEMP}/codex"
         tar -xzf "${RUNNER_TEMP}/${name}.tar.gz" -C "${RUNNER_TEMP}/codex"
-        mv "${RUNNER_TEMP}/codex/${name}" "${RUNNER_TEMP}/codex/codex"
-        echo "${RUNNER_TEMP}/codex" >> "${GITHUB_PATH}"
+        echo "${RUNNER_TEMP}/codex/bin" >> "${GITHUB_PATH}"
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        "${RUNNER_TEMP}/codex/bin/codex" sandbox -- true

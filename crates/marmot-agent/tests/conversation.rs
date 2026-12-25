@@ -233,6 +233,15 @@ fn sent(talk: &mut Conversation, chat: &str, event: AgentEvent, first: &str) -> 
     item
 }
 
+/// Sends an item for the direct chat, which MDK takes and says will be `named`: it may be out, and
+/// the core has yet to learn so.
+fn taken(talk: &mut Conversation, chat: &str, event: AgentEvent, named: EventKey) {
+    the_item(talk, |t| t.emitted(emitted(chat, event)));
+    let (token, _) = talk.next_send(&direct().group).unwrap();
+    talk.attempting(&token.send, 0);
+    assert!(talk.took(&token.send, named));
+}
+
 // ------------------------------------------------------------------------------ who answers
 
 // In a direct chat every message is for the agent, and the driver sees the core's ids, never a
@@ -2346,6 +2355,30 @@ fn a_send_keeps_its_place_until_it_goes() {
     );
     talk.sent(&ap, EventKey::from("e-ap2"));
     assert_eq!(queued(&talk), None);
+}
+
+// MDK names a send's event when it takes the send, and the chat can show the item before the core
+// learns that it went out. Whoever answers in between has answered that item (D-028, #491). The
+// event of a later version names no item, also while the core waits to learn that it went out.
+#[test]
+fn an_item_can_be_answered_before_the_core_learns_that_it_went_out() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let answer = |event, target| {
+        let choice = Asked::Choice {
+            choice: "allow".into(),
+        };
+        request(direct(), event, OWNER, Some(target), choice)
+    };
+    let ap = |state| event("ap", state, approval());
+    taken(&mut talk, &chat, ap(State::Waiting), "e-ap".into());
+    let acts = conversation(talk.saved().clone()).asked(answer("r1", "e-ap"));
+    assert!(matches!(acts.as_slice(), [Act::Answer(a)] if a.item == "ap".into()));
+
+    talk.sent("c-1/ap", "e-ap".into());
+    taken(&mut talk, &chat, ap(State::Done), "e-ap-2".into());
+    let (_, _, notice) = the_item(&mut talk, |t| t.asked(answer("r2", "e-ap-2")));
+    assert!(is_refused(&notice, "unknown_item"));
 }
 
 // A version that settles a request is queued with it: after a restart before it went out, it is
@@ -4747,7 +4780,8 @@ fn a_finished_subagent(talk: &mut Conversation, chat: &str, first: &str) {
 // Where a subagent's words go is chosen when they are first handed to MDK, and kept for every
 // later try under that token and for the receipt: MDK may already have taken them as a thread
 // message, and a try asking for a chat message would be refused (D-142). The `task` item aging
-// out of the core's records between the two tries changes nothing.
+// out of the core's records between the two tries changes nothing, also for a Stop that points at
+// the words before the core learns that they went out (D-149).
 #[test]
 fn a_subagents_words_keep_their_place_when_the_task_item_is_forgotten_between_tries() {
     let (mut talk, prompt) = started();
@@ -4758,6 +4792,7 @@ fn a_subagents_words_keep_their_place_when_the_task_item_is_forgotten_between_tr
     let (token, what) = talk.next_send(&group).unwrap();
     assert!(matches!(&what, Sending::Words { thread: Some(t), .. } if t.parent == Some(hex_id(1))));
     assert!(talk.attempting(&token.send, 100));
+    assert!(talk.took(&token.send, hex_id(2)));
 
     // Past what the core keeps of forgotten items too.
     finish_many(&mut talk, &chat, 5000);
@@ -4778,6 +4813,10 @@ fn a_subagents_words_keep_their_place_when_the_task_item_is_forgotten_between_tr
         Some(hex_id(1)),
         "still in its thread"
     );
+    let at = hex_id(2).0;
+    let acts = talk.asked(request(direct(), "r1", OWNER, Some(&at), Asked::Interrupt));
+    let (_, subagent) = interrupt_of(&acts);
+    assert_eq!(subagent.as_deref(), Some("task:s1"), "and a Stop there");
     talk.sent(&key, hex_id(2));
 
     // The receipt keeps the place too: a later version is MDK's plain edit of a thread message.
@@ -4902,6 +4941,13 @@ fn a_stop_in_a_subagents_thread_names_that_subagent() {
         stop(&mut talk, "r3", Some(hex_id(3))),
         s2,
         "an item in its thread"
+    );
+    let fresh = of_subagent(event("cmd2", State::Running, command()), "task:s2");
+    taken(&mut talk, &chat, fresh, hex_id(5));
+    assert_eq!(
+        stop(&mut talk, "r7", Some(hex_id(5))),
+        s2,
+        "an item in its thread that the core does not know to have gone out"
     );
     let whole = (String::from("t1"), None);
     assert_eq!(stop(&mut talk, "r4", Some(hex_id(9))), whole, "the turn");

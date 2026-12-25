@@ -1820,8 +1820,9 @@ async fn an_item_whose_first_event_disappeared_goes_on_as_a_new_one() {
 }
 
 // A send MDK keeps queued, and has not yet taken into its engine, does not hold up the core: the
-// core asks after it again later, and meanwhile reads what the chat says and hands it on. Once
-// MDK takes the send, it goes out once.
+// core asks after it again later, and meanwhile reads what the chat says and hands it on, even an
+// answer to that very item, which the chat can show before the core learns that it went out
+// (#491). Once MDK takes the send, it goes out once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
@@ -1845,19 +1846,24 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
     world
         .marmot
         .faults
-        .push(Fault::Held(Duration::from_secs(8)));
+        .push(Fault::Held(Duration::from_secs(3600)));
     let emit = Emitted {
-        event: event("t", State::Done, turn()),
+        event: event("t", State::Waiting, approval()),
         chat: Some(id.clone()),
         prompts: Vec::new(),
         settles: Vec::new(),
     };
     events.send(emit).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let shown = || {
+        (chat.latest().into_iter()).find(|(_, r)| matches!(r.item.event.body(), Body::Approval(_)))
+    };
+    let (target, read) = within(20, shown).await;
     chat.say("meanwhile").await;
-    let prompts = || seen.lock().unwrap().prompts.clone();
-    within(4, || {
-        prompts().iter().any(|p| p == "meanwhile").then_some(())
+    chat.allow_once(&target, &read).await;
+    within(20, || {
+        let seen = seen.lock().unwrap();
+        let heard = seen.prompts.iter().any(|p| p == "meanwhile") && seen.answers == 1;
+        heard.then_some(())
     })
     .await;
     // The held send is `t`'s, first in the outbox; what the core queued after it may wait behind it.
@@ -1867,8 +1873,10 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
             .is_some_and(is_t),
         "still queued, and the one MDK holds"
     );
+    let (_, _, talk) = taken_up(&world);
+    let (token, _) = talk.next_send(&GroupKey(chat.hex.clone())).unwrap();
+    world.marmot.faults.engine_takes(&token.mdk);
     within(20, || (!t_queued()).then_some(())).await;
-    within(10, || (!versions(&chat, "t").is_empty()).then_some(())).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(versions(&chat, "t").len(), 1, "went out once");
     core.stop().await;
