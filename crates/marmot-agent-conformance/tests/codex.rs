@@ -2,13 +2,13 @@
 
 use marmot_agent_codex::{Codex, Setup};
 use marmot_agent_conformance::fake::{
-    Fake, Pending, Progress, Protocol, Replay, Tap, codex, injector,
+    Fake, Heard, Pending, Progress, Protocol, Replay, Tap, codex, injector,
 };
 use marmot_agent_conformance::faults::{self, Fault};
 use marmot_agent_conformance::run::{turn_ended, waiting};
 use marmot_agent_conformance::{Run, Subject, scenarios, subagents};
-use marmot_agent_driver::ChatId;
-use marmot_agent_events::State;
+use marmot_agent_driver::{Action, ChatId};
+use marmot_agent_events::{Body, State};
 use std::path::Path;
 
 /// The pipe between driver and harness holds this many bytes each way, so a long message is
@@ -127,6 +127,76 @@ subagent_scenarios!(
 async fn dies_at_every_step() {
     let found = scenarios::dies_at_every_step(OnFake::default).await;
     found.unwrap_or_else(|v| panic!("{v}"));
+}
+
+/// A run in which Codex compacts chat 1, which has had one turn: the compaction runs until the
+/// test ends it ([`codex::Store::compacted`]).
+async fn compacting(dropping: bool) -> Run<OnFake> {
+    let mut run = Run::start(OnFake::default()).await;
+    run.dropping = dropping;
+    let first = run.prompt("c-1", "hello").await.unwrap().unwrap();
+    run.wait("L2", "the first turn's end", |e| {
+        turn_ended(e) && e.prompts.contains(&first)
+    })
+    .await
+    .unwrap();
+    let session = run.check.session_of(&"c-1".into()).unwrap().as_str().into();
+    let compact = Action::Own {
+        session,
+        id: "compact".into(),
+    };
+    let (request, taken) = run.control("c-1", compact).await.unwrap();
+    taken.unwrap();
+    run.wait("L1", "the compaction", |e| e.settles.contains(&request))
+        .await
+        .unwrap();
+    run
+}
+
+/// How often Codex refused and took the prompt with `message`.
+fn copies(run: &Run<OnFake>, message: &str) -> (usize, usize) {
+    let token = format!(" {message} ");
+    let heard = run.subject.fake.heard();
+    let count = |wanted: bool| {
+        (heard.iter())
+            .filter(|h| matches!(h, Heard::Prompt { text, refused, .. } if text.contains(&token) && *refused == wanted))
+            .count()
+    };
+    (count(true), count(false))
+}
+
+// Codex takes no message while it compacts the chat. One sent then is refused, once, and gets a
+// turn of its own when the compaction has ended (#482).
+#[tokio::test]
+async fn a_message_sent_while_codex_compacts_gets_a_turn_of_its_own() {
+    for dropping in [false, true] {
+        let mut run = compacting(dropping).await;
+        let message = run.prompt("c-1", "and this").await.unwrap().unwrap();
+        run.checkpoint().await.unwrap();
+        assert_eq!(copies(&run, &message.0), (1, 0), "while it compacts");
+        run.subject.store.lock().unwrap().compacted.notify_one();
+        run.wait("L2", "the end of the message's own turn", |e| {
+            turn_ended(e) && e.prompts == [message.clone()]
+        })
+        .await
+        .unwrap();
+        run.end().await.unwrap();
+        assert_eq!(copies(&run, &message.0), (1, 1), "in the end");
+    }
+}
+
+// Codex dies while a message waits for the compaction to end: the chat is told, once (#482).
+#[tokio::test]
+async fn a_message_that_waits_when_codex_dies_is_reported() {
+    let mut run = compacting(false).await;
+    run.prompt("c-1", "and this").await.unwrap().unwrap();
+    run.checkpoint().await.unwrap();
+    run.kill("c-1");
+    run.end().await.unwrap();
+    let told = (run.seen.iter())
+        .filter(|e| matches!(e.event.body(), Body::Error(_)) && e.event.native().is_none())
+        .count();
+    assert_eq!(told, 1, "notices of a lost message");
 }
 
 fn recording(name: &str) -> String {

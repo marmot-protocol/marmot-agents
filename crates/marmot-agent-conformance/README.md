@@ -29,7 +29,7 @@ delivery. Attachments handed to a prompt and the context window's fill are cover
 | Fakes | `src/fake/codex.rs`, `acp.rs`, `pi.rs` | Each harness's own protocol, grown from the stand-ins the drivers' tests had |
 | Replay | `src/fake/replay.rs` | Plays a recording's native messages back to the driver |
 | Faults | `src/faults.rs` | A wrapper driver that breaks one property on purpose |
-| Fake tests | `tests/fake.rs` | What the checks rely on the fakes to report: refused prompt copies, deaths matched to their harness, a kill that ends a blocked harness |
+| Fake tests | `tests/fake.rs` | What the checks rely on the fakes to report: refused prompts and their copies, deaths matched to their harness, a kill that ends a blocked harness |
 | Native check | `src/native.rs` | D-007's check that every native message an event carries arrived unchanged; the translators' property test and the fuzz targets use it |
 | Translators' property | `tests/translators.rs` | Every built-in driver's translator over its recordings, changed at random (layer 6 of the plan) |
 
@@ -49,9 +49,9 @@ Checked here for drivers; each id is the plan's, so a search finds the property,
 | --- | --- | --- |
 | S1 | every step, and at the end | Each answer and control is settled at most once: by a refusal, or by one event of its own chat that is not a message. An event the driver made up, with no native message (D-059, point 3), such as an item it closes when the harness stops, settles nothing, unless it is an error settling it as failed. At the end every request the driver took is settled, unless the driver ended (the core then settles it). A request from before a restart is never settled after it |
 | S2 | after a stop | Every item of the chats whose harness stopped is closed, but the session's own item: a session outlives its harness (Pi's driver takes it up in a new Pi), and when a driver ends the core closes what is left (D-034) |
-| S4 | at each checkpoint | No prompt reaches the harness twice; a copy the harness refused, as when the session is busy, reached it all the same and counts |
+| S4 | at each checkpoint | Once the harness has taken a prompt, no copy of it reaches the harness; a copy it refuses, as when the session is busy, reached it all the same and counts. A prompt the harness refused, it does not have, so that one may reach it again (D-037) |
 | S5 | every step | Every event names its chat; a session, a turn and an item id stay with the chat they were first seen in; every chat mark in an event's text is its own chat's, and a turn names only its own chat's prompts; a request is settled only in its own chat; an answer reaches the harness in its own chat's session, with what was chosen (allowed or not, or the option's words); a file the agent asks to send is handed over for the chat whose harness asked, every mark in its path that chat's, and how it went reaches the harness in that chat's session, as the core gave it |
-| S11 | every request, and at each checkpoint | A request returns within the suite's patience, and when it has returned the harness has it, with the driver not polled again: a prompt or an answer taken was heard, or the chat's own harness read something after it was given and then died (a death before, or of another chat's harness, shows nothing); no line the harness reads is half a message; with waits dropped at every point, nothing is lost; an answer the harness can no longer read is not taken; a request refused never reaches the harness later |
+| S11 | every request, and at each checkpoint | A request returns within the suite's patience, and when it has returned the harness has it, with the driver not polled again: a prompt or an answer taken was heard, or the chat's own harness read something after it was given and then died (a death before, or of another chat's harness, shows nothing); no line the harness reads is half a message; with waits dropped at every point, nothing is lost; an answer the harness can no longer read is not taken; a request refused never reaches the harness later. A message that waits in the driver behind one the harness refused (D-218) is reported all the same: no scenario sends one |
 | S12 | before each prompt, and at each checkpoint | The harness takes up a session again only when the chat's last prompt named it, or when it was the chat's current session as that prompt was made (Pi restarting a chat's Pi), not a session an earlier prompt named, nor the session the resume itself made current; a named session is taken up; a prompt naming none stays in the chat's session |
 | S13 | every step | An item id, once closed, is not used again in its chat, and an id from before a restart is not used after it (a session's own item returns with its session); an item keeps its session |
 | SEQ | every step | `seq` rises within a session (D-059, point 4). Not in the plan's table |
@@ -123,7 +123,7 @@ with the same checks.
 
 | Fake | From | Shapes | What differs |
 | --- | --- | --- | --- |
-| Codex | the stand-in in `crates/marmot-agent-codex/tests/driver.rs` | threads, turns, `commandExecution`, approvals, `requestUserInput`, the driver's `send_file` dynamic tool (`item/tool/call`, only on a thread started with it), steer, interrupt, settings, resume, subagents (`subAgentActivity`, `collabAgentToolCall`, `rootTurnId`; an interrupt leaves a turn's subagents running) | one process for every chat |
+| Codex | the stand-in in `crates/marmot-agent-codex/tests/driver.rs` | threads, turns, `commandExecution`, approvals, `requestUserInput`, the driver's `send_file` dynamic tool (`item/tool/call`, only on a thread started with it), steer, interrupt, settings, resume, a compaction (a turn of its own that refuses a steer and runs until the test ends it), subagents (`subAgentActivity`, `collabAgentToolCall`, `rootTurnId`; an interrupt leaves a turn's subagents running) | one process for every chat |
 | ACP | the agent in `crates/marmot-agent-acp/tests/driver.rs` | sessions, prompts, tool calls, `request_permission` (with `#twice`, two at once for one tool call; with `#garbled`, one naming no tool call), `elicitation/create` (with `#garbled`, a form at a web address), a turn that goes on without what the client refused, cancel, config options, MCP servers over HTTP (`src/fake/mcp.rs` is the client: `initialize`, `tools/list`, `tools/call`) | **OpenCode**: `session/resume`; one tool server of a name for every session in a folder, the last handed over, the calling session named in `_meta["ai.opencode/sessionID"]`. **Goose**: `session/load` with a replay, sessions numbered by day, `activeRunId`, and after a crash a run of its own until cancelled; servers kept per session, the caller named in `_meta["agent-session-id"]`. **Cursor**: `session/load`, no name, `cursor/update_todos` naming only its tool call; servers kept per session, the caller not named. **Antigravity**: `session/resume`, omits `mcpCapabilities` in `initialize` while keeping HTTP servers per session and naming the caller in `_meta["antigravity.google/conversation_id"]`, puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other` and string JSON-RPC ids. Each holds a cancelled turn open while its tool call is out. The driver is run with file sending switched on (`serve_files`, as `send_files = true` does) |
 | Pi | `crates/marmot-agent-pi/tests/fake_pi.py` | Pi's records, extension dialogs, the driver's `send_file` tool (only with the driver's extension loaded, asking in its dialog), steering, abort, a session's file written once it holds a message | one process per chat: the driver runs `src/fake/relay.py`, which connects its standard input and output to a socket the test serves, so each Pi is scripted in Rust |
 
@@ -236,10 +236,14 @@ Not covered yet, and why:
 - **Codex's greeting** (`Codex::connect`) still waits for `initialize` with no limit. It runs before the core's loop, at
   start. Not changed here.
 - **Pi's start** waits up to `STARTUP_LIMIT` (60 s, fixed), so a Pi that never answers `get_state` is not run: too slow.
-- **The harness's own actions** (compacting) and **group chats**. That Pi ends every compaction it
+- **The harness's own actions** (compacting), but for a message sent while Codex compacts and what becomes of it
+  when Codex dies (`tests/codex.rs`), and **group chats**. That Pi ends every compaction it
   starts with `compaction_end`, failed or not, before it responds, is read in `fixtures/recordings/pi/compact.jsonl`
   and Pi 1.6.0's `AgentSession.compact`, not shown by a fake; the Pi driver's own tests
   (`one_compaction_at_a_time_settled_by_its_own_end`) check what it does with both ends.
+- **A second message sent while Codex compacts.** It waits in the driver behind the refused one (D-218), so the
+  harness does not have it when the request returns, which S11 would report. The Codex driver's own test
+  (`a_prompt_does_not_overtake_one_codex_refused`) checks that it goes after the first.
 - **Goose, Cursor and Antigravity** run only the scenarios where they differ from OpenCode.
 
 ## Running it

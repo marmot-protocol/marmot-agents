@@ -8,6 +8,10 @@
 //! first. Interrupting a turn leaves its subagents running, and its wait for them is never ended.
 //! A word in the prompt asks for one ([`Spawn`]); what the subagent does is the prompt's other
 //! words, as for any turn.
+//!
+//! It compacts a thread as `fixtures/recordings/codex/compact.jsonl` shows: a turn of its own with
+//! one item. A real one takes seconds, so this one runs until the test ends it
+//! ([`Store::compacted`]). A message sent into it is refused, as Codex 0.180.0 was seen to do.
 
 use super::{Heard, Outbox, Protocol, Script, file_for, fresh};
 use serde_json::{Value, json};
@@ -20,6 +24,8 @@ use std::sync::{Arc, Mutex};
 pub struct Store {
     threads: HashSet<String>,
     send_file: HashSet<String>,
+    /// Notified by a test, it ends every compaction that runs.
+    pub compacted: Arc<tokio::sync::Notify>,
 }
 
 /// A shared store, for every process the fake starts.
@@ -33,6 +39,8 @@ struct Turn {
     steered: Vec<String>,
     /// The command it runs, if any.
     command: Option<String>,
+    /// The item of a turn that compacts the thread, and takes no message.
+    compaction: Option<String>,
     /// The item that waits for its subagents, while it does, and the subagents it waits for.
     wait: Option<String>,
     children: Vec<String>,
@@ -155,7 +163,12 @@ impl Codex {
             };
             out.say(Self::command(thread, &turn.id, item, "echo", done));
         }
-        if status == "completed" {
+        // An interrupted compaction leaves its item open, as Codex 0.180.0 was seen to do.
+        if status == "completed"
+            && let Some(item) = &turn.compaction
+        {
+            out.say(Self::compaction(thread, &turn.id, item, "item/completed"));
+        } else if status == "completed" {
             let mut text = format!("{words}: {}", turn.text);
             for more in &turn.steered {
                 text.push_str(" and ");
@@ -317,6 +330,7 @@ impl Codex {
             text: text.to_string(),
             steered: Vec::new(),
             command: None,
+            compaction: None,
             wait: None,
             children: Vec::new(),
         };
@@ -392,6 +406,30 @@ impl Codex {
             Script::Sleep => {}
             Script::Die => out.die(),
         }
+    }
+
+    fn compaction(thread: &str, turn: &str, item: &str, method: &str) -> Value {
+        json!({"method": method, "params": {"threadId": thread, "turnId": turn,
+            "item": {"type": "contextCompaction", "id": item}}})
+    }
+
+    /// Compacts the thread, in a turn that runs until it is ended.
+    fn compact(&mut self, thread: &str, out: &mut Outbox) {
+        let (turn, item) = (fresh("turn"), fresh("compaction"));
+        out.say(json!({"method": "turn/started",
+            "params": Self::turn_mark(thread, &turn, &turn, "inProgress")}));
+        out.say(Self::compaction(thread, &turn, &item, "item/started"));
+        let running = Turn {
+            id: turn.clone(),
+            root: turn,
+            text: String::new(),
+            steered: Vec::new(),
+            command: None,
+            compaction: Some(item),
+            wait: None,
+            children: Vec::new(),
+        };
+        self.threads.insert(thread.to_string(), Some(running));
     }
 
     fn refuse(id: &Value, out: &mut Outbox) {
@@ -532,7 +570,12 @@ impl Protocol for Codex {
                     .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
                     .unwrap_or(0);
                 let running = match self.threads.get_mut(&thread) {
-                    Some(Some(turn)) if params["expectedTurnId"] == turn.id.as_str() => Some(turn),
+                    Some(Some(turn))
+                        if params["expectedTurnId"] == turn.id.as_str()
+                            && turn.compaction.is_none() =>
+                    {
+                        Some(turn)
+                    }
                     _ => None,
                 };
                 heard.push(Heard::Prompt {
@@ -542,7 +585,7 @@ impl Protocol for Codex {
                     attachments,
                 });
                 let Some(turn) = running else {
-                    return Self::refuse(id, out); // no turn running, or another one
+                    return Self::refuse(id, out); // no turn running, another one, or a compaction
                 };
                 turn.steered.push(text);
                 out.reply(json!({"id": id, "result": {"turnId": turn.id}}));
@@ -558,6 +601,17 @@ impl Protocol for Codex {
                     what: "interrupt".into(),
                 });
                 self.finish(&thread, "stopped", "interrupted", out);
+            }
+            "thread/compact/start" => {
+                if !matches!(self.threads.get(&thread), Some(None)) {
+                    return Self::refuse(id, out);
+                }
+                out.reply(json!({"id": id, "result": {}}));
+                self.compact(&thread, out);
+                heard.push(Heard::Control {
+                    session: Some(thread),
+                    what: "compact".into(),
+                });
             }
             "thread/settings/update" => {
                 if !self.threads.contains_key(&thread) {
@@ -582,6 +636,20 @@ impl Protocol for Codex {
                 );
             }
             _ => {}
+        }
+    }
+
+    fn waker(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.store.lock().unwrap().compacted.clone())
+    }
+
+    fn woken(&mut self, out: &mut Outbox, _heard: &mut Vec<Heard>) {
+        let compacting: Vec<String> = (self.threads.iter())
+            .filter(|(_, turn)| turn.as_ref().is_some_and(|t| t.compaction.is_some()))
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for thread in compacting {
+            self.finish(&thread, "", "completed", out);
         }
     }
 }

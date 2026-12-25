@@ -244,7 +244,9 @@ pub trait Driver: Send {
     }
 
     /// Pass a message to the harness. During a turn the harness does with it what it does
-    /// natively, which [`Capabilities::mid_turn`] names (D-040).
+    /// natively, which [`Capabilities::mid_turn`] names (D-040). A driver may take a message to
+    /// hand over later when it has to go after one the harness refused, and then tells the chat if
+    /// it is lost (D-218).
     fn prompt(&mut self, prompt: Prompt) -> impl Future<Output = Result<(), Refusal>> + Send;
 
     /// Pass an answer to the request that is waiting for it.

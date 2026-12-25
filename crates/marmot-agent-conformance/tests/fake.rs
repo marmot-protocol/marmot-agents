@@ -101,6 +101,22 @@ fn refused(heard: &[Heard]) -> bool {
     (heard.iter()).any(|h| matches!(h, Heard::Prompt { refused: true, .. }))
 }
 
+// A prompt the harness refused, it does not have, so it may be sent again (D-037). Once it has
+// taken one, any copy counts against S4.
+#[test]
+fn a_prompt_may_come_again_only_after_a_refusal() {
+    let copy = |refused| Heard::Prompt {
+        session: "s".into(),
+        text: "<<c-1>> m-1 hello".into(),
+        refused,
+        attachments: 0,
+    };
+    assert!(!counted_twice(&[copy(true), copy(false)]));
+    for refused in [true, false] {
+        assert!(counted_twice(&[copy(true), copy(false), copy(refused)]));
+    }
+}
+
 // A copy of a prompt that an ACP agent refuses, because its session is busy, reached it all the
 // same, and S4 counts it.
 #[test]

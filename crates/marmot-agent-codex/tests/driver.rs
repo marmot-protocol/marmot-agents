@@ -4,7 +4,8 @@
 
 use marmot_agent_codex::{Codex, Sandbox, Setup};
 use marmot_agent_driver::{
-    Action, Answer, Chat, Control, Driver, Emitted, Given, Output, Person, Prompt, Reason, Refusal,
+    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Given, Output, Person, Prompt,
+    Reason, Refusal,
 };
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
@@ -55,6 +56,16 @@ impl Fake {
         assert_eq!(request["method"], method, "{request}");
         self.say(json!({"id": request["id"], "result": result}))
             .await;
+        request
+    }
+
+    /// Refuses the driver's next request, which must be `method`, as Codex 0.180.0 refuses a
+    /// message while it compacts the chat.
+    async fn refuse(&mut self, method: &str) -> Value {
+        let request = self.hear().await;
+        assert_eq!(request["method"], method, "{request}");
+        let error = json!({"code": -32600, "message": "cannot steer a compact turn"});
+        self.say(json!({"id": request["id"], "error": error})).await;
         request
     }
 }
@@ -109,7 +120,11 @@ fn prompt(message: &str, text: &str) -> Prompt {
 }
 
 fn turn(method: &str, status: &str) -> Value {
-    json!({"method": method, "params": {"threadId": "th1", "turn": {"id": "t1", "items": [], "status": status, "error": null}}})
+    turn_of("t1", method, status)
+}
+
+fn turn_of(turn: &str, method: &str, status: &str) -> Value {
+    json!({"method": method, "params": {"threadId": "th1", "turn": {"id": turn, "items": [], "status": status, "error": null}}})
 }
 
 /// Events until one matches, with that one last.
@@ -135,7 +150,12 @@ fn is_turn(state: State) -> impl Fn(&Emitted) -> bool {
 
 /// The driver and the stand-in, with a session started and a turn running for prompt `m-1`.
 async fn running() -> (Codex, Fake) {
-    let (mut codex, mut fake) = connect().await;
+    let (codex, fake) = connect().await;
+    running_on(codex, fake).await
+}
+
+/// The same, on a connection made already.
+async fn running_on(mut codex: Codex, mut fake: Fake) -> (Codex, Fake) {
     let driver = tokio::spawn(async move {
         codex.prompt(prompt("m-1", "hello")).await.unwrap();
         codex
@@ -505,22 +525,242 @@ async fn a_setting_is_settled_by_the_edit_that_shows_its_value() {
     assert_eq!(model.value.as_deref(), Some("m2"));
 }
 
-// A prompt joins a turn only if Codex takes it.
+// -- a message Codex does not take into the running turn (#482)
+
+/// The message a `turn/start` or `turn/steer` the driver wrote carries.
+fn said(request: &Value) -> (&str, &str) {
+    let text = &request["params"]["input"][0]["text"];
+    (
+        request["method"].as_str().unwrap_or_default(),
+        text.as_str().unwrap_or_default(),
+    )
+}
+
+/// What the driver itself told the chat of messages that were lost: errors with nothing of
+/// Codex's in them.
+fn told(events: &[Emitted]) -> Vec<&str> {
+    (events.iter())
+        .filter(|e| matches!(e.event.body(), Body::Error(_)) && e.event.native().is_none())
+        .map(|e| e.event.header().text.as_str())
+        .collect()
+}
+
+const LOST: &str = "A message was not passed to the agent. It is not sent again.";
+const PERHAPS_LOST: &str = "A message may not have been passed to the agent. It is not sent again.";
+
+// Codex refuses a message while it compacts the chat, and when the turn has ended and the driver
+// has yet to read so. Either way the message is not counted in that turn, is not sent again while
+// that turn runs, and gets a turn of its own once it has ended.
 #[tokio::test]
-async fn a_prompt_codex_refuses_to_add_to_a_turn_is_not_counted_in_it() {
-    let (mut codex, mut fake) = running().await;
-    let driver = tokio::spawn(async move {
+async fn a_prompt_codex_refuses_to_add_to_a_turn_gets_one_of_its_own() {
+    for ended_first in [false, true] {
+        let (mut codex, mut fake) = running().await;
         codex.prompt(prompt("m-2", "and this")).await.unwrap();
+        if ended_first {
+            fake.say(turn("turn/completed", "completed")).await;
+            fake.refuse("turn/steer").await;
+        } else {
+            fake.refuse("turn/steer").await;
+            let (early, _) = read_so_far(&mut codex, &mut fake).await;
+            assert!(early.is_empty(), "sent while the turn runs: {early:?}");
+            fake.say(turn("turn/completed", "completed")).await;
+        }
+        let (written, events) = read_so_far(&mut codex, &mut fake).await;
+        let ended = events.iter().find(|e| is_turn(State::Done)(e)).unwrap();
+        assert_eq!(ended.prompts, ["m-1".into()], "ended first: {ended_first}");
+        assert_eq!(
+            written.iter().map(said).collect::<Vec<_>>(),
+            [("turn/start", "and this")],
+            "ended first: {ended_first}"
+        );
+        fake.say(json!({"id": written[0]["id"], "result": {"turn": {"id": "t2"}}}))
+            .await;
+        fake.say(turn_of("t2", "turn/started", "inProgress")).await;
+        fake.say(turn_of("t2", "turn/completed", "completed")).await;
+        let events = until(&mut codex, is_turn(State::Done)).await;
+        assert_eq!(events.last().unwrap().prompts, ["m-2".into()]);
+        assert!(told(&events).is_empty(), "it was not lost");
+    }
+}
+
+// Only an error is a refusal. A reply that names its error as null next to its result took the
+// message, which is then not sent a second time (D-037).
+#[tokio::test]
+async fn a_prompt_codex_took_is_not_sent_again_over_a_null_error() {
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "and this")).await.unwrap();
+    let steer = fake.hear().await;
+    fake.say(json!({"id": steer["id"], "result": {"turnId": "t1"}, "error": null}))
+        .await;
+    fake.say(turn("turn/completed", "completed")).await;
+    let (written, events) = read_so_far(&mut codex, &mut fake).await;
+    assert!(written.is_empty(), "sent twice: {written:?}");
+    let ended = events.iter().find(|e| is_turn(State::Done)(e)).unwrap();
+    assert_eq!(ended.prompts, ["m-1".into(), "m-2".into()]);
+}
+
+// Messages keep their order: one sent after a message Codex refused goes after it, into the turn
+// that message starts. Until Codex has said whether it took the first, the second is not sent.
+#[tokio::test]
+async fn a_prompt_does_not_overtake_one_codex_refused() {
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "second")).await.unwrap();
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m-3", "third")).await.unwrap();
         codex
     });
-    let steer = fake.hear().await;
-    assert_eq!(steer["method"], "turn/steer");
+    fake.refuse("turn/steer").await;
     let mut codex = driver.await.unwrap();
+    let (early, _) = read_so_far(&mut codex, &mut fake).await;
+    assert!(early.is_empty(), "sent while the turn runs: {early:?}");
     fake.say(turn("turn/completed", "completed")).await;
-    fake.say(json!({"id": steer["id"], "error": {"code": -32600, "message": "no active turn"}}))
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert_eq!(
+        written.iter().map(said).collect::<Vec<_>>(),
+        [("turn/start", "second")],
+        "the first one's turn starts before the next is sent"
+    );
+    fake.say(json!({"id": written[0]["id"], "result": {"turn": {"id": "t2"}}}))
         .await;
+    fake.say(turn_of("t2", "turn/started", "inProgress")).await;
+    let (written, _) = read_so_far(&mut codex, &mut fake).await;
+    assert_eq!(
+        written.iter().map(said).collect::<Vec<_>>(),
+        [("turn/steer", "third")]
+    );
+    fake.say(json!({"id": written[0]["id"], "result": {"turnId": "t2"}}))
+        .await;
+    fake.say(turn_of("t2", "turn/completed", "completed")).await;
     let events = until(&mut codex, is_turn(State::Done)).await;
-    assert_eq!(events.last().unwrap().prompts, ["m-1".into()]);
+    assert_eq!(events.last().unwrap().prompts, ["m-2".into(), "m-3".into()]);
+}
+
+// A message Codex can never take is refused at once behind one that waits too. Kept, it would never
+// be sent, and neither would anything after it.
+#[tokio::test]
+async fn a_prompt_codex_cannot_take_is_refused_while_another_waits() {
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "and this")).await.unwrap();
+    fake.refuse("turn/steer").await;
+    let mut file = prompt("m-3", "read this");
+    file.attachments.push(Attachment {
+        name: "a.pdf".into(),
+        media_type: "application/pdf".into(),
+        path: "/files/a.pdf".into(),
+    });
+    let refused = codex.prompt(file).await.unwrap_err();
+    assert_eq!(refused.reason, Reason::NotSupported);
+}
+
+// A Stop names one turn, and a waiting message is not part of it: the message still gets a turn of
+// its own (D-218). Nor does the Stop wait for Codex to say whether it takes the message.
+#[tokio::test]
+async fn a_stop_leaves_a_waiting_prompt_its_turn() {
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "and this")).await.unwrap();
+    codex.control(stop_t1()).await.unwrap();
+    fake.refuse("turn/steer").await;
+    fake.answer("turn/interrupt", json!({})).await;
+    fake.say(turn("turn/completed", "interrupted")).await;
+    let (written, events) = read_so_far(&mut codex, &mut fake).await;
+    let stopped = events.iter().find(|e| settles_r1(e)).unwrap();
+    assert_eq!(stopped.event.header().state, State::Cancelled);
+    assert_eq!(
+        written.iter().map(said).collect::<Vec<_>>(),
+        [("turn/start", "and this")]
+    );
+}
+
+// A session is replaced only when it is idle (D-060), and with a message on its way it is not: a
+// new session asked for after the turn that refused the message has ended is refused as busy.
+#[tokio::test]
+async fn a_new_session_is_refused_while_a_prompt_waits() {
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "and this")).await.unwrap();
+    fake.say(turn("turn/completed", "completed")).await;
+    until(&mut codex, is_turn(State::Done)).await;
+    let driver = tokio::spawn(async move {
+        let fresh = new_session_of("c-1", Some("th1"), "r-1");
+        (codex.control(fresh).await, codex)
+    });
+    fake.refuse("turn/steer").await;
+    let start = fake
+        .answer("turn/start", json!({"turn": {"id": "t2"}}))
+        .await;
+    assert_eq!(start["params"]["threadId"], "th1");
+    fake.say(turn_of("t2", "turn/started", "inProgress")).await;
+    let (asked, _codex) = driver.await.unwrap();
+    assert_eq!(asked.unwrap_err().reason, Reason::Busy);
+}
+
+// A message Codex will not start a turn for either has had its second try: the chat is told, once,
+// and it is not sent again.
+#[tokio::test]
+async fn a_prompt_codex_starts_no_turn_for_is_reported() {
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "and this")).await.unwrap();
+    fake.refuse("turn/steer").await;
+    fake.say(turn("turn/completed", "completed")).await;
+    let (written, events) = read_so_far(&mut codex, &mut fake).await;
+    assert_eq!(said(&written[0]), ("turn/start", "and this"));
+    assert!(told(&events).is_empty(), "it is not lost yet");
+    fake.say(json!({"id": written[0]["id"], "error": {"code": -32603, "message": "no"}}))
+        .await;
+    let (written, events) = read_so_far(&mut codex, &mut fake).await;
+    assert_eq!(told(&events), [LOST]);
+    assert!(written.is_empty(), "sent again: {written:?}");
+}
+
+/// Codex goes, and every event the driver still hands over.
+async fn gone(mut codex: Codex, mut fake: Fake) -> Vec<Emitted> {
+    fake.to_driver.shutdown().await.unwrap(); // Codex's output ends
+    let mut rest = Vec::new();
+    while let Some(output) = codex.next_event().await {
+        rest.extend(output.into_event());
+    }
+    rest
+}
+
+// When Codex goes, the chat is told of each message it had not started on, once, and another chat is
+// not. One that waited was not passed on. One that was written to Codex may have been: its turn has
+// not started, or Codex has not said whether it takes it (D-129). A message of a turn that ran is
+// not among them: that turn is shown interrupted.
+#[tokio::test]
+async fn prompts_codex_had_not_started_on_are_reported_when_it_goes() {
+    // `m-2` was refused, and `m-3` waits behind it.
+    let (mut codex, mut fake) = running().await;
+    codex.prompt(prompt("m-2", "second")).await.unwrap();
+    fake.refuse("turn/steer").await;
+    codex.prompt(prompt("m-3", "third")).await.unwrap();
+    assert_eq!(told(&gone(codex, fake).await), [LOST, LOST]);
+
+    // Whether Codex took `m-2` into the turn is not known.
+    let (codex, mut fake) = running().await;
+    let mut codex = idle(codex, &mut fake, "c-2", "th2").await;
+    codex.prompt(prompt("m-2", "second")).await.unwrap();
+    assert_eq!(told(&gone(codex, fake).await), [PERHAPS_LOST]);
+
+    // Codex took `m-1`, and its turn has not started.
+    let (codex, mut fake) = connect().await;
+    let mut codex = idle(codex, &mut fake, "c-2", "th2").await;
+    let driver = tokio::spawn(async move {
+        codex.prompt(prompt("m-1", "hello")).await.unwrap();
+        codex
+    });
+    fake.answer("thread/start", json!({"thread": {"id": "th1"}}))
+        .await;
+    fake.answer("turn/start", json!({"turn": {"id": "t1"}}))
+        .await;
+    let mut codex = driver.await.unwrap();
+    // Nor is one told twice: Codex goes while `m-2` waits for that turn, so `m-2` is refused, and
+    // the core tells the chat of it.
+    fake.to_driver.shutdown().await.unwrap();
+    let refused = codex.prompt(prompt("m-2", "second")).await.unwrap_err();
+    assert_eq!(refused.reason, Reason::Failed);
+    assert_eq!(told(&gone(codex, fake).await), [PERHAPS_LOST]);
+
+    let (codex, fake) = running().await;
+    assert!(told(&gone(codex, fake).await).is_empty());
 }
 
 // A turn that ends before Codex handles the interrupt settles it; Codex's later refusal does not
@@ -735,7 +975,8 @@ async fn an_answer_codex_never_received_is_not_shown_as_given() {
     never_received(ON_FLUSH).await;
 }
 
-async fn never_received(failure: u8) {
+/// A connection whose writer fails once the test says how.
+async fn breakable() -> (Codex, Fake, std::sync::Arc<std::sync::atomic::AtomicU8>) {
     let (driver_side, fake_side) = duplex(1 << 16);
     let (from_driver, to_driver) = tokio::io::split(fake_side);
     let (driver_reads, driver_writes) = tokio::io::split(driver_side);
@@ -757,17 +998,30 @@ async fn never_received(failure: u8) {
     let hello = fake.receive().await;
     fake.say(json!({"id": hello["id"], "result": {"userAgent": "codex_cli_rs/0.169.0"}}))
         .await;
-    let mut codex = codex.await.unwrap().unwrap();
-    let driver = tokio::spawn(async move {
-        codex.prompt(prompt("m-1", "hello")).await.unwrap();
-        codex
-    });
-    fake.answer("thread/start", json!({"thread": {"id": "th1"}}))
-        .await;
-    fake.answer("turn/start", json!({"turn": {"id": "t1"}}))
-        .await;
-    let mut codex = driver.await.unwrap();
-    fake.say(turn("turn/started", "inProgress")).await;
+    (codex.await.unwrap().unwrap(), fake, broken)
+}
+
+// A message that waited is written once its turn may start. If Codex goes just then, the chat is
+// told what is known: the message was not passed on when its line could not be written, and may
+// have been when the line was written and only flushing it failed (D-129).
+#[tokio::test]
+async fn a_waiting_prompt_written_as_codex_goes_may_have_reached_it() {
+    for (failure, first) in [(ON_WRITE, LOST), (ON_FLUSH, PERHAPS_LOST)] {
+        let (codex, fake, broken) = breakable().await;
+        let (mut codex, mut fake) = running_on(codex, fake).await;
+        codex.prompt(prompt("m-2", "second")).await.unwrap();
+        fake.refuse("turn/steer").await;
+        codex.prompt(prompt("m-3", "third")).await.unwrap();
+        fake.say(turn("turn/completed", "completed")).await;
+        until(&mut codex, is_turn(State::Done)).await; // `m-2` is written after this
+        broken.store(failure, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(told(&gone(codex, fake).await), [first, LOST]);
+    }
+}
+
+async fn never_received(failure: u8) {
+    let (codex, fake, broken) = breakable().await;
+    let (mut codex, mut fake) = running_on(codex, fake).await;
     fake.say(json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1", "itemId": "c", "command": "ls"}})).await;
     let asked = until(&mut codex, |e| matches!(e.event.body(), Body::Approval(_))).await;
     let item = asked.last().unwrap().event.header().item.clone();

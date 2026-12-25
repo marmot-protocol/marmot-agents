@@ -91,8 +91,8 @@ pub enum Heard {
         folder: Option<String>,
     },
     /// A prompt's text, in a session: a new turn, or one added to a running turn. `refused` when
-    /// the harness turned it away, as when the session is busy: it reached the harness all the
-    /// same, so a copy refused still counts against S4.
+    /// the harness turned it away, as when the session is busy. S4 counts such a copy when it
+    /// comes after one the harness took.
     Prompt {
         session: String,
         text: String,
@@ -113,7 +113,7 @@ pub enum Heard {
         sent: bool,
         text: String,
     },
-    /// A control: `interrupt`, `new_session` or `set`.
+    /// A control: `interrupt`, `new_session`, `set` or `compact`.
     Control {
         session: Option<String>,
         what: String,

@@ -58,14 +58,14 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | S1 | Every answer and control is settled exactly once: by the event that shows its effect, by a refusal, by the core's `no_effect` net, or as failed when the driver or core stops | D-028, D-070, D-087 |
 | S2 | No item is left open after the driver stops or the core restarts | D-058, D-070 |
 | S3 | An item's versions rise by one, and every later version is an edit of its first event; MDK reads each one | D-025, D-112 |
-| S4 | A prompt reaches the harness at most once, across any crash | D-037, D-070 |
+| S4 | A prompt reaches the harness at most once, across any crash, unless the harness refused it | D-037, D-070 |
 | S5 | An event, an answer or a file reaches only the chat it belongs to | D-060 |
 | S6 | Nobody prompts, approves or sets something without the right to, in any form the harness reads | D-010, D-032, D-047, D-084 |
 | S7 | Nothing sent is over 64 KB, and only the core cuts | D-026, D-057 |
 | S8 | No log, debug output or recording holds message text, model output, keys, identifiers or paths | D-071 |
 | S9 | No file outside the allowed folders is ever read or sent | D-090 |
 | S10 | Catch-up delivers every message once, in storage order, with no gaps | D-037 |
-| S11 | A request is handed to the harness before the driver returns, and dropping a wait never loses or halves anything | D-066 |
+| S11 | A request is handed to the harness before the driver returns, but for a message that waits behind one Codex refused, and dropping a wait never loses or halves anything | D-066, D-218 |
 | S12 | A prompt names a session only to resume it, never an ended one | D-065 |
 | S13 | Item ids never repeat for a chat, across sessions and restarts | D-059 |
 | S14 | A subagent's item is in its thread, under its `task` item sent before it. It is in the main chat only when that `task` item never went out to that chat, or MDK reports the thread gone. The place a send took is kept for every retry under its token and every later version: an edit never moves it | D-121, D-133, D-142 |
