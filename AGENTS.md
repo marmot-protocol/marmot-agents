@@ -192,6 +192,8 @@ Those are things to preserve, not rules to copy.
   ([D-114](docs/decisions.md#d-114-a-current-state-page-sits-beside-this-record-and-every-new-decision-updates-it)).
 - **Never change the meaning of an old entry.** Add a new one and mark the old one as replaced.
 - **When a question is settled, move it** from `docs/open-questions.md` to `docs/decisions.md`.
+- **When a decision turns a pull request down, name it** in [`.agents/pr-triage.md`](.agents/pr-triage.md) too, so
+  that the next one like it gets the same answer.
 - **Every design page states its status** at the top: what on it is decided and what is a proposal. Keep that
   line true.
 - **Work items are GitHub issues**, not files. The wiki is not used
