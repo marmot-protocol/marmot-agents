@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Always-on revert-only Bisect Agent for marmot-protocol/marmot-agents (D-168, #222).
 
-Watches completed `.github/workflows/canary.yml` runs on `master`, classifies failures into
+Watches completed `.github/workflows/canary.yml` runs on `master`, those of this repository that
+were started by the schedule or by hand, classifies failures into
 four buckets (`infra`, `known_flake`, `suspected_race`, `deterministic_regression`),
 bisects deterministic regressions over `canary..tip` by exporting each commit via
 `git archive` and running checks inside a `bwrap` (bubblewrap) read-only-root + PID/IPC/mount
@@ -43,6 +44,8 @@ import flake_report  # noqa: E402
 
 DEFAULT_REPO = "marmot-protocol/marmot-agents"
 CANARY_WORKFLOW = "canary.yml"
+# Its triggers: the schedule, and by hand, which is also how this agent starts a run.
+CANARY_EVENTS = {"schedule", "workflow_dispatch"}
 CANARY_ISSUE_TITLE = "Canary: full gate failed"
 FLAKE_ISSUE_LABEL = "flaky-tracker"
 FLAKE_ISSUE_AUTHOR = "github-actions[bot]"
@@ -435,20 +438,25 @@ class GitHubClient:
             check=check,
         )
 
-    def iter_completed_canary_runs(self, per_page: int = 30, max_pages: int = 10) -> Iterator[RunInfo]:
-        """Yield completed canary.yml runs on master newest-first across pages."""
+    def iter_completed_canary_runs(
+        self, per_page: int = 30, max_pages: int = 10, status: str = "completed"
+    ) -> Iterator[RunInfo]:
+        """Yield canary's own completed runs on master newest-first across pages: those of this
+        repository that were started by the schedule or by hand. GitHub's `status` takes a conclusion too."""
         for page in range(1, max_pages + 1):
             out = self._gh(
                 [
                     "api",
                     f"repos/{self.repo}/actions/workflows/{CANARY_WORKFLOW}/runs"
-                    f"?branch=master&status=completed&per_page={per_page}&page={page}",
+                    f"?branch=master&status={status}&per_page={per_page}&page={page}",
                 ]
             ).stdout
             runs = json.loads(out).get("workflow_runs", [])
             if not runs:
                 return
             for r in runs:
+                if r.get("event") not in CANARY_EVENTS or not flake_report.is_trusted_run(r, self.repo):
+                    continue
                 conclusion = r.get("conclusion") or ""
                 if conclusion in {"success", "failure", "timed_out"}:
                     yield RunInfo(
@@ -465,22 +473,8 @@ class GitHubClient:
         hidden behind >300 retry-cap skip runs."""
         best: Optional[RunInfo] = None
         for status in ("failure", "timed_out"):
-            out = self._gh(
-                [
-                    "api",
-                    f"repos/{self.repo}/actions/workflows/{CANARY_WORKFLOW}/runs"
-                    f"?branch=master&status={status}&per_page=10",
-                ]
-            ).stdout
-            for r in json.loads(out).get("workflow_runs", []):
-                conclusion = r.get("conclusion") or ""
-                if conclusion in {"failure", "timed_out"}:
-                    cand = RunInfo(
-                        run_id=int(r["id"]),
-                        head_sha=validate_sha(r["head_sha"]),
-                        conclusion=conclusion,
-                        html_url=str(r.get("html_url") or ""),
-                    )
+            for cand in self.iter_completed_canary_runs(status=status):
+                if cand.conclusion in {"failure", "timed_out"}:
                     if best is None or cand.run_id > best.run_id:
                         best = cand
                     break
@@ -1512,8 +1506,8 @@ class BisectAgent:
         """Find the newest non-skipped completed canary run (walking past skipped successes).
 
         Falls back to a direct `status=failure` query if the paginated window contains only
-        unverified skipped `success` runs so an unresolved failure is never hidden even after
-        weeks of hourly retry-cap skips. Returns `(run_info, saw_any_run)`.
+        unverified skipped `success` runs, or none of canary's own, so an unresolved failure is
+        never hidden even after weeks of hourly retry-cap skips. Returns `(run_info, saw_any_run)`.
         """
         saw_any = False
         for run in self.gh.iter_completed_canary_runs():
@@ -1525,10 +1519,9 @@ class BisectAgent:
                     continue
                 return run, True
             return run, True
-        if saw_any:
-            fallback_fail = self.gh.latest_failed_canary_run()
-            if fallback_fail is not None and not self._is_ancestor(fallback_fail.head_sha, canary_sha):
-                return fallback_fail, True
+        fallback_fail = self.gh.latest_failed_canary_run()
+        if fallback_fail is not None and not self._is_ancestor(fallback_fail.head_sha, canary_sha):
+            return fallback_fail, True
         return None, saw_any
 
     def run_once(self) -> AgentResult:

@@ -20,6 +20,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from urllib.parse import parse_qsl
 from xml.sax.saxutils import quoteattr
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -43,6 +44,21 @@ def _git(cwd: Path, *args: str) -> str:
         check=True,
     )
     return proc.stdout.strip()
+
+
+def _canary_run(run_id: int, sha: str, conclusion: str, **other) -> dict:
+    """One of canary's own runs as GitHub lists it; `other` replaces fields of it."""
+    here = {"id": 42, "full_name": "marmot-protocol/marmot-agents", "fork": False}
+    return {
+        "id": run_id,
+        "head_sha": sha,
+        "event": "schedule",
+        "conclusion": conclusion,
+        "html_url": f"https://github.com/marmot-protocol/marmot-agents/actions/runs/{run_id}",
+        "head_repository": here,
+        "repository": here,
+        **other,
+    }
 
 
 class FakeGitHub:
@@ -161,7 +177,6 @@ class FakeGh:
         self.runs: list[dict] = []  # newest first, as GitHub lists them
         # What GitHub answers for each path; a path it does not know is a 404, which `gh` ends with 1.
         self.api: dict = {
-            "actions/workflows/canary.yml/runs": {"workflow_runs": self.runs},
             "issues": [self.tracker, canary_issue],
             "pulls": [],
         }
@@ -172,15 +187,7 @@ class FakeGh:
     def canary_fails(self, run_id: int, sha: str, failed: dict[str, list[str] | str], artifact_id: int = 7000) -> None:
         """Add a failed run. Each failed job comes with the tests its JUnit results name, or with its log
         when it left no results."""
-        here = {"id": 42, "full_name": self.repo, "fork": False}
-        run = {
-            "id": run_id,
-            "head_sha": sha,
-            "conclusion": "failure",
-            "html_url": f"https://github.com/{self.repo}/actions/runs/{run_id}",
-            "head_repository": here,
-            "repository": here,
-        }
+        run = _canary_run(run_id, sha, "failure")
         jobs, artifacts = [], []
         # The gate fails with every inner job.
         for n, (name, result) in enumerate({**failed, "CI passed": "a job this gate needs failed"}.items()):
@@ -200,6 +207,12 @@ class FakeGh:
         self.api[f"actions/runs/{run_id}/jobs"] = {"jobs": jobs}
         self.api[f"actions/runs/{run_id}/artifacts"] = {"artifacts": artifacts}
 
+    def list_runs(self, branch: str, status: str, per_page: str, page: str = "1") -> dict:
+        """One page of the runs with this status or conclusion."""
+        found = [run for run in self.runs if status in ("completed", run["conclusion"])]
+        start = (int(page) - 1) * int(per_page)
+        return {"workflow_runs": found[start : start + int(per_page)]}
+
     def upload(self, artifact_id: int, tests: list[str]) -> int:
         """The JUnit results of one job, which name the tests that failed; returns their size."""
         cases = "".join(
@@ -218,8 +231,11 @@ class FakeGh:
         if self.refused and " ".join(args).startswith(self.refused):
             out = None
         elif args[0] == "api":
-            path = next(a for a in args if a.startswith("repos/")).split("?")[0]
-            out = self.api.get(path.removeprefix(f"repos/{self.repo}/"))
+            path, _, query = next(a for a in args if a.startswith("repos/")).partition("?")
+            if path.endswith("/canary.yml/runs"):
+                out = self.list_runs(**dict(parse_qsl(query)))
+            else:
+                out = self.api.get(path.removeprefix(f"repos/{self.repo}/"))
         elif args[:2] == ["issue", "list"]:
             out = [i for i in self.api["issues"] if i["title"] in args[args.index("--search") + 1]]
         elif args[:2] == ["issue", "comment"]:
@@ -335,6 +351,11 @@ class UnitParsingTests(unittest.TestCase):
         missing = sorted(j for j in ci_jobs if j not in ba.PURE_WRAPPER_JOBS and j not in ba.JOB_SPECS)
         self.assertEqual(missing, [], f"ci.yml jobs missing from bisect_agent.JOB_SPECS: {missing}")
 
+    def test_canary_events_are_the_triggers_of_canary_yml(self):
+        canary_yml = Path(__file__).resolve().parents[2] / ".github/workflows/canary.yml"
+        workflow, _ = fr._block(fr._lines(canary_yml.read_text(encoding="utf-8")), 0, 0)
+        self.assertEqual(set(workflow["on"]), ba.CANARY_EVENTS)
+
     def test_simulator_spec_compiles_before_timed_run(self):
         cmd = ba.JOB_SPECS["Simulator"].command
         self.assertIn("--no-run &&", cmd)
@@ -364,6 +385,48 @@ class UnitParsingTests(unittest.TestCase):
         })
         self.assertEqual(p_pend["checks"], "pending")
         self.assertFalse(p_pend["auto_merge"])
+
+
+class CanarysOwnRunsTests(unittest.TestCase):
+    """The real GitHubClient reads only the runs of this repository that were started by the schedule or by hand."""
+
+    elsewhere = {"id": 43, "full_name": "somebody/marmot-agents", "fork": True}
+
+    def _clients(self) -> dict[str, ba.GitHubClient]:
+        """For each kind of other run, a client whose list starts with 40 that failed and 40 that timed out, more
+        than a page of each, before canary's own."""
+        clients, sha = {}, "a" * 40
+        for kind, other in (
+            ("a run of another repository", {"head_repository": self.elsewhere}),
+            ("a run started by something else", {"event": "push"}),
+        ):
+            gh = FakeGh([])
+            gh.runs += [_canary_run(200 - n, sha, ("failure", "timed_out")[n % 2], **other) for n in range(80)]
+            gh.runs += [
+                _canary_run(3, sha, "success"),
+                _canary_run(2, sha, "timed_out", event="workflow_dispatch"),
+                _canary_run(1, sha, "failure"),
+            ]
+            clients[kind] = ba.GitHubClient(gh.repo, run_fn=gh)
+        return clients
+
+    def test_completed_runs_are_canarys_own(self):
+        for kind, client in self._clients().items():
+            with self.subTest(kind):
+                self.assertEqual([run.run_id for run in client.iter_completed_canary_runs()], [3, 2, 1])
+
+    def test_the_latest_failed_run_is_canarys_own(self):
+        for kind, client in self._clients().items():
+            with self.subTest(kind):
+                self.assertEqual(client.latest_failed_canary_run().run_id, 2)
+
+    def test_a_run_of_another_repository_names_no_failed_tests(self):
+        gh = FakeGh([])
+        gh.canary_fails(1, "a" * 40, {RUST_JOB: [CODEX_TEST]})
+        client = ba.GitHubClient(gh.repo, run_fn=gh)
+        self.assertEqual([job.failed_tests for job in client.failed_jobs_for_run(1)], [[CODEX_TEST]])
+        gh.runs[0]["head_repository"] = self.elsewhere
+        self.assertEqual([job.failed_tests for job in client.failed_jobs_for_run(1)], [[]])
 
 
 class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
@@ -411,14 +474,8 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
 
         # Simulate production GitHubClient paginated API: page 1 has 30 skipped successes on broken_sha,
         # page 2 has the two earlier failures that triggered the retry-cap skips.
-        page1_runs = [
-            {"id": 900 + i, "head_sha": broken_sha, "conclusion": "success", "html_url": f"https://example/runs/{900 + i}"}
-            for i in range(30)
-        ]
-        page2_runs = [
-            {"id": 850, "head_sha": broken_sha, "conclusion": "failure", "html_url": "https://example/runs/850"},
-            {"id": 849, "head_sha": broken_sha, "conclusion": "failure", "html_url": "https://example/runs/849"},
-        ]
+        page1_runs = [_canary_run(900 + i, broken_sha, "success") for i in range(30)]
+        page2_runs = [_canary_run(850, broken_sha, "failure"), _canary_run(849, broken_sha, "failure")]
 
         def fake_gh_run(cmd, **kwargs):
             arg_str = " ".join(cmd)
@@ -516,6 +573,14 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         self.assertEqual(res.bucket, "deterministic_regression")
         self.assertEqual(res.action, "dry_run_revert_verified")
         self.assertEqual(res.culprit_sha, broken_sha)
+
+    def test_a_failed_run_is_found_when_no_run_on_the_pages_before_it_counts(self):
+        _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
+        tip = self._push(work, "guide.md", "Only words.\n")
+        gh = FakeGh([])
+        gh.canary_fails(1, tip, {RUST_JOB: [NEW_TEST]})
+        gh.runs[:0] = [_canary_run(400 - n, tip, "cancelled") for n in range(310)]  # the agent reads 300
+        self.assertEqual(self._tick(gh, repo, worktrees, state_dir, "exit 0").run_id, 1)
 
     def test_sandbox_argv_and_bwrap_runtime_block_credentials_proc_umount_and_host_writes(self):
         root, _, _, repo, worktrees, state_dir, base_sha = self.make_repo()
@@ -907,9 +972,6 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         def another_job_over_its_time_limit(gh, run_id):
             gh.api[f"actions/runs/{run_id}/jobs"]["jobs"].append({"id": 9, "name": "CI / Kani proofs", "conclusion": "cancelled"})
 
-        def from_a_fork(gh, run_id):
-            gh.runs[0]["head_repository"] = {"id": 43, "full_name": "somebody/marmot-agents", "fork": True}
-
         def tracker_by_somebody_else(gh, run_id):
             gh.tracker.update(user={"login": "somebody"}, labels=[])
 
@@ -918,7 +980,6 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
             no_listing,
             one_name_too_long,
             another_job_over_its_time_limit,
-            from_a_fork,
             tracker_by_somebody_else,
         ):
             with self.subTest(spoil.__name__):
