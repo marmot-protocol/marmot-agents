@@ -333,7 +333,7 @@ async fn hermes_end_to_end() {
         .await;
     let turn = chat.turn_for(&asked).await;
     chat.turn_at(&turn, State::Done).await;
-    let files = sent_files(&world, &chat).await;
+    let files = files_sent(&world, &chat.group, 1).await;
     assert_eq!(files.len(), 1, "one file sent");
     assert_eq!(files[0].0, "report.txt");
     assert_eq!(files[0].1, b"a report\n");
@@ -369,16 +369,4 @@ async fn hermes_end_to_end() {
     serving.await.unwrap().unwrap();
     hermes.crash().await;
     world.runtime.shutdown().await;
-}
-
-/// The files the agent sent to the chat, once there is one, or none after a turn's time.
-async fn sent_files(world: &World, chat: &Chat<'_>) -> Vec<(String, Vec<u8>, Option<String>)> {
-    let started = Instant::now();
-    loop {
-        let files = files_sent(world, &chat.group).await;
-        if !files.is_empty() || started.elapsed() > std::time::Duration::from_secs(TURN) {
-            return files;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
 }

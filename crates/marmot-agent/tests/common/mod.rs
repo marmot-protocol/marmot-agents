@@ -326,6 +326,43 @@ impl World {
         group_hex
     }
 
+    /// The person writes to a group. Gives back the message's event id, once it has
+    /// [arrived](World::arrived).
+    pub async fn say(&self, group: &GroupId, text: &str) -> EventKey {
+        let sent = (self.runtime)
+            .send_message(&self.person, group, text.as_bytes().to_vec())
+            .await
+            .unwrap();
+        self.arrived(group, EventKey(sent.message_ids[0].clone()))
+            .await
+    }
+
+    /// As [`World::say`], but `who` writes, and mentions the agent.
+    pub async fn mention(&self, who: &str, group: &GroupId, text: &str) -> EventKey {
+        let agent = vec![vec!["p".to_string(), self.agent.clone()]];
+        let sent = (self.runtime)
+            .send_tagged_text(who, group, text.into(), agent)
+            .await
+            .unwrap();
+        self.arrived(group, EventKey(sent.message_ids[0].clone()))
+            .await
+    }
+
+    /// Waits until the agent's MDK has stored what was sent to a group as `event`, and gives the
+    /// id back. The core reads a group in the order its MDK stored it, and that is not always the
+    /// order it was sent in: the first messages to a new group often swap. On a busy machine the
+    /// first of them has taken 25 seconds to arrive.
+    pub async fn arrived(&self, group: &GroupId, event: EventKey) -> EventKey {
+        let hex = hex::encode(group.as_slice());
+        within(60, || {
+            (self.runtime)
+                .message_by_id(&self.marmot.label, &hex, event.as_str())
+                .unwrap()
+        })
+        .await;
+        event
+    }
+
     /// What the agent sent to a group, of one kind, as the person has it, oldest first. For
     /// [`ITEM_KIND`], the items' later versions too, which are MDK's edits of their first events,
     /// and with them any edits of the agent's words.
@@ -572,15 +609,24 @@ pub async fn blossom(held: Option<Arc<HeldUploads>>) -> String {
     url
 }
 
-/// The files the agent sent to a group, as the person has them: each message's attachment,
-/// downloaded and decrypted, with its file name and the turn it was tagged with, oldest first.
-pub async fn files_sent(world: &World, group: &GroupId) -> Vec<(String, Vec<u8>, Option<String>)> {
+/// The files the agent sent to a group, as the person has them, once there are at least `count`
+/// (with 0, those there are now): each message's attachment, downloaded and decrypted, with its
+/// file name and the turn it was tagged with, oldest first.
+pub async fn files_sent(
+    world: &World,
+    group: &GroupId,
+    count: usize,
+) -> Vec<(String, Vec<u8>, Option<String>)> {
     let hex = hex::encode(group.as_slice());
+    let sent = within(TURN, || {
+        let mut sent = world.sent_by_agent(&hex, 9);
+        sent.retain(|m| m.tags.iter().any(|t| t[0] == "imeta"));
+        (sent.len() >= count).then_some(sent)
+    })
+    .await;
     let mut files = Vec::new();
-    for message in world.sent_by_agent(&hex, 9) {
-        let Some(imeta) = message.tags.iter().find(|t| t[0] == "imeta") else {
-            continue;
-        };
+    for message in sent {
+        let imeta = message.tags.iter().find(|t| t[0] == "imeta").unwrap();
         let turn = message
             .tags
             .iter()
@@ -623,18 +669,13 @@ pub struct Chat<'a> {
 }
 
 impl Chat<'_> {
-    /// Sends a message, and gives back its event's id.
+    /// Sends a message, and gives back its event's id, once it has [arrived](World::arrived).
     pub async fn say(&self, text: &str) -> EventKey {
-        let summary = self
-            .world
-            .runtime
-            .send_message(&self.world.person, &self.group, text.as_bytes().to_vec())
-            .await
-            .unwrap();
-        EventKey(summary.message_ids[0].clone())
+        self.world.say(&self.group, text).await
     }
 
-    /// Sends an answer or a control, and gives back its event's id.
+    /// Sends an answer or a control, and gives back its event's id, once it has
+    /// [arrived](World::arrived).
     pub async fn ask(&self, target: Option<&EventKey>, asked: &Asked, words: &str) -> EventKey {
         let agent = marmot_agent::PubKey(self.world.agent.clone());
         let out = carrier::request(&agent, target, asked, words);
@@ -650,7 +691,8 @@ impl Chat<'_> {
             )
             .await
             .unwrap();
-        EventKey(summary.message_ids[0].clone())
+        let event = EventKey(summary.message_ids[0].clone());
+        self.world.arrived(&self.group, event).await
     }
 
     /// Every version of every item, oldest first, each with its own event's id.

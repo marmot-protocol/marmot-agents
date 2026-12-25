@@ -223,7 +223,7 @@ async fn scenario(agent: Agent) {
         .await;
     let mut allowed = false;
     for _ in 0..TURN {
-        if !files_sent(&world, &chat.group).await.is_empty() {
+        if !files_sent(&world, &chat.group, 0).await.is_empty() {
             break;
         }
         let turn = chat.turns_for(&asked).into_iter().next();
@@ -237,7 +237,7 @@ async fn scenario(agent: Agent) {
     // Counted once the turn is over, so a second file sent later in it is seen.
     let sent = chat.turn_for(&asked).await;
     chat.turn_at(&sent, State::Done).await;
-    let files = files_sent(&world, &chat.group).await;
+    let files = files_sent(&world, &chat.group, 1).await;
     assert_eq!(files.len(), 1, "one file sent");
     assert_eq!(files[0].0, "runs.txt");
     assert_eq!(files[0].1, b"ran\n");

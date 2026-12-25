@@ -172,18 +172,17 @@ async fn the_agent_sends_a_file_from_its_folder_and_nothing_from_outside() {
         .unwrap();
     let group_hex = world.joined(&group).await;
 
-    let ask = |path: &std::path::Path| path.display().to_string().into_bytes();
-    let say = |text: Vec<u8>| world.runtime.send_message(&world.person, &group, text);
-    say(ask(&work.path().join("notes.txt"))).await.unwrap();
+    let ask = async |path: std::path::PathBuf| world.say(&group, &path.display().to_string()).await;
+    ask(work.path().join("notes.txt")).await;
     world.words(&group_hex, "sent 1").await;
-    say(ask(&outside.path().join("secret.txt"))).await.unwrap();
+    ask(outside.path().join("secret.txt")).await;
     world.words(&group_hex, "refused 2").await;
-    say(ask(&work.path().join("shortcut.txt"))).await.unwrap();
+    ask(work.path().join("shortcut.txt")).await;
     world.words(&group_hex, "refused 3").await;
 
     // The file: one chat message from the agent with an attachment, tagged with its turn, that the
     // person can download and read.
-    let files = common::files_sent(&world, &group).await;
+    let files = common::files_sent(&world, &group, 1).await;
     assert_eq!(files.len(), 1, "only the file in the folder was sent");
     let (name, bytes, turn) = &files[0];
     assert_eq!(name, "notes.txt");
@@ -301,7 +300,7 @@ async fn a_slow_upload_holds_up_nothing_else() {
     uploads.release();
     world.words(&hex, "sent 1").await;
     assert_eq!(results.lock().unwrap().len(), 1, "one outcome for the file");
-    assert_eq!(common::files_sent(&world, &group).await.len(), 1);
+    assert_eq!(common::files_sent(&world, &group, 1).await.len(), 1);
 
     core.stop().await;
     world.runtime.shutdown().await;

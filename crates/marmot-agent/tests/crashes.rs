@@ -456,15 +456,19 @@ async fn a_message_that_cannot_be_read_for_a_moment_is_read_after() {
     let (driver, _events, seen) = stub(false);
     let core = world.start(driver);
     let (chat, _) = a_chat(&world, &seen).await;
-    world.marmot.faults.push(Fault::PlaceFails);
+    core.stop().await;
+    // Both are stored when the core first tries to read "second", so it could go on to "third".
     chat.say("second").await;
     chat.say("third").await;
+    world.marmot.faults.push(Fault::PlaceFails);
+    let (driver, _events, seen) = stub(false);
+    let core = world.start(driver);
     let third = |seen: &Seen| seen.prompts.iter().any(|p| p == "third");
     within(30, || third(&seen.lock().unwrap()).then_some(())).await;
     // A message read again, and anything read twice, would come by now.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let prompts = seen.lock().unwrap().prompts.clone();
-    assert_eq!(prompts, ["hello", "second", "third"]);
+    assert_eq!(prompts, ["second", "third"]);
     core.stop().await;
     world.runtime.shutdown().await;
 }
@@ -488,8 +492,6 @@ async fn a_message_that_arrives_while_a_new_group_cannot_be_read_is_read() {
     let events = world.runtime.subscribe();
     chat.say("while away").await;
     let group = GroupKey(chat.hex.clone());
-    let stored = || (world.marmot.stored(&group, 0, 1000).ok()).filter(|p| p.messages.len() == 2);
-    within(30, || stored().map(|_| ())).await;
     let live = Subscribed {
         events,
         since: now(),
@@ -539,8 +541,6 @@ async fn a_message_that_arrives_while_the_harness_starts_is_read() {
     // the prompt comes in a later second than the core subscribed.
     within(5, || (now() >= subscribed + 2).then_some(())).await;
     chat.say("new").await;
-    let stored = || (world.marmot.stored(&group, 0, 1000).ok()).filter(|p| p.messages.len() == 2);
-    within(30, || stored().map(|_| ())).await;
     within(5, || (now() >= subscribed + 4).then_some(())).await;
     let (driver, _events, seen) = stub(false);
     let core = world.start_on(driver, live);
@@ -1269,12 +1269,7 @@ async fn a_group_is_read_from_its_start_after_a_failed_save() {
     );
     assert!(failed.load(SeqCst));
     assert!(core.ended().await.is_err());
-    world
-        .runtime
-        .send_message(&world.person, &group, b"hello".to_vec())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    world.say(&group, "hello").await;
 
     let (driver, _events, seen) = stub(false);
     let core = world.start(driver);

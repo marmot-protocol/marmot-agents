@@ -74,11 +74,7 @@ async fn a_connector_on_the_socket_drives_the_agent() {
     let hex = world.joined(&group).await;
 
     // A connector that goes in the middle of a turn: the core closes the turn as interrupted.
-    world
-        .runtime
-        .send_message(&world.person, &group, b"first".to_vec())
-        .await
-        .unwrap();
+    world.say(&group, "first").await;
     first.await.unwrap();
     eventually(|| {
         world.items(&hex).into_iter().find(|(_, read)| {
@@ -96,11 +92,7 @@ async fn a_connector_on_the_socket_drives_the_agent() {
         "second",
         Heard::default(),
     ));
-    world
-        .runtime
-        .send_message(&world.person, &group, b"second".to_vec())
-        .await
-        .unwrap();
+    world.say(&group, "second").await;
     world.words(&hex, "echo: second").await;
     // Each turn has its own row: the first stays interrupted, the second finished. The words can
     // arrive before the turn's last version, so wait for it.
@@ -326,11 +318,7 @@ impl Away {
             .await
             .unwrap();
         let hex = world.joined(&group).await;
-        world
-            .runtime
-            .send_message(&world.person, &group, b"zero".to_vec())
-            .await
-            .unwrap();
+        world.say(&group, "zero").await;
         world.words(&hex, "echo: zero").await;
         first.abort();
         let _ = first.await;
@@ -350,20 +338,8 @@ impl Away {
 
     /// Three prompts arrive and are stored, each in order before the next is sent.
     async fn store_three(&self) {
-        let key = marmot_agent::GroupKey(self.hex.clone());
         for text in ["one", "two", "three"] {
-            (self.world.runtime)
-                .send_message(&self.world.person, &self.group, text.as_bytes().to_vec())
-                .await
-                .unwrap();
-            eventually(|| {
-                let page = self.world.marmot.stored(&key, 0, 1000).ok()?;
-                page.messages
-                    .iter()
-                    .any(|m| m.content == text)
-                    .then_some(())
-            })
-            .await;
+            self.world.say(&self.group, text).await;
         }
     }
 
