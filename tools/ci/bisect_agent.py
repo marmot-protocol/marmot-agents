@@ -11,9 +11,12 @@ namespace sandbox with bot credentials and the control checkout masked out, open
 Meltdown Mode (`tree-state` = `"red"` + White Noise / Marmot alert) whenever automated
 recovery cannot safely fix `master`.
 
-A run in which only known flaky tests failed (the Flaky job tracker names every test that its JUnit
-results name) does not enter Meltdown Mode, unless the local check shows a real break. The commit is
-tried again, up to `KNOWN_FLAKE_RUNS` runs, and each such run is recorded on the canary issue (D-217).
+After a failure that may be random, the failed jobs of the same run are run again, and no new run is
+started. A job that passes then has flaked, and the Flaky job tracker counts it (D-223).
+
+A run in which only known flaky tests failed (the tracker names every test that its JUnit results
+name) does not enter Meltdown Mode, unless the local check shows a real break. The commit is tried up
+to `KNOWN_FLAKE_RUNS` times, and each such failure is recorded on the canary issue (D-217).
 
 When `tree-state` is `"red"` and a completed `canary.yml` run genuinely advanced `canary`
 to cover `master` (ignoring skipped runs), automatically resets `tree-state` back to `"green"`.
@@ -49,8 +52,8 @@ CANARY_EVENTS = {"schedule", "workflow_dispatch"}
 CANARY_ISSUE_TITLE = "Canary: full gate failed"
 FLAKE_ISSUE_LABEL = "flaky-tracker"
 FLAKE_ISSUE_AUTHOR = "github-actions[bot]"
-# How many runs of one commit may fail only on known flaky tests before the agent stops trying (D-217):
-# the first and three more. So far one further try in three has failed again.
+# How often one commit may fail only on known flaky tests before the agent stops trying (D-217): the
+# first time and three more. So far one further try in three has failed again.
 KNOWN_FLAKE_RUNS = 4
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -372,6 +375,7 @@ class RunInfo:
     head_sha: str
     conclusion: str
     html_url: str
+    attempt: int = 1  # a run keeps its number when it is run again
 
 
 @dataclass
@@ -459,11 +463,14 @@ class GitHubClient:
                     continue
                 conclusion = r.get("conclusion") or ""
                 if conclusion in {"success", "failure", "timed_out"}:
+                    attempt = int(r.get("run_attempt") or 1)
                     yield RunInfo(
                         run_id=int(r["id"]),
                         head_sha=validate_sha(r["head_sha"]),
                         conclusion=conclusion,
-                        html_url=str(r.get("html_url") or ""),
+                        # The run's own page shows another attempt once it is run again.
+                        html_url=f"{r.get('html_url') or ''}/attempts/{attempt}",
+                        attempt=attempt,
                     )
             if len(runs) < per_page:
                 return
@@ -656,6 +663,9 @@ class GitHubClient:
         proc = self._gh(["pr", "merge", pr_url, "--repo", self.repo, "--disable-auto"], check=False)
         return proc.returncode == 0
 
+    def rerun_failed_jobs(self, run_id: int) -> None:
+        self._gh(["api", "--method", "POST", f"repos/{self.repo}/actions/runs/{run_id}/rerun-failed-jobs"])
+
     def dispatch_canary(self, force: bool = True) -> None:
         args = ["workflow", "run", CANARY_WORKFLOW, "--repo", self.repo, "--ref", "master"]
         if force:
@@ -835,17 +845,21 @@ class BisectAgent:
     def _record_handled(
         self,
         state: dict,
-        run_id: int,
+        run_info: RunInfo,
         consecutive_failures: int,
         last_failed_sha: Optional[str],
         pending_revert_pr: Optional[dict] = None,
     ) -> None:
-        # Local state is persisted in both dry-run and live modes (zero remote mutations in dry-run)
-        # so timer ticks do not repeat expensive bisects and dry-run can verify 2nd-failure escalation.
-        state["last_handled_run_id"] = run_id
+        state["last_handled_run_id"] = run_info.run_id
+        state["last_handled_attempt"] = run_info.attempt
         state["consecutive_failures"] = consecutive_failures
         state["last_failed_sha"] = last_failed_sha
         state["pending_revert_pr"] = pending_revert_pr
+        self._save_state(state)
+
+    def _save_state(self, state: dict) -> None:
+        # Local state is persisted in both dry-run and live modes (zero remote mutations in dry-run)
+        # so timer ticks do not repeat expensive bisects and dry-run can verify 2nd-failure escalation.
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(self.state_file)
@@ -1447,6 +1461,17 @@ class BisectAgent:
             return False
         return True
 
+    def _retry_canary(self, run_info: RunInfo) -> str:
+        """Run the failed jobs of a run again, or start a new run when GitHub refuses that (D-223).
+
+        Returns what was done, in words for the canary issue, or "" when GitHub refused both.
+        """
+        if self._on_github(self.gh.rerun_failed_jobs, run_info.run_id):
+            return "The failed jobs are run again."
+        if self._on_github(self.gh.dispatch_canary, True):
+            return "GitHub refused to run the failed jobs again, so a new run was started."
+        return ""
+
     def _handle_known_flakes(
         self,
         state: dict,
@@ -1456,39 +1481,37 @@ class BisectAgent:
         other_failures: int,
         classifications: list[JobClassification],
     ) -> AgentResult:
-        """Try a commit again on which only known flaky tests failed, up to `KNOWN_FLAKE_RUNS` runs, and
-        record each run on the canary issue. `tree-state` stays as it is (D-217).
+        """Try a commit again on which only known flaky tests failed, up to `KNOWN_FLAKE_RUNS` times, and
+        record each time on the canary issue. `tree-state` stays as it is (D-217).
 
-        These runs have a count of their own, so they do not use up the one retry that another failure
+        These failures have a count of their own, so they do not use up the one retry that another failure
         of the commit gets. When GitHub refuses the retry, or the comment that there is no further
         one, the run stays unhandled, and the next tick takes it up again.
         """
         runs = state["known_flake_runs"] = int(state.get("known_flake_runs", 0)) + 1
         again = runs < KNOWN_FLAKE_RUNS
+        retried = self._retry_canary(run_info) if again else ""
         failed = "".join(
             f"- `{c.job.name}`: {', '.join(map(flake_report.code, c.job.failed_tests))}. Local check: {c.reason}.\n"
             for c in classifications
         )
         if again:
-            then = f"Canary is tried again. This was run {runs} of at most {KNOWN_FLAKE_RUNS} of this commit."
+            then = f"{retried} This was try {runs} of at most {KNOWN_FLAKE_RUNS} of this commit."
         else:
             then = (
-                f"The agent does not try this commit again, because {runs} runs of it failed like this. "
+                f"The agent does not try this commit again, because {runs} tries of it failed like this. "
                 f"`tree-state` stays `{tree_state}`. Until a run passes, `canary` stays at `{canary_sha[:9]}`, "
                 f"and the nightly run goes on testing that commit. The hourly run tries the next commit on "
-                f"`master`. To start a run now: `gh workflow run {CANARY_WORKFLOW} --ref master -f force=true`"
+                f"`master`. To try this one now: `gh run rerun {run_info.run_id} --failed`"
             )
         comment = (
             f"### Only known flaky tests failed\n\n"
             f"In {run_info.html_url} on `{run_info.head_sha[:9]}`:\n\n{failed}\n{then}"
         )
 
-        if again:
-            done = self._on_github(self.gh.dispatch_canary, True)
-        else:
-            done = self._on_github(self.gh.comment_canary_issue, comment)
+        done = bool(retried) if again else self._on_github(self.gh.comment_canary_issue, comment)
         if done:
-            self._record_handled(state, run_info.run_id, other_failures, run_info.head_sha)
+            self._record_handled(state, run_info, other_failures, run_info.head_sha)
             if again:
                 # Only now, so that a comment GitHub refuses cannot start another run.
                 self._on_github(self.gh.comment_canary_issue, comment)
@@ -1543,7 +1566,6 @@ class BisectAgent:
         run_info: RunInfo,
         canary_sha: str,
         tree_state: str,
-        consecutive: int,
     ) -> Optional[AgentResult]:
         """Check an open automated revert PR on every tick until it merges or becomes blocked."""
         pr_url = pending["url"]
@@ -1555,13 +1577,8 @@ class BisectAgent:
         pr_state = pr.get("state", "OPEN")
         if pr_state == "MERGED":
             # Recovery PR landed; persist cleared pending marker and let normal handling proceed.
-            self._record_handled(
-                state,
-                state.get("last_handled_run_id") or run_info.run_id,
-                int(state.get("consecutive_failures", 0)),
-                state.get("last_failed_sha"),
-                pending_revert_pr=None,
-            )
+            state["pending_revert_pr"] = None
+            self._save_state(state)
             return None
         if pr_state != "OPEN":
             reason = f"automated revert PR {pr_url} was closed without merging (state={pr_state})"
@@ -1600,10 +1617,9 @@ class BisectAgent:
             extra={"revert_pr_url": pr_url, "revert_status": status},
         )
         if activated:
-            # Record the pending PR's own run_id so a newer failed canary run remains eligible.
-            handled_run_id = pending.get("run_id") or state.get("last_handled_run_id") or run_info.run_id
-            handled_sha = state.get("last_failed_sha") or run_info.head_sha
-            self._record_handled(state, handled_run_id, consecutive, handled_sha, pending_revert_pr=None)
+            # The run handled last stays the PR's own, so a newer failed canary run remains eligible.
+            state["pending_revert_pr"] = None
+            self._save_state(state)
         return res
 
     def _run_once_locked(self) -> AgentResult:
@@ -1615,6 +1631,20 @@ class BisectAgent:
                 action="noop_skipped_canary_run" if saw_any else "noop_no_runs",
                 dry_run=self.dry_run,
                 head_sha=master_sha,
+                canary_sha=canary_sha,
+                tree_state=tree_state,
+            )
+
+        this_run = (run_info.run_id, run_info.attempt)
+        handled = (state.get("last_handled_run_id") or 0, state.get("last_handled_attempt", 1))
+        if this_run < handled:
+            # GitHub does not list a run as completed while it is run again, so an older one comes up. It
+            # says nothing new, and must not reset the counts of the commit. The rerun ends the wait, or
+            # the next run does, also when the rerun was cancelled (D-223).
+            return AgentResult(
+                action="noop_rerun_pending",
+                dry_run=self.dry_run,
+                run_id=handled[0],
                 canary_sha=canary_sha,
                 tree_state=tree_state,
             )
@@ -1637,7 +1667,7 @@ class BisectAgent:
                         tree_state=tree_state,
                     )
                 recovered = ts_status == "updated"
-            self._record_handled(state, run_info.run_id, 0, None, pending_revert_pr=None)
+            self._record_handled(state, run_info, 0, None, pending_revert_pr=None)
             return AgentResult(
                 action="recovered_green" if recovered else "noop_green",
                 dry_run=self.dry_run,
@@ -1657,12 +1687,11 @@ class BisectAgent:
                 run_info,
                 canary_sha,
                 tree_state,
-                max(1, int(state.get("consecutive_failures", 1))),
             )
             if monitored is not None:
                 return monitored
 
-        if state.get("last_handled_run_id") == run_info.run_id:
+        if this_run == handled:
             return AgentResult(
                 action="noop_already_handled",
                 dry_run=self.dry_run,
@@ -1673,7 +1702,7 @@ class BisectAgent:
             )
 
         if self._is_ancestor(run_info.head_sha, canary_sha):
-            self._record_handled(state, run_info.run_id, 0, None)
+            self._record_handled(state, run_info, 0, None)
             return AgentResult(
                 action="noop_superseded_by_canary",
                 dry_run=self.dry_run,
@@ -1694,11 +1723,11 @@ class BisectAgent:
         if not failed_jobs:
             reason = f"canary run {run_info.run_id} failed with no identifiable inner failed job"
             if consecutive < 2:
-                if not self.dry_run:
-                    self.gh.dispatch_canary(force=True)
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha)
+                retried = self._retry_canary(run_info)
+                if retried:
+                    self._record_handled(state, run_info, consecutive, run_info.head_sha)
                 return AgentResult(
-                    action="retry_canary",
+                    action="retry_canary" if retried else "retry_canary_failed",
                     bucket="infra",
                     dry_run=self.dry_run,
                     run_id=run_info.run_id,
@@ -1709,7 +1738,7 @@ class BisectAgent:
                 )
             res, activated = self._enter_meltdown(reason=reason, bucket="infra", run_info=run_info, canary_sha=canary_sha)
             if activated:
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha)
             return res
 
         # Classify failed jobs, stopping early as soon as a deterministic regression is confirmed
@@ -1751,20 +1780,20 @@ class BisectAgent:
 
         if chosen.bucket in {"infra", "known_flake", "suspected_race", "unmapped"}:
             if consecutive < 2:
-                if not self.dry_run:
-                    self.gh.dispatch_canary(force=True)
-                # Persist handled state right after dispatch so a failed comment cannot trigger retries.
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha)
-                if not self.dry_run and chosen.bucket == "suspected_race":
+                retried = self._retry_canary(run_info)
+                if retried:
+                    # Persist handled state right after the retry so a failed comment cannot trigger another.
+                    self._record_handled(state, run_info, consecutive, run_info.head_sha)
+                if retried and not self.dry_run and chosen.bucket == "suspected_race":
                     try:
                         self.gh.comment_canary_issue(
                             f"Bisect agent classified `{chosen.job.name}` on `{run_info.head_sha[:9]}` "
-                            f"as **suspected new race** ({chosen.reason}). Dispatched one canary retry."
+                            f"as **suspected new race** ({chosen.reason}). {retried}"
                         )
                     except RuntimeError as exc:
                         print(f"bisect_agent: warning: canary issue comment failed: {exc}", file=sys.stderr)
                 return AgentResult(
-                    action="retry_canary",
+                    action="retry_canary" if retried else "retry_canary_failed",
                     bucket=chosen.bucket,
                     dry_run=self.dry_run,
                     run_id=run_info.run_id,
@@ -1782,7 +1811,7 @@ class BisectAgent:
                 failed_job=chosen.job.name,
             )
             if activated:
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha)
             return res
 
         if chosen.bucket == "baseline_broken":
@@ -1794,7 +1823,7 @@ class BisectAgent:
                 failed_job=chosen.job.name,
             )
             if activated:
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha)
             return res
 
         # Bucket 4: Deterministic regression over canary..run_info.head_sha.
@@ -1802,7 +1831,7 @@ class BisectAgent:
         if master_sha != run_info.head_sha:
             passes_master, fails_master, timeouts_master, _ = self._reproduce_on_sha(master_sha, chosen.spec.command, 1)
             if passes_master > 0 and fails_master == 0 and timeouts_master == 0:
-                self._record_handled(state, run_info.run_id, 0, None)
+                self._record_handled(state, run_info, 0, None)
                 return AgentResult(
                     action="noop_already_fixed_on_master",
                     bucket="deterministic_regression",
@@ -1825,7 +1854,7 @@ class BisectAgent:
                 failed_job=chosen.job.name,
             )
             if activated:
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha)
             return res
 
         existing_pr = self.gh.open_revert_pr_for_sha(culprit)
@@ -1842,7 +1871,7 @@ class BisectAgent:
                 status = "revert_auto_merge_failed"
             else:
                 pending_meta = {"url": pr_url, "culprit_sha": culprit, "run_id": run_info.run_id, "job_name": chosen.job.name}
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha, pending_revert_pr=pending_meta)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha, pending_revert_pr=pending_meta)
                 return AgentResult(
                     action="noop_revert_already_open",
                     bucket="deterministic_regression",
@@ -1865,7 +1894,7 @@ class BisectAgent:
                 extra={"revert_pr_url": pr_url, "revert_status": status},
             )
             if activated:
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha, pending_revert_pr=None)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha, pending_revert_pr=None)
             return res
 
         reverted_ok, rev_status, branch, pr_url = self._attempt_clean_revert(
@@ -1886,7 +1915,7 @@ class BisectAgent:
                 extra={"revert_status": rev_status},
             )
             if activated:
-                self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha, pending_revert_pr=None)
+                self._record_handled(state, run_info, consecutive, run_info.head_sha, pending_revert_pr=None)
             return res
 
         pending_meta = (
@@ -1894,7 +1923,7 @@ class BisectAgent:
             if pr_url
             else None
         )
-        self._record_handled(state, run_info.run_id, consecutive, run_info.head_sha, pending_revert_pr=pending_meta)
+        self._record_handled(state, run_info, consecutive, run_info.head_sha, pending_revert_pr=pending_meta)
         return AgentResult(
             action="revert_pr_opened" if not self.dry_run else "dry_run_revert_verified",
             bucket="deterministic_regression",

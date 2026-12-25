@@ -3796,6 +3796,9 @@ and [D-161](#d-161-ci-no-longer-runs-on-pushes-to-master):
 - `tools/ci/passed.py` accepts `--prefix` so `CI passed` verifies every expected job of `ci.yml` when invoked through
   `workflow_call` (where GitHub prefixes called job names with the caller job name).
 
+Replaced in part by [D-223](#d-223-a-canary-failure-that-may-be-random-is-run-again-in-the-same-run): `canary.yml`
+skips a commit after two failed attempts, not after two failed runs, because a run can be run again.
+
 **Why.** Running the full 21-job gate on every PR in a merge queue and again on every `push: master` burned ~150+
 runner-minutes per merged PR and serialized merges behind slow queue runs. Batching full-gate verification and
 cache warming into an hourly `canary` run keeps `master`'s caches fresh and guarantees every heavy check (Docker
@@ -3953,6 +3956,9 @@ to watch completed `.github/workflows/canary.yml` runs on `master`:
 Replaced in part by [D-217](#d-217-known-flaky-tests-do-not-freeze-master): a run in which only known flaky
 tests failed does not lead to Meltdown Mode, also when the `canary` baseline is broken. It is tried again, up to a
 limit. Every other failure is handled as above.
+
+Replaced in part by [D-223](#d-223-a-canary-failure-that-may-be-random-is-run-again-in-the-same-run): to retry,
+the agent runs the failed jobs of the same run again. It starts a new run only when GitHub refuses that.
 
 **Why.** Moving team pull requests onto a fast gate (Phase 3) requires an always-on automated safety net
 that isolates deterministic regressions by revert-only bisection, avoids reverting on flakes or infra blips,
@@ -5310,6 +5316,10 @@ tests on the canary issue, and leaves `tree-state` as it is. Every other failure
   [D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)). The hourly run
   tries the next commit on `master`.
 
+Replaced in part by [D-223](#d-223-a-canary-failure-that-may-be-random-is-run-again-in-the-same-run): the agent
+runs the failed jobs of the same run again, instead of starting another run. The limit counts those attempts. A flaky
+test that the tracker does not name yet is then counted without anybody's help.
+
 **Why.** A known flaky test says nothing about the commit, and a frozen `master` stops everybody. On 2026-12-25 a
 commit that changed only the agents' skills failed two canary runs, each on another known flaky test. The job also
 failed locally on the last good commit, so the agent froze `master` at once. The next run passed. Up to that day,
@@ -5485,3 +5495,36 @@ Code, so it says nothing about a newer release until the driver moves to it.
 
 Decided 2026-12-25. The project owner accepted this in
 [#493](https://github.com/marmot-protocol/marmot-agents/issues/493).
+
+## D-223 A canary failure that may be random is run again in the same run
+
+**Decision.** After a canary failure that may be random, the bisect agent runs the failed jobs of that run again and
+starts no new run. Such a failure is an outage, a known flaky test, or one that the agent's own check does not show.
+When the jobs pass, `canary` moves on as after any green run. The "Flaky job tracker" then counts the test by itself,
+because the job failed and passed within one run ([D-143](#d-143-one-issue-tracks-the-ci-jobs-that-flake)). Every
+other failure is handled as before.
+
+- **The limits stay, and count attempts.** A commit gets one retry after an unknown failure, and four tries in all
+  when only known flaky tests failed ([D-217](#d-217-known-flaky-tests-do-not-freeze-master)). `canary.yml` counts
+  attempts too when it skips a commit that failed twice
+  ([D-163](#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches)).
+- **The agent waits for the new attempt.** Until it ends, GitHub does not list the run as completed, so an older run
+  looks like the latest one. The agent keeps the number and the attempt of the run it handled last, and passes over
+  every older one. Otherwise that older run would reset the count of the commit, and the limit would never be reached.
+- **The wait ends** with the attempt or with a newer run, whichever completes first. A run comes every hour, so an
+  attempt that was cancelled holds nothing up. The run after it is then the retry.
+- **The commit that failed is tested again, also when `master` has moved on.** Only that commit can show whether its
+  failure was random. The newer commits are tested by the next hourly run.
+- **When a newer run has moved `canary` past the commit** meanwhile, nothing is left to move, and the attempt passes.
+- **When GitHub refuses,** for example because the run is over 30 days old, the agent starts a new run, as before.
+
+**Why.** The tracker counts a job only when it failed and then passed within the same run. The agent started a new run
+each time, so the tracker never learned of a test that flakes in canary, and that test could freeze `master` as an
+unknown failure again and again. It is also cheaper: a rerun on 2026-12-25 took 7 runner minutes, and a whole run
+takes about 52.
+
+**The cost.** A real break that shows only on GitHub, and that is already fixed on `master`, passed in the new run.
+Now the commit fails a second time, and `master` is frozen until the next hourly run passes.
+
+Decided 2026-12-25 by the project owner: the failed jobs run again in the same run, and the limits stay. The builder
+chose the rest, such as how the agent waits and what happens when `master` or `canary` has moved on.
