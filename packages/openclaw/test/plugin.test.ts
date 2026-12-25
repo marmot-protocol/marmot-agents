@@ -21,8 +21,8 @@ registerHooks({
 type Json = Record<string, unknown>;
 const entry = (await import("../src/index.ts")).default as unknown as Json;
 const base = object(object(entry["plugin"])["base"]);
-const send = object(object(base["message"])["send"]);
-const media = send["media"] as (params: Json) => Promise<Json>;
+type Send = (params: Json) => Promise<Json>;
+const { text, media, payload } = object(object(base["message"])["send"]) as { text: Send; media: Send; payload: Send };
 const startAccount = object(base["gateway"])["startAccount"] as (ctx: Json) => Promise<void>;
 
 function object(value: unknown): Json {
@@ -85,14 +85,16 @@ async function until(done: () => boolean): Promise<void> {
   }
 }
 
-test("media OpenClaw sends through the channel goes as its caption, then its file, and fails when the core cannot send it", async () => {
+test("what OpenClaw sends through the channel goes to the core, a caption before its file, and fails when it cannot", async () => {
   delete process.env["MARMOT_AGENT_HOME"];
   const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
   const core = await fakeCore(dir);
   const abort = new AbortController();
   try {
-    // Not connected yet: the send fails, and OpenClaw says so.
-    await assert.rejects(media({ to: "marmot:c-1", text: "A chart", mediaUrl: "/work/chart.png" }));
+    // Not connected yet: each send fails, and OpenClaw says so.
+    await assert.rejects(text({ to: "marmot:c-1", text: "Good morning" }), /not connected to the core/);
+    await assert.rejects(media({ to: "marmot:c-1", text: "A chart", mediaUrl: "/work/chart.png" }), /not connected to the core/);
+    await assert.rejects(payload({ to: "marmot:c-1", payload: { text: "Good morning" } }), /not connected to the core/);
 
     const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime: {}, abortSignal: abort.signal });
     await until(() => core.state.welcomed);
@@ -117,6 +119,16 @@ test("media OpenClaw sends through the channel goes as its caption, then its fil
     assert.deepEqual(core.lines.filter((m) => m["method"] === "send_file").at(-1)!["params"], { chat: "c-1", path: "/workspaces/main/report.pdf" });
     assert.equal(core.lines.filter((m) => m["method"] === "event").length, 1, "no caption, no words");
 
+    // Text alone, plain or in a payload, goes as the agent's words.
+    for (const sent of [await text({ to: "marmot:c-1", text: "Good morning" }), await payload({ to: "marmot:c-1", payload: { text: "Good night" } })]) {
+      assert.ok(typeof object(sent["receipt"])["primaryPlatformMessageId"] === "string");
+    }
+    await until(() => core.lines.filter((m) => m["method"] === "event").length === 3);
+    assert.deepEqual(
+      core.lines.filter((m) => m["method"] === "event").slice(1).map((m) => [object(m["params"])["chat"], object(m["params"])["type"], object(m["params"])["text"]]),
+      [["c-1", "message", "Good morning"], ["c-1", "message", "Good night"]],
+    );
+
     // The core goes while the file is asked for: the send fails.
     core.state.answer = "close";
     await assert.rejects(media({ to: "marmot:c-1", mediaUrl: "/work/late.png" }));
@@ -128,6 +140,19 @@ test("media OpenClaw sends through the channel goes as its caption, then its fil
     core.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("OpenClaw is given one name for a chat, however it wrote it", async () => {
+  // By this name OpenClaw sees that a reply repeats what the message tool has said in the same chat, and drops it.
+  const messaging = object(base["messaging"]);
+  const normalize = messaging["normalizeTarget"] as (raw: string) => string | undefined;
+  const resolve = object(messaging["targetResolver"])["resolveTarget"] as (params: Json) => Promise<Json | null>;
+  for (const name of ["c-1", "marmot:c-1", "channel:c-1", "group:c-1"]) {
+    assert.equal(normalize(name), "c-1");
+    assert.equal((await resolve({ input: name }))!["to"], "c-1");
+  }
+  assert.equal(normalize("marmot:"), undefined);
+  assert.equal(await resolve({ input: "marmot:" }), null);
 });
 
 test("conformance-sdk exports every plugin SDK symbol that sdk-stub exports", async () => {

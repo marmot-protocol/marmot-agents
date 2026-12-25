@@ -26,7 +26,7 @@ import { isAbsolute, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { AgentEvent, Line } from "./translate.ts";
-import { Translator } from "./translate.ts";
+import { chatOf, Translator } from "./translate.ts";
 import { Refusal, type Capabilities } from "./socket.ts";
 
 type Json = Record<string, unknown>;
@@ -112,8 +112,8 @@ export interface ConnectorOptions {
   generations?: Iterable<[string, number]>;
   /** Called when that count changes, to save it. */
   saveGenerations?: (generations: [string, number][]) => void;
-  /** Sends one event to the core. */
-  send: (event: CoreEvent) => void;
+  /** Sends one event to the core, and says whether it could. */
+  send: (event: CoreEvent) => boolean;
   /** Says what went wrong, by kind only (D-071). */
   warn?: (kind: string) => void;
   /**
@@ -251,6 +251,13 @@ function sourcesOf(payload: unknown, media: string[]): string[] {
   return [...new Set(named)];
 }
 
+/**
+ * The session of a scheduled job or of a hook, which OpenClaw runs for its operator, in the shapes that release
+ * 2026.11.5 makes. The agent's main session is not among them, although a job or a heartbeat can run in it: other
+ * messengers' direct chats share it by default, so what it sends may come from any of them (D-219).
+ */
+const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
+
 function push(map: Map<string, string[]>, key: string, value: string): void {
   map.set(key, [...(map.get(key) ?? []), value]);
 }
@@ -360,13 +367,9 @@ export class Connector {
     return { authorized: false, reason: "Approvals are answered in the Marmot chat, by those its owner allows." };
   }
 
-  /**
-   * A call OpenClaw made on one of the plugin's adapters, outside any run: an approval to show, or a
-   * message to post. It is fed to the chat it names.
-   */
+  /** A call OpenClaw made to have an approval shown, outside any run. It is fed to the chat it names. */
   adapterCall(method: string, params: unknown, result: unknown): void {
-    const p = object(params);
-    const to = text(p["to"]) || text(object(p["target"])["to"]) || text(object(p["params"])["to"]);
+    const to = chatOf(object(object(params)["target"])["to"]);
     const chat = to === "" ? undefined : this.chats.get(to);
     if (chat === undefined) {
       this.warn(`a call for no chat this plugin knows (${method})`);
@@ -894,19 +897,21 @@ export class Connector {
 
   /**
    * Feeds one line to a chat's translator. `from` is the person's message whose run made it; `hold`
-   * keeps the notices it makes, and `settle` names a request the first fitting event settles.
+   * keeps the notices it makes, and `settle` names a request the first fitting event settles. Gives back
+   * whether the core could be sent every event the line made.
    */
-  private feed(chat: Chat, line: Line, from: string | null = null, hold: AgentEvent[] | null = null, settle: Settle | null = null): void {
+  private feed(chat: Chat, line: Line, from: string | null = null, hold: AgentEvent[] | null = null, settle: Settle | null = null): boolean {
     const before = new Map(this.generations);
     const events = chat.translator.feed(line);
     // Saved before the core hears of a new session, so a restart cannot give its name to another.
     if ([...this.generations].some(([key, n]) => n !== before.get(key))) this.options.saveGenerations?.([...this.generations]);
-    this.dispatch(chat, events, from, hold, settle, line.run ?? null);
+    return this.dispatch(chat, events, from, hold, settle, line.run ?? null);
   }
 
   /**
    * Sends events to the core, naming the prompt a new turn responds to and the requests each settles.
    * `run` is the message whose run made them: a new session settles only the `/new` whose run it is.
+   * Gives back whether every event could be sent.
    */
   private dispatch(
     chat: Chat,
@@ -915,8 +920,9 @@ export class Connector {
     hold: AgentEvent[] | null = null,
     settle: Settle | null = null,
     run: string | null = null,
-  ): void {
-    if (this.closed) return;
+  ): boolean {
+    if (this.closed) return false;
+    let sent = true;
     for (const event of events) {
       if (hold !== null && event.type === "notice") {
         hold.push(event);
@@ -966,8 +972,9 @@ export class Connector {
       const out: CoreEvent = { ...rest, chat: chat.id };
       if (prompts.length > 0) out.prompts = prompts;
       if (settles.length > 0) out.settles = settles;
-      this.options.send(out);
+      sent = this.options.send(out) && sent;
     }
+    return sent;
   }
 
   /** Keeps what an answer to a waiting approval or question needs. */
@@ -978,19 +985,31 @@ export class Connector {
   }
 
   /**
-   * Media OpenClaw sends to a chat through the channel's outbound adapter, outside a run. Its caption goes
-   * first, as the agent's words, then its file to the core. Resolves with the receipt only once the core
-   * has sent the file; throws when the core refused it or cannot be asked, or the file is not on this
-   * machine, so OpenClaw counts the send as failed.
+   * What OpenClaw sends to a chat through the channel's own send calls, not as a reply: a scheduled job's
+   * result, say, or what the agent says with its message tool. Its words go first, as the agent's, then its
+   * files to the core. Resolves with the receipt only once the words have gone and the core has sent the
+   * files. Throws when the send names no chat or may not go to this one, when there is no core, or when a
+   * file cannot be sent, so OpenClaw counts the send as failed.
    */
-  async sendMedia(params: unknown, receipt: () => Json): Promise<Json> {
-    const method = "message.send.media";
+  async outbound(method: string, params: unknown, receipt: () => Json): Promise<Json> {
     const p = object(params);
-    const to = text(p["to"]).replace(/^marmot:/, "");
-    if (to === "") throw new Error("marmot: media for no chat");
+    const to = chatOf(p["to"]);
+    if (to === "") throw new Error("marmot: a send to no chat");
+    // An agent acts only in the chat its session belongs to (D-042). That is the one whose turn is open in the
+    // session, as several chats may share it, or else the one that the session's key names. A scheduled job, a hook and
+    // a send that names no session may reach any chat. Every other session is refused, such as the agent's main one, or
+    // one of a kind this plugin does not know (D-219).
+    const key = text(p["sessionKey"]);
+    const speaking = [...this.chats.values()].filter((c) => c.translator.speaks(key)).map((c) => c.id);
+    const own = key.replace(/^agent:[^:]+:/, "") === `${this.options.channel}:group:${to}`.toLowerCase();
+    const allowed = speaking.length > 0 ? speaking.includes(to) : own || key === "" || OPERATOR_SESSION.test(key);
+    if (!allowed) throw new Error("marmot: an agent may send only to the chat its session belongs to");
     const chat = this.chat(to);
-    this.feed(chat, { dir: "in", via: "hook", msg: { method, params: jsonable(params) } });
-    const failure = await this.sendFiles(chat.id, chat.route, mediaOf(p));
+    if (!this.feed(chat, { dir: "in", via: "hook", msg: { method, params: jsonable(params) } })) {
+      throw new Error("marmot: not connected to the core");
+    }
+    const payload = method === "message.send.payload" ? p["payload"] : p;
+    const failure = await this.sendFiles(chat.id, chat.route, sourcesOf(payload, mediaOf(payload)));
     if (failure !== null) throw failure;
     const result = receipt();
     this.feed(chat, { dir: "out", via: "result", msg: { method, result: jsonable(result) } });

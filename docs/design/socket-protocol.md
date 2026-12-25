@@ -180,7 +180,9 @@ caused it still arrives as a `tool` item.
 An agent's file goes to the chat as an encrypted attachment, only from folders the settings allow
 ([D-090](../decisions.md#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)). The
 request for it, `send_file`, is built and decided ([D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)): see [the messages, as built](#the-messages-as-built) and
-[sending a file](drivers.md#sending-a-file). The other requests are not designed yet.
+[sending a file](drivers.md#sending-a-file). The other requests are not designed yet. OpenClaw's agent can send a
+message without them: the plugin passes it on as a `message` event
+([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
 
 ## Capabilities
 

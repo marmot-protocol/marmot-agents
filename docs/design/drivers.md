@@ -29,7 +29,8 @@ are provisional. That Hermes and OpenClaw are channel plugins, with a narrower c
 ([D-113](../decisions.md#d-113-hermes-and-openclaw-are-channel-plugins-with-a-narrower-contract-than-a-driver)),
 and so is the contract itself, in [channel plugins](#channel-plugins), as written
 ([D-118](../decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)), except the socket's chat
-section, which is not designed.
+section, which is not designed. What becomes of a text that OpenClaw sends and that is not a reply is provisional
+([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
 
 ## What a driver does
 
@@ -823,8 +824,8 @@ The seven flags, and where each plugin stands. Neither plugin states the eighth,
 What a channel plugin needs that a driver does not is the socket's chat section, for the gateway's own message
 tools ([D-020](../decisions.md#d-020-the-socket-speaks-agent-control-v3-with-a-clean-cutover),
 [D-042](../decisions.md#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account)). It is
-not designed yet ([Q-32](../open-questions.md#q-32-what-does-the-sockets-chat-section-carry)), so OpenClaw's
-message tool is offered no actions.
+not designed yet ([Q-32](../open-questions.md#q-32-what-does-the-sockets-chat-section-carry)). Until it is, OpenClaw's
+message tool can send a message and do nothing else ([the OpenClaw plugin](#the-openclaw-plugin)).
 
 ### Relying on a gateway's internals
 
@@ -914,7 +915,21 @@ the translator reads in use what it was tested on:
   one. Until then the core cannot reach the agent.
 - **The session item lists OpenClaw's commands and the models** the agent may use, asked for through the
   plugin SDK when a chat first reaches OpenClaw, as the recorder asks for them.
-- **The agent's message tool is offered no actions**, until the socket's chat section is designed.
+- **What OpenClaw sends that is not a reply** comes through the channel's send calls, for a text, a file or a
+  payload ([seen in the real OpenClaw](../reference/openclaw-messages.md#what-openclaw-sends-that-is-not-a-reply)).
+  A scheduled job's result comes this way, and so does that of a helper that ended after its turn. The text becomes
+  the agent's `message`, outside any turn. The send fails when it names no chat or when no core is connected
+  ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
+- **The agent's message tool sends through the same calls**, which name the session they come from. A session does one
+  run at a time, so a text from the chat's own session belongs to the turn that is open. When OpenClaw's tool activity
+  is on, it reports the tool call too, and the text takes the place of that call. The plugin offers the tool no other
+  action until the socket's chat section is designed.
+- **An agent sends only to its own chat**
+  ([D-042](../decisions.md#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account)): the one
+  whose turn is open in the session, or else the one that the session's key names. Only a scheduled job, a hook and a
+  send that names no session may send to any chat. The plugin refuses every other send, such as one from the agent's
+  main session, or from a kind of session it does not know
+  ([the kinds](../reference/openclaw-messages.md#which-session-a-send-names)).
 
 Its capabilities: it can interrupt; a message sent during a turn waits (`queue`); OpenClaw picks the sessions
 (`own`), and they outlive a restart, in its state folder; approvals come to the chat; it takes any file. Its
