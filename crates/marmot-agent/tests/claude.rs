@@ -241,6 +241,7 @@ async fn one_turn(model: &Model, work: &Path, wait_for_side: Option<&Double>) ->
     let serving = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         };
         serve(marmot, &config, &store, listener, token, now(), stop).await
     });
@@ -301,6 +302,7 @@ async fn end_to_end(model: &Model) {
     let serving = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         };
         serve(marmot, &config, &store, listener, token, now(), stop).await
     });

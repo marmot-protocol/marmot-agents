@@ -568,6 +568,7 @@ async fn measure(backlog: usize, under: &std::path::Path) -> Measured {
         let ran = core
             .run(live, async {
                 let _ = stopped.await;
+                tokio::time::Instant::now()
             })
             .await;
         *ending.lock().unwrap() = Some(ran.clone());
@@ -912,6 +913,7 @@ impl Started {
         };
         let running = tokio::spawn(core.run(live, async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         }));
         Self {
             outputs,

@@ -2420,6 +2420,11 @@ impl Conversation {
             .collect()
     }
 
+    /// How many sends are queued, in all groups.
+    pub fn sends_queued(&self) -> usize {
+        self.saved.outbox.len()
+    }
+
     /// The next thing to send to `group`, and the token that names this send each time it is
     /// tried. An item's first event is filled in now, from the version before it that went out,
     /// so a later version always names it, and the agent's words become an edit once their first

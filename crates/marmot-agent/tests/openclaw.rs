@@ -209,6 +209,7 @@ async fn openclaw_end_to_end() {
     let serving = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         };
         serve(marmot, &config, &store, listener, token, now(), stop).await
     });

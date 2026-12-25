@@ -297,6 +297,7 @@ impl World {
         let task = tokio::spawn(async move {
             core.run(live, async {
                 let _ = stopped.await;
+                tokio::time::Instant::now()
             })
             .await
         });

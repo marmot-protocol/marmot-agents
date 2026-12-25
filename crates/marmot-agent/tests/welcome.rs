@@ -301,6 +301,7 @@ impl Running {
         let subscribed = Subscribed { events, since: 1 };
         let task = tokio::spawn(core.run(subscribed, async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         }));
         Self { stop, task, live }
     }

@@ -6,8 +6,10 @@ Status: built and checked with TLC on small bounds, as
 internal and change as the work goes. Read on 2026-11-22 against master `74b56d6`, and again for the fix of
 `conversation.rs` `refused` on branch `dropped-sends` the same day, and for its review round 1, and again for
 the sends under MDK 0.19.0's tokens on branch `crash-safe-sends` the same day, which took the lookup's place, and
-again for the reading by insertion order of MDK #3606 on branch `mdk-insertion-paging` the same day; and again on
-2026-11-23 for a driver that ends during a catch-up, on branch `core-socket-backlog`.
+again for the reading by insertion order of MDK #3606 on branch `mdk-insertion-paging` the same day; again on
+2026-11-23 for a driver that ends during a catch-up, on branch `core-socket-backlog`; and again on 2026-12-25 for a
+stop that waits for nothing
+([D-220](../../docs/decisions.md#d-220-the-core-ends-a-stop-by-itself-within-4-seconds)).
 
 This folder holds five models: `CoreLifecycle`, the core, which this page is about; `SocketProtocol`, the socket
 between the core and a connector, which [its own page](SocketProtocol.md) is about; `DriverTransport`, one
@@ -41,7 +43,7 @@ drive it.
 | `Send(c, outcome)` | `flush` for the oldest send of a group, under its token (`marmot.rs` `send`), with what it carries saved first: MDK says `sent`, `busy`, `ambiguous-posted`, `ambiguous-lost`, `rejected` (it took the send and dropped it before it went out: up to `MaxRejected` tries; the next is under a new token, and after `RejectedTries` of them the send is given up), or `refused`: every send to a gone group, and up to `MaxRefusals` sends to a live one (`run.rs` `failed`: `EventTooLarge`, `InvalidAppMessagePayload`), each refused again whenever it is sent; the group stays live. With `TokenDedupe`, MDK answers a token it posted with the event it posted, and a token it dropped with its drop. A refused or given-up send goes to `refused`, below |
 | (in `Send`) | `conversation.rs` `refused`, for a send MDK refused or the core gave up: it is dropped, and, unless it is itself a last resort (`last_resort`), something stands in for it (`stand_in_for`): for an item's version, the item's close when that version closed it and nothing later is queued (`close_undelivered`, a last resort), then a `failed` notice settling what the version settled; for a notice that settled requests, or a `failed` notice (`tells`), a `failed` notice settling what it settled, a last resort. A `failed` notice tells the chat of the version it stands in for, or of what the notice it replaces told of (`ToldBy`) |
 | `Crash` | the process dies: memory, the event stream and the driver are lost |
-| `DriverStops`, `Stop` | the loop ends: `ended` closes every open item and settles every pending request, all queued and saved before any is sent. A driver that ends during a catch-up is handed nothing more (`run.rs` `driver_ready`, D-139): the core stops reading there, as `DriverStops`, which waits for the core to be idle, has it, and what is left is read at `Restart` |
+| `DriverStops`, `Stop` | the loop ends: `run.rs` `close` (`ended`) closes every open item and settles every pending request, all queued and saved before any is sent. A driver that ends during a catch-up is handed nothing more (`run.rs` `driver_ready`, D-139): the core stops reading there, as `DriverStops`, which waits for the core to be idle, has it, and what is left is read at `Restart`. A `Stop` waits for nothing (`run.rs` `run_until`, D-220): it comes at start too, and while the driver has not answered what it was handed. The core then gives up that request with the driver, and tells a prompt's sender that it may not have arrived (`GivenUp`). The core may end before it has sent everything: `Restart` follows at any time once the close is saved |
 | `Restart` | `Core::new` and `recover`: open items closed, pending requests settled as failed, then catch-up; sends left queued go again under the tokens they were saved with |
 
 `Queue` is not a step: the steps that put something in the outbox call it. How long the core waits before it
@@ -133,7 +135,7 @@ per step, so a pass under it holds under the stronger assumption too.
 
 ## Configurations and results
 
-Checked on 2026-11-22 with TLC v1.7.4 (Java 21, in the pinned image) by `tools/tla/check.py`: the cases that
+Checked on 2026-12-25 with TLC v1.7.4 (Java 21) by `tools/tla/check.py`: the cases that
 must pass on 4 workers, those that must fail on one, so their traces and counts repeat (the unfair one's count
 moves, since TLC checks liveness on a timer during the search; its trace does not). The small bounds, which CI
 checks: **one chat `c1`, one prompt `p1`, one control `r1` (a new-session control), the session item `s1` (2
@@ -147,22 +149,22 @@ bounds below.
 
 | Case | Configuration | Expected | Distinct states | Counterexample |
 | --- | --- | --- | ---: | --- |
-| fair | `CoreLifecycle.fair.cfg` | every property holds, S3Told too | 278,139 | |
-| unfair | `CoreLifecycle.unfair.cfg` (no `FairMdk`) | L1 fails | 25,338 and 26,531 in two runs | [`unfair-mdk-never-answers`](counterexamples/unfair-mdk-never-answers.json) |
-| no token dedupe | `CoreLifecycle.duplicate.cfg` (no `TokenDedupe`, no unknown outcome) | S3 fails | 490 | [`duplicate-first-event`](counterexamples/duplicate-first-event.json) |
-| live out of order | `CoreLifecycle.fair.cfg` with `MarkFromLive`, safety only | S10 fails | 58 | [`live-out-of-order`](counterexamples/live-out-of-order.json) |
-| live before store | `CoreLifecycle.livestore.cfg` (no `LiveAfterStore`, no `TickCatchUp`; only `p1`) | L3 fails | 102 | [`live-before-store`](counterexamples/live-before-store.json) |
-| live before store, tick | the same, with `TickCatchUp` | every property holds | 141 | |
-| read fails | `CoreLifecycle.readfail.cfg` (`MaxReadFails = 1`, no `TickCatchUp`, `p1` and `r1`) | every property holds | 3,088 | |
-| skip unread | `CoreLifecycle.readfail.cfg` with `SkipUnread` (`p1` only, L3 only) | L3 fails | 108 | [`skip-unread`](counterexamples/skip-unread.json) |
-| give up, item | `CoreLifecycle.giveup.cfg` (1 dropped try gives a send up) | every property holds | 325,927 | |
-| give up, notice | `CoreLifecycle.giveup-notice.cfg` (the same, no item) | every property holds | 6,211 | |
-| refused, item | `CoreLifecycle.refuse.cfg` (1 refusal in the live group) | every property holds | 126,865 | |
-| refused, notice | `CoreLifecycle.refuse-notice.cfg` (1 refusal, no item) | every property holds | 2,779 | |
+| fair | `CoreLifecycle.fair.cfg` | every property holds, S3Told too | 295,300 | |
+| unfair | `CoreLifecycle.unfair.cfg` (no `FairMdk`) | L1 fails | 10,366 in one run | [`unfair-mdk-never-answers`](counterexamples/unfair-mdk-never-answers.json) |
+| no token dedupe | `CoreLifecycle.duplicate.cfg` (no `TokenDedupe`, no unknown outcome) | S3 fails | 502 | [`duplicate-first-event`](counterexamples/duplicate-first-event.json) |
+| live out of order | `CoreLifecycle.fair.cfg` with `MarkFromLive`, safety only | S10 fails | 60 | [`live-out-of-order`](counterexamples/live-out-of-order.json) |
+| live before store | `CoreLifecycle.livestore.cfg` (no `LiveAfterStore`, no `TickCatchUp`; only `p1`) | L3 fails | 112 | [`live-before-store`](counterexamples/live-before-store.json) |
+| live before store, tick | the same, with `TickCatchUp` | every property holds | 161 | |
+| read fails | `CoreLifecycle.readfail.cfg` (`MaxReadFails = 1`, no `TickCatchUp`, `p1` and `r1`) | every property holds | 3,354 | |
+| skip unread | `CoreLifecycle.readfail.cfg` with `SkipUnread` (`p1` only, L3 only) | L3 fails | 118 | [`skip-unread`](counterexamples/skip-unread.json) |
+| give up, item | `CoreLifecycle.giveup.cfg` (1 dropped try gives a send up) | every property holds | 346,371 | |
+| give up, notice | `CoreLifecycle.giveup-notice.cfg` (the same, no item) | every property holds | 6,950 | |
+| refused, item | `CoreLifecycle.refuse.cfg` (1 refusal in the live group) | every property holds | 133,098 | |
+| refused, notice | `CoreLifecycle.refuse-notice.cfg` (1 refusal, no item) | every property holds | 3,036 | |
 | refused twice | `CoreLifecycle.refuse.cfg`, 2 refusals, no prompt, `LastResortTaken` | every property holds, S3Told too | 16,018 | |
-| last resort refused | the same, without `LastResortTaken`, safety only | S2 fails | 1,581 | [`last-resort-refused`](counterexamples/last-resort-refused.json) |
-| last resort given up | `CoreLifecycle.refuse.cfg`, 1 refusal, 1 dropped try that gives a send up, no prompt, safety only | S2 fails | 2,314 | [`last-resort-given-up`](counterexamples/last-resort-given-up.json) |
-| gone group | `CoreLifecycle.gone.cfg` (MDK refuses every send) | every property holds | 119,272 | |
+| last resort refused | the same, without `LastResortTaken`, safety only | S2 fails | 1,590 | [`last-resort-refused`](counterexamples/last-resort-refused.json) |
+| last resort given up | `CoreLifecycle.refuse.cfg`, 1 refusal, 1 dropped try that gives a send up, no prompt, safety only | S2 fails | 2,328 | [`last-resort-given-up`](counterexamples/last-resort-given-up.json) |
+| gone group | `CoreLifecycle.gone.cfg` (MDK refuses every send) | every property holds | 124,144 | |
 
 The counterexamples are schedules in the shared action names, made from TLC's traces by a program;
 [their README](counterexamples/README.md) says how, and what step 5 must add to drive the simulator with them.
@@ -174,22 +176,22 @@ property named, on the fair configuration with only that property, unless the ta
 
 | `Bug` | What it breaks | Property | Distinct states to the violation |
 | --- | --- | --- | ---: |
-| `SaveAfterSend` | a send goes out before what queued it is saved | S1 | 14,779 |
-| `SettleUnpending` | an event settles a request no longer pending | S1 | 15,915 |
-| `RecoverKeepsOpen` | a restart leaves open items open | S2 | 191 |
-| `FreshTokenOnRestart` | a restart tries each queued send under a new token, as if the tokens were not kept | S3 | 1,621 |
-| `NewTokenResend` | a send whose outcome is unknown is tried again under a new token | S3 | 378 |
+| `SaveAfterSend` | a send goes out before what queued it is saved | S1 | 15,284 |
+| `SettleUnpending` | an event settles a request no longer pending | S1 | 16,510 |
+| `RecoverKeepsOpen` | a restart leaves open items open | S2 | 193 |
+| `FreshTokenOnRestart` | a restart tries each queued send under a new token, as if the tokens were not kept | S3 | 1,671 |
+| `NewTokenResend` | a send whose outcome is unknown is tried again under a new token | S3 | 385 |
 | `NoFailedNotice` | a version MDK refuses is dropped with no failed notice (on the refused configuration, no prompt, S3Told only) | S3Told | 5,594 |
-| `NoRetell` | a dropped failed notice that settled nothing is not replaced: the code before review round 1 (on the refused configuration, 2 refusals, no prompt, S3Told only) | S3Told | 8,600 |
-| `NoReplacement` | nothing stands in for a dropped send: the code before the fix (on the give-up configuration) | S2 | 2,601 |
-| `NoReplacement` | the same (on the refused-notice configuration, L1 only) | L1 | 2,265 |
-| `DeliverBeforeSave` | a prompt reaches the driver before its read mark is saved | S4 | 607 |
-| `MarkNotLoaded` | a restart reads every group from its start | S10 | 506 |
-| `CatchUpAnyOrder` | catch-up takes any stored message after the mark | S10 | 19 |
-| `SkipUnread` | a read failure moves the mark past the unread message (on the read-fail configuration; also fails L3 as [`skip-unread`](counterexamples/skip-unread.json)) | S10 | 8 |
-| `ResumeAlways` | every prompt names the saved session (with a second prompt, `p2`) | S12 | 28,545 |
-| `KeepEndedSession` | a session that ended stays the chat's | S12 | 2,292 |
-| `NewSessionUntaken` | a new-session control the driver took leaves the chat untaken, so a prompt before the new session names the old one | S12 | 9,723 |
+| `NoRetell` | a dropped failed notice that settled nothing is not replaced: the code before review round 1 (on the refused configuration, 2 refusals, no prompt, S3Told only) | S3Told | 3,774 |
+| `NoReplacement` | nothing stands in for a dropped send: the code before the fix (on the give-up configuration) | S2 | 2,700 |
+| `NoReplacement` | the same (on the refused-notice configuration, L1 only) | L1 | 2,491 |
+| `DeliverBeforeSave` | a prompt reaches the driver before its read mark is saved | S4 | 622 |
+| `MarkNotLoaded` | a restart reads every group from its start | S10 | 520 |
+| `CatchUpAnyOrder` | catch-up takes any stored message after the mark | S10 | 21 |
+| `SkipUnread` | a read failure moves the mark past the unread message (on the read-fail configuration; also fails L3 as [`skip-unread`](counterexamples/skip-unread.json)) | S10 | 9 |
+| `ResumeAlways` | every prompt names the saved session (with a second prompt, `p2`) | S12 | 29,859 |
+| `KeepEndedSession` | a session that ended stays the chat's | S12 | 2,382 |
+| `NewSessionUntaken` | a new-session control the driver took leaves the chat untaken, so a prompt before the new session names the old one | S12 | 10,128 |
 
 **No empty passes.** Each probe says an interesting state is never reached, and TLC must find it false. On the
 fair configuration: `NeverSettled` (a request is settled), `NeverSettledByEvent` (by the driver's own event),
@@ -198,22 +200,23 @@ stop or restart closes an item in the chat), `NeverDedupedAfterCrash` (after the
 again under its token gets back the event MDK posted), `NeverSentAfterDrop` (a send goes out under a new token
 after MDK dropped a try of it), `NeverDeliveredInCatchUp` (a request reaches the driver during the catch-up after a restart),
 `NeverPromptAfterNewSession` (a prompt reaches the driver while the driver has taken a new-session control and not
-yet named it). On the gone configuration, `NeverDropped` (a version is refused). On the refused and give-up
+yet named it), `NeverGivenUp` (a stop gives up a prompt the driver has not answered, and its sender is told). On the
+gone configuration, `NeverDropped` (a version is refused). On the refused and give-up
 configurations, with no prompt, `NeverTold` (a failed notice for a dropped version is posted) and
 `NeverClosedUndelivered` (the core's close of an item whose closing version was dropped is posted). On the
 refused-notice and give-up-notice configurations, `NeverResettled` (a last-resort failed notice in place of a dropped notice
 that actually settles a request is posted; `no-false-resettle` checks it stays true on two refusals with no requests,
 so a retold version-gap notice cannot trip it by token shape alone). On the read-fail configuration, `NeverReadFailed`
 (a read failure marks its chat waiting to be read again). On the live-before-store configuration, `NeverDroppedEarly` (a message handed
-over before it was stored is dropped, then stored). All eighteen are reached within 3,200 distinct states.
+over before it was stored is dropped, then stored). All eighteen are reached within 3,300 distinct states.
 
 **Larger bounds**, safety only, on the same day with 8 workers and a 6 GB heap, the other constants as in the fair
 configuration, before the sends took MDK's tokens. Liveness at these sizes did not finish in 15 minutes with a 2 GB
 heap. Safety at these bounds is now `check.py --bounds larger`, which the nightly workflow runs with 4 workers and a
-12 GB heap (`.github/workflows/nightly.yml`); on 2026-11-23, with the tokens, each case passed in about 8½ minutes
-here with 4 workers (18,810,701 and 23,999,651 distinct states). Liveness is `check.py --bounds larger-liveness`,
-run by hand: on a CI runner (4 processors, 12 GB heap) it had not finished after 1½ hours. The times below are from
-before the tokens:
+12 GB heap (`.github/workflows/nightly.yml`); on 2026-12-25, side by side, the cases passed in about 9 and 10
+minutes here with 4 workers each (20,594,950 and 25,091,047 distinct states). Liveness is
+`check.py --bounds larger-liveness`, run by hand: on a CI runner (4 processors, 12 GB heap) it had not finished after
+1½ hours. The times below are from before the tokens:
 
 | Bounds | Distinct states | Time |
 | --- | ---: | ---: |

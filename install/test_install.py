@@ -3366,6 +3366,50 @@ exec {shutil.which("stat", path=SYSTEM_PATH)} "$@"
                 self.assertFalse((m.data / "upgrade").exists())
 
 
+class Stop(unittest.TestCase):
+    """A service that does not stop in time is killed. The core ends every stop by itself, within a limit of
+    its own (D-220), which must stay under what each service manager gives it."""
+
+    # What launchd gives a service whose file has no ExitTimeOut, on macOS 26 and 27.
+    LAUNCHD_DEFAULT = 5
+
+    @staticmethod
+    def core_limit() -> float:
+        """The core's limit in seconds, read from its source."""
+        source = (ROOT / "crates/marmot-agent/src/stop.rs").read_text()
+        unit, number = re.search(r"^pub const LIMIT: Duration = Duration::from_(secs|millis)\((\d+)\);$",
+                                 source, re.MULTILINE).groups()
+        return int(number) / {"secs": 1, "millis": 1000}[unit]
+
+    def test_the_core_ends_a_stop_before_a_service_manager_kills_it(self):
+        for system, line in (("Linux", r"TimeoutStopSec=(\d+)"),
+                             ("Darwin", r"    <key>ExitTimeOut</key><integer>(\d+)</integer>")):
+            with self.subTest(system=system):
+                m = Machine(self)
+                out = m.run("claude-code", *m.args("claude-code", "--binary", str(m.core), "--dry-run"),
+                            env={"MARMOT_AGENT_OS": system}).stdout
+                given = [int(seconds) for seconds in re.findall(rf"^    \| {line}$", out, re.MULTILINE)]
+                self.assertEqual(len(given), 2, "the core's service and the connector's")
+                self.assertLess(self.core_limit(), min(given))
+
+    def test_the_core_ends_a_stop_in_time_under_an_older_launchd_file(self):
+        """An upgrade writes the files of the agent it runs for, while every agent on the machine runs the new
+        core: another agent's file may be an older one, which names no limit."""
+        self.assertLess(self.core_limit(), self.LAUNCHD_DEFAULT)
+
+    def test_a_launchd_service_is_waited_for_until_it_is_killed(self):
+        """A service that ignores its stop is gone only once launchd has killed it. The installer waits longer
+        than that, by a clock that each of its short sleeps moves on by a second here."""
+        m = Machine(self)
+        m.write(m.bin / "launchctl", "#!/bin/sh\nexit 0\n")
+        script = ('. "$1"; sleep() { SECONDS=$((SECONDS + 1)); }; '
+                  'launchd_bootout org.marmot.marmot-agent.codex || echo "$SECONDS $MA_STOP_WAIT"')
+        out = subprocess.run(["bash", "-c", script, "_", str(HERE / "lib.sh")], capture_output=True, text=True,
+                             env={**os.environ, "PATH": f"{m.bin}:{os.environ['PATH']}"}, check=True).stdout
+        waited, killed = map(int, out.split())
+        self.assertGreater(waited, killed)
+
+
 class TwoAgents(unittest.TestCase):
     """Two agents of one gateway harness in one home share the core and the support files, and each
     has its own change to a gateway's plugin. A run for one agent never finishes an upgrade that holds

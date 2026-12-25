@@ -251,6 +251,7 @@ impl<'a> Sim<'a> {
         };
         let task = tokio::spawn(core.run(live, async {
             let _ = stopped.await;
+            tokio::time::Instant::now()
         }));
         self.core = Some(Running {
             task,
