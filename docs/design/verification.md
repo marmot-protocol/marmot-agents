@@ -567,8 +567,8 @@ Pi fakes already are; the Rust side starts it with `python3`. A mocking crate wo
 three wire formats, and no crate has those. Recording uses the `python` image the repository already pins. The stub model the gateway tests had, about 130 lines of Rust, is gone.
 
 **What CI needs.** For scripted and replay: `python3`, Node 24 with `npm ci` in `packages/claude-code`, and a
-pinned `codex` binary, which the core's tests job installs with its checksum (`.github/actions/harnesses`). Codex runs commands in bubblewrap, so the
-job lifts Ubuntu 24.04's limit on unprivileged user namespaces. No Docker, key or network to a model. Recording needs Docker and a key, on the owner's
+pinned Codex package, which the core's tests job installs with its checksum (`.github/actions/harnesses`). Codex runs commands in bubblewrap, which is
+in the package and not in the `codex` binary, and the job lifts Ubuntu 24.04's limit on unprivileged user namespaces for it. No Docker, key or network to a model. Recording needs Docker and a key, on the owner's
 machine.
 
 **Maintenance.** The formats drift. Each harness release can need a new event or field: Claude Code 2.1.326 put
