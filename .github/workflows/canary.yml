@@ -1,11 +1,15 @@
 name: Canary
 
 # Hourly full-gate verification of master (D-163, #222): skips immediately when master has not
-# moved past the protected `canary` branch (or when the same SHA has already failed canary twice
+# moved past the protected `canary` branch (or when two attempts on the same SHA already failed,
 # without force=true); otherwise runs the full ci.yml gate (including the simulator at 200 runs,
 # Docker move-over tests, Kani proofs, and all TLA+ models), refreshes master's Rust build caches
 # once per batch, and fast-forwards `canary` to the exact verified SHA. On failure, opens or
 # comments on one tracking issue so a red master is never silent.
+#
+# After a failure that may be random, the revert agent (tools/ci/bisect_agent.py) runs the failed
+# jobs of the same run again (D-223). That attempt tests the same commit, keeps the results of the
+# jobs that passed, and fast-forwards `canary` when it passes too.
 #
 # Rules for this file, as for ci.yml: every action is pinned to a commit, no secret is used beyond
 # GITHUB_TOKEN, and only the final `advance` / `report` jobs (which check out and run no repository
@@ -79,17 +83,19 @@ jobs:
             echo "should_advance=false" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          # Cap retries on the same broken SHA to 2 failed runs unless forced, so a deterministic
+          # Cap retries on the same broken SHA to 2 failed attempts unless forced, so a deterministic
           # overnight regression does not burn 24 full gates while still giving one automatic retry
-          # for transient infra/flake failures (and two red runs for Meltdown detection). Query
-          # status=failure directly so subsequent successful skip runs can never displace earlier
-          # failures from a recent-runs window, and do not count cancelled runs (which can happen
-          # when a queued hourly trigger is preempted by the next hour under concurrency: canary).
+          # for transient infra/flake failures (and two red attempts for Meltdown detection). A run
+          # that was run again is listed once, with the number of its last attempt, so add those
+          # numbers up (D-223). Query status=failure directly so subsequent successful skip runs can
+          # never displace earlier failures from a recent-runs window, and do not count cancelled
+          # runs (which can happen when a queued hourly trigger is preempted by the next hour under
+          # concurrency: canary).
           if [ "${FORCE}" != "true" ]; then
             prior_failures="$(gh api \
-              "repos/${GH_REPO}/actions/workflows/canary.yml/runs?head_sha=${TARGET_SHA}&status=failure&per_page=1" \
-              --jq .total_count)"
-            echo "Prior failed canary runs on ${TARGET_SHA}: ${prior_failures}"
+              "repos/${GH_REPO}/actions/workflows/canary.yml/runs?head_sha=${TARGET_SHA}&status=failure&per_page=100" \
+              --jq '[.workflow_runs[].run_attempt] | add // 0')"
+            echo "Prior failed canary attempts on ${TARGET_SHA}: ${prior_failures}"
             if [ "${prior_failures}" -ge 2 ]; then
               echo "SHA ${TARGET_SHA} already failed canary ${prior_failures} times; skipping until a new commit lands or force=true."
               echo "should_run=false" >> "${GITHUB_OUTPUT}"
@@ -136,8 +142,11 @@ jobs:
         run: |
           set -euo pipefail
           canary_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/canary" --jq .object.sha)"
-          if [ "${TARGET_SHA}" = "${canary_sha}" ]; then
-            echo "canary is already at ${TARGET_SHA}."
+          # A run that is run again can end after a newer one moved canary past its commit. Nothing is
+          # left to move then, and a run whose tests all passed must not fail over it (D-223).
+          status="$(gh api "repos/${GH_REPO}/compare/${canary_sha}...${TARGET_SHA}" --jq .status)"
+          if [ "${status}" = "identical" ] || [ "${status}" = "behind" ]; then
+            echo "canary is at ${canary_sha}, which already contains ${TARGET_SHA}."
             exit 0
           fi
           gh api --method PATCH "repos/${GH_REPO}/git/refs/heads/canary" \
@@ -166,7 +175,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RESULT: ${{ needs.ci.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The attempt's own page: the run's page shows the next attempt once the run is run again.
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
           SHA: ${{ needs.check.outputs.target_sha }}
         run: |
           set -euo pipefail
