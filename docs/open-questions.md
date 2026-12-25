@@ -164,7 +164,8 @@ send, edit and delete a message, react, and read history. What an agent may do t
 so is the channel plugins' contract without it
 ([D-118](decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)). The requests that carry it are
 not designed, except `send_file`, which is built: see [the chat section](design/socket-protocol.md#the-chat-section).
-Until they are, OpenClaw's message tool is offered no actions.
+Until they are, OpenClaw's message tool can send a message, which needs none of them, and do nothing else
+([D-219](decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
 
 ## Conversation handling
 

@@ -2186,7 +2186,8 @@ In particular:
 
 Not decided: the socket's chat section, which the gateways' own message tools need
 ([Q-32](open-questions.md#q-32-what-does-the-sockets-chat-section-carry)). Until it is designed, OpenClaw's
-message tool is offered no actions.
+message tool is offered no actions. *(Replaced by
+[D-219](#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn): the tool can send a message.)*
 
 **Why.** The contract was written from what both plugins do, and both pass their tests and their end-to-end
 scenarios on it, so accepting it as written settles what is built. Each point follows from the gateway owning
@@ -5339,3 +5340,57 @@ Decided 2026-12-25. The project owner accepted on 2026-12-24 that a driver may t
 later ([#466](https://github.com/marmot-protocol/marmot-agents/issues/466)), and gave the go-ahead on 2026-12-25 to
 build [#482](https://github.com/marmot-protocol/marmot-agents/issues/482) as it proposes. That later messages wait
 their turn, and what a Stop does, are the builder's choices.
+
+## D-219 What OpenClaw sends without being asked reaches the chat, outside any turn
+
+Provisional, 2026-12-25, recommended by the builder for the project owner's review. Replaces one sentence of
+[D-118](#d-118-the-channel-plugin-contract-is-accepted-as-written), that OpenClaw's message tool is offered no
+actions.
+
+**Decision.** OpenClaw also sends a chat what is not a reply, through the channel's own send calls. The plugin turns
+each such text into a `message` item of the agent.
+
+- **A text that nobody in the chat asked for belongs to no turn**, also while a turn is open. Examples are a
+  scheduled job's result, the result of a helper or a command that ended after its turn, and the answer of a run that
+  the operator starts by hand in the chat's own session.
+- **What the agent says with its message tool belongs to its turn.** OpenClaw reports the tool call too when its tool
+  activity is on. Then the message takes the place of that call, and is commentary when the agent says that more
+  follows (`final: false`).
+- **An agent sends only to the chat its session belongs to**, as
+  [D-042](#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account) has it. While a turn is
+  open in the session, that is the chat whose turn it is. Otherwise it is the chat that the session's key names.
+- **What OpenClaw runs for its operator may send to any of the agent's chats.** That is a scheduled job, a hook, and a
+  send that names no session, such as the notice of a failed job. An agent can make a scheduled job only in a turn that
+  OpenClaw's owner started.
+- **The agent's main session may not.** Other messengers' direct chats share it by default. In the tries, an agent in
+  one chat prompted it with `sessions_send`, and it wrote in a third chat, which D-042 forbids. So a job added with
+  `--session main`, or a heartbeat pointed at a Marmot chat, fails, and OpenClaw is told. A job in a session of its own,
+  the default for one that announces its result, arrives.
+- **The plugin refuses every other send**, files included, and OpenClaw is told so. That covers another messenger's
+  chat, a helper, and a kind of session that the plugin does not know. A helper's result still reaches the chat that
+  started it, because OpenClaw sends it from that chat's session.
+- **A send fails when no core is connected**, and when it names no chat. OpenClaw is told so, and does not count it as
+  delivered.
+
+The plugin itself still offers the message tool no action, but OpenClaw gives `send` to every channel that takes
+text. Reactions, edits and deletes wait for the socket's chat section
+([Q-32](open-questions.md#q-32-what-does-the-sockets-chat-section-carry)).
+
+**Why.** The plugin dropped these texts and gave OpenClaw a receipt. A job's result was lost, and nobody knew (issue
+#480). So was what the agent said with its message tool, which can be its whole answer.
+
+OpenClaw names the session a send comes from, and a session does one run at a time. So a text from the chat's own
+session belongs to the turn that is open, or to none when no turn is. A wrong guess could only put a message inside a
+turn or outside it. It never loses one or shows it twice, unless chats share a session (see the limits).
+
+**Limits.**
+
+- The core does not answer an item. So OpenClaw counts a text as delivered that was on its way when the core stopped,
+  or that went to a chat the core does not know.
+- Where the operator lets Marmot chats share the main session (`session.groupScope: main`), what comes after a turn is
+  refused as well, such as the result of a helper that ended late. Nothing says which chat the session works for then.
+- With OpenClaw's own session tools, an agent can by default prompt any other session, such as another chat's or a
+  scheduled job's. What that session then sends counts as its own, and the plugin cannot tell.
+- More of what the operator starts is refused: `openclaw agent` in the main session or with `--session-id`, a job in a
+  session with a name of its own, a new chat in OpenClaw's own interface, and the run of `BOOT.md`.
+- `openclaw message send` runs in a process of its own, where the plugin has no core. It now fails and says so.

@@ -164,6 +164,7 @@ function setUp(generations: [string, number][] = [], more: Partial<ConnectorOpti
     send: (e) => {
       for (const p of eventProblems(e)) invalid.push(`an event: ${p}`);
       events.push(e);
+      return true;
     },
     ...more,
   });
@@ -252,6 +253,10 @@ test("an approval is answered through OpenClaw's gateway, for the core's approve
   run.on("onToolStart", { toolCallId: "t-1", name: "exec", phase: "start", args: { command: "touch x" } });
   const request = { id: "ap-1", request: { command: "touch x", toolCallId: "t-1", allowedDecisions: ["allow-once", "allow-always", "deny"] } };
   connector.adapterCall("approvalCapability.render.exec.buildPendingPayload", { request, target: { channel: "marmot", to: "c-1" } }, null);
+  // OpenClaw then sends what it rendered through the channel, naming no session. It is the same approval.
+  const execApproval = { approvalId: "ap-1", approvalKind: "exec", allowedDecisions: request.request.allowedDecisions, state: "pending" };
+  await connector.outbound("message.send.payload", { to: "c-1", payload: { text: "Exec approval required", channelData: { execApproval } } }, () => ({ receipt: {} }));
+  assert.deepEqual(events.filter((e) => ["approval", "message"].includes(e.type)).map((e) => e.type), ["approval"]);
   const asked = events.find((e) => e.type === "approval")!;
   assert.equal(asked.state, "waiting");
   assert.equal(asked.text, "touch x");
@@ -904,13 +909,203 @@ test("media on a tool's delivery is not sent again, and with no core to ask noth
   await bare.openclaw.last().deliver({ text: "x", mediaUrl: "/work/a.png" }, { kind: "final", assistantMessageIndex: 0 });
 });
 
-test("media OpenClaw sends to a chat outside a run goes to the core too, after its caption", async () => {
-  const { connector, asked, events } = withFiles();
+// -- what OpenClaw sends through the channel's own send calls, not as a reply
+
+/** A scheduled job's session, which belongs to no chat. */
+const JOB = "agent:main:cron:job-1:run:run-1";
+
+/** OpenClaw sends a text to a chat. `sessionKey` names the session it came from, as in 2026.11.5. */
+function say(connector: Connector, to: string, sessionKey: string, text: string): Promise<Json> {
+  return connector.outbound("message.send.text", { to, sessionKey, text }, () => ({ receipt: {} }));
+}
+
+/** What a chat is shown, beside its session: each event's type, turn and text. */
+function shown(events: CoreEvent[], chat: string): unknown[] {
+  return events.filter((e) => e.chat === chat && e.type !== "session").map((e) => [e.type, e.turn, e.text]);
+}
+
+test("text nobody prompted shows once, outside any turn, in a chat the plugin knows and in a new one", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  // A turn is open, and a job's words are not its own.
+  await say(connector, "c-1", JOB, "The job is done");
+  run.deliver({ text: "Hi Alice" }, { kind: "block", assistantMessageIndex: 0 });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  // A helper that the turn started ends after it. OpenClaw sends this from the chat's own session.
+  await say(connector, "c-1", KEY, "The helper is done");
+  assert.deepEqual(shown(events, "c-1"), [
+    ["turn", "r-1", ""],
+    ["message", undefined, "The job is done"],
+    ["message", "r-1", "Hi Alice"],
+    ["turn", "r-1", ""],
+    ["message", undefined, "The helper is done"],
+  ]);
+  // Chats the plugin has heard nothing from since it started.
+  await say(connector, "marmot:c-2", JOB, "Good morning");
+  await say(connector, "c-3", "agent:main:marmot:group:c-3", "Back again");
+  assert.deepEqual(shown(events, "c-2"), [["message", undefined, "Good morning"]]);
+  assert.deepEqual(shown(events, "c-3"), [["message", undefined, "Back again"]]);
+});
+
+test("what the agent says with its message tool shows once, as a message of its turn", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  const call = { toolCallId: "t-1", name: "message" };
+  run.on("onItemEvent", { ...call, phase: "start", title: "Message", status: "running" });
+  run.on("onToolStart", { ...call, phase: "start", args: { action: "send", message: "Looking", final: false } });
+  // A job's words that come while the tool is at work are not the tool's.
+  await say(connector, "c-1", JOB, "The job is done");
+  await say(connector, "c-1", KEY, "Looking");
+  run.on("onItemEvent", { ...call, phase: "end", status: "completed" });
+  // With its tool activity off, which is the default, OpenClaw says nothing of the call.
+  await say(connector, "c-1", KEY, "Still looking");
+  run.deliver({ text: "Found it" }, { kind: "block", assistantMessageIndex: 0 });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  assert.deepEqual(shown(events, "c-1"), [
+    ["turn", "r-1", ""],
+    ["message", undefined, "The job is done"],
+    ["message", "r-1", "Looking"],
+    ["message", "r-1", "Still looking"],
+    ["message", "r-1", "Found it"],
+    ["turn", "r-1", ""],
+  ]);
+  assert.deepEqual(events.find((e) => e.text === "Looking")!.body, { phase: "commentary" });
+});
+
+test("messages the agent sends at once each take the place of their own call, whatever order they go out in", async () => {
+  // Only one of the two calls names its words. Those of the other are in a card.
+  const calls = [
+    { toolCallId: "t-1", args: { action: "send", message: "Found it", final: true } },
+    { toolCallId: "t-2", args: { action: "send", presentation: { title: "Looking" }, final: false } },
+  ];
+  for (const called of [calls, [...calls].reverse()]) {
+    for (const said of [["Found it", "Looking"], ["Looking", "Found it"]]) {
+      const { openclaw, events, connector } = setUp();
+      await connector.serve("prompt", prompt("m-1", "hello"));
+      const run = openclaw.last();
+      run.start("r-1");
+      for (const call of called) run.on("onToolStart", { ...call, name: "message", phase: "start" });
+      for (const text of said) await say(connector, "c-1", KEY, text);
+      assert.deepEqual(
+        events.filter((e) => e.type === "message").map((e) => [e.item, e.text, e.body]).sort(),
+        [["message:t-1", "Found it", { phase: "final" }], ["message:t-2", "Looking", { phase: "commentary" }]],
+        `called ${called.map((c) => c.toolCallId)}, said ${said}`,
+      );
+    }
+  }
+});
+
+test("a send from another chat's session is refused, and the agent's tool call shows as failed", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "tell them, and us"));
+  const run = openclaw.last();
+  run.start("r-1");
+  // The agent sends to both chats at once, as OpenClaw runs the tool calls of one answer.
+  const [there, here] = [{ toolCallId: "t-1", name: "message" }, { toolCallId: "t-2", name: "message" }];
+  run.on("onToolStart", { ...there, phase: "start", args: { action: "send", target: "c-2", message: "Dinner at 7" } });
+  run.on("onToolStart", { ...here, phase: "start", args: { action: "send", target: "marmot:c-1", message: "Dinner at 7" } });
+  await assert.rejects(say(connector, "c-2", KEY, "Dinner at 7"));
+  await say(connector, "c-1", KEY, "Dinner at 7");
+  run.on("onItemEvent", { ...there, phase: "end", status: "failed" });
+  run.on("onItemEvent", { ...here, phase: "end", status: "completed" });
+  run.on("onAgentRunTerminalOutcome", "completed");
+  assert.deepEqual(
+    events.filter((e) => ["message", "tool"].includes(e.type)).map((e) => [e.chat, e.type, e.item, e.turn, e.state]),
+    [["c-1", "message", "message:t-2", "r-1", "done"], ["c-1", "tool", "t-1", "r-1", "failed"]],
+  );
+  assert.deepEqual(shown(events, "c-2"), []);
+});
+
+test("while no turn is open in it, only a chat's own session, a scheduled job's and a hook's send to it", async () => {
+  const { events, connector } = setUp();
+  // The shapes that release 2026.11.5 makes. The first list ends with an approval's or a failed job's, which name none.
+  const may = [
+    KEY, "agent:other:marmot:group:c-1", "agent:main:cron:job-1", JOB, "agent:main:hook:box", "agent:main:hook:gmail:mail-1", "",
+  ];
+  const mayNot = [
+    // The agent's main session, which other messengers' direct chats share and an agent in any chat can prompt.
+    "agent:main:main", "agent:main:global", "global",
+    // Another chat's, also of another messenger, and also when only the messenger or the kind of chat differs. The last
+    // one's chat is named like a job's session.
+    "agent:main:marmot:group:c-2", "agent:main:marmot:group:c-10", "agent:main:marmot:direct:c-1", "agent:main:telegram:group:c-1",
+    "agent:main:telegram:group:-1001:topic:4", "agent:main:slack:channel:c-1:thread:5", "agent:main:telegram:direct:5",
+    "agent:main:telegram:default:direct:5", "agent:main:direct:5", "agent:main:main:thread:5", "agent:main:slack:slash:5",
+    "agent:main:irc:group:agent:main:cron:job-1",
+    // What an agent in any chat can start: a visible helper, a hidden one, another program's agent.
+    "agent:main:dashboard:s-1", "agent:main:subagent:s-1", "agent:main:acp:s-1", "agent:main:acp:binding:telegram:default:5",
+    // One that a person named, the run of BOOT.md, and shapes this plugin does not know.
+    "agent:main:explicit:s-1", "agent:main:my-project", "agent:main:boot:boot-1", "agent:main:mainland", "agent:main:cron", "main", "new:c-1",
+  ];
+  for (const from of may) await say(connector, "c-1", from, `From ${from}`);
+  for (const from of mayNot) await assert.rejects(say(connector, "c-1", from, `From ${from}`), /only to the chat/, from);
+  assert.deepEqual(shown(events, "c-1"), may.map((from) => ["message", undefined, `From ${from}`]));
+});
+
+test("a chat is the same one however OpenClaw writes its name", async () => {
+  const { openclaw, events, connector } = setUp();
+  // Once it has sent something to a chat, OpenClaw keeps the chat as `channel:<id>`. It takes that name for a
+  // send that gives none, such as that of a job in the chat's own session.
+  for (const to of ["channel:c-1", "marmot:group:c-1"]) await say(connector, to, KEY, `To ${to}`);
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  run.on("onToolStart", { toolCallId: "t-1", name: "message", phase: "start", args: { action: "send", target: "c-1", message: "Found it", final: true } });
+  await say(connector, "channel:c-1", KEY, "Found it");
+  assert.deepEqual(
+    events.filter((e) => e.type === "message").map((e) => [e.chat, e.turn, e.text]),
+    [["c-1", undefined, "To channel:c-1"], ["c-1", undefined, "To marmot:group:c-1"], ["c-1", "r-1", "Found it"]],
+  );
+  assert.equal(events.at(-1)!.item, "message:t-1");
+  const request = { id: "ap-1", request: { command: "touch x", allowedDecisions: ["allow-once", "deny"] } };
+  connector.adapterCall("approvalCapability.render.exec.buildPendingPayload", { request, target: { channel: "marmot", to: "channel:c-1" } }, null);
+  assert.deepEqual(events.filter((e) => e.type === "approval").map((e) => [e.chat, e.state]), [["c-1", "waiting"]]);
+});
+
+test("a session that chats share sends only during a turn, and only to the chat whose turn it is", async () => {
+  const { openclaw, events, connector } = setUp();
+  // What OpenClaw answers for every group when `session.groupScope` is `main`.
+  const shared = "agent:main:main";
+  openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: shared });
+  await connector.serve("prompt", { ...prompt("m-2", "hello"), chat: { ...chat, id: "c-2" } });
+  openclaw.last().start("r-2");
+  openclaw.last().on("onAgentRunTerminalOutcome", "completed");
+  await connector.serve("prompt", prompt("m-1", "tell them"));
+  openclaw.last().start("r-1");
+  await assert.rejects(say(connector, "c-2", shared, "Dinner at 7"), /only to the chat/);
+  await say(connector, "c-1", shared, "I may not tell them");
+  openclaw.last().on("onAgentRunTerminalOutcome", "completed");
+  // With no turn open, nothing says which chat the session works for.
+  await assert.rejects(say(connector, "c-2", shared, "Good morning"), /only to the chat/);
+  assert.deepEqual(shown(events, "c-1"), [["turn", "r-1", ""], ["message", "r-1", "I may not tell them"], ["turn", "r-1", ""]]);
+  assert.deepEqual(shown(events, "c-2"), [["turn", "r-2", ""], ["turn", "r-2", ""]]);
+});
+
+test("a send that names no chat, or cannot reach the core, fails", async () => {
+  const { events, connector } = setUp();
+  await assert.rejects(say(connector, "marmot:", JOB, "Good morning"));
+  await connector.stopped();
+  await assert.rejects(say(connector, "c-1", JOB, "Good morning"));
+  assert.deepEqual(events, []);
+  // The socket has closed, and the plugin has not been told yet.
+  const closing = setUp([], { send: () => false });
+  await assert.rejects(say(closing.connector, "c-1", JOB, "Good morning"));
+});
+
+test("files OpenClaw sends through the channel, one alone or several in a payload, go to the core after their words", async () => {
+  const { openclaw, connector, asked, events } = withFiles();
+  // A turn is open, and a job's files and their words are not its own.
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  openclaw.last().start("r-1");
   const receipt = { receipt: { primaryPlatformMessageId: "out-1" } };
-  const sent = await connector.sendMedia({ to: "marmot:c-9", text: "Generated", mediaUrl: "file:///work/generated.png" }, () => receipt);
+  const sent = await connector.outbound("message.send.media", { to: "marmot:c-1", sessionKey: JOB, text: "Generated", mediaUrl: "file:///work/generated.png" }, () => receipt);
   assert.equal(sent, receipt);
-  assert.deepEqual(asked, [["c-9", "/work/generated.png"]]);
-  assert.deepEqual(events.map((e) => [e.chat, e.type, e.text]), [["c-9", "message", "Generated"]]);
+  await connector.outbound("message.send.payload", { to: "c-1", sessionKey: JOB, payload: { text: "Two more", mediaUrls: ["/work/a.png", "/work/b.png"] } }, () => receipt);
+  assert.deepEqual(asked, [["c-1", "/work/generated.png"], ["c-1", "/work/a.png"], ["c-1", "/work/b.png"]]);
+  assert.deepEqual(shown(events, "c-1"), [["turn", "r-1", ""], ["message", undefined, "Generated"], ["message", undefined, "Two more"]]);
 });
 
 test("the plugin reads nothing from the core's requests that the core does not send", async () => {

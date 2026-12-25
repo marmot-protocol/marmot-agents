@@ -38,6 +38,7 @@ import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.
 import { fitEvent } from "./fit.ts";
 import { redactor, secretsFrom } from "./redact.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, type Hello } from "./socket.ts";
+import { chatOf } from "./translate.ts";
 
 const ID = "marmot";
 
@@ -205,7 +206,9 @@ async function connectOnce(gw: Gateway, home: string, generations: [string, numb
       // Too large for a line of the socket: it goes without its native message, and cut if need be (D-033).
       const fitted = fitEvent(out, (e) => notificationSize("event", e), MAX_MESSAGE);
       if (fitted?.did) say(`an event over the size limit was ${fitted.did} (${event.type})`);
-      if (fitted === null || !core.notify("event", fitted.event)) say(`an event could not be sent (${event.type})`);
+      const sent = fitted !== null && core.notify("event", fitted.event);
+      if (!sent) say(`an event could not be sent (${event.type})`);
+      return sent;
     },
     warn: say,
     sendFile: (chat, path) => core.request("send_file", { chat, path }),
@@ -270,12 +273,11 @@ async function startAccount(ctx: Json): Promise<void> {
 
 // -- the channel
 
-/** A call on one of the plugin's adapters: written down for the chat it names, and answered. */
-function adapter<T>(method: string, answer: (params: unknown) => T): (params: unknown) => T {
+/** OpenClaw asks how to draw an approval: in its own way (null), as the chat it names gets an item for it. */
+function drawn(method: string): (params: unknown) => null {
   return (params) => {
-    const out = answer(params);
-    current?.adapterCall(method, params, out instanceof Promise ? "<promise>" : out);
-    return out;
+    current?.adapterCall(method, params, null);
+    return null;
   };
 }
 
@@ -288,22 +290,25 @@ function receipt(kind: string): Json {
   };
 }
 
+/**
+ * One of the channel's send calls, by which OpenClaw says what is not a reply. With no core connected, or a
+ * file the core refuses, the send fails, and OpenClaw is told.
+ */
+function sender(method: string, kind: string): (params: unknown) => Promise<Json> {
+  return async (params) => {
+    if (current === null) throw new Error("marmot: not connected to the core");
+    return current.outbound(method, params, () => receipt(kind));
+  };
+}
+
 function buildPlugin(): unknown {
-  // Nothing is ever posted by these: what OpenClaw sends reaches the chat as the events it becomes, and a
-  // file through the core.
   const message = defineChannelMessageAdapter({
     id: ID,
     durableFinal: { capabilities: { text: true, media: true, payload: true, replyTo: true } },
     send: {
-      text: adapter("message.send.text", async () => receipt("text")),
-      // Its caption goes as the agent's words, then its file to the core, as a file in a reply does. The
-      // receipt waits for the core: a refusal, or no core, is a failed send.
-      media: async (params: unknown) => {
-        const connector = current;
-        if (connector === null) throw new Error("marmot: not connected to the core");
-        return connector.sendMedia(params, () => receipt("media"));
-      },
-      payload: adapter("message.send.payload", async () => receipt("text")),
+      text: sender("message.send.text", "text"),
+      media: sender("message.send.media", "media"),
+      payload: sender("message.send.payload", "text"),
     },
     receive: { defaultAckPolicy: "after_agent_dispatch", supportedAckPolicies: ["after_agent_dispatch", "manual"] },
   });
@@ -333,20 +338,20 @@ function buildPlugin(): unknown {
     message,
     messaging: {
       targetPrefixes: [ID],
-      normalizeTarget: (raw: unknown) => String(raw).trim().replace(/^marmot:/, "") || undefined,
+      normalizeTarget: (raw: unknown) => chatOf(raw) || undefined,
       inferTargetChatType: () => "group",
       targetResolver: {
         hint: "<chat id>",
         looksLikeId: () => true,
         resolveTarget: async ({ input }: { input: unknown }) => {
-          const to = String(input).trim().replace(/^marmot:/, "");
+          const to = chatOf(input);
           return to ? { to, kind: "group", source: "normalized" } : null;
         },
       },
     },
     agentPrompt: { messageToolHints: () => [] },
-    // The agent's message tool is not offered actions in a Marmot chat until the socket's chat section
-    // is designed (`docs/design/socket-protocol.md`).
+    // The plugin offers the agent's message tool no action until the socket's chat section is designed
+    // (`docs/design/socket-protocol.md`). OpenClaw itself lets the tool send, through `message` above.
     actions: {
       describeMessageTool: () => ({ actions: [] }),
       supportsAction: () => false,
@@ -364,8 +369,8 @@ function buildPlugin(): unknown {
       getActionAvailabilityState: () => ({ kind: "enabled" }),
       render: {
         exec: {
-          buildPendingPayload: adapter("approvalCapability.render.exec.buildPendingPayload", () => null),
-          buildResolvedPayload: adapter("approvalCapability.render.exec.buildResolvedPayload", () => null),
+          buildPendingPayload: drawn("approvalCapability.render.exec.buildPendingPayload"),
+          buildResolvedPayload: drawn("approvalCapability.render.exec.buildResolvedPayload"),
         },
         plugin: { buildPendingPayload: () => null, buildResolvedPayload: () => null },
       },

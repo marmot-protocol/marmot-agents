@@ -129,6 +129,14 @@ function plain(value: unknown): string {
   return value === null || value === undefined ? "" : String(value);
 }
 
+/**
+ * The chat that a target of OpenClaw's names. OpenClaw also writes a chat as `marmot:<id>`, as `group:<id>`, and
+ * as `channel:<id>`, which is how it keeps a chat that it has sent something to.
+ */
+export function chatOf(target: unknown): string {
+  return plain(target).trim().replace(/^(marmot:)?((channel|group):)?/i, "");
+}
+
 /** Python's `str.split()`: on runs of white space, with none at either end. */
 function words(text: string): string[] {
   const t = text.trim();
@@ -359,6 +367,8 @@ export class Translator {
   private ending: Ending | null = null;
   /** The ask_user call in progress. */
   private asking: unknown = null;
+  /** Calls of the agent's message tool in the open turn whose words have not come yet, oldest first. */
+  private readonly sending = new Set<unknown>();
   /** Message id -> what the person sent. */
   private readonly inboundText = new Map<unknown, string>();
   /** Slash commands handed to OpenClaw and not yet answered, tagged with their run when known. */
@@ -408,6 +418,11 @@ export class Translator {
   /** The session the events name. */
   get currentSession(): string | null {
     return this.session;
+  }
+
+  /** Whether the chat's turn is open in this session of OpenClaw's, which does one run at a time. */
+  speaks(sessionKey: unknown): boolean {
+    return this.turn !== null && sessionKey === this.routeKey;
   }
 
   feed(line: Line): AgentEvent[] {
@@ -576,10 +591,12 @@ export class Translator {
         return this.reasoningEnd(name);
       case "deliver":
         return this.deliver(name, p);
+      case "message.send.text":
+        return this.sent(name, object(p), object(p)["text"]);
       case "message.send.payload":
         return this.sendPayload(name, object(p));
       case "message.send.media":
-        return this.sendMedia(name, object(p));
+        return this.sent(`${name} [caption]`, object(p), object(p)["text"]);
       case "approvalCapability.render.exec.buildPendingPayload":
         return this.approvalCard(name, object(p));
       case "approvalCapability.render.exec.buildResolvedPayload":
@@ -899,6 +916,7 @@ export class Translator {
     this.turn = null;
     this.driverTurn = false;
     this.asking = null;
+    this.sending.clear();
     this.session = this.routeSession ?? this.session;
   }
 
@@ -937,6 +955,7 @@ export class Translator {
     if (phase !== "end") return this.noRule(`onItemEvent [${word(phase)}]`);
     if (truthy(t["ended"])) return this.skip("onItemEvent end, repeated");
     t["ended"] = true;
+    this.sending.delete(tid);
     const state: State | undefined =
       status === "completed" ? "done" : status === "failed" || status === "blocked" ? "failed" : undefined;
     if (state === undefined) return this.noRule(`onItemEvent end [${word(status)}]`);
@@ -997,6 +1016,7 @@ export class Translator {
     }
     if (name === "message" && args["action"] === "send") {
       t.mode = "send";
+      this.sending.add(tid);
       return this.skip("tool call that is really a message (message send)");
     }
     this.emit(word(tid), "tool", "running", toolTitle(kind, "running"), t["text"], body, `${method} [${word(name)}]`, p);
@@ -1074,16 +1094,38 @@ export class Translator {
     const tid = [...this.tools.keys()].find((i) => key.endsWith(`:${word(i)}`));
     const t = tid === undefined ? undefined : this.tools.get(tid);
     if (t === undefined || !("body" in t)) return this.noRule("actions.handleAction with no tool call");
-    if (action === "send" && t.mode === "send") {
-      const body: Json = {};
-      const args = object(t["args"]);
-      if (args["final"] !== null && args["final"] !== undefined) body["phase"] = truthy(args["final"]) ? "final" : "commentary";
-      t["message"] = this.emit(`message:${word(tid)}`, "message", "done", "Message", params["message"], body, `${method} [send]`, p);
-      return;
-    }
+    if (action === "send" && t.mode === "send") return this.said(tid, params["message"], `${method} [send]`, p);
     // react and delete. No item type says "the agent acted on the chat", so the call stays a tool
     // item, which shows the call's arguments.
     this.skip("actions.handleAction: the plugin carries out an action that the tool item shows");
+  }
+
+  /** The agent spoke with its message tool: a message of the turn, in place of the tool call. */
+  private said(tid: unknown, words: unknown, nativeKind: string, native: Json): void {
+    const t = this.tools.get(tid)!;
+    const final = object(t["args"])["final"];
+    const body: Json = final === null || final === undefined ? {} : { phase: truthy(final) ? "final" : "commentary" };
+    this.sending.delete(tid);
+    t["message"] = this.emit(`message:${word(tid)}`, "message", "done", "Message", words, body, nativeKind, native);
+  }
+
+  /**
+   * Words OpenClaw sends through the channel, not as a reply. It names the session they come from. A session
+   * does one run at a time, so while a turn is open, the chat's own session speaks for it: the agent uses its
+   * message tool. OpenClaw reports that call only when it shows tool activity. Then the words take the place
+   * of the call to this chat that names them, as calls made at once may end in any order. When none does, they
+   * take that of one that names no words, such as a card, or else of the oldest. All other words nobody
+   * prompted, such as a scheduled job's, or those of a helper that ended after its turn. They belong to no turn.
+   */
+  private sent(nativeKind: string, p: Json, words: unknown): void {
+    if (plain(words).trim() === "") return this.skip(`${nativeKind}: no words, and its files go to the core`);
+    const own = this.speaks(p["sessionKey"]);
+    const calls = [...this.sending].map((id) => ({ id, args: object(this.tools.get(id)!["args"]) }));
+    const toHere = calls.filter(({ args }) => !truthy(args["target"]) || chatOf(args["target"]) === chatOf(p["to"]));
+    const naming = (text: string) => toHere.find(({ args }) => plain(args["message"]).trim() === text);
+    const call = naming(plain(words).trim()) ?? naming("") ?? toHere[0];
+    if (own && call !== undefined) return this.said(call.id, words, nativeKind, p);
+    this.emit(this.next("message"), "message", "done", "Message", words, {}, nativeKind, p, [this.session, own ? this.turn : null]);
   }
 
   // -- thinking
@@ -1265,17 +1307,11 @@ export class Translator {
     this.approvalResolved(resolved["id"], method, p, resolved["decision"]);
   }
 
-  /** A message OpenClaw sends outside a reply. In the recordings every one is an approval. */
-  /** Media OpenClaw sends outside a reply: its caption is the agent's words. Its file goes to the core apart. */
-  private sendMedia(method: string, p: Json): void {
-    if (plain(or(p["text"], "")).trim() === "") return this.skip("message.send.media with no caption: its file goes to the core");
-    this.emit(this.next("message"), "message", "done", "Message", p["text"], {}, `${method} [caption]`, p);
-  }
-
+  /** A payload OpenClaw sends outside a reply. In the recordings every one is an approval. */
   private sendPayload(method: string, p: Json): void {
     const payload = object(p["payload"]);
     const approval = object(object(payload["channelData"])["execApproval"]);
-    if (!truthy(approval)) return this.noRule("message.send.payload that is not an approval");
+    if (!truthy(approval)) return this.sent(method, p, payload["text"]);
     const aid = approval["approvalId"];
     const state = approval["state"];
     if (state === "resolved") return this.approvalResolved(aid, `${method} [execApproval resolved]`, p);

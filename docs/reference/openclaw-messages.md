@@ -28,7 +28,9 @@ Limits of this evidence:
   part-way through the work. `model_refused` records that refusal on purpose.
 - Not exercised: media, polls, threads, reactions from users, scheduled jobs and heartbeats, subagents,
   compaction, plans, plugin approvals, approval expiry, several accounts, the pairing code exchange, native
-  command menus and live draft previews.
+  command menus and live draft previews. Scheduled jobs, subagents and sent media were tried later, without a
+  recording: see
+  [What OpenClaw sends that is not a reply](#what-openclaw-sends-that-is-not-a-reply).
 
 ## How a channel plugs in
 
@@ -87,7 +89,9 @@ Registered and never called: `onAgentRunStart`, `onFollowupQueueDisposition`, `o
 `onReplyStart`, `onTypingCleanup`, `onReasoningProgress`, `onNarrationUpdate`, `onPlanUpdate`, `onPatchSummary`,
 `onCompactionStart`, `onCompactionEnd`, `onQueuedFollowupAdmitted`, `onQueuedFollowupSettled`, the dispatcher's
 `onError` and `onSkip`, the three typing callbacks, `message.send.text`, `message.send.media`, the heartbeat
-typing calls, the pairing notice and the security lookups.
+typing calls, the pairing notice and the security lookups. OpenClaw does call `message.send.text` and
+`message.send.media`, only in no recorded scenario: see
+[What OpenClaw sends that is not a reply](#what-openclaw-sends-that-is-not-a-reply).
 
 ## Replies arrive through one callback, in three kinds
 
@@ -348,6 +352,9 @@ In `message_actions` the turn ended straight after the agent's `send`, with no c
 `message_edit_delete` the agent passed `final: false` with its `send`, and the turn went on. That a `send`
 without it counts as the reply is inferred from these two runs.
 
+A channel that claims no action gets `send` too, as `message.send.text`: see
+[What OpenClaw sends that is not a reply](#what-openclaw-sends-that-is-not-a-reply).
+
 ## Things OpenClaw does on its own
 
 - **A typing signal every six seconds** while a turn runs: 225 calls, the second largest count.
@@ -359,6 +366,126 @@ without it counts as the reply is inferred from these two runs.
   disabled… Retry after about 10 minutes`.
 - **Command output, approval notices and the stop notice** arrive beside the agent's words.
 - No notice appeared on the first message of a session. Hermes sends one every time.
+
+## What OpenClaw sends that is not a reply
+
+Added on 2026-12-25, for the same release, 2026.11.5 (build `e13cf15`). The plugin in
+[`packages/openclaw`](../../packages/openclaw) ran inside that OpenClaw in a container, on a scripted model
+([`tools/model_double`](../../tools/model_double/README.md)), with a stand-in for the core that writes down what it is
+sent. Each case ran at least once, most of them both with OpenClaw's tool activity off, its default, and with
+`verboseDefault: full`, as in the recordings. The runs are not kept as recordings. What is marked "read" was read in the
+documentation or the code shipped with the release, and not tried.
+
+A reply comes through `deliver`. Everything else that OpenClaw was seen to post in a chat came through the three send
+calls of the channel's message adapter. The chat's own session is `agent:<agent>:marmot:group:<chat>`.
+
+| What happened | Call | `sessionKey` in the call | Turn open in the chat |
+| --- | --- | --- | --- |
+| **A scheduled job announces its result**, to a chat the plugin knows or to a new one | `message.send.text` | The job's, `agent:<agent>:cron:<job>:run:<run>` | No |
+| The same, while the agent is at work in that chat | `message.send.text`, in the middle of the turn | The job's | Yes, of another run |
+| A scheduled job's agent uses its message tool | `message.send.text`, once. The job's last words are then not sent | The job's | No |
+| A scheduled job's result names two files | `message.send.media`, one for each file, with the text on the first | The job's | No |
+| `openclaw agent --deliver`, in the chat's session | `message.send.text` | The chat's | No |
+| A helper (subagent) ends after the turn that started it | `message.send.text` | The chat's | No |
+| A helper ends during that turn | None. The running turn takes its result in, and the answer comes through `deliver` | | Yes |
+| A background command ends, during the turn that started it or after it | `message.send.text`, in both cases after the turn | The chat's | No |
+| OpenClaw is restarted during a turn | `message.send.text`, once it runs again: the answer, or a notice that it cannot tell whether its last reply arrived | The chat's with the answer, none with the notice | No |
+| The agent uses its message tool in a turn | `message.send.text`, or `message.send.media` for each file | The chat's | Yes |
+| The same, with another chat as the `target` | The same call, to the other chat | The first chat's | Yes, in the first chat |
+| An approval is asked for, or answered | `message.send.payload` | None | Yes |
+| `openclaw message send` on the command line | `message.send.text`, in the command's own process and not in the gateway | None | |
+
+What follows from it:
+
+- **`sessionKey` says which session a send comes from**, and not which chat it goes to
+  ([the sessions seen](#which-session-a-send-names)). OpenClaw publishes the field for plugins
+  (`docs/plugins/sdk-channel-plugins.md`).
+- **OpenClaw writes the name of a chat in more than one way.** Once it has sent something to a chat, it keeps the chat as
+  `channel:<id>` in the chat's session, whatever kind of chat the plugin says it is. A send that gives no target takes
+  that name: seen with `openclaw agent --deliver`, with a job in the chat's own session, and after a restart during a
+  turn. From a session's key it makes `group:<id>` (read). In the first two cases it asked the plugin's
+  `messaging.normalizeTarget` for the plain id before it sent, and after the restart it did not. It asks it too when it
+  looks whether a reply repeats what the message tool said in the same chat (read).
+- **A session does one run at a time** (read, `docs/concepts/agent-loop.md`), and all cases above agree. So a text from
+  the chat's own session belongs to the turn that is open. When none is open, nobody in the chat asked for it. One send
+  may not wait for the session, a helper's result that is sent without a run (read, `docs/tools/subagents/announce.md`).
+  It was not seen.
+- **Chats that share one session take turns in it** (tried with `session.groupScope: main` and full tool activity). A
+  message in one chat waited until the turn in another had ended, and then ran as a turn of its own, answered through
+  `deliver`. All sends named the main session, also those of a job added with `--session main`, which waited in the
+  same way. A helper that one chat had started ended during another chat's turn. That turn took its result in, and
+  answered it in the other chat.
+- **OpenClaw reports the tool call only when its tool activity is on**: `onToolStart` before the send, and the
+  `onItemEvent` that ends the call after it. With `verboseDefault: off`, the default, it reports neither. The send does
+  not name the tool call.
+- **Tool calls of one answer run at the same time.** A text without a file was sent before one with a file, although
+  the agent had called for the one with the file first. So the order of the sends does not say which call each is from.
+- **A long text comes whole.** One of 14,000 characters was one call. OpenClaw splits a text only for a channel that
+  brings a `chunker` (read).
+- **The agent can send without the plugin offering it.** OpenClaw gives the message tool `send` in any channel that
+  takes text. It let the agent name another chat as the target. Another messenger's is allowed too, unless
+  `tools.message.crossContext` forbids it (read). A hidden helper has no message tool by default (read), and a visible
+  one has it.
+- **The tool's text can be the whole answer.** When the reply then repeats the same words, OpenClaw drops it, ends the
+  run as `failed`, and delivers a notice that there was no answer.
+- **A receipt counts as a delivery.** While the plugin dropped the text and gave a receipt, the job's record said
+  `delivered: true`, and the command line said that the message was sent.
+- **A send that throws counts as failed.** With the core stopped, the job's record said `delivered: false` and
+  `deliveryStatus: not-delivered`, with the error's words in `deliveryError`. OpenClaw did not try again, nor after a
+  restart, as it could not know that nothing had been sent. It does so only when the error is its own
+  `PlatformMessageNotDispatchedError`, from `openclaw/plugin-sdk/error-runtime`, which promises that (read). The plugin
+  does not use it.
+- **A prompt from a Marmot chat could not make a scheduled job.** The agent's `automations` tool refused, as OpenClaw's
+  owner had not started the turn.
+- **Heartbeats are scheduled jobs** in this release (`docs/gateway/heartbeat.md`). OpenClaw set one up by itself,
+  `Proactive check`, every 30 minutes in the agent's main session. It goes to the owner's direct chat, and the plugin
+  calls every Marmot chat a group, so it reaches none. Pointed at a Marmot chat, it is refused, because of its session
+  ([below](#which-session-a-send-names)). A check in a session of its own is a job like any other, and arrives.
+
+Never seen: a `message.send.payload` that is not an approval. A card that the agent gave its message tool came as text.
+
+### Which session a send names
+
+The plugin goes by this name to keep an agent in its own chat
+([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)). While a
+Marmot chat's turn is open in the session, that session may send only to that chat. While none is, the last column
+holds. The keys come from the tries, or from the code or documentation of the release where marked "read".
+
+| Where the send comes from | `sessionKey` | The plugin lets it send to |
+| --- | --- | --- |
+| A Marmot chat | `agent:<agent>:marmot:group:<chat>` | That chat |
+| A scheduled job, also with `--session current` | `agent:<agent>:cron:<job>:run:<run>` | Any chat |
+| A webhook, `POST /hooks/agent` | A scheduled job's, or `agent:<agent>:hook:<name>` when its session is `persistent` | Any chat |
+| A job that runs a command or a script, the notice of a failed job, the notice after a restart, an approval | None | Any chat |
+| The agent's main session: a job added with `--session main`, a heartbeat, `openclaw agent` in it, a system event (read, `docs/automation/cron-jobs/payloads.md`) | `agent:<agent>:main`, or `global` when `session.scope` is `global` | None |
+| A visible helper (`sessions_spawn` with `visible: true`) | `agent:<agent>:dashboard:<id>` | None |
+| A new chat in OpenClaw's own interface, or a session made with `sessions_create` | The same (read) | None |
+| A hidden helper, when the operator gives it a message tool | `agent:<agent>:subagent:<id>` (read) | None |
+| Another program's agent over ACP | `agent:<agent>:acp:<id>`, `agent:<agent>:acp:binding:<channel>:<account>:<id>` (read) | None |
+| Another messenger's group, channel or direct chat | `agent:<agent>:<channel>:group:<id>` and the like, with `:thread:<id>` or `:topic:<id>` after it for a thread (read, `docs/channels/channel-routing.md`, `docs/cli/sessions.md`) | None |
+| Another messenger's slash command | `agent:<agent>:slack:slash:<user>`, and the same for Discord (read) | None |
+| A job in a session with a name of its own, `--session session:<name>` | `agent:<agent>:<name>` | None |
+| `openclaw agent --session-id <id>` | `agent:<agent>:explicit:<id>` | None |
+| The run of `BOOT.md` at start (the `boot-md` hook, off by default) | `agent:<agent>:boot:<run>` | None |
+
+- **A refusal is told to OpenClaw.** The record of a job in a session with a name of its own said `delivered: false` with
+  the plugin's words. The command line printed them for `openclaw agent --session-id`. A visible helper's result still
+  came to the chat that had started it, from that chat's session.
+- **The refusal of the main session was not tried.** The plugin still let that session send to any chat then, so only
+  its key was seen. That a job's record says `delivered: false` here too is inferred from the refusals above.
+- **Chats can share the main session.** Direct chats of other messengers do by default (`session.dmScope` is `main`,
+  read), and groups do when `session.groupScope` is `main`. What such a group is sent after a turn, such as a helper's
+  late result, is then refused (inferred from the key). With `session.scope: global`, a Marmot chat's turn still named
+  the chat's own session.
+- **One session can prompt another.** An agent in one chat used `sessions_send` to prompt another chat's session, and
+  then the main one. Each then used its message tool as itself, and the main one wrote in a third chat. By default any
+  session may be reached this way (`tools.sessions.visibility` is `all`, `docs/concepts/session-tool.md`). The tool's
+  code makes no exception for a scheduled job's (read, not tried).
+- **Nothing in a send says who asked for it.** The message tool's sends came with `conversationReadOrigin: delegated`,
+  and those that OpenClaw makes itself, for a job, a hook, a finished helper or `openclaw agent --deliver`, came without
+  the field. But OpenClaw's type declarations say that a missing value means the same, and that a plugin must use the
+  field only to decide what may be read.
+- **This release makes no key that ends in `:heartbeat`** (read). Its code only reads such keys from old stores.
 
 ## Media a channel is handed
 
@@ -627,7 +754,8 @@ What only the wording holds, and the translator therefore does not have:
 13. **OpenClaw talks for itself**, but marks it better than Hermes: by kind, by `isError`, and by
     `channelData`. Somebody still has to decide which of its notices a group should see.
 14. **The message tool is a second way for the agent to post.** `send`, `react` and `delete` arrive as
-    structured calls with the person who asked. The connector must carry them out or not claim them.
+    structured calls with the person who asked. The connector must carry them out or not claim them. Unclaimed,
+    `send` still comes, as a send of the channel's own.
 15. **Typing calls and the receive-path log are a third of the traffic** and must never become events.
 
 ## Controls and sessions
@@ -960,3 +1088,10 @@ runtime OpenClaw hands `gateway.startAccount`.
 
 The project asks OpenClaw to expose the original path
 ([D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)); once it does, this row goes.
+
+Added on 2026-12-25: the plugin reads from a session's key whether the session is a chat's own, a scheduled job's or a
+hook's, and refuses the sends of any other
+([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)). OpenClaw
+documents many shapes of a key, but its plugin SDK exports nothing that reads one. While a turn is open, the plugin
+compares whole keys and does not depend on their shape. If the shapes change, it refuses more than it should, such as a
+scheduled job's result. OpenClaw's record then says that the send failed, and no test here notices.
