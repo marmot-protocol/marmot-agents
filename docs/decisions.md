@@ -573,6 +573,9 @@ anyone who reads them.
 
 Decided 2026-11-18.
 
+Refined by [D-233](#d-233-no-agent-is-given-the-ids-of-one-before-it): an id is never one that an earlier agent or an
+earlier state file gave.
+
 ## D-037 A prompt is delivered at most once
 
 **Decision.** If the connection to a connector drops before a prompt was acknowledged, the core reports the
@@ -5971,3 +5974,40 @@ the first start and is set right later, what arrives until it gets there again c
 Decided 2026-12-26. The project owner gave the go-ahead that day to build
 [#543](https://github.com/marmot-protocol/marmot-agents/issues/543) as it proposes. The builder chose how the time is
 kept, that every start saves it, and that a start ends when it cannot.
+
+## D-233 No agent is given the ids of one before it
+
+**Decision.** A harness sees chats and people under ids that the core makes up
+([D-036](#d-036-the-ids-a-connector-sees-are-the-cores-own)). Each new one now also holds a few random characters, which
+the core draws once for its state file: `c-3f9a1c07-12` instead of `c-12`. So a new state file never gives a chat or a
+person an id that an earlier one gave.
+
+- **A new agent starts every chat afresh,** also on an OpenClaw or a Hermes that had another agent before. So does an
+  agent whose state file was lost. What the gateway kept for the old ids stays with them.
+- **An install that exists keeps the ids it gave,** and its conversations go on. Chats and people it meets from now on
+  get ids of the new form.
+- **An older core can go on with the state file,** so an upgrade that fails can still put the old core back
+  ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)). The file
+  has no new entry: the random characters are the start of the salt it already has for MDK's tokens.
+- **An id still says nothing of the group or the person.** It begins with `c-` or `u-` and holds only small letters,
+  digits and hyphens, because the OpenClaw plugin finds a chat's id in longer names by that form.
+- **Messages and requests keep their plain numbers.** Both gateways keep a message's id only together with its chat's,
+  so a number that comes again does no harm.
+
+**Why.** The core counted from 1 for every state file, and a gateway keeps its conversations by the core's ids, for
+longer than an agent lasts. A new agent's first chat therefore went on with the first conversation of the agent before
+it, which may have been its owner's private one ([#550](https://github.com/marmot-protocol/marmot-agents/issues/550)).
+We saw that on a real OpenClaw and a real Hermes. The first message to the new agent got no answer, because the gateway
+had already had one with that number in that chat: Hermes said so there, and OpenClaw said nothing. A reminder made with
+the old agent went into the new agent's chat, on both. Gateways keep more by these ids: answers they could not deliver,
+and people their settings name.
+
+**The cost.** An agent whose state file was lost has forgotten its conversations in the gateway as well, and a reminder
+made there before does not reach its chat any more. Until now each went to whichever chat got its number.
+
+What a gateway has from before stays there. Nothing is removed from it when an agent is uninstalled.
+
+Decided 2026-12-26. The project owner gave the go-ahead that day to build
+[#550](https://github.com/marmot-protocol/marmot-agents/issues/550) as it proposes. The builder chose to take the random
+characters from the salt, that there are eight, which two state files share about once in four billion times, and that
+messages and requests keep their numbers.

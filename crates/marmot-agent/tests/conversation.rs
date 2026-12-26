@@ -260,6 +260,45 @@ fn a_direct_message_is_a_prompt_with_the_cores_ids() {
     assert_eq!(prompt.sender.name, "owner-key name");
 }
 
+/// The core's ids for the chat and the sender of `author`'s message there.
+fn ids(talk: &mut Conversation, chat: Where, event: &str, author: &str) -> [String; 2] {
+    let mut message = heard(chat, event, author, "hello");
+    message.mentions_agent = true;
+    let prompt = the_prompt(talk.heard(message));
+    [prompt.chat.id.0, prompt.sender.id.0]
+}
+
+// A gateway keeps conversations, jobs and settings by these ids, also when the agent is gone or its
+// state file is lost, so a new state file gives a chat or a person none that an earlier one gave
+// (D-233). The OpenClaw plugin finds a chat's id in longer names by its form.
+#[test]
+fn a_new_state_file_repeats_no_id_of_a_chat_or_a_person() {
+    let first_ids = || ids(&mut conversation(Saved::default()), direct(), "e1", OWNER);
+    let (before, after) = (first_ids(), first_ids());
+    for ((old, new), prefix) in before.iter().zip(&after).zip(["c-", "u-"]) {
+        assert_ne!(old, new);
+        for id in [old, new] {
+            let form = |c| matches!(c, 'a'..='z' | '0'..='9' | '-');
+            assert!(id.starts_with(prefix) && id.chars().all(form), "{id}");
+        }
+    }
+}
+
+// A state file from before D-233 keeps the ids it gave, so the gateway's conversations go on. Those
+// it gives from now on are none that such a core gave: an earlier agent there may have had them.
+#[test]
+fn an_install_from_before_keeps_its_ids_and_gives_none_an_earlier_agent_had() {
+    let mut before = saved_json(&started().0);
+    before["chats"] = serde_json::json!({ direct().group.0: "c-1" });
+    before["people"] = serde_json::json!({ OWNER: "u-2" });
+    let mut talk = conversation(serde_json::from_value(before).unwrap());
+    assert_eq!(ids(&mut talk, direct(), "e2", OWNER), ["c-1", "u-2"]);
+    for id in ids(&mut talk, group(), "e3", FRIEND) {
+        let (_, rest) = id.split_once('-').unwrap();
+        assert!(rest.parse::<u64>().is_err(), "a number alone: {id}");
+    }
+}
+
 // In a group the agent answers a message that mentions it or replies to it, and nothing else
 // (D-075).
 #[test]
@@ -1594,7 +1633,7 @@ fn the_agents_words_settle_what_they_name() {
     let (text, settles) = the_words(&mut talk, |t| t.emitted(emitted(&chat, words(State::Done))));
     assert_eq!(text, "the plain rendering");
     assert_eq!(settles, vec![EventKey::from("r1")]);
-    talk.sent("c-1/w1", EventKey::from("e-w1"));
+    talk.sent(&format!("{chat}/w1"), EventKey::from("e-w1"));
 
     // An edit: the turn's next version settles the request, after the edit.
     let second = take(&mut talk, "r2");
@@ -2357,7 +2396,7 @@ fn a_send_keeps_its_place_until_it_goes() {
         t.emitted(emitted(&chat, event("ap", State::Declined, approval())))
     });
 
-    let ap = "c-1/ap".to_string();
+    let ap = format!("{chat}/ap");
     assert_eq!(queued(&talk), Some((ap.clone(), 1, None, Vec::new())));
     let mut talk = conversation(talk.saved().clone());
     assert_eq!(
@@ -2397,7 +2436,7 @@ fn an_item_can_be_answered_before_the_core_learns_that_it_went_out() {
     let acts = conversation(talk.saved().clone()).asked(answer("r1", "e-ap"));
     assert!(matches!(acts.as_slice(), [Act::Answer(a)] if a.item == "ap".into()));
 
-    talk.sent("c-1/ap", "e-ap".into());
+    talk.sent(&format!("{chat}/ap"), "e-ap".into());
     taken(&mut talk, &chat, ap(State::Done), "e-ap-2".into());
     let (_, _, notice) = the_item(&mut talk, |t| t.asked(answer("r2", "e-ap-2")));
     assert!(is_refused(&notice, "unknown_item"));
@@ -2437,7 +2476,7 @@ fn a_queued_version_settles_its_request_after_a_restart() {
     assert_eq!(
         queued(&restarted),
         Some((
-            "c-1/ap".into(),
+            format!("{chat}/ap"),
             2,
             Some(EventKey::from("e-ap")),
             vec![EventKey::from("r1")]
@@ -3060,9 +3099,10 @@ fn a_send_keeps_its_token_until_mdk_drops_a_try() {
         first,
         "the same after a restart"
     );
-    // A core whose state file was lost names its sends the same again, under other tokens.
-    let (mut lost, _) = started();
-    lost.emitted(emitted(&chat, words(State::Done)));
+    // Another state file can name a send the same, and its token is another.
+    let mut lost = saved_json(&talk);
+    lost["salt"] = "another".into();
+    let lost = conversation(serde_json::from_value(lost).unwrap());
     let (anew, _) = lost.next_send(&group).unwrap();
     assert_eq!(anew.send, first.send);
     assert_ne!(anew.mdk, first.mdk, "another state file, other tokens");
