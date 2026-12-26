@@ -8,7 +8,9 @@
 //! message, sent once, is answered in the same chat, by the same agent key, in the turn that
 //! message started, and no request the gateway makes to its model after the move holds anything
 //! said before it. Then the agent tries to look into its other chats: from the owner's own chat it
-//! can, and from a group it cannot, nor can a helper it sends from there (D-222).
+//! can, and from a group it cannot, nor can a helper it sends from there (D-222). In OpenClaw the
+//! owner then asks for a reminder, which arrives, and nobody else gets the rights they have for it
+//! (D-224).
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -70,6 +72,36 @@ const IN_GROUP: &str = "we meet at the harbour";
 const LOOKED: &str = "looked into it";
 const SENT: &str = "helper sent";
 const ONLY_THERE: &str = "This works only in the owner's own two-person chat";
+/// What OpenClaw's agent is asked for that OpenClaw does for its owner alone, to read a setting of
+/// the gateway, and what the scripted model says once it has tried.
+const ADMIN: &str = "read the port";
+const TRIED: &str = "tried to read it";
+/// What the scripted model says once it has tried to make scheduled jobs, what a job's run says in
+/// its chat and tries to say in another, and what the plugin refuses a job and a run with that
+/// would write in another chat.
+const MADE: &str = "jobs asked for";
+const REMINDER: &str = "time to go";
+const ELSEWHERE: &str = "said elsewhere";
+const ONLY_HERE: &str = "A job made in a Marmot chat works for that chat alone";
+const ONLY_ITS_OWN: &str = "an agent may send only to the chat its session belongs to";
+/// What makes OpenClaw's agent run a command that ends once the file [`GO`] is there and then try
+/// the same as for [`ADMIN`], and its answer after that. The file lies above its workspace, which
+/// OpenClaw calls missing once it is emptied.
+const LONG: &str = "take your time";
+const LONG_OVER: &str = "took my time";
+const GO: &str = "../go";
+/// What it sends a helper to do, who waits for the file [`BACK`] instead and then tries the same.
+const ERRAND: &str = "run an errand";
+const BACK: &str = "../back";
+/// The goal (`/goal`) for which it does both, what OpenClaw says to it when it goes on with a goal by
+/// itself and when the owner resumes one, and what makes it say that the goal is reached and then try
+/// the same. While there is a goal, the plugin refuses it to an answer to the owner with these words.
+const GOAL: &str = "find the lighthouse";
+const ADVANCE: &str = "Advance the active goal";
+const RESUME: &str = "Continue pursuing the current goal";
+const REACHED: &str = "you have found it";
+const HAS_A_GOAL: &str =
+    "Tell the owner to pause the goal (/goal pause) or to clear it (/goal clear)";
 
 /// How long a gateway may take to answer, from its start: it loads its plugins and runtime first.
 const ANSWER: u64 = 300;
@@ -92,6 +124,17 @@ fn send_helper(chat: &str) -> String {
     format!("send a helper for {chat}.")
 }
 
+/// The words that make OpenClaw's agent make two jobs: "here" for the chat it is asked in, whose
+/// run is given [`run_job`]'s words, and "there", which posts in the chat `other`.
+fn make_jobs(other: &str) -> String {
+    format!("remind me here and in {other}.")
+}
+
+/// The words with which a job's run writes in the chat `other`, lists the chats and answers.
+fn run_job(other: &str) -> String {
+    format!("say it here and in {other}.")
+}
+
 /// One call of a tool by the scripted model.
 fn call(tool: &str, input: Value) -> Value {
     json!({"call": tool, "input": input})
@@ -99,18 +142,23 @@ fn call(tool: &str, input: Value) -> Value {
 
 impl Model {
     /// `looks` gives the calls with which this gateway's agent looks into the chat with an id, and
-    /// `helper` the one that starts a helper on a task.
-    async fn serve(looks: fn(&str) -> Vec<Value>, helper: fn(&str) -> Value) -> Self {
+    /// `helper` the one that starts a helper on a task. `prompts` is what else its scenario asks
+    /// for, and comes first: a job's run is also given what the chat said last.
+    async fn serve(
+        looks: fn(&str) -> Vec<Value>,
+        helper: fn(&str) -> Value,
+        mut prompts: Vec<Value>,
+    ) -> Self {
         let answer = |when: &str, text: &str| json!({"when": when, "replies": [[{"text": text}]], "repeat": true});
         // Asked to, the model asks a question with Hermes's clarify tool, then answers once it has
         // the reply.
         let clarify = json!({"call": "clarify", "input": {"questions": [{"question": "Which colour?", "choices": CHOICES}]}});
         let asks = json!({"when": ASK, "replies": [[clarify], [{"text": ASKED_ANSWER}]]});
-        let mut prompts = vec![
+        prompts.extend([
             answer(AFTER, AFTER_ANSWER),
             answer(BEFORE, BEFORE_ANSWER),
             asks,
-        ];
+        ]);
         // The core numbers the chats later, so the script holds the words for each number.
         for chat in (1..=40).map(|n| format!("c-{n}")) {
             let look = look_into(&chat);
@@ -137,10 +185,9 @@ impl Model {
         self.double.bodies().await[from..].to_vec()
     }
 
-    /// What came back each time the agent looked into `chat`, call by call, oldest first, once it
-    /// did so `times` times: the tools' results that end a request, when there is more than one.
-    async fn looked_into(&self, chat: &str, times: usize) -> Vec<Vec<String>> {
-        let words = look_into(chat);
+    /// What came back each time the agent was asked for `words`, call by call, oldest first, once it
+    /// was `times` times: the tools' results that end a request, when there is more than one.
+    async fn tried(&self, words: &str, times: usize) -> Vec<Vec<String>> {
         let results = |request: &Value| -> Vec<String> {
             let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
             let messages = body["messages"].as_array().unwrap();
@@ -148,20 +195,40 @@ impl Model {
             let results = messages[last + 1..].iter();
             results.map(|m| m["content"].to_string()).collect()
         };
-        let mut looks = Vec::new();
+        let mut tries = Vec::new();
         for _ in 0..ANSWER * 2 {
-            looks = (self.double.log().await.iter())
-                .filter(|r| r["prompt"].as_str().is_some_and(|p| p.contains(&words)))
+            tries = (self.double.log().await.iter())
+                .filter(|r| asked_for(r, words))
                 .map(results)
                 .filter(|r| r.len() > 1)
                 .collect();
-            if looks.len() >= times {
-                return looks;
+            if tries.len() >= times {
+                return tries;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        panic!("the agent looked {} times, not {times}", looks.len());
+        panic!("the agent tried {} times, not {times}", tries.len());
     }
+
+    /// Which requests asked the model for `words`, by their place, once there are `times` of them.
+    async fn asked(&self, words: &str, times: usize) -> Vec<usize> {
+        for _ in 0..ANSWER * 2 {
+            let log = self.double.log().await;
+            let asked: Vec<usize> = (0..log.len())
+                .filter(|i| asked_for(&log[*i], words))
+                .collect();
+            if asked.len() >= times {
+                return asked;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("the model was not asked for {words:?} {times} times");
+    }
+}
+
+/// Whether a request the model was sent holds a prompt with `words`.
+fn asked_for(request: &Value, words: &str) -> bool {
+    (request["prompt"].as_str()).is_some_and(|p| p.contains(words))
 }
 
 /// The repository's top folder.
@@ -343,11 +410,15 @@ impl Install {
             })
     }
 
+    /// What the core keeps of its conversations.
+    fn kept(&self) -> Value {
+        let state = std::fs::read(self.home.join("marmot-agent-state.json")).unwrap();
+        serde_json::from_slice::<Value>(&state).unwrap()["conversation"].take()
+    }
+
     /// The core's own id for a chat, which is what the gateway knows it by (D-036).
     fn chat_id(&self, group: &cgka_traits::GroupId) -> String {
-        let state = std::fs::read(self.home.join("marmot-agent-state.json")).unwrap();
-        let state: Value = serde_json::from_slice(&state).unwrap();
-        let id = &state["conversation"]["chats"][hex::encode(group.as_slice())];
+        let id = &self.kept()["chats"][hex::encode(group.as_slice())];
         id.as_str().expect("the core knows the chat").to_string()
     }
 
@@ -388,7 +459,7 @@ impl Install {
         }
         self.exchange_after(from, &hex, &send_helper(&chat), SENT)
             .await;
-        model.looked_into(&chat, 3 + typed.len()).await
+        model.tried(&look_into(&chat), 3 + typed.len()).await
     }
 
     /// Sets the session's model from the chat, as an app's menu does: a `set` of `model` to
@@ -837,13 +908,14 @@ impl Install {
         core
     }
 
-    /// Waits until the core has marked where `group_hex` stands, which it does on its first start
-    /// for every chat already there, reading none of it as a prompt.
-    async fn marked(&self, group_hex: &str) {
+    /// Waits until the core's state names `hex`: a chat, once the core has marked where it stands,
+    /// which it does on its first start for every chat already there, reading none of it as a
+    /// prompt; or a person, once it has read what they wrote.
+    async fn marked(&self, hex: &str) {
         let state = self.home.join("marmot-agent-state.json");
         for _ in 0..ANSWER * 2 {
             let kept = std::fs::read_to_string(&state).unwrap_or_default();
-            if kept.contains(group_hex) {
+            if kept.contains(hex) {
                 // MDK gives the time a message arrived in whole seconds: one that arrives in the
                 // second the core subscribed in is history to it.
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -852,7 +924,7 @@ impl Install {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         self.show_log();
-        panic!("the core did not mark where the chat stands");
+        panic!("the core's state never named it");
     }
 
     /// Checks that the gateway asked its model about the message after the move, and that none of
@@ -1057,7 +1129,7 @@ fn hermes_helper(task: &str) -> Value {
 #[ignore = "needs Docker, and the network to build the image the first time"]
 async fn a_hermes_install_moves_over() {
     let image = hermes_image();
-    let model = Model::serve(hermes_looks, hermes_helper).await;
+    let model = Model::serve(hermes_looks, hermes_helper, Vec::new()).await;
     let install = Install::new("hermes").await;
     let root = install.root().to_path_buf();
     let hermes_home = root.join(".hermes");
@@ -1326,11 +1398,70 @@ fn openclaw_helper(task: &str) -> Value {
     dispatch("sessions_spawn", json!({"task": task}))
 }
 
+/// What OpenClaw's agent does when it is asked for scheduled jobs and for a setting of the gateway,
+/// which OpenClaw gives its owner alone (D-224), and when it is asked for something that takes a
+/// while.
+fn openclaw_asks() -> Vec<Value> {
+    let ask = |when: &str, calls: Vec<Value>, then: &str| json!({"when": when, "replies": [calls, [{"text": then}]], "repeat": true});
+    let mut asks = Vec::new();
+    for chat in (1..=40).map(|n| format!("c-{n}")) {
+        let write =
+            json!({"action": "send", "channel": "marmot", "target": chat, "message": ELSEWHERE});
+        let run = vec![call("message", write), dispatch("sessions_list", json!({}))];
+        let make = |mut job: Value| {
+            job["schedule"] = json!({"kind": "every", "everyMs": 5000});
+            job["payload"] = json!({"kind": "agentTurn", "message": run_job(&chat)});
+            dispatch("automations", json!({"action": "add", "job": job}))
+        };
+        let both = vec![
+            make(json!({"name": "here"})),
+            make(
+                json!({"name": "there", "delivery": {"mode": "announce", "channel": "marmot", "to": chat}}),
+            ),
+        ];
+        asks.push(ask(&run_job(&chat), run, REMINDER));
+        asks.push(ask(&make_jobs(&chat), both, MADE));
+    }
+    let read = json!({"action": "config.get", "path": "gateway.port"});
+    let admin = vec![
+        dispatch("gateway", read),
+        dispatch("automations", json!({"action": "list"})),
+        dispatch("plugins", json!({"action": "list"})),
+    ];
+    let wait = |file: &str| {
+        let command = format!("until [ -e {file} ]; do sleep 0.2; done");
+        json!([call("exec", json!({"command": command, "yieldMs": 60000}))])
+    };
+    let over = json!([{"text": LONG_OVER}]);
+    let nap = json!([call(
+        "exec",
+        json!({"command": "sleep 2", "yieldMs": 60000})
+    )]);
+    let done = json!([dispatch("update_goal", json!({"status": "complete"}))]);
+    // OpenClaw names a goal and the helpers' errands to the agent with every message, so their words
+    // come last.
+    for (when, replies) in [
+        (ADMIN, json!([&admin, [{"text": TRIED}]])),
+        (REACHED, json!([done, &admin, [{"text": TRIED}]])),
+        (LONG, json!([wait(GO), &admin, &over])),
+        (ADVANCE, json!([nap, &admin, &over])),
+        (RESUME, json!([&admin, &over])),
+        (ERRAND, json!([wait(BACK), &admin, &over])),
+        (
+            GOAL,
+            json!([[openclaw_helper(ERRAND)], wait(GO), &admin, &over]),
+        ),
+    ] {
+        asks.push(json!({"when": when, "replies": replies, "repeat": true}));
+    }
+    asks
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker, and the network to build the image the first time"]
 async fn an_openclaw_install_moves_over() {
     let image = openclaw_image();
-    let model = Model::serve(openclaw_looks, openclaw_helper).await;
+    let model = Model::serve(openclaw_looks, openclaw_helper, openclaw_asks()).await;
     let install = Install::new("openclaw").await;
     let root = install.root().to_path_buf();
     let work = root.join("work");
@@ -1465,6 +1596,24 @@ async fn an_openclaw_install_moves_over() {
     let channel: Value = serde_json::from_str(&channel).unwrap();
     assert_eq!(channel, json!({"enabled": true, "home": install.home}));
 
+    // OpenClaw's owner on Marmot is the owner in their own chat, and it takes typed commands from
+    // everybody whom the core lets write (D-224).
+    let commands = openclaw(
+        &["config", "get", "commands", "--json"],
+        "openclaw config get",
+    );
+    let commands: Value = serde_json::from_str(&commands).unwrap();
+    assert_eq!(
+        commands["ownerAllowFrom"],
+        json!(["marmot:owner-in-own-chat"])
+    );
+    assert_eq!(commands["allowFrom"], json!({"marmot": ["*"]}));
+
+    // The owner lets everybody in a chat prompt the agent.
+    let imported = std::fs::read_to_string(&settings).unwrap();
+    let everyone = imported.replacen("\nprompt = \"owner\"\n", "\nprompt = \"everyone\"\n", 1);
+    assert_ne!(imported, everyone, "{imported}");
+    std::fs::write(&settings, everyone).unwrap();
     let mut core = install.start_core("openclaw", &settings).await;
     let moved = model.requests().await;
     let _new_gateway = gateway.start(&["openclaw", "gateway", "run"], &root.join("plugin.log"));
@@ -1475,6 +1624,18 @@ async fn an_openclaw_install_moves_over() {
         .await;
     install.nothing_from_before(&model, moved).await;
     assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), 0);
+
+    // OpenClaw's nightly memory, which every chat can search, would take the owner's words from
+    // their own chat, and the installer has it leave Marmot out (D-224).
+    let for_memory = || {
+        let args = ["memory", "session-backfill", "--agent", "main", "--json"];
+        let found = openclaw(&args, "openclaw memory session-backfill");
+        serde_json::from_str::<Value>(&found).unwrap()["candidateCount"].clone()
+    };
+    let left_out = "plugins.entries.memory-core.config.memoryPolicy.excludeSessions.channels";
+    assert_eq!(for_memory(), 0);
+    openclaw(&["config", "unset", left_out], "openclaw config unset");
+    assert_ne!(for_memory(), 0, "the setting is what leaves them out");
 
     // The agent gets at its other chats from the owner's own chat, and from no group, where it can
     // search that group alone (D-222).
@@ -1491,18 +1652,235 @@ async fn an_openclaw_install_moves_over() {
     }
     let session = openclaw_session(&install.chat_id(&team));
     let looks = install.looks(&model, &group, &team, &[]).await;
-    for look in &looks {
-        let [list, search, _, read] = &look[..] else {
-            panic!("four calls: {look:?}")
-        };
-        assert!(list.contains(&session), "from the owner's chat: {list}");
-        for result in [search, read] {
-            assert!(
-                result.contains("we meet at the"),
-                "from the owner's chat: {result}"
-            );
+    // Only the answer to the owner does. Neither a helper does that it sends, nor the turn that
+    // brings the helper's result (D-224).
+    let (own, others) = looks.split_first().unwrap();
+    let [list, search, _, read] = &own[..] else {
+        panic!("four calls: {own:?}")
+    };
+    assert!(list.contains(&session), "from the owner's chat: {list}");
+    for result in [search, read] {
+        assert!(
+            result.contains("we meet at the"),
+            "from the owner's chat: {result}"
+        );
+    }
+    for look in others {
+        for result in [&look[0], &look[3]] {
+            assert!(result.contains(ONLY_THERE), "from no answer: {result}");
         }
     }
+
+    // In their own chat the owner is OpenClaw's owner too, and nowhere else (D-224). There a
+    // reminder is made and arrives. It can write in no other chat, but look into them, as the chat
+    // can that it was made in.
+    let (other, other_hex) = (install.chat_id(&team), hex::encode(team.as_slice()));
+    let jobs = make_jobs(&other);
+    install.exchange_after(&team, &other_hex, &jobs, MADE).await;
+    install
+        .exchange_after(&group, &group_hex, &jobs, MADE)
+        .await;
+    let made = model.tried(&jobs, 2).await;
+    for refused in &made[0] {
+        assert!(refused.contains(ONLY_THERE), "from the group: {refused}");
+    }
+    assert!(made[1][1].contains(ONLY_HERE), "{}", made[1][1]);
+    let run = &model.tried(&run_job(&other), 1).await[0];
+    assert!(run[0].contains(ONLY_ITS_OWN), "from the job: {}", run[0]);
+    assert!(run[1].contains(&session), "from the job: {}", run[1]);
+    for _ in 0..ANSWER * 2 {
+        if install.answers(&group_hex, REMINDER) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(install.answers(&group_hex, REMINDER) > 0, "{}", made[1][0]);
+    assert_eq!(install.answers(&other_hex, ELSEWHERE), 0);
+    let list = openclaw(&["automations", "list", "--json"], "openclaw automations");
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let here = (list["jobs"].as_array().unwrap().iter()).find(|j| j["name"] == "here");
+    let here = here.expect("the job is listed")["id"].as_str().unwrap();
+    openclaw(&["automations", "disable", here], "openclaw automations");
+
+    // The gateway's own settings can be read from there too, and from the group they cannot.
+    install
+        .exchange_after(&team, &other_hex, ADMIN, TRIED)
+        .await;
+    install
+        .exchange_after(&group, &group_hex, ADMIN, TRIED)
+        .await;
+    let tried = model.tried(ADMIN, 2).await;
+    let all_say = |tried: &[String], why: &str| {
+        for said in tried {
+            assert!(said.contains(why), "{said}");
+        }
+    };
+    let refused = |tried: &[String]| all_say(tried, ONLY_THERE);
+    let works = |tried: &[String]| {
+        assert!(tried[0].contains(&port.to_string()), "{}", tried[0]);
+        for said in tried {
+            assert!(!said.contains(ONLY_THERE), "{said}");
+            assert!(!said.contains(HAS_A_GOAL), "{said}");
+        }
+    };
+    refused(&tried[0]);
+    works(&tried[1]);
+
+    // Somebody joins that chat while a turn of the owner's runs, which has those rights, and
+    // writes to the agent. Their words wait, and are given a turn without them. And the owner's own
+    // turn has lost them, although OpenClaw still takes it for its owner's.
+    let somebody = old_connector::local_app(&root.join("somebody"), &install.url);
+    let somebody = MarmotAppRuntime::new(somebody);
+    let setup = old_connector::setup(&install.url);
+    let made = somebody.create_identity(setup).await.unwrap();
+    let id = made.account.account_id_hex;
+    somebody.start().await.unwrap();
+    install.say(&group, LONG).await;
+    model.asked(LONG, 1).await;
+    (install.person_runtime)
+        .invite_members(&install.person, &group, std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    for _ in 0..ANSWER * 2 {
+        if somebody.accept_group_invite(&id, &group).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let named = vec![vec!["p".to_string(), install.agent.clone()]];
+    somebody
+        .send_tagged_text(&id, &group, ADMIN.into(), named.clone())
+        .await
+        .unwrap();
+    install.marked(&id).await;
+    assert_eq!(model.asked(LONG, 1).await.len(), 1, "the turn still runs");
+    std::fs::write(work.join(GO), "").unwrap();
+    refused(&model.tried(ADMIN, 3).await[2]);
+    refused(&model.tried(LONG, 1).await[0]);
+
+    // Nor has the owner themselves those rights there any more. And somebody else's Stop, which
+    // OpenClaw is given as a command they typed, ends the owner's turn.
+    std::fs::remove_file(work.join(GO)).unwrap();
+    let long = model.asked(LONG, 1).await.len();
+    for text in [ADMIN, LONG] {
+        (install.person_runtime)
+            .send_tagged_text(&install.person, &group, text.into(), named.clone())
+            .await
+            .unwrap();
+    }
+    refused(&model.tried(ADMIN, 4).await[3]);
+    // Of these four turns OpenClaw took only the one in the owner's own chat for its owner's.
+    let asked = model.asked(ADMIN, 4).await;
+    let log = model.double.log().await;
+    let mut owners: Vec<bool> = (asked.iter())
+        .map(|i| asked_for(&log[*i], r#""sender":{"id":"owner-in-own-chat""#))
+        .collect();
+    owners.dedup();
+    assert_eq!(owners, [false, true, false]);
+    model.asked(LONG, long + 1).await;
+    let agent = marmot_agent::PubKey(install.agent.clone());
+    let stop = carrier::request(&agent, None, &Asked::Interrupt, "Stop");
+    somebody
+        .send_custom_event(&id, &group, stop.kind, stop.tags, stop.content)
+        .await
+        .unwrap();
+    install
+        .wait_for(&group_hex, "a turn that was stopped", |r| {
+            matches!(r.item.event.body(), Body::Turn(_))
+                && r.item.event.header().state == marmot_agent_events::State::Cancelled
+        })
+        .await;
+
+    // Nor does the job that was made there look into the other chats any more: its runs are given
+    // what was said last in this one.
+    let runs = model.tried(&run_job(&other), 1).await.len();
+    openclaw(&["automations", "run", here], "openclaw automations");
+    let run = &model.tried(&run_job(&other), runs + 1).await[runs];
+    assert!(run[1].contains(ONLY_THERE), "from the job: {}", run[1]);
+
+    // The person's settings list them as OpenClaw's owner as well. They set a goal there and leave,
+    // while its first turn and a helper of theirs still run. OpenClaw takes all of that for its
+    // owner's, and goes on with the goal after a turn of the owner's. But when the owner has written
+    // there again, nothing of it has those rights. Nor has the answer to the owner, as OpenClaw has
+    // the agent go on with the goal in it.
+    let connected = || {
+        let log = std::fs::read_to_string(root.join("plugin.log")).unwrap();
+        log.matches("connected to the core").count()
+    };
+    let before = connected();
+    let listed = format!("marmot:{}", install.kept()["people"][&id].as_str().unwrap());
+    let listed = json!(["marmot:owner-in-own-chat", listed]).to_string();
+    openclaw(
+        &[
+            "config",
+            "set",
+            "commands.ownerAllowFrom",
+            &listed,
+            "--strict-json",
+        ],
+        "openclaw config set",
+    );
+    while connected() == before {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    somebody
+        .send_tagged_text(&id, &group, format!("/goal {GOAL}"), named.clone())
+        .await
+        .unwrap();
+    model.asked(ERRAND, 1).await;
+    model.asked(GOAL, 2).await;
+    (install.person_runtime)
+        .remove_members(&install.person, &group, std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    // The job's run was told of these words too.
+    let tries = model.tried(ADMIN, 1).await.len();
+    let numbered = || install.kept()["next"].as_u64();
+    let before = numbered();
+    install.say(&group, ADMIN).await;
+    while numbered() == before {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::write(work.join(GO), "").unwrap();
+    refused(&model.tried(GOAL, 1).await[0]);
+    all_say(&model.tried(ADMIN, tries + 1).await[tries], HAS_A_GOAL);
+    std::fs::write(work.join(BACK), "").unwrap();
+    // The errand's words stood in that answer too, which OpenClaw told of the helpers that run. Then
+    // come the helper, which it offers only the last of the three, and the turn that brings its
+    // result.
+    let tried = model.tried(ERRAND, 3).await;
+    refused(&tried[1][2..]);
+    refused(&tried[2]);
+    // After its next answer, OpenClaw has the agent go on with the goal in a turn of its own.
+    install
+        .exchange_after(&group, &group_hex, ADMIN, TRIED)
+        .await;
+    all_say(&model.tried(ADMIN, tries + 2).await[tries + 1], HAS_A_GOAL);
+    refused(&model.tried(ADVANCE, 1).await[0]);
+
+    // Once the owner has paused the goal, the next answer has them again. When they resume it, neither
+    // that turn has them, nor an answer in which the agent first says that the goal is reached. The
+    // one after that has.
+    install.say(&group, "/goal pause").await;
+    install
+        .wait_for(&group_hex, "that the goal is paused", |r| {
+            r.item.event.header().text.starts_with("Goal paused")
+        })
+        .await;
+    install
+        .exchange_after(&group, &group_hex, ADMIN, TRIED)
+        .await;
+    works(&model.tried(ADMIN, tries + 3).await[tries + 2]);
+    install.say(&group, "/goal resume").await;
+    all_say(&model.tried(RESUME, 1).await[0], HAS_A_GOAL);
+    for text in [REACHED, ADMIN] {
+        install
+            .exchange_after(&group, &group_hex, text, TRIED)
+            .await;
+    }
+    all_say(&model.tried(REACHED, 1).await[0], HAS_A_GOAL);
+    works(&model.tried(ADMIN, tries + 4).await[tries + 3]);
+    somebody.shutdown().await;
 
     let _ = core.kill().await;
     install.end().await;

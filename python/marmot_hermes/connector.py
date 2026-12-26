@@ -135,7 +135,7 @@ class Connector:
         self.message_chat: dict[str, str] = {}  # message id -> its chat
         self.sources: dict[str, tuple[dict, dict]] = {}  # message id -> (chat, sender) it came from
         self.prompted: set[str] = set()  # the core's prompts not yet tied to a turn
-        self.owners: set[str] = set()  # chats that the core's last prompt called the owner's own two-person chat
+        self.owners: set[str] = set()  # the owner's own two-person chats whose last prompt they wrote, as the core said
         self.session_sender: dict[str, dict] = {}  # session -> the sender whose session it is
         self.cards: dict[str, tuple[str, str]] = {}  # approval item -> (Hermes's session key, request id)
         # A command typed for a request -> (its chat, the request, whether Hermes's reply settles it, the

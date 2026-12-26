@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { homedir } from "node:os";
 import { CAPABILITIES, Connector, type ConnectorOptions, type CoreEvent, type Port, type RunInput } from "../src/connector.ts";
+import { OWNER } from "../src/scope.ts";
 import { fitEvent } from "../src/fit.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal } from "../src/socket.ts";
 import { coreRequests, eventMessageProblems, eventProblems, problems, tracked, unknownReads } from "./protocol.ts";
@@ -110,6 +111,12 @@ class FakeOpenClaw implements Port {
   entry: Json = { sessionId: "s-1", modelOverride: "m2", providerOverride: "p" };
   async sessionEntry(): Promise<unknown> {
     return this.entry;
+  }
+  /** The session each scheduled job was made in. Its operator made the first in none. */
+  readonly jobs: Record<string, string> = { "job-1": "", "job-2": KEY, "job-old": "agent:main:marmot:group:0b7f" };
+  async jobMaker(job: string): Promise<string> {
+    if (!(job in this.jobs)) throw new Error("no such job");
+    return this.jobs[job]!;
   }
   hasControlCommand(text: string): boolean {
     return text.startsWith("/");
@@ -230,6 +237,115 @@ test("a prompt reaches OpenClaw with an open policy, as a group, and its turn na
   assert.deepEqual(options.get("think"), ["off", "low", "high"]);
 });
 
+test("the owner has one id that never changes in their own two-person chat, and nobody has it anywhere else", async () => {
+  const { openclaw, connector } = setUp();
+  const id = async (more: Json): Promise<unknown> => {
+    await connector.serve("prompt", { ...prompt(`m-${openclaw.runs.length}`, "hello"), ...more });
+    const { sender } = openclaw.contexts.at(-1) as { sender: Json };
+    assert.deepEqual(openclaw.ingresses.at(-1)!["subject"], { stableId: sender["id"] });
+    return sender["id"];
+  };
+  const own = { chat: { ...chat, group: false }, owners_chat: true, from_owner: true };
+  assert.equal(await id(own), OWNER);
+  // The core says nothing once somebody has joined, and an older core never does.
+  assert.equal(await id({}), "u-1");
+  // It takes both marks. One release candidate of the core sends the first alone: whose chat it is now, and not who
+  // wrote, who may have left it since.
+  for (const mark of ["owners_chat", "from_owner"]) assert.equal(await id({ ...own, [mark]: undefined }), "u-1", mark);
+  // A name is anybody's to choose.
+  assert.equal(await id({ chat: { ...chat, id: "c-2" }, sender: { id: "u-2", name: OWNER } }), "u-2");
+  assert.equal(await id(own), OWNER);
+});
+
+test("only the runs that answer the owner's messages in their own two-person chat are theirs, until somebody else writes", async () => {
+  const { openclaw, connector } = setUp();
+  const own = { chat: { ...chat, group: false }, owners_chat: true, from_owner: true };
+  const write = async (more: Json): Promise<FakeRun> => {
+    await connector.serve("prompt", { ...prompt(`m-${openclaw.runs.length}`, "hello"), ...more });
+    return openclaw.last();
+  };
+  const theirs = (): string[] | null => {
+    const runs = connector.owners("c-1");
+    return runs && [...runs.keys()];
+  };
+  assert.equal(theirs(), null, "nothing is known of a chat before its first message");
+  const first = await write(own);
+  first.start("r-1");
+  // The owner writes again while the first answer is under way.
+  const second = await write(own);
+  second.start("r-2");
+  assert.deepEqual(theirs(), ["r-1", "r-2"]);
+  // OpenClaw starts later runs with a message's callbacks too, such as the next turn towards a goal, whoever set that.
+  first.start("r-goal");
+  first.end();
+  const failed = await write(own);
+  failed.end();
+  await settle();
+  for (const over of [first, failed]) over.start("r-goal");
+  // Nor is it an answer when OpenClaw does not name the run, or when the plugin typed the message.
+  (await write(own)).on("onPreparedAgentRunStart", {});
+  await connector.serve("control", { request: "r-1", by: alice, action: { type: "new_session", chat } });
+  openclaw.last().start("r-control");
+  assert.deepEqual(theirs(), ["r-2"]);
+
+  const waits = await write(own);
+  const somebodys = await write({ sender: { id: "u-2", name: "Bob" } });
+  assert.equal(theirs(), null);
+  // They leave. What ran, waited or was theirs does not count once the owner writes again.
+  const next = await write(own);
+  waits.start("r-3");
+  somebodys.start("r-4");
+  next.start("r-5");
+  assert.deepEqual(theirs(), ["r-5"]);
+  for (const mark of ["owners_chat", "from_owner"]) {
+    (await write({ ...own, [mark]: undefined })).start("r-6");
+    assert.equal(theirs(), null, `without ${mark}`);
+  }
+});
+
+test("an answer to the owner says whether the chat had an active goal when it started, and nothing else asks", async () => {
+  const { openclaw, connector } = setUp();
+  const own = { chat: { ...chat, group: false }, owners_chat: true, from_owner: true };
+  const write = async (more: Json): Promise<FakeRun> => {
+    await connector.serve("prompt", { ...prompt(`m-${openclaw.runs.length}`, "hello"), ...more });
+    return openclaw.last();
+  };
+  let goal: Json | undefined;
+  const asked: unknown[] = [];
+  openclaw.sessionEntry = async (params?: unknown) => {
+    asked.push(params);
+    return { goal };
+  };
+  const alone: unknown[] = [];
+  for (const status of [undefined, "active", "paused", "blocked", "budget_limited", "usage_limited", "complete"]) {
+    goal = status === undefined ? undefined : { status };
+    const run = await write(own);
+    run.start("r-1");
+    // The agent marks it as done in this answer, or somebody sets one: that is for the next.
+    goal = { status: status === "active" ? "complete" : "active" };
+    alone.push(await connector.owners("c-1")!.get("r-1"));
+    run.start("r-goal");
+    run.end();
+    await settle();
+  }
+  assert.deepEqual(alone, [true, false, true, true, true, true, true]);
+  assert.deepEqual(asked, Array(7).fill({ agentId: "main", sessionKey: KEY }));
+
+  openclaw.sessionEntry = async () => {
+    asked.push("failed");
+    throw new Error("the store is busy");
+  };
+  (await write(own)).start("r-2");
+  assert.equal(await connector.owners("c-1")!.get("r-2"), false, "a goal that cannot be read may be there");
+
+  asked.length = 0;
+  (await write(own)).on("onPreparedAgentRunStart", {});
+  (await write({ sender: { id: "u-2", name: "Bob" } })).start("r-3");
+  await connector.serve("control", { request: "r-1", by: alice, action: { type: "new_session", chat } });
+  openclaw.last().start("r-control");
+  assert.deepEqual(asked, []);
+});
+
 test("a message OpenClaw does not let in is refused, and no later turn claims it", async () => {
   const { openclaw, events, connector } = setUp();
   openclaw.admission = "drop";
@@ -323,13 +439,14 @@ test("a turn that ends while a press is in flight does not settle it; the press'
 });
 
 test("a typed /approve, which the core checked, lets its sender approve while it runs", async () => {
-  const { openclaw, connector } = setUp();
-  await connector.serve("prompt", prompt("m-1", "/approve ap-1 allow-once"));
-  assert.equal(connector.mayApprove("u-1").authorized, true);
-  assert.equal(connector.mayApprove("u-2").authorized, false);
-  openclaw.last().end();
-  await tick();
-  assert.equal(connector.mayApprove("u-1").authorized, false);
+  for (const [id, more] of [["u-1", {}], [OWNER, { owners_chat: true, from_owner: true }]] as const) {
+    const { openclaw, connector } = setUp();
+    await connector.serve("prompt", { ...prompt("m-1", "/approve ap-1 allow-once"), ...more });
+    for (const asked of ["u-1", OWNER, "u-2"]) assert.equal(connector.mayApprove(asked).authorized, asked === id, asked);
+    openclaw.last().end();
+    await tick();
+    assert.equal(connector.mayApprove(id).authorized, false);
+  }
 });
 
 test("an interrupt is /stop from the person who sent it, settled by the end of the turn", async () => {
@@ -911,7 +1028,7 @@ test("media on a tool's delivery is not sent again, and with no core to ask noth
 
 // -- what OpenClaw sends through the channel's own send calls, not as a reply
 
-/** A scheduled job's session, which belongs to no chat. */
+/** The session of a scheduled job that was made in no chat. */
 const JOB = "agent:main:cron:job-1:run:run-1";
 
 /** OpenClaw sends a text to a chat. `sessionKey` names the session it came from, as in 2026.11.5. */
@@ -1043,6 +1160,21 @@ test("while no turn is open in it, only a chat's own session, a scheduled job's 
   for (const from of may) await say(connector, "c-1", from, `From ${from}`);
   for (const from of mayNot) await assert.rejects(say(connector, "c-1", from, `From ${from}`), /only to the chat/, from);
   assert.deepEqual(shown(events, "c-1"), may.map((from) => ["message", undefined, `From ${from}`]));
+});
+
+test("a scheduled job that was made in a Marmot chat writes in that chat alone", async () => {
+  const { events, connector } = setUp();
+  const mine = ["agent:main:cron:job-2", "agent:main:cron:job-2:run:run-1", "agent:main:cron:job-2:trigger"];
+  for (const from of mine) {
+    await say(connector, "c-1", from, `From ${from}`);
+    await assert.rejects(say(connector, "c-2", from, "Good morning"), /only to the chat/, from);
+  }
+  await assert.rejects(say(connector, "c-1", "agent:main:cron:gone:run:run-1", "Good morning"), /no such job/);
+  assert.deepEqual(shown(events, "c-1"), mine.map((from) => ["message", undefined, `From ${from}`]));
+  assert.deepEqual(shown(events, "c-2"), []);
+  // Its operator says where a job goes that was made with the connector of before the move, which knew no such chat.
+  await say(connector, "c-2", "agent:main:cron:job-old:run:run-1", "Good morning");
+  assert.deepEqual(shown(events, "c-2"), [["message", undefined, "Good morning"]]);
 });
 
 test("a chat is the same one however OpenClaw writes its name", async () => {

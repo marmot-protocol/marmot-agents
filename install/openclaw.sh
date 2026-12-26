@@ -3,9 +3,10 @@
 # set up (openclaw onboard) with its model (D-102). The core runs as a service and serves its socket; the
 # Marmot channel plugin, built here from packages/openclaw, is installed into your OpenClaw with its own
 # plugin commands, and connects to that socket from inside your OpenClaw gateway. Of your OpenClaw's
-# settings it changes only the marmot channel and, if they are off, which approvals are forwarded to a
-# chat; a copy of the settings is kept first, and --uninstall takes out what it added. Run with --help
-# for the options. The shared part is in lib.sh.
+# settings it changes only the marmot channel, whom OpenClaw takes for its owner and whose commands it
+# takes on Marmot, that its nightly memory leaves Marmot out and, if they are off, which approvals are
+# forwarded to a chat; a copy of the settings is kept first, and --uninstall takes out what it added, all
+# but what keeps the chats out of the memory. Run with --help for the options. The shared part is in lib.sh.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -25,13 +26,19 @@ OUR_PACKAGE=marmot-agent-openclaw
 # chat, whose session keys hold ":marmot:", and no others. Without forwarding, an approval waits unseen
 # (docs/reference/openclaw-messages.md).
 OUR_APPROVALS='{"enabled":true,"mode":"session","sessionFilter":[":marmot:"]}'
+# The id our plugin gives the owner in their own two-person chat, and nowhere else (D-224; OWNER in
+# packages/openclaw/src/scope.ts).
+OUR_OWNER="owner-in-own-chat"
+# The messengers whose chats OpenClaw's nightly sweep leaves out, which takes words from chats into the
+# agent's memory.
+LEFT_OUT=plugins.entries.memory-core.config.memoryPolicy.excludeSessions.channels
 # The settings our plugin's channel takes (packages/openclaw/openclaw.plugin.json); OpenClaw refuses any
 # other in channels.marmot while our plugin is in.
 OUR_CHANNEL_KEYS="enabled home"
 
 harness_check() {
     # What harness_connect reads, also when a dry run goes on without OpenClaw.
-    OLD_PLUGIN="" OUR_FOLDER="" OPENCLAW_FOUND=0
+    OLD_PLUGIN="" OUR_FOLDER="" CHANNEL_HOME="" OPENCLAW_FOUND=0 OWNER_LISTED=0
     choose_files_from ""
     need_node
     OPENCLAW=$(program_path openclaw) || {
@@ -54,10 +61,9 @@ harness_check() {
     finish_half_done_move
     openclaw_files_from
     # One OpenClaw serves one agent: its marmot channel names one agent's home.
-    local home
-    home=$(oc_get channels.marmot.home)
-    if [ -n "$home" ] && [ "$home" != "$MA_HOME" ]; then
-        die "your OpenClaw already connects to the agent whose home is $home. One OpenClaw serves one agent: uninstall that one first (install/openclaw.sh --uninstall --name <its name>), or install into another OpenClaw (OPENCLAW_HOME)"
+    CHANNEL_HOME=$(oc_get channels.marmot.home)
+    if [ -n "$CHANNEL_HOME" ] && [ "$CHANNEL_HOME" != "$MA_HOME" ]; then
+        die "your OpenClaw already connects to the agent whose home is $CHANNEL_HOME. One OpenClaw serves one agent: uninstall that one first (install/openclaw.sh --uninstall --name <its name>), or install into another OpenClaw (OPENCLAW_HOME)"
     fi
     local found package
     found=$(plugin_found)
@@ -133,6 +139,35 @@ channel_leftovers() {
 oc_get() {
     local out
     if out=$("$OPENCLAW" config get "$@" 2>/dev/null); then printf '%s' "$out"; fi
+}
+
+# The same for lists about to be changed, as JSON. OpenClaw fails for one that is not set and for one it could
+# not read, and only its message says which: for the second, this stops the run. An invalid setting can have it
+# advise "config unset" for another path, so the path counts too.
+oc_lists() {
+    local out
+    if ! out=$("$OPENCLAW" config get "$1" --json 2>/dev/null); then
+        case $out in *"unset: $1"*) return 0 ;; esac
+        die "OpenClaw could not read its setting $1, so nothing there is changed. Look at: openclaw doctor. Then run this again"
+    fi
+    printf '%s' "$out"
+}
+
+# Writes a list of OpenClaw's settings, and does nothing for no list. OpenClaw's command replaces a list
+# whole: so only if it is still as it was read, WAS, or still not there.
+oc_set_list() {
+    local path=$1 was=$2 list=$3
+    [ -n "$list" ] || return 0
+    if [ -n "$was" ]; then set -- --expect-current-json "$was"; else set -- --expect-current-absent; fi
+    act "$OPENCLAW" config set "$path" "$list" --strict-json "$@"
+}
+
+# The JSON list LIST with ENTRY at its end (add) or without it (drop); nothing if that is no change.
+changed_list() {
+    # shellcheck disable=SC2016 # read by node
+    "$NODE" -e '
+        const [how, entry, json] = process.argv.slice(1), list = JSON.parse(json || "[]"), add = how === "add";
+        if (list.includes(entry) !== add) process.stdout.write(JSON.stringify(add ? [...list, entry] : list.filter((e) => e !== entry)));' "$@"
 }
 
 # The plugin called marmot that OpenClaw has, if any, as "installed FOLDER" for one an install of its
@@ -252,6 +287,7 @@ harness_connect() {
     change_begin "$@"
     channel=$("$NODE" -e 'process.stdout.write(JSON.stringify({ enabled: true, home: process.argv[1] }))' "$MA_HOME")
     put_plugin_in "$channel"
+    list_owner
     approvals=$(oc_get approvals.exec --json)
     # On is true or "auto"; only one that is off or not set is switched on.
     enabled=$(printf '%s' "$approvals" | json_field enabled)
@@ -288,6 +324,79 @@ put_plugin_in() {
     act "$OPENCLAW" config set channels.marmot "$1" --strict-json
 }
 
+# Has OpenClaw take the person for its owner in their own two-person chat with the agent (D-224). With an
+# owner listed for Marmot, OpenClaw takes no command there from anybody else, and Stop is one, unless
+# commands.allowFrom says who may type them: everybody the core lets write, as before, where the person has
+# not said so themselves. And from its owner OpenClaw would take words into the memory, which every chat can
+# search: from Marmot it takes none, as before. Only the first install of this agent into this OpenClaw does
+# all this, or the first upgrade that knows of it (harness_done): what they change after that stays as they
+# have it.
+list_owner() {
+    local allow typing owners list left_out
+    if [ -f "$MA_AGENT_DIR/openclaw-commands" ] && [ "$CHANNEL_HOME" = "$MA_HOME" ]; then return 0; fi
+    OWNER_LISTED=1 OUR_COMMANDS=""
+    allow=$(oc_lists commands.allowFrom)
+    typing=$(printf '%s' "$allow" | json_field marmot)
+    case $typing in
+        "")
+            # A list for every messenger counts for Marmot too.
+            if [ -z "$(printf '%s' "$allow" | json_field '*')" ]; then OUR_COMMANDS='["*"]'; fi
+            oc_set_list commands.allowFrom.marmot "" "$OUR_COMMANDS"
+            ;;
+        # Everybody may, or nobody: it is as they said.
+        *'"*"'* | "[]") ;;
+        *)
+            # They listed people one by one, and the owner has another id now.
+            list=$(changed_list add "$OUR_OWNER" "$typing")
+            oc_set_list commands.allowFrom.marmot "$typing" "$list"
+            ;;
+    esac
+    owners=$(oc_lists commands.ownerAllowFrom)
+    list=$(changed_list add "marmot:$OUR_OWNER" "$owners")
+    left_out=$(oc_lists "$LEFT_OUT")
+    oc_set_list "$LEFT_OUT" "$left_out" "$(changed_list add marmot "$left_out")"
+    oc_set_list commands.ownerAllowFrom "$owners" "$list"
+    say "in your own two-person chat with the agent, OpenClaw now takes you for its owner: you can ask it for"
+    say "reminders there, and for the rest that OpenClaw does for its owner alone (docs/using.md)"
+    case $owners in "" | "[]")
+        say "it no longer makes the first person who pairs on another messenger its owner. To be its owner there too:"
+        say "    openclaw config set commands.ownerAllowFrom '[\"marmot:$OUR_OWNER\", \"telegram:123456789\"]' --strict-json"
+        ;;
+    esac
+}
+
+# Records that list_owner has been, with the list it wrote for commands.allowFrom, if any.
+harness_done() {
+    if [ "$OWNER_LISTED" -eq 1 ]; then printf '%s\n' "$OUR_COMMANDS" | put "$MA_AGENT_DIR/openclaw-commands" 600; fi
+}
+
+# Takes out what list_owner put in, but for what keeps the chats out of the memory: OpenClaw still has them.
+# The owner's entry goes whether there is a record or not: once OpenClaw has no plugin called marmot, it
+# counts it for every messenger, and takes commands there from nobody else. So nothing is taken out, the
+# plugin neither, when OpenClaw could not read the lists.
+unlist_owner() {
+    local record="$MA_AGENT_DIR/openclaw-commands" allow typing owners list
+    owners=$(oc_lists commands.ownerAllowFrom)
+    allow=$(oc_lists commands.allowFrom)
+    list=$(changed_list drop "marmot:$OUR_OWNER" "$owners")
+    if [ "$list" = "[]" ]; then
+        act "$OPENCLAW" config unset commands.ownerAllowFrom
+    else
+        oc_set_list commands.ownerAllowFrom "$owners" "$list"
+    fi
+    [ -f "$record" ] || return 0
+    typing=$(printf '%s' "$allow" | json_field marmot)
+    if [ -n "$typing" ] && [ "$typing" = "$(cat "$record")" ]; then
+        act "$OPENCLAW" config unset commands.allowFrom.marmot
+    else
+        # Theirs, without our id. An empty list stays one: with none, others may type commands.
+        oc_set_list commands.allowFrom.marmot "$typing" "$(changed_list drop "$OUR_OWNER" "$typing")"
+    fi
+    allow=$(oc_lists commands.allowFrom)
+    if [ "$allow" = "{}" ]; then act "$OPENCLAW" config unset commands.allowFrom; fi
+    act rm -f "$record"
+}
+
 # A top-level field of a JSON object on standard input, as JSON; nothing if it cannot be read.
 json_field() {
     "$NODE" -e '
@@ -308,8 +417,8 @@ harness_summary() {
     say "(or start it: openclaw gateway run). The plugin connects to the agent once both run."
 }
 
-# Takes out of the person's OpenClaw what the install added: the plugin and its channel, and the
-# approvals setting, if it is still the one the install wrote. Only if the channel names this agent. The
+# Takes out of the person's OpenClaw what the install added: the plugin and its channel, the owner's id, and
+# the approvals setting, if it is still the one the install wrote. Only if the channel names this agent. The
 # plugin goes last, and the channel with it, so that a run again after one that failed part way still
 # finds the OpenClaw this agent's, and takes out the rest.
 harness_uninstall() {
@@ -323,6 +432,7 @@ harness_uninstall() {
         return 0
     fi
     say "removing the Marmot plugin and its channel from your OpenClaw"
+    unlist_owner
     if [ -f "$MA_AGENT_DIR/openclaw-approvals" ]; then
         local before now
         before=$(cat "$MA_AGENT_DIR/openclaw-approvals")
@@ -341,6 +451,10 @@ harness_uninstall() {
         act rm -f "$MA_AGENT_DIR/openclaw-approvals"
     fi
     act "$OPENCLAW" plugins uninstall --force marmot
+    case $(oc_get "$LEFT_OUT" --json) in *'"marmot"'*)
+        say "OpenClaw still has your Marmot chats. Its nightly memory goes on leaving them out: $LEFT_OUT"
+        ;;
+    esac
     say "Restart your OpenClaw gateway for it to drop the plugin: openclaw gateway restart"
 }
 

@@ -161,7 +161,11 @@
         },
         "owners_chat": {
           "type": "boolean",
-          "description": "Whether the chat is the owner's own two-person chat with the agent now, the one Marmot chat\nfrom which the agent may look up its other chats (D-222). Sent only when it is: an older\ncore never says it, and that means no."
+          "description": "Whether the owner wrote it in their own two-person chat with the agent, as the chat is now:\nthe one Marmot chat from which the agent may look up its other chats (D-222), and where the\nowner may count as the harness's own owner (D-224). Sent only when so: an older core never\nsays it, and that means no."
+        },
+        "from_owner": {
+          "type": "boolean",
+          "description": "Sent whenever `owners_chat` is. A core built between D-222 and D-224, such as a release\ncandidate, sends that one alone, and also for what somebody else wrote in the chat before\nthey left it: without this one, a connector makes nobody the harness's own owner."
         }
       },
       "required": [

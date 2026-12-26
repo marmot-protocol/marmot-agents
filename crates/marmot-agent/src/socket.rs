@@ -815,6 +815,7 @@ mod tests {
             reply_to: None,
             session: None,
             owners_chat: false,
+            from_owner: false,
         })
     }
 

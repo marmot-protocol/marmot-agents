@@ -761,9 +761,11 @@ These are the same as for every connector on the socket.
   - Hermes: `install/hermes.sh` sets `MARMOT_ALLOW_ALL_USERS=true` in Hermes's settings, so Hermes's allow-list
     admits every sender the plugin hands it, and puts the earlier value back on `--uninstall`. The plugin
     answers an approval card or a question as the person whose answer the core sent.
-  - OpenClaw: `install/openclaw.sh` sets no allow-list. The plugin hands OpenClaw an open policy with every
-    message it delivers (`dmPolicy` and `groupPolicy` `open`, `allowFrom` `*`), and answers OpenClaw's question
-    whether a sender may approve (`authorizeActorAction`) with yes only for a sender the core has vouched for.
+  - OpenClaw: the plugin hands it an open policy with every message it delivers (`dmPolicy` and `groupPolicy`
+    `open`, `allowFrom` `*`), and answers its question whether a sender may approve (`authorizeActorAction`) with
+    yes only for a sender the core has vouched for. `install/openclaw.sh` has it take typed commands from everybody
+    who writes on Marmot (`commands.allowFrom`), unless the person has said who may type them there
+    ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
   - Its list of typed commands that need the right to approve (`approval_commands`) is complete for the gateway
     version it was read in, since the core checks every message against it
     ([D-032](../decisions.md#d-032-every-action-needs-one-of-two-rights),
@@ -773,17 +775,23 @@ These are the same as for every connector on the socket.
   ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
   Some of the gateway's own tools reach every chat of the agent. In a Marmot chat the plugin keeps them to it, for a
   helper started there too, and refuses those it cannot keep to one. Only in the owner's own two-person chat may the
-  agent list, search and read its other chats. The core says with each prompt whether this is that chat
+  agent list, search and read its other chats. The core says with each prompt whether the owner wrote it in that chat
   (`owners_chat`), and silence means no. From no Marmot chat may the agent prompt another chat's session or write in
   another Marmot chat
   ([D-042](../decisions.md#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account)), and on
   the person's other messengers it can write only from the owner's own. A call that does not come from a Marmot chat is
   left as it is.
+- **No owner of its own.** What a gateway does for its owner alone, the plugin opens at most to the agent's owner, in
+  that same chat, by what the core said with the prompt
+  ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)). So
+  far that is OpenClaw.
 - **Nothing of Marmot.** It never sees a key, a group, a relay or an event kind
   ([D-034](../decisions.md#d-034-the-core-does-the-shared-work-and-a-connector-speaks-only-in-agent-events)),
   hands the gateway only the core's ids for chats and senders
-  ([D-036](../decisions.md#d-036-the-ids-a-connector-sees-are-the-cores-own)), and logs only what
-  [D-071](../decisions.md#d-071-what-may-be-logged) allows.
+  ([D-036](../decisions.md#d-036-the-ids-a-connector-sees-are-the-cores-own)), or OpenClaw a fixed id for the owner in
+  their own chat
+  ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)), and
+  logs only what [D-071](../decisions.md#d-071-what-may-be-logged) allows.
 - **Files go through the core.** Each file the gateway hands its channel becomes the core's `send_file`, and the
   core decides whether it goes ([a gateway's files](#a-gateways-files),
   [D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)).
@@ -815,9 +823,10 @@ These are the same as for every connector on the socket.
   typed commands, from the person who sent them; a setting with no command is refused. Settings, values and
   commands the gateway does not report as data, the plugin fills in from its own knowledge of the gateway
   ([D-044](../decisions.md#d-044-a-connector-supplies-what-its-harness-does-not-say)).
-- **Changes to the person's gateway.** The installer changes only the plugin's own channel and what the core's
-  check needs; the person's agent, model, approval mode and other channels stay theirs
-  ([D-105](../decisions.md#d-105-which-gateway-settings-the-installers-change)).
+- **Changes to the person's gateway.** The installer changes only the plugin's own channel, what the core's
+  check needs and, in OpenClaw, who its owner is on Marmot; the person's agent, model, approval mode and other
+  channels stay theirs ([D-105](../decisions.md#d-105-which-gateway-settings-the-installers-change),
+  [D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
 
 The seven flags, and where each plugin stands. Neither plugin states the eighth, `subagents`
 ([D-142](../decisions.md#d-142-how-subagent-threads-are-built)), nor the ninth, `stop_subagent`
@@ -866,10 +875,19 @@ the person already has, with OpenClaw's own commands (`openclaw plugins install`
 `marmot` channel's `home` to the agent's home, where the plugin finds the core's socket and its token, and,
 when OpenClaw forwards no approvals, forwards those of a Marmot chat's sessions to their own chat
 (`approvals.exec`, mode `session`, filtered to session keys holding `:marmot:`), since an approval otherwise
-waits unseen. It changes nothing else: the person's agent, its workspace, its model and its other channels are
-theirs. It keeps a copy of OpenClaw's settings in the agent's folder first, and `--uninstall` removes the plugin
-and its channel and puts the approvals setting back. One OpenClaw serves one agent. The person's gateway loads
-the plugin when it starts; the installer says to restart it and does not restart it itself.
+waits unseen. It also adds the id that the owner has in their own chat to OpenClaw's owners
+(`commands.ownerAllowFrom`). OpenClaw would then take typed commands on Marmot from nobody else, so the installer lets
+everybody type them there (`commands.allowFrom.marmot`), or, where the person listed people there, adds that id to them.
+And it has OpenClaw's nightly memory, which would now take the owner's words from there, leave Marmot out
+(`memoryPolicy.excludeSessions` of the plugin `memory-core`). All this happens once for each agent, and what the person
+changes after that stays
+([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
+
+It changes nothing else: the person's agent, its workspace, its model and its other channels are theirs. It keeps a copy
+of OpenClaw's settings in the agent's folder first. `--uninstall` removes the plugin and its channel, takes the
+installer's own entries out of those lists, but for the memory's, and puts the approvals setting back. One OpenClaw
+serves one agent. The person's gateway loads the plugin when it starts; the installer says to restart it and does not
+restart it itself.
 
 **In a container, for this project's tests.** The scenario and the recordings run OpenClaw in a throwaway
 container:
@@ -905,13 +923,18 @@ the translator reads in use what it was tested on:
   Otherwise OpenClaw puts every direct chat in one session, and every group too when it is set to
   (`session.groupScope: main`). A binding can still put Marmot chats into one session. A reply carries the id and the
   quoted text. The turn that the run starts names the prompt. A message sent during a turn waits, and runs as a turn of
-  its own (`queue`).
+  its own (`queue`), with its writer's rights.
 - **Who may prompt and approve is the core's** ([D-084](../decisions.md#d-084-the-core-decides-first-and-a-gateway-allows-what-the-core-lets-through)).
   The plugin hands OpenClaw an open policy for whatever the core sends. It claims OpenClaw's approval
   capability, so each approval arrives with its fields, and when OpenClaw asks whether a sender may approve, it
   says yes only for a sender the core has vouched for: one whose answer to that approval the core sent, or
   whose typed `/approve` the core checked against the right to approve. The container sets no OpenClaw owner
   and switches `/bash` off.
+- **The owner is OpenClaw's owner in their own two-person chat**
+  ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
+  OpenClaw knows its owner by the sender's id. For a prompt that the core marks as the owner's there (`owners_chat` and
+  `from_owner`), the plugin hands it `owner-in-own-chat` in place of the core's id. A press, a control and every other
+  prompt go under the core's id.
 - **An answer** to an approval is a press, through OpenClaw's approval gateway, as the person who answered. A
   question takes one option, the same way; an answer in words is refused for now.
 - **A control is typed**, as OpenClaw takes it, from the person who sent it: interrupt is `/stop`, new session
@@ -940,18 +963,35 @@ the translator reads in use what it was tested on:
   action until the socket's chat section is designed.
 - **An agent sends only to its own chat**
   ([D-042](../decisions.md#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account)): the one
-  whose turn is open in the session, or else the one that the session's key names. Only a scheduled job, a hook and a
-  send that names no session may send to any chat. The plugin refuses every other send, such as one from the agent's
-  main session, or from a kind of session it does not know
-  ([the kinds](../reference/openclaw-messages.md#which-session-a-send-names)).
+  whose turn is open in the session, or else the one that the session's key names. A scheduled job that was made in a
+  Marmot chat sends only there
+  ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)): the
+  plugin asks OpenClaw's scheduler which session made it. Only another job, a hook and a send that names no session may
+  send to any chat. The plugin refuses every other send, such as one from the agent's main session, or from a kind of
+  session it does not know ([the kinds](../reference/openclaw-messages.md#which-session-a-send-names)).
 - **OpenClaw's tools are kept to the chat**
   ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
   OpenClaw asks the plugin before such a tool runs, through its hook `before_tool_call`. A table in `src/scope.ts` says
   what each tool may reach, from the owner's own two-person chat and from any other. The plugin then lets the call run,
-  narrows it to the chat, or refuses it. The session a call comes from names its chat. A helper's does not, so the
-  plugin follows OpenClaw's stored entries back to the chat that started it. What it cannot place, as where a binding
-  puts several chats into one session, counts as a chat that is not the owner's own and looks into no session
-  ([the tools](../reference/openclaw-messages.md#what-the-agents-tools-reach)).
+  narrows it to the chat, or refuses it. The session a call comes from names its chat. A helper's and a scheduled job's
+  do not, so the plugin follows OpenClaw's stored entries, and its scheduler's, back to the chat that started them. What
+  it cannot place, as where a binding puts several chats into one session, counts as a chat that is not the owner's own
+  and looks into no session ([the tools](../reference/openclaw-messages.md#what-the-agents-tools-reach)).
+- **In the owner's own chat only the answer to them reaches further, and a scheduled job**
+  ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)). Much
+  else runs in that chat: what somebody started who has left since, a helper, a turn towards a goal (`/goal`). OpenClaw
+  takes some of it for its owner's, so the plugin does not go by what OpenClaw says of who started a call. It goes by
+  the run. OpenClaw names one to the plugin when it starts to answer a message, and again with each tool call. For each
+  prompt of the owner's the plugin keeps the first run that OpenClaw starts for it, as long as that run goes on. Later
+  ones, such as the next turn towards a goal, are no answer. A prompt that is not the owner's makes it forget them all.
+  Nor does an answer count that starts while the chat has an active goal, because OpenClaw has the agent go on with the
+  goal in it: the plugin reads that from OpenClaw's stored session as the run starts. Only from the other runs it keeps
+  does a call reach the other chats and OpenClaw's tools for its owner, or from a job that was made in that chat, while
+  the last prompt there was the owner's. A job may always look after itself
+  ([the cases](../reference/openclaw-messages.md#which-run-a-call-is-from)).
+- **A job is judged when it is made, too.** The notice of a failed job, and what a job's script reports, go out with no
+  session's name. So the plugin refuses a call of the scheduler that names another Marmot chat or session, in whichever
+  field. A standing intent it lets wait for words in its own chat alone.
 
 Its capabilities: it can interrupt; a message sent during a turn waits (`queue`); OpenClaw picks the sessions
 (`own`), and they outlive a restart, in its state folder; approvals come to the chat; it takes any file. Its
