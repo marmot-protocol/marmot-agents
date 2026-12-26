@@ -15,7 +15,10 @@ use marmot_agent::import::{self, Connector, Options};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::rights::Who;
 use marmot_agent::run::{Core, Store};
-use old_connector::{Invited, Noted, chat_messages, invited, places, write_allowlist};
+use old_connector::{
+    Invited, Noted, as_the_person, chat_messages, follow, invited, places, release, service,
+    stand_in, systemd, write_allowlist,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -296,7 +299,6 @@ impl OldInstall {
         let agent = account(&home, "codex-harness-agent");
         let person = account(&root.path().join("person"), "person");
         write_allowlist(&home, &agent, &person);
-        std::fs::create_dir(root.path().join("bin")).unwrap();
         Self {
             root,
             home,
@@ -317,7 +319,7 @@ impl OldInstall {
             "wss://a",
         );
         old.stand_in("busctl", "exit 1");
-        old.stand_in("systemctl", "echo \"$*\" >>\"$HOME/calls\"; echo inactive");
+        systemd(old.root.path());
         old
     }
 
@@ -363,9 +365,7 @@ impl OldInstall {
 
     /// Puts a shell script in the place of `program`.
     fn stand_in(&self, program: &str, body: &str) {
-        let file = self.root.path().join("bin").join(program);
-        std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stand_in(self.root.path(), program, body);
     }
 
     /// What `systemctl` was called with, a line for each call.
@@ -375,14 +375,10 @@ impl OldInstall {
 
     /// Runs `marmot-agent import` on `home`, as the person.
     fn import(&self, home: &Path, args: &[&str]) -> Output {
-        let path = std::env::var("PATH").unwrap();
-        Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+        as_the_person(self.root.path(), env!("CARGO_BIN_EXE_marmot-agent"))
             .arg("import")
             .arg(home)
             .args(args)
-            .env("HOME", self.root.path())
-            .env("PATH", format!("{}/bin:{path}", self.root.path().display()))
-            .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap()
     }
@@ -514,4 +510,72 @@ fn an_import_that_could_not_finish_does_not_begin() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(old.calls().matches("disable --now").count(), 2);
     assert!(old.home.join("marmot-agent.toml").is_file());
+}
+
+/// What the import says to do next takes a person to a running service and leaves the agent the one
+/// identity it had (#484). Once it named no installer, and one run after it found no settings and
+/// made the agent a second identity. The import is given nothing but the home, and each step is done
+/// as it stands: with the installer's data folder where it is by default, and moved.
+#[test]
+fn the_steps_it_prints_end_in_a_service_with_the_same_identity() {
+    for moved in [None, Some("my data")] {
+        let old = OldInstall::with_systemd();
+        // The installer looks only whether Codex is there.
+        old.stand_in("codex", "exit 1");
+        let root = old.root.path();
+        let data = root.join(moved.unwrap_or(".local/share"));
+        let run = |program: &Path| {
+            let mut command = as_the_person(root, program);
+            if moved.is_some() {
+                command.env("XDG_DATA_HOME", &data);
+            }
+            command
+        };
+
+        // The import is the release's own program, which is how it finds the installer.
+        let program = release(root).join("bin/marmot-agent");
+        let kept = program.with_extension("kept");
+        std::fs::rename(&program, &kept).unwrap();
+        let build = env!("CARGO_BIN_EXE_marmot-agent");
+        if std::fs::hard_link(build, &program).is_err() {
+            std::fs::copy(build, &program).unwrap();
+        }
+        let out = run(&program).arg("import").arg(&old.home).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        std::fs::rename(&kept, &program).unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        let heard = follow(&said, || run(Path::new("sh")));
+
+        // One agent, on the settings the import wrote, with the identity in the old home.
+        let agents = data.join("marmot-agent/agents");
+        let made: Vec<_> = std::fs::read_dir(&agents)
+            .unwrap()
+            .map(|agent| agent.unwrap().file_name())
+            .collect();
+        assert_eq!(made, ["codex"], "{heard}");
+        let agent = agents.join("codex");
+        assert!(!agent.join("home").exists(), "{heard}");
+        let config = Config::read(&agent.join("settings.toml")).unwrap();
+        assert_eq!(config.home, old.home);
+        let accounts = AccountHome::open(&config.home).accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].account_id_hex, old.agent);
+        // It runs as the installer's service.
+        assert_eq!(service(root, "codex"), agent.join("start"));
+        for called in ["enable", "restart"] {
+            let called = format!("--user {called} marmot-agent-codex.service\n");
+            assert!(old.calls().contains(&called), "{}", old.calls());
+        }
+    }
+}
+
+/// The folder is written whole, as the agent's service starts elsewhere (#484).
+#[test]
+fn a_relative_work_folder_is_taken_from_where_the_import_runs() {
+    let old = OldInstall::with_systemd();
+    let out = old.import(&old.home, &["--cwd", "work"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = Config::read(&old.home.join("marmot-agent.toml")).unwrap();
+    let work = std::env::current_dir().unwrap().join("work");
+    assert_eq!(config.codex.unwrap().cwd, work.to_string_lossy());
 }

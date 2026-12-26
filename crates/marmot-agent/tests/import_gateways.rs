@@ -2,9 +2,9 @@
 //! starting from a synthetic legacy `wn-agent` home (created directly via `MarmotAppRuntime` with
 //! `wn-agent`'s welcomer allow-list, systemd unit, and a minimal legacy plugin stub, since MDK
 //! #4329 removed `wn-agent` and `integrations/`). A person invites the agent and sends a message
-//! before the move. Then the move, as `docs/move.md` says: the import, our installer with
-//! `--replace-plugin` against the real gateway in its container image, the core started with the
-//! launcher the installer wrote, and the gateway started with our plugin. The person's next
+//! before the move. Then the move, as `docs/move.md` says: the import, the steps it prints (our
+//! installer with `--replace-plugin`, against the real gateway in its container image), the core
+//! started as the installer's service starts it, and the gateway with our plugin. The person's next
 //! message, sent once, is answered in the same chat, by the same agent key, in the turn that
 //! message started, and no request the gateway makes to its model after the move holds anything
 //! said before it. Then the agent tries to look into its other chats: from the owner's own chat it
@@ -16,12 +16,12 @@
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
-//! key is needed and nothing leaves the machine; the service manager is the one the other import
-//! tests use (`old_connector::Noted`), which notes what the import stops (no systemd is touched),
-//! and the core runs without a service (`--no-service`), started with the launcher the installer
-//! writes. The gateway runs in its container with the test's folder mounted at its own path, so the
-//! installer, on this machine, runs the gateway's own commands (`hermes`, `openclaw`) in that
-//! container, on the same files.
+//! key is needed and nothing leaves the machine; the service managers are those of the other import
+//! tests (`old_connector::Noted` and `old_connector::systemd`), which note what the import stops and
+//! what the installer starts (no systemd is touched), and the core is started with the launcher the
+//! installer writes. The gateway runs in its container with the test's folder mounted at its own
+//! path, so the installer, on this machine, runs the gateway's own commands (`hermes`, `openclaw`)
+//! in that container, on the same files.
 //!
 //! It needs Docker, and the network to build the images the first time. A gateway's home with its runtime takes some hundreds of megabytes in the temporary
 //! folder: set `TMPDIR` to another one where that is small, with a short path, since the agent's
@@ -49,7 +49,9 @@ use marmot_agent_driver::{ApprovalCommand, Position};
 use marmot_agent_events::body::{Body, NoticeKind};
 use marmot_app::{AppMessageQuery, MarmotAppRuntime};
 use model_double::Double;
-use old_connector::{BEFORE, Invited, Noted, chat_messages, invited, places};
+use old_connector::{
+    BEFORE, Invited, Noted, as_the_person, chat_messages, follow, invited, places, release, systemd,
+};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -775,13 +777,14 @@ impl Install {
 
     /// The import, as `docs/move.md` says for a gateway: the settings go in the agent's folder,
     /// where the installer looks for them. Checks the plan and what was written, and gives back the
-    /// settings' path.
-    fn import(&self, connector: Connector, unit: &str) -> PathBuf {
+    /// settings' path and what it said.
+    fn import(&self, connector: Connector, unit: &str) -> (PathBuf, String) {
         let agent_folder = self
             .root()
             .join(".local/share/marmot-agent/agents")
             .join(connector.name());
         std::fs::create_dir_all(&agent_folder).unwrap();
+        release(self.root());
         let options = Options {
             home: self.home.clone(),
             harness: None,
@@ -839,34 +842,23 @@ impl Install {
             config.file_folders().is_empty(),
             "the old outbound media folder is in the home, which no file is sent from"
         );
-        plan.settings.clone()
+        (plan.settings.clone(), said)
     }
 
-    /// Runs our installer for `harness` as `docs/move.md` says, with `--replace-plugin`, on this
-    /// machine as the person: its home is the test's folder, and the gateway's own command, which
-    /// runs in the gateway's container, is first on its PATH. Gives back what it said.
-    fn install(&self, harness: &str) -> String {
-        let path = format!(
-            "{}:{}",
-            self.root().join("bin").display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let script = repository().join(format!("install/{harness}.sh"));
-        let said = run(
-            Std::new(script)
-                .args(["--yes", "--no-service", "--replace-plugin", "--binary"])
-                .arg(env!("CARGO_BIN_EXE_marmot-agent"))
-                .env("HOME", self.root())
-                .env("PATH", path)
-                .env_remove("XDG_DATA_HOME")
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("HERMES_HOME")
-                .env_remove("OPENCLAW_HOME")
-                .env_remove("OPENCLAW_STATE_DIR")
-                .current_dir(self.root()),
-            &format!("install/{harness}.sh --replace-plugin"),
-        );
+    /// Does what the import `said` is next, as it stands, on this machine as the person: runs our
+    /// installer for `harness`, with the gateway's own command, which runs in the gateway's
+    /// container, first on their PATH, and restarts the gateway.
+    fn install(&self, harness: &str, said: &str) {
+        systemd(self.root());
+        let said = follow(said, || as_the_person(self.root(), "sh"));
         println!("{said}");
+        let calls = std::fs::read_to_string(self.root().join("calls")).unwrap();
+        let started = format!("--user restart marmot-agent-{harness}.service\n");
+        let restarted = format!("{harness} gateway restart\n");
+        assert!(
+            calls.contains(&started) && calls.ends_with(&restarted),
+            "{calls}"
+        );
         let agent_folder = self.agent_folder(harness);
         assert!(
             !agent_folder.join("home").exists(),
@@ -876,7 +868,6 @@ impl Install {
             said.contains("keeps the identity it was imported with"),
             "{said}"
         );
-        said
     }
 
     fn agent_folder(&self, harness: &str) -> PathBuf {
@@ -1040,7 +1031,8 @@ impl Image {
 
     /// Writes `bin/<program>` in the test's folder: the gateway's command, run in its image, as the
     /// person runs it on their machine. While the gateway runs, the command sees its processes, as
-    /// on one machine: OpenClaw's commands check that the gateway holding its state is alive.
+    /// on one machine: OpenClaw's commands check that the gateway holding its state is alive. The
+    /// gateway is no service here, so its restart is only noted, in `~/calls`: the test starts it.
     fn wrapper(&self, root: &Path, program: &str) {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1048,7 +1040,8 @@ impl Image {
         let quoted: Vec<String> = args[1..].iter().map(|a| format!("'{a}'")).collect();
         let name = &self.name;
         let script = format!(
-            "#!/bin/sh\npid=\nif [ \"$(docker inspect -f '{{{{.State.Running}}}}' '{name}' 2>/dev/null)\" = true ]; \
+            "#!/bin/sh\nif [ \"$*\" = 'gateway restart' ]; then echo \"{program} $*\" >>\"$HOME/calls\"; exit; fi\n\
+             pid=\nif [ \"$(docker inspect -f '{{{{.State.Running}}}}' '{name}' 2>/dev/null)\" = true ]; \
              then pid=--pid=container:'{name}'; fi\nexec docker run $pid {} \"$@\"\n",
             quoted.join(" ")
         );
@@ -1200,8 +1193,8 @@ async fn a_hermes_install_moves_over() {
     let (group, group_hex) = (install.group.clone(), install.group_hex.clone());
 
     // The move.
-    let settings = install.import(Connector::Hermes, "wn-agent-hermes.service");
-    install.install("hermes");
+    let (settings, said) = install.import(Connector::Hermes, "wn-agent-hermes.service");
+    install.install("hermes", &said);
     let kept = std::fs::read_dir(install.agent_folder("hermes").join("backups"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -1647,8 +1640,8 @@ async fn an_openclaw_install_moves_over() {
     let (group, group_hex) = (install.group.clone(), install.group_hex.clone());
 
     // The move.
-    let settings = install.import(Connector::OpenClaw, "wn-agent-openclaw.service");
-    install.install("openclaw");
+    let (settings, said) = install.import(Connector::OpenClaw, "wn-agent-openclaw.service");
+    install.install("openclaw", &said);
     let kept = std::fs::read_dir(install.agent_folder("openclaw").join("backups"))
         .unwrap()
         .map(|e| e.unwrap().path())

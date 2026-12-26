@@ -281,9 +281,13 @@ fn import(home: &str, rest: &[String]) -> Result<(), String> {
         match flag.as_str() {
             "--harness" => options.harness = Some(value()?),
             "--owner" => options.owner = Some(value()?),
-            "--cwd" => options.cwd = Some(value()?),
+            // Whole, so that the settings, and the commands printed afterwards, work from any folder.
+            "--cwd" => {
+                let cwd = std::path::absolute(value()?)
+                    .map_err(|_| "the work folder's path could not be read")?;
+                options.cwd = Some(cwd.to_string_lossy().into_owned());
+            }
             "--settings" => {
-                // Whole, so the commands printed afterwards work from any folder.
                 let settings = std::path::absolute(value()?)
                     .map_err(|_| "the settings' path could not be read")?;
                 options.settings = Some(settings);

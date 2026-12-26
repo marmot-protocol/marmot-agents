@@ -21,8 +21,10 @@
 //!
 //! - [`services`]: finding, reading and stopping the old services.
 //! - [`backup`]: the checked, owner-only copy of the home.
+//! - [`next`]: what is left for the person to do, up to the agent running as a service.
 
 pub mod backup;
+pub mod next;
 pub mod services;
 
 use crate::config::Config;
@@ -36,6 +38,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// The page about the move, for what is too long to print.
+const PAGE: &str = "https://github.com/marmot-protocol/marmot-agents/blob/master/docs/move.md";
 
 /// The White Noise relays `wn-agent` uses when it is given none.
 const DEFAULT_RELAYS: [&str; 2] = [
@@ -172,21 +177,32 @@ pub struct Places {
     pub hermes_home: PathBuf,
     /// OpenClaw's settings file, which holds its allow-list.
     pub openclaw_config: PathBuf,
+    /// Where our installers keep the agents.
+    pub installed: PathBuf,
+    /// Where our installers are, if this program is in an unpacked release.
+    pub installers: PathBuf,
 }
 
 impl Places {
-    /// The places for the user running the import, from `HOME`, `XDG_CONFIG_HOME`,
+    /// The places for the user running the import, from `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
     /// `HERMES_HOME` and `OPENCLAW_HOME` as the installers read them.
     pub fn of_this_user() -> Result<Self, String> {
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
         let home = PathBuf::from(var("HOME").ok_or("HOME is not set")?);
         let config = var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+        let data = var("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
         let openclaw = var("OPENCLAW_HOME").map_or_else(|| home.clone(), PathBuf::from);
+        // A release has the program in `bin`, and the installers beside that, in `install`.
+        let program = std::env::current_exe().and_then(std::fs::canonicalize);
+        let program = program.unwrap_or_default();
+        let release = program.ancestors().nth(2).unwrap_or(Path::new(""));
         Ok(Self {
             systemd_units: config.join("systemd/user"),
             launch_agents: home.join("Library/LaunchAgents"),
             hermes_home: var("HERMES_HOME").map_or_else(|| home.join(".hermes"), PathBuf::from),
             openclaw_config: openclaw.join(".openclaw/openclaw.json"),
+            installed: data.join("marmot-agent"),
+            installers: release.join("install"),
             user_home: home,
         })
     }
@@ -256,8 +272,8 @@ pub struct Plan {
     pub mapped: Vec<String>,
     /// What was not, in words.
     pub not_mapped: Vec<String>,
-    /// What the person does after the import.
-    pub next: Vec<String>,
+    /// What the person does after the import, in order.
+    pub next: Vec<next::Step>,
     /// Old settings to check by hand, where only the owner may prompt now.
     pub review: Vec<String>,
     /// The backups of this home that earlier imports left, for the person to remove.
@@ -466,7 +482,11 @@ fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> 
         .find_map(|s| Some((&s.name, s.doubt.as_ref()?)))
     {
         return Err(format!(
-            "{name} runs the old connector on this home, but how it ran cannot be read for              certain: {doubt}. Write its settings out plainly in its unit (no `$` references or              patterns, every environment file readable), run `systemctl --user daemon-reload` and              restart it, then run the import again; or remove it if it is not in use. Nothing              was changed"
+            "{name} runs the old connector on this home, but how it ran cannot be read for \
+             certain: {doubt}. Write its settings out plainly in its unit (no `$` references or \
+             patterns, every environment file readable), run `systemctl --user daemon-reload` and \
+             restart it, then run the import again; or remove it if it is not in use. Nothing \
+             was changed"
         ));
     }
     let (others, services): (Vec<Service>, Vec<Service>) =
@@ -679,7 +699,8 @@ fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> 
     };
     if relays.is_empty() {
         return Err(
-            "the old service ran with no relays (`--no-default-relays` and none named), so it              was offline; the core needs relays. Nothing was changed"
+            "the old service ran with no relays (`--no-default-relays` and none named), so it \
+             was offline; the core needs relays. Nothing was changed"
                 .into(),
         );
     }
@@ -749,7 +770,9 @@ fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> 
     };
     plan.settings_text = settings_text(&plan, options.now);
     Config::parse(&plan.settings_text).map_err(|e| format!("the settings made are wrong: {e}"))?;
-    plan.next = next_steps(&plan, &cwd);
+    plan.not_mapped
+        .extend(next::refused_folder(&plan, &cwd, places));
+    plan.next = next::steps(&plan, &cwd, places);
     Ok(plan)
 }
 
@@ -1582,9 +1605,12 @@ fn section(
                 "the harness's time limits and reply limits: the core has no such settings".into(),
             );
         }
-        not_mapped.push(
-            "the folder each chat chose with `/<path>`: the core works in one folder, `cwd`".into(),
-        );
+        not_mapped.push(format!(
+            "the folder each chat chose with `/<path>`: each starts in the folder {} works in, and \
+             can choose again in its session settings. It may choose a folder inside that one; \
+             `folders` in the agent's settings allows others",
+            connector.title()
+        ));
     }
     match connector {
         Connector::Codex => {
@@ -1662,42 +1688,6 @@ fn shell(text: &str) -> String {
 
 fn shell_path(path: &Path) -> String {
     shell(&path.to_string_lossy())
-}
-
-fn next_steps(plan: &Plan, cwd: &str) -> Vec<String> {
-    let run = format!("marmot-agent run {}", shell_path(&plan.settings));
-    let mut next = vec![format!("start the agent: `{run}`")];
-    match plan.connector {
-        Connector::Claude => next.push(format!(
-            "start the Claude Code driver: `node packages/claude-code/src/main.ts --home {} --cwd {}`",
-            shell_path(&plan.home),
-            shell(cwd)
-        )),
-        Connector::Hermes => next.push(
-            "put the new Hermes plugin (python/marmot_hermes) in Hermes in place of the old \
-             one, and restart Hermes"
-                .into(),
-        ),
-        Connector::OpenClaw => next.push(
-            "put the new OpenClaw plugin (packages/openclaw) in OpenClaw in place of the old \
-             one, and restart OpenClaw"
-                .into(),
-        ),
-        Connector::Custom => next.push(
-            "a custom client of wn-agent's socket does not work with the core, which speaks \
-             another protocol on another socket"
-                .into(),
-        ),
-        _ => {}
-    }
-    for line in &plan.review {
-        next.push(format!(
-            "check {line}; if those people should still prompt the agent, widen `prompt` in {} \
-             by hand",
-            plan.settings.display()
-        ));
-    }
-    next
 }
 
 impl Plan {
@@ -1890,17 +1880,22 @@ pub fn carry_out(
         out,
         format!("Wrote the settings to {}", plan.settings.display()),
     );
-    say(out, "\nNext:".into());
-    for line in &plan.next {
-        say(out, format!("  - {line}"));
+    say(
+        out,
+        "\nThe old agent is off, and the new one does not run yet. Next:".into(),
+    );
+    for (at, step) in plan.next.iter().enumerate() {
+        say(out, format!("\n{}. {}", at + 1, step.what));
+        for command in &step.commands {
+            say(out, format!("     {command}"));
+        }
     }
     say(
         out,
         format!(
-            "\nTo go back before the core has run: delete the settings file, and {}. Once it \
-             has run, MDK has upgraded the store: stop the core, put {} in place of the home, \
-             and {0}. Do that only if the agent has done nothing since, because an older store \
-             can reuse keys or run a prompt twice.",
+            "\nTo go back to the old agent before the new one has started, delete the settings file, \
+             and {}.\nOnce the new one has started, going back takes more, and is safe only if the \
+             agent has done nothing since: {PAGE}#going-back says how. The home as it was is in {}.",
             start_again(plan.services.iter().collect()),
             plan.backup.display()
         ),
@@ -1988,6 +1983,8 @@ mod tests {
                 launch_agents: root.join("agents"),
                 hermes_home: root.join(".hermes"),
                 openclaw_config: root.join(".openclaw/openclaw.json"),
+                installed: root.join("data/marmot-agent"),
+                installers: root.join("release/install"),
             },
             now: SystemTime::UNIX_EPOCH,
         }
@@ -2309,6 +2306,7 @@ mod tests {
                     "{setting}: {:?}",
                     plan.review
                 );
+                assert!(plan.next.iter().any(|s| s.what.contains(setting)));
             }
             if settings.is_empty() {
                 return;
@@ -2321,7 +2319,6 @@ mod tests {
                     plan.review
                 );
             }
-            assert!(plan.next.iter().any(|l| l.contains("`prompt`")));
             let mut printed = Vec::new();
             plan.print(&mut printed).unwrap();
             let printed = String::from_utf8(printed).unwrap();
@@ -2729,18 +2726,122 @@ mod tests {
         let mut asked = options(root.path(), &home);
         asked.owner = Some(people(root.path(), 1).remove(0));
         asked.cwd = Some("/w $x".into());
-        let plan = plan(&asked).unwrap();
-        let h = home.display();
-        assert!(
-            plan.next[0].ends_with(&format!("run '{h}/marmot-agent.toml'`")),
-            "{:?}",
-            plan.next
-        );
-        assert!(
-            plan.next[1].contains(&format!("--home '{h}' --cwd '/w $x'")),
-            "{:?}",
-            plan.next
-        );
+        let next = commands(&plan(&asked).unwrap());
+        let moved = format!("mv '{}/marmot-agent.toml' ", home.display());
+        assert!(next[1].starts_with(&moved), "{next:?}");
+        assert!(next[2].ends_with(" --cwd '/w $x'"), "{next:?}");
+    }
+
+    /// The commands of the steps after the import, in order.
+    fn commands(plan: &Plan) -> Vec<String> {
+        let steps = plan.next.iter();
+        steps.flat_map(|step| step.commands.clone()).collect()
+    }
+
+    /// The agent gets the installer's name for its harness, unless another agent here has it, whose
+    /// settings the steps would write over; or the one whose folder `--settings` named.
+    #[test]
+    fn the_steps_give_the_agent_a_name_that_is_free() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _) = home_with(root.path(), "codex", &["codex-harness-agent"]);
+        let mut asked = options(root.path(), &home);
+        asked.owner = Some(people(root.path(), 1).remove(0));
+        asked.cwd = Some("/work".into());
+        let agents = root.path().join("data/marmot-agent/agents");
+        for (name, holds) in [("codex", true), ("codex-2", false), ("My Codex", false)] {
+            std::fs::create_dir_all(agents.join(name)).unwrap();
+            if holds {
+                std::fs::write(agents.join(name).join("settings.toml"), "").unwrap();
+            }
+        }
+        let own = std::fs::canonicalize(&agents).unwrap().join("codex-2");
+        let moved = |from: &Path| {
+            vec![
+                format!("mkdir -p {}", own.display()),
+                format!("mv {} {}/settings.toml", shell_path(from), own.display()),
+                "install/codex.sh --name codex-2".to_string(),
+            ]
+        };
+        let from = home.join("marmot-agent.toml");
+        assert_eq!(commands(&plan(&asked).unwrap()), moved(&from));
+        asked.settings = Some(agents.join("codex-2/settings.toml"));
+        let there = ["install/codex.sh --name codex-2"];
+        assert_eq!(commands(&plan(&asked).unwrap()), there);
+        // The installer does not take such a name.
+        let from = agents.join("My Codex/settings.toml");
+        asked.settings = Some(from.clone());
+        assert_eq!(commands(&plan(&asked).unwrap()), moved(&from));
+    }
+
+    /// The installer refuses a work folder that holds an agent's keys or lies among them, as the
+    /// person's own folder does, which is the default. So the plan says so, while another can still
+    /// be given, and the steps have it changed before the installer runs.
+    #[test]
+    fn the_steps_change_a_work_folder_the_installer_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _) = home_with(root.path(), "codex", &["codex-harness-agent"]);
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let mut asked = options(root.path(), &home);
+        asked.owner = Some(people(root.path(), 1).remove(0));
+        let under = |path: &str| Some(root.path().join(path).display().to_string());
+        let backup = backup::place_for(&home, asked.now).display().to_string();
+        for (cwd, refused) in [
+            (None, true),
+            (under("data/marmot-agent/agents/other"), true),
+            (under("codex/work"), true),
+            (under("link/work"), true),
+            (Some(backup), true),
+            (under("codex-work"), false),
+        ] {
+            asked.cwd = cwd.clone();
+            for harness in ["codex", "claude"] {
+                asked.harness = Some(harness.into());
+                let plan = plan(&asked).unwrap();
+                let said = plan
+                    .not_mapped
+                    .iter()
+                    .any(|l| l.contains("installer refuses"));
+                let step = plan.next.iter().find(|s| s.what.contains("change `cwd = "));
+                assert_eq!(said, refused && harness == "codex", "{cwd:?}");
+                assert_eq!(step.is_some(), said, "{cwd:?}");
+                // Claude Code's installer is told the folder.
+                let own = under("marmot-agent/claude-code");
+                let told = if refused { &own } else { &cwd };
+                let run = commands(&plan).pop().unwrap();
+                match harness {
+                    "claude" => {
+                        assert!(run.ends_with(&format!(" --cwd {}", told.as_ref().unwrap())))
+                    }
+                    _ => assert_eq!(run, "install/codex.sh"),
+                }
+            }
+        }
+    }
+
+    /// A gateway's installer puts the new plugin in, which the gateway loads when it starts again. A
+    /// release's own installer is named by its whole path.
+    #[test]
+    fn the_steps_of_a_gateway_end_with_its_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _) = home_with(root.path(), "hermes", &["hermes-agent"]);
+        let mut asked = options(root.path(), &home);
+        asked.owner = Some(people(root.path(), 1).remove(0));
+        let installers = root.path().join("release/install");
+        std::fs::create_dir_all(&installers).unwrap();
+        std::fs::write(installers.join("hermes.sh"), "").unwrap();
+        for harness in ["hermes", "openclaw"] {
+            asked.harness = Some(harness.into());
+            let installer = match harness {
+                "hermes" => installers.join("hermes.sh").display().to_string(),
+                _ => "install/openclaw.sh".into(),
+            };
+            let steps = [
+                format!("{installer} --replace-plugin"),
+                format!("{harness} gateway restart"),
+            ];
+            assert_eq!(commands(&plan(&asked).unwrap())[2..], steps);
+        }
     }
 
     #[test]

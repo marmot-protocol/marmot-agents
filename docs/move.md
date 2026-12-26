@@ -51,7 +51,8 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    marmot-agent import ~/.marmot-agents/codex --dry-run
    ```
 
-   It says which connector the home belongs to, what it carries over, and, plainly, what it does not.
+   It says which connector the home belongs to, what it carries over, and, plainly, what it does not. Give it the
+   options you will run it with.
 
    It also checks beforehand, as far as it can, that a real run would finish: that the old services can be
    stopped, the home reached and copied, and the settings written. If something stands in the way, such as a
@@ -68,11 +69,30 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    marmot-agent import ~/.marmot-agents/codex
    ```
 
-   To run the agent as a service, which step 3 does, put the settings where the installer looks for them, in
-   the agent's folder. `codex` here is the agent's name, the installer's `--name`, which is the harness's by
-   default: `codex`, `claude-code`, `opencode`, `pi`, `goose`, `hermes` or `openclaw`. Give a coding harness the
-   folder it works in with `--cwd`, as without it the import names your home folder, which the installer
-   refuses:
+   The old agent is then off, and the new one does not run yet. The import ends by printing what is left to do, in
+   order, with your own paths filled in. Do that. The steps are:
+
+   - **Put the settings where the installer looks for them**, in the agent's folder. Without them it makes a new
+     agent, which is in none of your chats:
+
+     ```sh
+     mkdir -p ~/.local/share/marmot-agent/agents/codex
+     mv ~/.marmot-agents/codex/marmot-agent.toml ~/.local/share/marmot-agent/agents/codex/settings.toml
+     ```
+
+     `codex` here is the agent's name, the installer's `--name`, which is the harness's by default: `codex`,
+     `claude-code`, `opencode`, `pi`, `goose`, `hermes` or `openclaw`. Where another agent has that name already,
+     the import gives this one the next that is free, such as `codex-2`.
+   - **Choose the folder the harness works in**, for Codex, OpenCode, Pi and Goose. The settings name your home
+     folder, which the installer refuses, as the agent's keys are in it. Change `cwd` in them to a folder of its
+     own, by its whole path. Claude Code's installer is told the folder instead, and Hermes and OpenClaw keep the
+     one they work in.
+   - **Check who may prompt the agent**, where the import could not tell whom the old install let
+     ([below](#what-carries-over)).
+   - **Run the installer**, which is step 3, and for Hermes and OpenClaw then restart the gateway.
+
+   For less to do while no agent runs, make the agent's folder first, and give the import the folder to work in and
+   the place for the settings. Then only the installer is left:
 
    ```sh
    mkdir -p ~/.local/share/marmot-agent/agents/codex
@@ -80,10 +100,7 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
        --settings ~/.local/share/marmot-agent/agents/codex/settings.toml
    ```
 
-   Settings written without `--settings`, to `marmot-agent.toml` in the home, can be moved there before step 3;
-   they name the home by its whole path.
-
-   In this order, it:
+   In this order, the import:
 
    - stops and disables the old services (`wn-agent-codex.service` and `wn-codex.service`, or the
      LaunchAgents on a Mac), keeping their files, and checks that systemd or launchd reports each one gone,
@@ -93,8 +110,8 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    - copies the whole home to a dated folder beside it, such as `codex.backup-20261121T093000Z`, that only
      you can read, and checks the copy byte for byte; the copy is made under a hidden name and renamed into
      place only once checked;
-   - writes the settings to `marmot-agent.toml` in the home, readable only by you, never over a file already
-     there.
+   - writes the settings, to `marmot-agent.toml` in the home unless `--settings` names another place, readable
+     only by you, never over a file already there.
 
    If a step fails all the same, it names the place and the error, which services it has already stopped, and
    how to start them again.
@@ -139,16 +156,18 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    ([D-178](decisions.md#d-178-an-install-counts-a-start-as-done-once-the-core-and-claude-codes-connector-say-they-are-ready)).
 
    To run the agent by hand instead, in a terminal, with the settings anywhere: `marmot-agent run
-   ~/.marmot-agents/codex/marmot-agent.toml`, and for Claude Code its driver too, as the import tells you. It then
-   stops when you log out.
+   ~/.marmot-agents/codex/marmot-agent.toml`. For Claude Code, run its driver beside it, from the folder of the
+   unpacked release or a checkout: once `npm ci --prefix packages/claude-code`, then `node
+   packages/claude-code/src/main.ts --home ~/.marmot-agents/claude --cwd ~/work`. What you run by hand stops when
+   you log out.
 
    For Hermes and OpenClaw, give the installer `--replace-plugin`, such as `install/hermes.sh --replace-plugin`: it
    does the same, with no `--cwd`, and puts the new plugin in the gateway in place of the old one, pointed at that
    home. It keeps a copy of the old plugin and of the gateway's settings in the agent's folder, under `backups`,
    and takes the old plugin's own settings out of the gateway's (for OpenClaw, its socket, account and sender
    policy, which OpenClaw would refuse once the new plugin is in). The gateway may keep running while it does. Then
-   restart the gateway. Without settings in the agent's folder, `--replace-plugin` stops before changing
-   anything. If your OpenClaw loads the old plugin from a folder its settings point it at
+   restart the gateway, which loads the new plugin: `hermes gateway restart` or `openclaw gateway restart`. Without
+   settings in the agent's folder, `--replace-plugin` stops before changing anything. If your OpenClaw loads the old plugin from a folder its settings point it at
    (`plugins.load.paths`), as a checkout of it does, take that folder out of `plugins.load.paths` before you
    run the installer, once the import has stopped the old services: OpenClaw would load it in place of the
    new one, so the installer refuses it, even with `--replace-plugin`. A plugin OpenClaw installed itself, as
@@ -270,11 +289,14 @@ The rule is that nobody may do more afterwards than the old install let them:
   ([D-119](decisions.md#d-119-how-a-gateway-install-moves-over-its-work-folder-a-half-done-openclaw-move-a-fresh-conversation)).
 
 Who may approve is the owner alone, the default
-([D-010](decisions.md#d-010-the-owner-sets-who-may-prompt-and-who-may-approve)). The harness works in one
-folder, your own unless you give `--cwd`, where the old harness let each chat pick one. The old harness's
-execution profile, time limits and reply limits have no setting in the core. An invite policy that let anyone
-invite is narrowed to the list, one that let anyone invite into a chat of two is narrowed to the owner, and one
-that refused everyone leaves only the owner. The import lists each of these as it finds them.
+([D-010](decisions.md#d-010-the-owner-sets-who-may-prompt-and-who-may-approve)). The folder each chat had chosen
+with `/<path>` does not carry over: each starts in the folder the harness works in, and you can choose another for
+it in its session settings, inside that folder or inside one that `folders` in the agent's settings lists. `~`
+there allows any folder in your home, as the old harness did
+([D-104](decisions.md#d-104-how-a-chats-folder-works-as-built)). The old harness's execution profile, time limits
+and reply limits have no setting in the core. An invite policy that let anyone invite is narrowed to the list, one
+that let anyone invite into a chat of two is narrowed to the owner, and one that refused everyone leaves only the
+owner. The import lists each of these as it finds them.
 
 A home with more than one identity is refused, since the core runs every identity in its home and each
 identity is its own program ([D-072](decisions.md#d-072-one-agent-identity-per-core-process-until-the-swap)).
@@ -291,14 +313,18 @@ A test moves an install of each coding connector over: Codex, Claude Code, OpenC
   stores before closing the runtime;
 - makes the plan and checks it: the connector, the owner, who may prompt and approve, the relays, and that what
   does not map is said; then carries it out, and checks the backup and the settings written for that harness;
-- starts the core on those settings, and checks that the person's next message reaches the harness and is
-  answered in the same chat, from the same key, and that nothing written before the move reached the harness.
+- does what the import says is next, as it stands: the change of the work folder and every command, up to the
+  harness's own installer. After that there is one agent, with the identity in the old home, and the installer's
+  service runs it;
+- starts what that service runs, and checks that the person's next message reaches the harness and is answered in
+  the same chat, from the same key, and that nothing written before the move reached the harness.
 
-Each harness is a stand-in that needs no model or account. For OpenCode, Goose and Pi the core is
-`marmot-agent run` on the imported settings, with its own driver, on a stand-in where the installer found the
-harness's program: an agent over ACP, or the Pi driver's own fake Pi. For Claude Code, the core serves its
-socket, and a stand-in for the Claude Code driver connects to it as the driver does. For Codex, the core runs
-in the test with a stand-in driver.
+No systemd is touched: a stand-in for `systemctl` notes what it is asked. Each harness is a stand-in that needs no
+model or account. For OpenCode, Goose and Pi the core runs with its own driver, on a stand-in where the old
+installer found the harness's program: an agent over ACP, or the Pi driver's own fake Pi. For Claude Code, the core
+serves its socket, and a stand-in for the Claude Code driver connects to it as the driver does. For Codex, one test
+runs `marmot-agent import` itself, given nothing but the home, and the steps it prints; in another the core runs on
+the imported settings in the test, with a stand-in driver.
 
 The installers' own tests (`install/test_install.py`, the class `Moved`) run each coding harness's installer on
 an old home and the settings the import writes for that harness, after another agent's install has put the same
@@ -319,15 +345,16 @@ A second test moves an install of each gateway plugin over: Hermes and OpenClaw
 time (`cargo test -p marmot-agent --test import_gateways -- --ignored --test-threads=1`). Each scenario starts
 from a synthetic legacy home with the old `wn-agent` unit, legacy gateway config, and a minimal legacy plugin
 stub (since MDK #4329 removed `wn-agent` and `integrations/`), with a message stored in the chat before the
-move. Then it runs the import, `install/hermes.sh` or `install/openclaw.sh` with `--replace-plugin` against the
-real gateway in the repository's image (`python/hermes`, `packages/openclaw/container`), starts the core with
-the launcher the installer writes, and starts the gateway with the new plugin. The person's next message is sent
-once and answered, and no request the gateway makes to its model after the move holds anything said before it.
+move. Then it runs the import and the steps it prints: `install/hermes.sh` or `install/openclaw.sh` with
+`--replace-plugin`, against the real gateway in the repository's image (`python/hermes`,
+`packages/openclaw/container`), and the gateway's restart, which is only noted. It starts the core with the
+launcher the installer writes, and the gateway with the new plugin. The person's next message is sent once and
+answered, and no request the gateway makes to its model after the move holds anything said before it.
 Last, the agent tries to look into its other chats: from the owner's own two-person chat it can, and from a group it
 cannot, nor can a helper it sends from there. In Hermes, what somebody else started in the owner's chat before they left
 it cannot either.
-The model is a scripted one the test serves on the loopback address, and no systemd is touched: the import's
-service manager notes what it stops, and the installer runs with `--no-service`.
+The model is a scripted one the test serves on the loopback address, and no systemd is touched: stand-ins note what
+the import stops and what the installer starts.
 
 The installers' own tests (`install/test_install.py`, on stand-ins for Hermes and OpenClaw that keep their
 settings in files as the real ones do) stop a `--replace-plugin` run at each of its steps in turn, each call

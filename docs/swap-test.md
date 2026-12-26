@@ -259,7 +259,9 @@ mkdir -p ~/.local/share/marmot-agent/agents/codex
 
 Read the plan it prints. Passing: it says a Codex install; the owner is the one you gave; *B* may invite and
 prompt, and only the owner may approve; two relays; the folder each chat chose with `/<path>` is not carried over;
-`files_from` is empty. Then run it without `--dry-run`.
+`files_from` is empty. Then run it without `--dry-run`. It ends with what is left to do. After `--cwd` and
+`--settings` that is the installer alone, and for Hermes and OpenClaw the gateway's restart. It names the installer
+of a release, as `$CORE` is in none: run the checkout's, as below.
 
 The import writes `~/.local/share/marmot-agent/agents/codex/settings.toml`. Edit two lines in it for the test:
 
