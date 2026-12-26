@@ -410,6 +410,11 @@ class UnitParsingTests(unittest.TestCase):
         missing = sorted(j for j in ci_jobs if j not in ba.PURE_WRAPPER_JOBS and j not in ba.JOB_SPECS)
         self.assertEqual(missing, [], f"ci.yml jobs missing from bisect_agent.JOB_SPECS: {missing}")
 
+    def test_no_jobs_command_has_brackets(self):
+        # It is cut at each `&&`, so that the report can name the step that failed.
+        for name, spec in ba.JOB_SPECS.items():
+            self.assertNotRegex(spec.command, r"[()]", name)
+
     def test_canary_events_are_the_triggers_of_canary_yml(self):
         canary_yml = Path(__file__).resolve().parents[2] / ".github/workflows/canary.yml"
         workflow, _ = fr._block(fr._lines(canary_yml.read_text(encoding="utf-8")), 0, 0)
@@ -984,7 +989,7 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
             res = self._tick(gh, repo, worktrees, state_dir, "exit 0")
             self.assertEqual(res.action, "noop_rerun_pending" if attempt < 4 else "noop_already_handled")
             self.assertEqual((gh.reruns, gh.forced_runs, len(gh.comments)), ([2] * min(attempt, 3), 0, attempt))
-            for said in (f"/actions/runs/2/attempts/{attempt} ", tip[:9], test):
+            for said in (f"/actions/runs/2/attempts/{attempt} ", tip[:9], test, f"{RUST_JOB} on `{tip[:9]}` passed in "):
                 self.assertIn(said, gh.comments[-1])
         # The last comment also says where that leaves `master` and `canary`.
         for said in ("`tree-state` stays `green`", good[:9]):
@@ -1224,6 +1229,7 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         self.assertEqual(res1.bucket, "suspected_race")
         self.assertEqual(res1.action, "retry_canary")
         self.assertEqual((gh1.reruns, gh1.dispatched), ([104], []))
+        self.assertIn(f"Python on `{tip[:9]}` passed in ", gh1.comments[-1])
 
         gh2 = FakeGitHub(
             run_info=ba.RunInfo(105, tip, "failure", "https://example/runs/105"),
@@ -1319,6 +1325,22 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         self.assertIn("revert_conflict", alerts[0][0])
         self.assertEqual(json.loads(_git(origin, "show", "tree-state:state.json"))["state"], "red")
 
+    def test_a_revert_that_does_not_help_enters_meltdown_without_the_jobs_output(self):
+        _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
+        culprit = self._push(work, "first.txt", "Breaks the check.\n")
+        tip = self._push(work, "second.txt", "Breaks it as well.\n")
+        gh = FakeGitHub(
+            run_info=ba.RunInfo(203, tip, "failure", "https://example/runs/203"),
+            failed_jobs=[ba.FailedJob(22, "CI / Python", "failure", "https://example/jobs/22", "FAILED")],
+        )
+        command = "echo printed by the job && test ! -e first.txt && test ! -e second.txt"
+        specs = {"Python": ba.JobSpec(command=command, required_bins=("bash",))}
+        res = self._agent(repo, worktrees, state_dir, gh, dry_run=False, job_specs=specs).run_once()
+        self.assertEqual((res.action, res.culprit_sha), ("meltdown", culprit))
+        self.assertIn("(revert_still_fails)", gh.comments[-1])
+        self.assertRegex(gh.comments[-1], r"Python on `HEAD` failed after \d+ s at `test ! -e second\.txt`")
+        self.assertNotIn("printed by the job", gh.comments[-1])
+
     def test_bisect_plumbing_handles_skipped_commits_and_ambiguity(self):
         _, _, work, repo, worktrees, state_dir, base_sha = self.make_repo()
         shas: list[str] = [base_sha]
@@ -1370,7 +1392,7 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         self.assertEqual(json.loads(_git(origin, "show", "tree-state:state.json"))["state"], "green")
 
     def test_baseline_broken_enters_meltdown_without_blaming_innocent_commit(self):
-        _, origin, work, repo, worktrees, state_dir, _ = self.make_repo()
+        _, origin, work, repo, worktrees, state_dir, base = self.make_repo()
         (work / "note.txt").write_text("innocent\n", encoding="utf-8")
         _git(work, "add", "note.txt")
         _git(work, "commit", "-m", "Innocent commit")
@@ -1387,11 +1409,15 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
             state_dir,
             gh,
             dry_run=False,
-            job_specs={"Python": ba.JobSpec(command="exit 1", required_bins=("bash",))},
+            job_specs={"Python": ba.JobSpec(command="echo printed by the job && false", required_bins=("bash",))},
         ).run_once()
         self.assertEqual(res.bucket, "baseline_broken")
         self.assertEqual(res.action, "meltdown")
         self.assertEqual(gh.opened_prs, [])
+        # The canary issue is public: it gets the time and the failed step of each local run, and no output.
+        failed = r"Python on `%s` failed after \d+ s at `false`"
+        self.assertRegex(gh.comments[-1], "; ".join([failed % tip[:9], failed % tip[:9], failed % base[:9]]))
+        self.assertNotIn("printed by the job", gh.comments[-1])
         self.assertEqual(json.loads(_git(origin, "show", "tree-state:state.json"))["state"], "red")
 
     def test_existing_open_revert_pr_is_not_duplicated(self):
@@ -1540,6 +1566,8 @@ class BisectAgentBucketTests(TempRepoMixin, unittest.TestCase):
         for secret_key in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "MARMOT_ALERT_CMD"):
             self.assertNotIn(secret_key, env)
         self.assertEqual(env["HOME"], str(worktrees / ".check-home"))
+        # In the sandbox's own /tmp, so that no check uses the cache server of somebody else on the host (#523).
+        self.assertEqual(Path(env["SCCACHE_SERVER_UDS"]).parent, Path("/tmp"))
 
     def test_hardening_edge_cases_timeout_sandbox_flake_pr_create_and_run_id(self):
         _, _, work, repo, worktrees, state_dir, _ = self.make_repo()
