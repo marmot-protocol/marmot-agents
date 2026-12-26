@@ -1,7 +1,8 @@
 //! What the import tests share (D-089): an account home made as the old `wn-agent` connector
 //! leaves one (with its identity, its accepted direct chat, and its `dev/agent-allowlist` file);
 //! a person who invites it and talks to it there; the files today's installers write around the
-//! home; and the service managers as the tests see them.
+//! home; the service managers as the tests see them; and the person who then does what the import
+//! prints as the next steps ([`follow`]), with an unpacked release ([`release`]).
 
 #![allow(dead_code)]
 
@@ -15,6 +16,7 @@ use marmot_app::{
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 /// The service managers, as the tests see them: each service stopped and disabled is noted.
@@ -42,6 +44,8 @@ pub fn places(root: &Path) -> Places {
         launch_agents: root.join("Library/LaunchAgents"),
         hermes_home: root.join(".hermes"),
         openclaw_config: root.join(".openclaw/openclaw.json"),
+        installed: root.join(".local/share/marmot-agent"),
+        installers: root.join("release/install"),
     }
 }
 
@@ -343,4 +347,116 @@ pub fn installed(
         ),
     )
     .unwrap();
+}
+
+/// Puts a shell script in the place of `program`, in the person's `~/bin`, which comes first on
+/// their `PATH`.
+pub fn stand_in(root: &Path, program: &str, body: &str) {
+    script(&root.join("bin").join(program), body);
+}
+
+/// A stand-in for systemd: `systemctl` notes in `~/calls` what it is asked, and finds every service
+/// inactive. Claude Code's connector is ready as soon as it is started, which its installer waits for.
+pub fn systemd(root: &Path) {
+    stand_in(
+        root,
+        "systemctl",
+        "echo \"$*\" >>\"$HOME/calls\"\n\
+         case \"$*\" in *restart*marmot-agent-claude-code-connector.service)\n\
+         touch \"$HOME/.local/share/marmot-agent/agents/claude-code/connector.ready\" ;; esac\n\
+         echo inactive",
+    );
+}
+
+/// The program that the installer's service for the agent `name` runs.
+pub fn service(root: &Path, name: &str) -> PathBuf {
+    let units = root.join(".config/systemd/user");
+    let unit = std::fs::read_to_string(units.join(format!("marmot-agent-{name}.service"))).unwrap();
+    unit.lines()
+        .find_map(|line| line.strip_prefix("ExecStart=\"")?.strip_suffix('"'))
+        .expect("the service runs a program")
+        .into()
+}
+
+/// A program that is a shell script.
+pub fn script(file: &Path, body: &str) {
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Unpacks a release in the person's folder, with the files `tools/release/package.sh` puts in one,
+/// and gives its folder. In the place of its program is a script that runs this build's, which is
+/// too big to copy for each test.
+pub fn release(root: &Path) -> PathBuf {
+    let release = root.join("release");
+    let copied = Command::new("bash")
+        .args([
+            "-euc",
+            ". \"$0/install/lib.sh\"; copy_support \"$0\" \"$1\"",
+        ])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .arg(&release)
+        .status()
+        .unwrap();
+    assert!(copied.success(), "the release's files are copied");
+    let program = env!("CARGO_BIN_EXE_marmot-agent").replace('\'', r"'\''");
+    script(
+        &release.join("bin/marmot-agent"),
+        &format!("exec '{program}' \"$@\""),
+    );
+    release
+}
+
+/// A command as the person runs it: at home in `root`, with `~/bin` first on their `PATH`, and none
+/// of the settings of whoever runs the tests.
+pub fn as_the_person(root: &Path, program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    let path = std::env::var("PATH").unwrap();
+    command
+        .env("HOME", root)
+        .env("PATH", format!("{}/bin:{path}", root.display()))
+        // The installers then use systemd, and so `~/bin/systemctl`, wherever the tests run.
+        .env("MARMOT_AGENT_OS", "Linux");
+    for name in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "HERMES_HOME",
+        "OPENCLAW_HOME",
+        "OPENCLAW_STATE_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Does what the import's output `said` to do next, step by step, as the person does: runs each
+/// command as it stands, and makes the change it asks for in the settings. `shell` is a command of
+/// theirs ([`as_the_person`]) that runs a shell. Gives what the commands said.
+pub fn follow(said: &str, shell: impl Fn() -> Command) -> String {
+    let (_, steps) = said
+        .split_once("Next:\n")
+        .expect("the import says what is next");
+    let mut heard = String::new();
+    for line in steps.lines() {
+        if let Some(command) = line.strip_prefix("     ") {
+            let out = shell()
+                .args(["-c", command])
+                .current_dir("/")
+                .output()
+                .unwrap();
+            for stream in [&out.stdout, &out.stderr] {
+                heard += &String::from_utf8_lossy(stream);
+            }
+            assert!(out.status.success(), "`{command}` failed:\n{heard}");
+        } else if let Some((place, change)) = line.split_once(" in an editor, and change `") {
+            let (_, file) = place.rsplit_once("Open ").expect("the file to change");
+            let (from, to) = change.split_once("` to ").expect("what to change");
+            let to = to.split('`').nth(1).expect("what to change it to");
+            let settings = std::fs::read_to_string(file).unwrap();
+            assert_eq!(settings.lines().filter(|l| *l == from).count(), 1, "{line}");
+            std::fs::write(file, settings.replace(from, to)).unwrap();
+        }
+    }
+    heard
 }

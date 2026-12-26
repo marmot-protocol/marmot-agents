@@ -2,10 +2,11 @@
 //! Code, OpenCode, Pi and Goose, each laid out as `install-terminal-harness-marmot.sh` sets it
 //! up. A synthetic legacy home (created directly via `MarmotAppRuntime` with `wn-agent`'s
 //! welcomer allow-list and installer files, since MDK #4329 removed `wn-agent`) joins a person's
-//! chat and stores what they write there. The import backs the home up and writes the settings,
-//! and the core program, `marmot-agent run` on those settings, takes the home over in place: the
-//! person's next message reaches the harness and is answered in the same chat, by the same agent
-//! key, and nothing stored before the move is read as a prompt.
+//! chat and stores what they write there. The import backs the home up and writes the settings.
+//! Then the person does what it says is next, as it stands, which ends with the harness's own
+//! installer. The core, started as the installer's service starts it, takes the home over in place:
+//! the person's next message reaches the harness and is answered in the same chat, by the same
+//! agent key, and nothing stored before the move is read as a prompt.
 //!
 //! The core runs with the harness's own driver, from the settings the import wrote, on a
 //! stand-in for the harness, since each real one needs a model or an account:
@@ -18,8 +19,9 @@
 //!   "echo: " and the prompt, as the socket tests' scripted connector does. The real driver
 //!   needs Node, its packages and a signed-in Claude Code, and runs in `claude.rs`.
 //!
-//! Each stand-in sits where the installer found the harness's program, which is what the
-//! import carries over.
+//! Each stand-in sits where the old installer found the harness's program, which is what the
+//! import carries over. There is no systemd either: `systemctl` notes what it is asked, and the
+//! test starts what the service runs. For Claude Code, `node` and `npm` stand in too.
 
 mod common;
 mod old_connector;
@@ -32,8 +34,8 @@ use marmot_agent::import::{self, Connector, Options};
 use marmot_agent::rights::Who;
 use marmot_agent::socket::PROTOCOL;
 use old_connector::{
-    BEFORE, CLAUDE, GOOSE, Invited, Noted, OPENCODE, PI, Terminal, chat_messages, installed,
-    invited, places,
+    BEFORE, CLAUDE, GOOSE, Invited, Noted, OPENCODE, PI, Terminal, as_the_person, chat_messages,
+    follow, installed, invited, places, release, script, service, systemd,
 };
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
@@ -84,12 +86,21 @@ fn stand_in(root: &Path, connector: Connector) -> PathBuf {
         Connector::Claude => ("claude", "exit 1".into()),
         other => panic!("{other:?} is not a coding connector"),
     };
-    let bin = root.join(".local/bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let program = bin.join(name);
-    std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let program = root.join(".local/bin").join(name);
+    // Our installer asks some for their version.
+    let version = "[ \"$1\" = --version ] && exec echo 99.0.0";
+    script(&program, &format!("{version}\n{body}"));
     program
+}
+
+/// What our installers need to find on the person's machine besides the harness's program: systemd,
+/// and for Claude Code also Node, npm and its sign-in.
+fn machine(root: &Path) {
+    systemd(root);
+    old_connector::stand_in(root, "node", "echo 24");
+    old_connector::stand_in(root, "npm", "exit 0");
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    std::fs::write(root.join(".claude/.credentials.json"), "{}").unwrap();
 }
 
 /// The prompts the stand-in harness heard, in the working folder, oldest first.
@@ -156,14 +167,15 @@ async fn moved(terminal: Terminal, connector: Connector) {
         &program,
     );
 
+    machine(root.path());
+    release(root.path());
+
     // The plan reads the install and changes nothing.
-    let work = root.path().join("work");
-    std::fs::create_dir_all(&work).unwrap();
     let options = Options {
         home: home.clone(),
         harness: None,
         owner: None,
-        cwd: Some(work.to_string_lossy().into_owned()),
+        cwd: None,
         settings: None,
         leave_running: Vec::new(),
         places: places(root.path()),
@@ -213,14 +225,6 @@ async fn moved(terminal: Terminal, connector: Connector) {
     assert!(units.join(&agent_service).exists(), "kept");
     let said = String::from_utf8(said).unwrap();
     assert!(said.contains("checked against the home"), "{said}");
-    // And it says how to start the core, and for Claude Code its driver too.
-    assert!(
-        said.contains("start the agent: `marmot-agent run "),
-        "{said}"
-    );
-    if connector == Connector::Claude {
-        assert!(said.contains("start the Claude Code driver"), "{said}");
-    }
     assert!(!plan.backup.join("marmot-agent.toml").exists());
     let accounts = AccountHome::open(&plan.backup).accounts().unwrap();
     assert_eq!(accounts.len(), 1);
@@ -229,8 +233,32 @@ async fn moved(terminal: Terminal, connector: Connector) {
     assert_eq!(mode(&plan.backup), 0o700);
     assert_eq!(mode(&plan.settings), 0o600);
     assert_eq!(plan.settings, home.join("marmot-agent.toml"));
-    let config = Config::read(&plan.settings).unwrap();
+    // A second import of the same home is refused: its settings are there.
+    assert!(import::plan(&options, &mut Noted::default()).is_err());
+
+    // The person does what the import says is next. White Noise's own relays are out of reach in a
+    // test, and are never used from one.
+    let text = std::fs::read_to_string(&plan.settings).unwrap();
+    let loopback = "allow_loopback_relays = true\n";
+    let text = text.replacen(loopback, &format!("{loopback}white_noise = false\n"), 1);
+    std::fs::write(&plan.settings, text).unwrap();
+    let heard_from_it = follow(&said, || as_the_person(root.path(), "sh"));
+    let name = match connector {
+        Connector::Claude => "claude-code",
+        _ => connector.name(),
+    };
+    let agent_folder = root
+        .path()
+        .join(".local/share/marmot-agent/agents")
+        .join(name);
+    assert!(
+        !agent_folder.join("home").exists(),
+        "no new identity: the agent keeps the one in its old home: {heard_from_it}"
+    );
+    let work = root.path().join("marmot-agent").join(name);
+    let config = Config::read(&agent_folder.join("settings.toml")).unwrap();
     assert_eq!(config.home, home, "the home, in place");
+    assert!(!config.white_noise);
     assert_eq!(config.relays, std::slice::from_ref(&url));
     assert!(config.allow_loopback_relays);
     assert_eq!(config.owner.as_str(), person);
@@ -261,16 +289,9 @@ async fn moved(terminal: Terminal, connector: Connector) {
             assert!(config.acp.is_none() && config.pi.is_none());
         }
     }
-    // A second import of the same home is refused: its settings are there.
-    assert!(import::plan(&options, &mut Noted::default()).is_err());
-
-    // The core runs on the settings as the import wrote them, as the import says to start it.
-    // White Noise's own relays are out of reach in a test, and are never used from one.
-    let text = std::fs::read_to_string(&plan.settings).unwrap();
-    std::fs::write(&plan.settings, format!("white_noise = false\n{text}")).unwrap();
-    let mut core = tokio::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
-        .arg("run")
-        .arg(&plan.settings)
+    // The core, as the installer's service starts it.
+    let mut core = tokio::process::Command::new(service(root.path(), name))
+        .env("HOME", root.path())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
