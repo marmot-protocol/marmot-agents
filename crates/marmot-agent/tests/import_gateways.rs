@@ -7,7 +7,8 @@
 //! launcher the installer wrote, and the gateway started with our plugin. The person's next
 //! message, sent once, is answered in the same chat, by the same agent key, in the turn that
 //! message started, and no request the gateway makes to its model after the move holds anything
-//! said before it.
+//! said before it. Then the agent tries to look into its other chats: from the owner's own chat it
+//! can, and from a group it cannot, nor can a helper it sends from there (D-222).
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -63,6 +64,12 @@ const OTHER_ANSWER: &str = "some other answer";
 const ASK: &str = "ask me which colour";
 const CHOICES: [&str; 2] = ["red", "blue"];
 const ASKED_ANSWER: &str = "colour taken";
+/// What the person writes in a group, what the scripted model says once it has tried to look into
+/// another chat and once it has sent a helper to, and what the plugins refuse such a look with.
+const IN_GROUP: &str = "we meet at the harbour";
+const LOOKED: &str = "looked into it";
+const SENT: &str = "helper sent";
+const ONLY_THERE: &str = "This works only in the owner's own two-person chat";
 
 /// How long a gateway may take to answer, from its start: it loads its plugins and runtime first.
 const ANSWER: u64 = 300;
@@ -75,17 +82,45 @@ struct Model {
     double: Double,
 }
 
+/// The words that make the agent look into the chat with the core's id `chat`.
+fn look_into(chat: &str) -> String {
+    format!("look into {chat}.")
+}
+
+/// The words that make it send a helper to do so.
+fn send_helper(chat: &str) -> String {
+    format!("send a helper for {chat}.")
+}
+
+/// One call of a tool by the scripted model.
+fn call(tool: &str, input: Value) -> Value {
+    json!({"call": tool, "input": input})
+}
+
 impl Model {
-    async fn serve() -> Self {
+    /// `looks` gives the calls with which this gateway's agent looks into the chat with an id, and
+    /// `helper` the one that starts a helper on a task.
+    async fn serve(looks: fn(&str) -> Vec<Value>, helper: fn(&str) -> Value) -> Self {
         let answer = |when: &str, text: &str| json!({"when": when, "replies": [[{"text": text}]], "repeat": true});
         // Asked to, the model asks a question with Hermes's clarify tool, then answers once it has
         // the reply.
         let clarify = json!({"call": "clarify", "input": {"questions": [{"question": "Which colour?", "choices": CHOICES}]}});
         let asks = json!({"when": ASK, "replies": [[clarify], [{"text": ASKED_ANSWER}]]});
-        let script = json!({
-            "prompts": [answer(AFTER, AFTER_ANSWER), answer(BEFORE, BEFORE_ANSWER), asks, answer("", OTHER_ANSWER)],
-            "side": [{"text": OTHER_ANSWER}],
-        });
+        let mut prompts = vec![
+            answer(AFTER, AFTER_ANSWER),
+            answer(BEFORE, BEFORE_ANSWER),
+            asks,
+        ];
+        // The core numbers the chats later, so the script holds the words for each number.
+        for chat in (1..=40).map(|n| format!("c-{n}")) {
+            let look = look_into(&chat);
+            prompts.push(
+                json!({"when": send_helper(&chat), "replies": [[helper(&look)], [{"text": SENT}]]}),
+            );
+            prompts.push(json!({"when": look, "replies": [looks(&chat), [{"text": LOOKED}]]}));
+        }
+        prompts.push(answer("", OTHER_ANSWER));
+        let script = json!({"prompts": prompts, "side": [{"text": OTHER_ANSWER}]});
         let double = Double::scripted_keeping_bodies(&script).await;
         Self {
             url: format!("{}/v1", double.url),
@@ -100,6 +135,32 @@ impl Model {
     /// The bodies of the requests the model was sent after the first `from`.
     async fn since(&self, from: usize) -> Vec<String> {
         self.double.bodies().await[from..].to_vec()
+    }
+
+    /// What came back each time the agent looked into `chat`, call by call, oldest first, once it
+    /// did so `times` times: the tools' results that end a request, when there is more than one.
+    async fn looked_into(&self, chat: &str, times: usize) -> Vec<Vec<String>> {
+        let words = look_into(chat);
+        let results = |request: &Value| -> Vec<String> {
+            let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.iter().rposition(|m| m["role"] != "tool").unwrap();
+            let results = messages[last + 1..].iter();
+            results.map(|m| m["content"].to_string()).collect()
+        };
+        let mut looks = Vec::new();
+        for _ in 0..ANSWER * 2 {
+            looks = (self.double.log().await.iter())
+                .filter(|r| r["prompt"].as_str().is_some_and(|p| p.contains(&words)))
+                .map(results)
+                .filter(|r| r.len() > 1)
+                .collect();
+            if looks.len() >= times {
+                return looks;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("the agent looked {} times, not {times}", looks.len());
     }
 }
 
@@ -215,6 +276,18 @@ impl Install {
             .count()
     }
 
+    /// The person writes `text` once, and in a group names the agent, which otherwise would not
+    /// answer there.
+    async fn say(&self, group: &cgka_traits::GroupId, text: &str) -> EventKey {
+        let named = (*group != self.group).then(|| vec!["p".to_string(), self.agent.clone()]);
+        let tags = named.into_iter().collect();
+        let sent = (self.person_runtime)
+            .send_tagged_text(&self.person, group, text.into(), tags)
+            .await
+            .unwrap();
+        EventKey(sent.message_ids[0].clone())
+    }
+
     /// Through our plugin: the person writes `text` once, and the agent answers it with `answer`,
     /// from its own key, in the turn that message started. Gives the turn.
     async fn exchange_after(
@@ -224,12 +297,7 @@ impl Install {
         text: &str,
         answer: &str,
     ) -> String {
-        let sent = self
-            .person_runtime
-            .send_message(&self.person, group, text.as_bytes().to_vec())
-            .await
-            .unwrap();
-        let prompt = EventKey(sent.message_ids[0].clone());
+        let prompt = self.say(group, text).await;
         for _ in 0..ANSWER * 2 {
             if let Some(turn) = self.answered_in(group_hex, &prompt, answer) {
                 return turn;
@@ -273,6 +341,54 @@ impl Install {
                 let turn = m.tags.iter().find(|t| t.len() >= 2 && t[0] == "turn")?;
                 turns.contains(&turn[1]).then(|| turn[1].clone())
             })
+    }
+
+    /// The core's own id for a chat, which is what the gateway knows it by (D-036).
+    fn chat_id(&self, group: &cgka_traits::GroupId) -> String {
+        let state = std::fs::read(self.home.join("marmot-agent-state.json")).unwrap();
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        let id = &state["conversation"]["chats"][hex::encode(group.as_slice())];
+        id.as_str().expect("the core knows the chat").to_string()
+    }
+
+    /// A group the person makes with the agent, where they write [`IN_GROUP`].
+    async fn team(&self) -> cgka_traits::GroupId {
+        let members = std::slice::from_ref(&self.agent);
+        let made = (self.person_runtime)
+            .create_group(&self.person, "Team", members, None)
+            .await
+            .unwrap();
+        let team = made.operation.expect("the group is made");
+        let hex = hex::encode(team.as_slice());
+        self.wait_for(&hex, "its session in the group", |r| {
+            matches!(r.item.event.body(), Body::Session(_))
+        })
+        .await;
+        self.exchange_after(&team, &hex, IN_GROUP, OTHER_ANSWER)
+            .await;
+        team
+    }
+
+    /// In the chat `from`, the agent looks into the chat `into`: itself, through a helper it sends,
+    /// again in the turn that brings it the helper's result, whose words ask for it, and in what
+    /// each command of `typed` starts. Gives what came back each time, call by call, its own first.
+    async fn looks(
+        &self,
+        model: &Model,
+        from: &cgka_traits::GroupId,
+        into: &cgka_traits::GroupId,
+        typed: &[&str],
+    ) -> Vec<Vec<String>> {
+        let (hex, chat) = (hex::encode(from.as_slice()), self.chat_id(into));
+        self.exchange_after(from, &hex, &look_into(&chat), LOOKED)
+            .await;
+        for command in typed {
+            self.say(from, &format!("{command} {}", look_into(&chat)))
+                .await;
+        }
+        self.exchange_after(from, &hex, &send_helper(&chat), SENT)
+            .await;
+        model.looked_into(&chat, 3 + typed.len()).await
     }
 
     /// Sets the session's model from the chat, as an app's menu does: a `set` of `model` to
@@ -924,11 +1040,24 @@ fn old_hermes_plugin(plugin: &Path) {
     std::fs::write(plugin.join("__init__.py"), "").unwrap();
 }
 
+/// Hermes's agent looks into its other chats with one tool: it lists them, and searches them all.
+fn hermes_looks(_: &str) -> Vec<Value> {
+    vec![
+        call("session_search", json!({})),
+        call("session_search", json!({"query": "harbour"})),
+        call("session_search", json!({"query": "move"})),
+    ]
+}
+
+fn hermes_helper(task: &str) -> Value {
+    call("delegate_task", json!({"tasks": [{"goal": task}]}))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker, and the network to build the image the first time"]
 async fn a_hermes_install_moves_over() {
     let image = hermes_image();
-    let model = Model::serve().await;
+    let model = Model::serve(hermes_looks, hermes_helper).await;
     let install = Install::new("hermes").await;
     let root = install.root().to_path_buf();
     let hermes_home = root.join(".hermes");
@@ -1038,6 +1167,23 @@ async fn a_hermes_install_moves_over() {
     // confirmation by its id with Hermes's own call, `tools.slash_confirm`, which Hermes does not
     // publish for plugins: this is what fails when that changes.
     install.new_session_confirmed(&group, &group_hex).await;
+
+    // The agent gets at its other chats from the owner's own chat, and from no group (D-222). The
+    // plugin asks Hermes for the adapter that runs, which Hermes does not publish for plugins, and
+    // for what `/bg` starts, which names no chat, it goes by the context its message left: this is
+    // what fails when either changes.
+    let team = install.team().await;
+    let looks = install.looks(&model, &team, &group, &["/bg"]).await;
+    for result in looks.iter().flatten() {
+        assert!(result.contains(ONLY_THERE), "from the group: {result}");
+    }
+    let looks = install.looks(&model, &group, &team, &["/bg"]).await;
+    for result in looks.iter().flat_map(|look| &look[..2]) {
+        assert!(
+            result.contains("we meet at the"),
+            "from the owner's own chat: {result}"
+        );
+    }
 
     let _ = core.kill().await;
     install.end().await;
@@ -1153,11 +1299,38 @@ fn old_openclaw_plugin(dest: &Path) {
     );
 }
 
+/// A call of a tool that OpenClaw's agent has to look for first, as it does with most.
+fn dispatch(tool: &str, input: Value) -> Value {
+    call("dispatch_action", json!({"id": tool, "args": input}))
+}
+
+/// The session of the chat with the core's id `chat`, by OpenClaw's name for it.
+fn openclaw_session(chat: &str) -> String {
+    format!("agent:main:marmot:group:{chat}")
+}
+
+/// OpenClaw's agent lists its chats, searches them all, and reads the one.
+fn openclaw_looks(chat: &str) -> Vec<Value> {
+    vec![
+        dispatch("sessions_list", json!({})),
+        dispatch("sessions_search", json!({"query": "harbour"})),
+        dispatch("sessions_search", json!({"query": "move"})),
+        dispatch(
+            "sessions_history",
+            json!({"sessionKey": openclaw_session(chat)}),
+        ),
+    ]
+}
+
+fn openclaw_helper(task: &str) -> Value {
+    dispatch("sessions_spawn", json!({"task": task}))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker, and the network to build the image the first time"]
 async fn an_openclaw_install_moves_over() {
     let image = openclaw_image();
-    let model = Model::serve().await;
+    let model = Model::serve(openclaw_looks, openclaw_helper).await;
     let install = Install::new("openclaw").await;
     let root = install.root().to_path_buf();
     let work = root.join("work");
@@ -1215,6 +1388,8 @@ async fn an_openclaw_install_moves_over() {
             }
         }
         c["gateway"]["port"] = json!(port);
+        // Every group in one session, unless the channel asks for one per group, as the plugin does (D-222).
+        c["session"]["groupScope"] = json!("main");
     });
 
     // Legacy wn-agent service, installed legacy plugin stub, and old channels.marmot settings.
@@ -1300,6 +1475,34 @@ async fn an_openclaw_install_moves_over() {
         .await;
     install.nothing_from_before(&model, moved).await;
     assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), 0);
+
+    // The agent gets at its other chats from the owner's own chat, and from no group, where it can
+    // search that group alone (D-222).
+    let team = install.team().await;
+    let looks = install.looks(&model, &team, &group, &[]).await;
+    assert!(looks[0][1].contains("we meet at the"), "{}", looks[0][1]);
+    for look in &looks {
+        let [list, _, search, read] = &look[..] else {
+            panic!("four calls: {look:?}")
+        };
+        assert!(list.contains(ONLY_THERE), "from the group: {list}");
+        assert!(!search.contains("after the"), "from the group: {search}");
+        assert!(read.contains(ONLY_THERE), "from the group: {read}");
+    }
+    let session = openclaw_session(&install.chat_id(&team));
+    let looks = install.looks(&model, &group, &team, &[]).await;
+    for look in &looks {
+        let [list, search, _, read] = &look[..] else {
+            panic!("four calls: {look:?}")
+        };
+        assert!(list.contains(&session), "from the owner's chat: {list}");
+        for result in [search, read] {
+            assert!(
+                result.contains("we meet at the"),
+                "from the owner's chat: {result}"
+            );
+        }
+    }
 
     let _ = core.kill().await;
     install.end().await;

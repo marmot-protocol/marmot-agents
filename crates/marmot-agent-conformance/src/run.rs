@@ -309,6 +309,7 @@ impl<S: Subject> Run<S> {
             reply_to: None,
             attachments,
             session: session.map(SessionId::from),
+            owners_chat: false,
         };
         self.notice_deaths();
         let frames = self.fake().frames();

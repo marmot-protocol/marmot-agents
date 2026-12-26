@@ -333,6 +333,20 @@ async fn from_the_core() -> Vec<Example> {
                 reply_to: None,
                 attachments: Vec::new(),
                 session: None,
+                owners_chat: false,
+            },
+        ),
+        (
+            "prompt: in the owner's own two-person chat",
+            Prompt {
+                message: MessageId("m-3".into()),
+                text: "what did we say in the other chat?".into(),
+                chat: dm(),
+                sender: person("u-1", "Alice"),
+                reply_to: None,
+                attachments: Vec::new(),
+                session: None,
+                owners_chat: true,
             },
         ),
         (
@@ -353,6 +367,7 @@ async fn from_the_core() -> Vec<Example> {
                     media_type: "image/png".into(),
                 }],
                 session: Some("s-1".into()),
+                owners_chat: false,
             },
         ),
     ];

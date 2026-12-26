@@ -245,6 +245,7 @@ async fn a_connector_states_its_folder_and_is_given_each_chats() {
             reply_to: None,
             attachments: Vec::new(),
             session: None,
+            owners_chat: false,
         };
         driver.prompt(prompt).await.unwrap();
     }

@@ -135,6 +135,7 @@ class Connector:
         self.message_chat: dict[str, str] = {}  # message id -> its chat
         self.sources: dict[str, tuple[dict, dict]] = {}  # message id -> (chat, sender) it came from
         self.prompted: set[str] = set()  # the core's prompts not yet tied to a turn
+        self.owners: set[str] = set()  # chats that the core's last prompt called the owner's own two-person chat
         self.session_sender: dict[str, dict] = {}  # session -> the sender whose session it is
         self.cards: dict[str, tuple[str, str]] = {}  # approval item -> (Hermes's session key, request id)
         # A command typed for a request -> (its chat, the request, whether Hermes's reply settles it, the
@@ -254,10 +255,11 @@ class Connector:
 
     def core_gone(self) -> None:
         """The connection to the core went: see `Chat.core_gone`. A command typed for a request of that
-        core settles nothing now."""
+        core settles nothing now, and whose chat each one is, is not known until the next core says."""
         for chat in self.chats.values():
             chat.core_gone()
         self.awaiting.clear()
+        self.owners.clear()
 
     # -- Hermes's requests to confirm a command, kept by Hermes's session and id (D-155)
 
@@ -443,6 +445,11 @@ class Connector:
         sender = obj(params.get("sender"))
         if not message or not text_of(chat.get("id")) or not text_of(sender.get("id")):
             raise Refusal("invalid")
+        # An older core never says it, and that means no (D-222).
+        if params.get("owners_chat") is True:
+            self.owners.add(chat["id"])
+        else:
+            self.owners.discard(chat["id"])
         raw_attachments = params.get("attachments")
         attachments = [obj(a) for a in raw_attachments] if isinstance(raw_attachments, list) and raw_attachments else None
         # Hermes keeps its own sessions (`sessions: own`): a session the core names is not used.

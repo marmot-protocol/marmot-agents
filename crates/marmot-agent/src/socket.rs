@@ -814,6 +814,7 @@ mod tests {
             attachments: Vec::new(),
             reply_to: None,
             session: None,
+            owners_chat: false,
         })
     }
 

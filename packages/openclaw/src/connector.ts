@@ -256,7 +256,7 @@ function sourcesOf(payload: unknown, media: string[]): string[] {
  * 2026.11.5 makes. The agent's main session is not among them, although a job or a heartbeat can run in it: other
  * messengers' direct chats share it by default, so what it sends may come from any of them (D-219).
  */
-const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
+export const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
 
 function push(map: Map<string, string[]>, key: string, value: string): void {
   map.set(key, [...(map.get(key) ?? []), value]);
@@ -291,6 +291,8 @@ class Chat {
   readonly id: string;
   /** The chat's name, as the last prompt gave it. */
   name = "";
+  /** Whether it is the owner's own two-person chat, as the last prompt said (D-222). */
+  owners = false;
   /** OpenClaw's route for it, once asked. */
   route: Json | null = null;
   /** The command and model lists have been asked for. */
@@ -367,6 +369,14 @@ export class Connector {
     return { authorized: false, reason: "Approvals are answered in the Marmot chat, by those its owner allows." };
   }
 
+  /**
+   * Whether the core called this chat the owner's own two-person chat with its last prompt on this connection. An
+   * older core never does, and nothing is known of a chat with no prompt yet.
+   */
+  owners(chat: string): boolean {
+    return this.chats.get(chat)?.owners ?? false;
+  }
+
   /** A call OpenClaw made to have an approval shown, outside any run. It is fed to the chat it names. */
   adapterCall(method: string, params: unknown, result: unknown): void {
     const to = chatOf(object(object(params)["target"])["to"]);
@@ -429,6 +439,7 @@ export class Connector {
     if (message === "" || chatId === "" || (said === "" && attachments.length === 0)) throw new Refusal("invalid");
     const chat = this.chat(chatId);
     chat.name = text(c["name"]) || chat.name;
+    chat.owners = params["owners_chat"] === true;
     const sender = object(params["sender"]);
     // The core sends a typed approval only from someone with the right to approve (D-032), and OpenClaw
     // will ask whether the sender may approve while the message runs.

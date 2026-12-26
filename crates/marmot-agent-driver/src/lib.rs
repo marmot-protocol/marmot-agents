@@ -385,6 +385,7 @@ mod tests {
             }),
             attachments: Vec::new(),
             session: Some("s-1".into()),
+            owners_chat: true,
         };
         shows(
             &format!("{prompt:?}"),

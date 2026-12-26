@@ -2331,7 +2331,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     async fn carry_out_one(&mut self, act: Act) -> Result<Vec<Act>, Unsaved> {
         Ok(match act {
             Act::Prompt(prompt) => {
-                let result = self.driver.prompt(prompt.clone()).await;
+                let result = self.hand_over(&prompt).await;
                 // A driver that had ended was never given it, and nobody is told (D-180).
                 if result.as_ref().is_err_and(|r| r.ended) {
                     self.gone = true;
@@ -2498,7 +2498,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             // the driver reports it had already ended (D-180).
             let prev_read = self.read.insert(group.clone(), order);
             self.save()?;
-            let result = self.driver.prompt(prompt.clone()).await;
+            let result = self.hand_over(&prompt).await;
             if result.as_ref().is_err_and(|r| r.ended) {
                 if let Some(prev) = prev_read {
                     self.read.insert(group, prev);
@@ -2523,6 +2523,22 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.behind.insert(group);
         self.start_downloads();
         Ok(())
+    }
+
+    /// Hands a prompt to the driver, saying whether its chat is the owner's own two-person chat:
+    /// as it is now, since somebody may have joined while the prompt waited for its files, and no
+    /// while MDK cannot say who is in it (D-222).
+    async fn hand_over(&mut self, prompt: &Prompt) -> Result<(), Refusal> {
+        let two = (self.conversation.group_of(&prompt.chat.id.0))
+            .and_then(|group| self.marmot.two_people(&group).ok())
+            .flatten();
+        let owners_chat =
+            crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref());
+        let prompt = Prompt {
+            owners_chat,
+            ..prompt.clone()
+        };
+        self.driver.prompt(prompt).await
     }
 
     /// Sends what is queued for every group whose turn to try has come.
@@ -3642,8 +3658,13 @@ mod tests {
         unreadable: Arc<AtomicBool>,
         /// Whether it says who is in each chat, so the core sends the chat its session and status.
         says_members: Arc<AtomicBool>,
+        /// The two in each chat, if it is one of two people: the agent and its owner, unless the
+        /// test says otherwise.
+        two: Arc<Mutex<Result<Option<Vec<PubKey>>, NotNow>>>,
         gate: tokio::sync::watch::Receiver<bool>,
         uploading: Arc<Mutex<(usize, usize)>>,
+        /// Whether a file of a message was asked for: it is given once the gate is open.
+        downloading: Arc<AtomicBool>,
         offers: Arc<Mutex<u32>>,
         notices: Arc<Mutex<Vec<String>>>,
         /// Whether reads may go on, and the files being read now, and in all.
@@ -3694,6 +3715,7 @@ mod tests {
         /// One that holds nothing yet, for `agent` and its `owner`.
         fn new(agent: PubKey, owner: PubKey, gate: tokio::sync::watch::Receiver<bool>) -> Self {
             Self {
+                two: Arc::new(Mutex::new(Ok(Some(vec![agent.clone(), owner.clone()])))),
                 agent,
                 owner,
                 groups: Arc::new(Mutex::new(vec!["g"])),
@@ -3706,6 +3728,7 @@ mod tests {
                 says_members: Arc::default(),
                 gate,
                 uploading: Arc::default(),
+                downloading: Arc::default(),
                 offers: Arc::default(),
                 notices: Arc::default(),
                 reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
@@ -3857,6 +3880,14 @@ mod tests {
                     asked: Ok(crate::carrier::Asked::NewSession),
                 })));
             }
+            // `/file` stands for a message with a file.
+            let file = || crate::conversation::IncomingFile {
+                name: "notes.txt".into(),
+                media_type: "text/plain".into(),
+                imeta: Vec::new(),
+                source_epoch: None,
+            };
+            let incoming_files = (message.content == "/file").then(file);
             Ok(Some(Incoming::Heard(crate::conversation::Heard {
                 chat,
                 event: message.event,
@@ -3866,7 +3897,7 @@ mod tests {
                 reply_to: None,
                 mentions_agent: false,
                 attachments: Vec::new(),
-                incoming_files: Vec::new(),
+                incoming_files: incoming_files.into_iter().collect(),
             })))
         }
 
@@ -3884,7 +3915,7 @@ mod tests {
         }
 
         fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-            Ok(Some(vec![self.agent.clone(), self.owner.clone()]))
+            self.two.lock().unwrap().clone()
         }
 
         async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
@@ -3962,6 +3993,18 @@ mod tests {
             Ok(EventKey::from("file"))
         }
 
+        async fn download_media(
+            &self,
+            _group: &GroupKey,
+            _file: &crate::conversation::IncomingFile,
+            _allow_loopback: bool,
+        ) -> Result<Vec<u8>, MediaDownloadFailed> {
+            self.downloading.store(true, SeqCst);
+            let mut gate = self.gate.clone();
+            let _ = gate.wait_for(|open| *open).await;
+            Ok(b"hello".to_vec())
+        }
+
         fn read_file(
             &self,
             folders: &Folders,
@@ -4002,7 +4045,7 @@ mod tests {
                 sessions: marmot_agent_driver::Sessions::Core,
                 resume: false,
                 approvals: false,
-                files_in: marmot_agent_driver::FilesIn::None,
+                files_in: marmot_agent_driver::FilesIn::Any,
                 approval_commands: Vec::new(),
                 subagents: false,
                 stop_subagent: false,
@@ -4257,6 +4300,49 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("not in time");
+    }
+
+    // Only in the owner's own two-person chat may the agent look up its other chats, so each prompt
+    // says whether it comes from there: as MDK says who is in the chat now, whatever it said of the
+    // message, and no when MDK cannot say (D-222).
+    #[tokio::test]
+    async fn a_prompt_says_whether_its_chat_is_the_owners_own() {
+        let mut desk = Desked::start();
+        let (agent, owner) = (desk.side.agent.clone(), desk.side.owner.clone());
+        let someone = PubKey::from("ef".repeat(32).as_str());
+        for (who, now, owners_chat) in [
+            ("the owner", Ok(Some(vec![agent.clone(), owner])), true),
+            ("a group", Ok(None), false),
+            ("somebody else", Ok(Some(vec![agent, someone])), false),
+            ("nobody knows", Err(NotNow), false),
+        ] {
+            *desk.side.two.lock().unwrap() = now;
+            desk.side.say(who);
+            let prompt = desk.prompted().await;
+            assert_eq!(
+                (prompt.text.as_str(), prompt.owners_chat),
+                (who, owners_chat)
+            );
+        }
+    }
+
+    // A prompt can wait minutes for its file. Somebody who joins the chat meanwhile is there when
+    // the agent gets it, so the chat is no longer the owner's own (D-222).
+    #[tokio::test]
+    async fn a_prompt_that_waited_for_its_file_says_whose_chat_it_is_now() {
+        let mut desk = Desked::start();
+        for joined in [false, true] {
+            desk.open.send(false).unwrap();
+            desk.side.say("/file");
+            until(|| desk.side.downloading.swap(false, SeqCst).then_some(())).await;
+            if joined {
+                *desk.side.two.lock().unwrap() = Ok(None);
+            }
+            desk.open.send(true).unwrap();
+            let prompt = desk.prompted().await;
+            assert_eq!(prompt.attachments.len(), 1, "it came with its file");
+            assert_eq!(prompt.owners_chat, !joined);
+        }
     }
 
     // The agent asks for more files than the core works on at once: a few upload, some more wait

@@ -1135,6 +1135,8 @@ impl Conversation {
             reply_to,
             attachments: heard.attachments,
             session,
+            // The program says it as it hands the prompt over: it may wait for its files first.
+            owners_chat: false,
         };
         if accepted.is_empty() {
             vec![Act::Prompt(prompt)]
@@ -2705,7 +2707,8 @@ impl Conversation {
         MessageId(id)
     }
 
-    fn group_of(&self, chat: &str) -> Option<GroupKey> {
+    /// The group behind the core's id for a chat.
+    pub fn group_of(&self, chat: &str) -> Option<GroupKey> {
         self.saved
             .chats
             .iter()

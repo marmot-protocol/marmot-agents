@@ -2,8 +2,11 @@
 goes. Hermes's `gateway` module is replaced by a stand-in that holds only what the adapter imports."""
 
 import asyncio
+import contextvars
 import dataclasses
 import enum
+import importlib.util
+import itertools
 import json
 import logging
 import os
@@ -17,9 +20,15 @@ from pathlib import Path
 from unittest import mock
 
 
+# What Hermes binds for whatever runs, by the names it has for a plugin (`gateway.session_context`).
+BOUND = contextvars.ContextVar("bound", default={})
+
+
 def stand_in_for_gateway():
     config = types.ModuleType("gateway.config")
     base = types.ModuleType("gateway.platforms.base")
+    session_context = types.ModuleType("gateway.session_context")
+    session_context.get_session_env = lambda name, default="": BOUND.get().get(name, default)
 
     class Platform:
         def __init__(self, value):
@@ -28,6 +37,10 @@ def stand_in_for_gateway():
     class BasePlatformAdapter:
         def __init__(self, config, platform):
             self.config, self.platform = config, platform
+
+        async def handle_message(self, event):
+            # Hermes's own: it starts a task for the message, and comes back.
+            self.task = asyncio.create_task(self.run_message(event))
 
         async def send_image(self, chat_id, image_url, caption=None, reply_to=None, metadata=None):
             # Hermes's own: the address as text.
@@ -49,6 +62,10 @@ def stand_in_for_gateway():
         message_id: str | None = None
         timestamp: object = None
 
+        def is_command(self):
+            # Hermes's own passes over what a desktop app puts before the words.
+            return self.text.removeprefix("@file:/work/notes.md ").startswith("/")
+
     @dataclasses.dataclass
     class SendResult:
         success: bool
@@ -62,7 +79,7 @@ def stand_in_for_gateway():
         BasePlatformAdapter, MessageType, MessageEvent, SendResult)
     for name, module in (("gateway", types.ModuleType("gateway")), ("gateway.config", config),
                          ("gateway.platforms", types.ModuleType("gateway.platforms")),
-                         ("gateway.platforms.base", base)):
+                         ("gateway.platforms.base", base), ("gateway.session_context", session_context)):
         sys.modules.setdefault(name, module)
 
 
@@ -743,6 +760,152 @@ class Hello(unittest.IsolatedAsyncioTestCase):
                     running.cancel()
                     server.close()
             self.assertEqual((first, second), (0, 1))
+
+
+class Reach(unittest.IsolatedAsyncioTestCase):
+    """From which chats Hermes's own tools and commands reach the agent's other chats (D-222). Each prompt comes
+    as the core sends it, and its run asks the hook the plugin registered, from a worker thread, as Hermes does."""
+
+    TOOLS = ("session_search", "cronjob_manage", "cronjob", "kanban_list")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = folder.name
+        self.load(adapter_module)
+        self.adapter = self.made()
+        self.numbers = itertools.count(1)
+        self.ran = []  # the text of each message Hermes was handed
+
+    def load(self, module):
+        """Hermes loads the plugin. It says which adapter of a platform runs now for a chat, or that none does."""
+        def resolve(platform, chat_id="", thread_id=""):
+            if self.adapter and platform == "marmot" and chat_id:
+                return self.adapter, None
+            return None, {"ok": False, "error": "adapter_not_registered"}
+
+        self.registered = {}
+        module.register(types.SimpleNamespace(
+            register_hook=self.registered.__setitem__, register_platform=lambda **platform: self.registered.update(platform),
+            platform_actions=types.SimpleNamespace(_resolve_adapter=resolve)))
+
+    def made(self):
+        with mock.patch.dict("os.environ", {"HERMES_HOME": self.home}):
+            adapter = self.registered["adapter_factory"]({})
+        adapter.connector.send_event = lambda event: None
+        adapter.build_source = lambda **source: Source(source["chat_id"], source["user_id"], source["chat_type"])
+        adapter.run_message = self.run_message
+        return adapter
+
+    def refused(self, *tools, **args):
+        """Which of these tools the plugin does not let run with these arguments, where this is called."""
+        said = {tool: self.registered["pre_tool_call"](tool_name=tool, args=args, task_id="t", session_id="s") for tool in tools}
+        self.assertTrue(all(no is None or (no["action"] == "block" and no["message"]) for no in said.values()), said)
+        return [tool for tool, no in said.items() if no is not None]
+
+    async def run_message(self, event):
+        """Hermes binds the chat for a turn, and nothing for a `/bg`."""
+        self.ran.append(event.text)
+        if not event.text.startswith("/bg"):
+            BOUND.set({"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": event.source.chat_id})
+        return await asyncio.to_thread(self.refused, *self.TOOLS, "terminal")
+
+    async def prompt(self, chat, text="What did we plan?", owners=False):
+        """What is refused in the run of one prompt from the core."""
+        params = {"message": f"m-{next(self.numbers)}", "chat": {"id": chat, "group": not owners},
+                  "sender": {"id": "u-1", "name": "Alice"}, "text": text, "attachments": []}
+        if owners:
+            params["owners_chat"] = True
+        self.assertEqual(problems("FromCore", {"jsonrpc": "2.0", "id": 1, "method": "prompt", "params": params}), [])
+        await self.adapter.connector.serve("prompt", params)
+        return await self.adapter.task
+
+    async def test_only_the_owners_own_chat_reaches_the_others(self):
+        for text in ("What did we plan?", "/bg Find what we planned"):
+            self.assertEqual(await self.prompt("c-1", text, owners=True), [])
+            self.assertEqual(await self.prompt("c-2", text), list(self.TOOLS), "a group, or a chat with somebody else")
+            # Somebody joined the owner's chat. An older core says nothing either.
+            self.assertEqual(await self.prompt("c-1", text), list(self.TOOLS))
+
+    async def test_from_the_owners_own_chat_a_job_posts_in_no_other_marmot_chat(self):
+        """Hermes takes a job's targets as a list, or in one text with commas between them."""
+        await self.prompt("c-1", owners=True)
+        BOUND.set({"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": "c-1"})
+        for given in ("deliver", "failure_deliver"):
+            for to in (None, "", "origin", "local", "marmot:c-1", "all", "origin, telegram:7", ["marmot:c-1", "telegram"]):
+                self.assertEqual(self.refused("cronjob_manage", **{given: to}), [], f"{given} {to}")
+            for to in ("marmot:c-2", "marmot:Team", "marmot", "origin, Marmot:c-2", ["local", "marmot:c-2"], ["origin,marmot:c-2"]):
+                self.assertEqual(self.refused("cronjob_manage", **{given: to}), ["cronjob_manage"], f"{given} {to}")
+
+    async def test_a_run_goes_by_what_the_core_said_last(self):
+        await self.prompt("c-1", owners=True)
+        for bound in ({}, {"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": "c-1"}):
+            running = contextvars.copy_context()
+            running.run(adapter_module.LED_BY.set, "c-1")
+            running.run(BOUND.set, bound)
+            self.assertEqual(running.run(self.refused, "session_search"), [])
+            await self.prompt("c-1")
+            self.assertEqual(running.run(self.refused, "session_search"), ["session_search"], "somebody joined")
+            await self.prompt("c-1", owners=True)
+            self.adapter.connector.core_gone()
+            self.assertEqual(running.run(self.refused, "session_search"), ["session_search"], "the core has gone")
+            await self.prompt("c-1", owners=True)
+
+    async def test_a_turn_goes_by_its_own_chat_whatever_started_it(self):
+        """Hermes starts a turn itself to bring a helper's result: no message led to it. And its one poller for
+        heartbeats keeps the context of the message that started it."""
+        await self.prompt("c-1", owners=True)
+        await self.prompt("c-2")
+        for led_by in (None, "c-1", "c-2"):
+            if led_by:
+                adapter_module.LED_BY.set(led_by)
+            for platform, chat, refused in (("marmot", "c-1", []), ("marmot", "c-2", ["session_search"]), ("telegram", "7", [])):
+                BOUND.set({"HERMES_SESSION_PLATFORM": platform, "HERMES_SESSION_CHAT_ID": chat})
+                self.assertEqual(self.refused("session_search"), refused, f"{platform} {chat}, started from {led_by}")
+
+    async def test_the_adapter_that_runs_says_whose_chat_it_is(self):
+        """Hermes keeps one for each of its profiles, and may make a new one. Each has a core of its own, and two
+        cores count their chats alike: the one's `c-1` is not the other's."""
+        await self.prompt("c-1", owners=True)
+        first, self.adapter = self.adapter, self.made()
+        for text in ("What did we plan?", "/bg Find what we planned"):
+            self.assertEqual(await self.prompt("c-1", text), list(self.TOOLS))
+        self.adapter = first
+        BOUND.set({"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": "c-1"})
+        self.assertEqual(self.refused(*self.TOOLS), [])
+        self.adapter = None
+        self.assertEqual(self.refused(*self.TOOLS), list(self.TOOLS), "none runs, so nobody says")
+
+    async def test_a_plugin_loaded_anew_keeps_to_the_same_rule(self):
+        """Hermes may load its plugins again while it runs. The adapter stays that of the copy it was made by."""
+        spec = importlib.util.find_spec("marmot_hermes.adapter")
+        again = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(again)
+        self.load(again)
+        for text in ("What did we plan?", "/bg Find what we planned"):
+            self.assertEqual(await self.prompt("c-1", text, owners=True), [])
+            self.assertEqual(await self.prompt("c-2", text), list(self.TOOLS))
+
+    async def test_what_does_not_come_from_marmot_is_left_as_it_is(self):
+        await self.prompt("c-2")
+        self.assertEqual(self.refused(*self.TOOLS), [], "a scheduled job, or the command line")
+        BOUND.set({"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "7"})
+        self.assertEqual(self.refused(*self.TOOLS), [])
+
+    async def test_a_typed_command_that_reaches_them_is_refused(self):
+        far = ("/kanban list", "/Kanban@hermes list", "/tasks", "/bp reminder", "/suggest", "/queue /agents",
+               '/loop 10m "/kanban list"', "@file:/work/notes.md /kanban list")
+        for text in far:
+            with self.assertRaises(Refusal) as no:
+                await self.prompt("c-2", text)
+            self.assertEqual((no.exception.reason, no.exception.detail), ("not_supported", adapter_module.ONLY_THERE))
+        self.assertEqual(self.ran, [])
+        near = ("What does /kanban do?", "/queue Read docs/kanban", "/status")
+        for text in near:
+            await self.prompt("c-2", text)
+        for text in far:
+            await self.prompt("c-1", text, owners=True)
+        self.assertEqual(self.ran, [*near, *far])
 
 
 class CoreAway(unittest.IsolatedAsyncioTestCase):

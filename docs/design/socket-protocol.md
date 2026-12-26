@@ -109,7 +109,7 @@ does arrives as agent events.
 
 | Request | Carries |
 | --- | --- |
-| `prompt` | The message's id and text. The chat: an id, whether it is a group, its name. The sender: an id and a name. For a reply: the id of the message replied to, its text and its author. Attachments, each as a path to a file the core wrote, with a name and a type. The session, only when the core resumes one ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)) |
+| `prompt` | The message's id and text. The chat: an id, whether it is a group, its name, and whether it is the owner's own two-person chat with the agent. The sender: an id and a name. For a reply: the id of the message replied to, its text and its author. Attachments, each as a path to a file the core wrote, with a name and a type. The session, only when the core resumes one ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)) |
 | `answer` | The item being answered, who answered, and the choices: ids the item offered, and text where the question allows it. One answer can cover several questions |
 | `control` | The action, what it acts on, who sent it, and the action's details. See [answers and controls](answers-and-controls.md#5-controls-a-few-shared-ones-and-whatever-the-harness-offers) |
 
@@ -316,7 +316,11 @@ hello it cannot read, such as a `folder` that is not a whole path.
 or `[this message is not available]` for a message it no longer shows, and the first 2,000 characters of a
 longer one, ending in `…` ([D-187](../decisions.md#d-187-a-quote-holds-the-first-2000-characters-of-a-message)), and after it a line for each file the
 message had, `[file: <name> (<type>)]` ([D-188](../decisions.md#d-188-a-quote-names-the-files-of-the-message-it-quotes)) ([D-185](../decisions.md#d-185-a-replys-quote-is-what-the-chat-shows-now-and-a-message-no-longer-shown-is-quoted-without-its-text)). `folder` is a whole path, links resolved: the connector starts
-the chat's next session there, and leaves a running one where it is (provisional, D-101).
+the chat's next session there, and leaves a running one where it is (provisional, D-101). `owners_chat`, which is
+left out when it is not `true`, says that this is the owner's own two-person chat with the agent, by the members MDK
+names as the core hands the prompt over
+([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat);
+added 2026-12-25). An older core never sends it, so a connector reads a prompt without it as no.
 
 **`answer`**: `request`, `item`, `by` (`id`, `name`) and `given`: `{"choice": <id>}` for an approval, or
 `{"questions": [{"question", "options", "text"}]}`.

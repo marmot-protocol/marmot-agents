@@ -30,7 +30,9 @@ are provisional. That Hermes and OpenClaw are channel plugins, with a narrower c
 and so is the contract itself, in [channel plugins](#channel-plugins), as written
 ([D-118](../decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)), except the socket's chat
 section, which is not designed. What becomes of a text that OpenClaw sends and that is not a reply is provisional
-([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
+([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)). That an
+agent on Hermes or OpenClaw looks up its other chats only in the owner's own two-person chat is decided
+([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
 
 ## What a driver does
 
@@ -767,6 +769,16 @@ These are the same as for every connector on the socket.
     ([D-032](../decisions.md#d-032-every-action-needs-one-of-two-rights),
     [D-047](../decisions.md#d-047-a-listed-command-says-where-in-a-message-it-counts)). Neither gateway marks
     these commands, so the list is the plugin's own.
+- **Each chat to itself**
+  ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
+  Some of the gateway's own tools reach every chat of the agent. In a Marmot chat the plugin keeps them to it, for a
+  helper started there too, and refuses those it cannot keep to one. Only in the owner's own two-person chat may the
+  agent list, search and read its other chats. The core says with each prompt whether this is that chat
+  (`owners_chat`), and silence means no. From no Marmot chat may the agent prompt another chat's session or write in
+  another Marmot chat
+  ([D-042](../decisions.md#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account)), and on
+  the person's other messengers it can write only from the owner's own. A call that does not come from a Marmot chat is
+  left as it is.
 - **Nothing of Marmot.** It never sees a key, a group, a relay or an event kind
   ([D-034](../decisions.md#d-034-the-core-does-the-shared-work-and-a-connector-speaks-only-in-agent-events)),
   hands the gateway only the core's ids for chats and senders
@@ -889,9 +901,11 @@ prototype's OpenClaw rules and is tested against the recordings. The transport (
 the translator reads in use what it was tested on:
 
 - **A prompt** goes through OpenClaw's own receive path: the route, the verdict on the sender, the context and
-  the run. Each chat is a group to OpenClaw, so each has its own session; OpenClaw puts every direct chat in
-  one session otherwise. A reply carries the id and the quoted text. The turn that the run starts names the
-  prompt. A message sent during a turn waits, and runs as a turn of its own (`queue`).
+  the run. Each chat is a group to OpenClaw, and the plugin asks for a session per group, so each has its own.
+  Otherwise OpenClaw puts every direct chat in one session, and every group too when it is set to
+  (`session.groupScope: main`). A binding can still put Marmot chats into one session. A reply carries the id and the
+  quoted text. The turn that the run starts names the prompt. A message sent during a turn waits, and runs as a turn of
+  its own (`queue`).
 - **Who may prompt and approve is the core's** ([D-084](../decisions.md#d-084-the-core-decides-first-and-a-gateway-allows-what-the-core-lets-through)).
   The plugin hands OpenClaw an open policy for whatever the core sends. It claims OpenClaw's approval
   capability, so each approval arrives with its fields, and when OpenClaw asks whether a sender may approve, it
@@ -930,6 +944,14 @@ the translator reads in use what it was tested on:
   send that names no session may send to any chat. The plugin refuses every other send, such as one from the agent's
   main session, or from a kind of session it does not know
   ([the kinds](../reference/openclaw-messages.md#which-session-a-send-names)).
+- **OpenClaw's tools are kept to the chat**
+  ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
+  OpenClaw asks the plugin before such a tool runs, through its hook `before_tool_call`. A table in `src/scope.ts` says
+  what each tool may reach, from the owner's own two-person chat and from any other. The plugin then lets the call run,
+  narrows it to the chat, or refuses it. The session a call comes from names its chat. A helper's does not, so the
+  plugin follows OpenClaw's stored entries back to the chat that started it. What it cannot place, as where a binding
+  puts several chats into one session, counts as a chat that is not the owner's own and looks into no session
+  ([the tools](../reference/openclaw-messages.md#what-the-agents-tools-reach)).
 
 Its capabilities: it can interrupt; a message sent during a turn waits (`queue`); OpenClaw picks the sessions
 (`own`), and they outlive a restart, in its state folder; approvals come to the chat; it takes any file. Its
@@ -1053,6 +1075,14 @@ does, and feeds it to the chat's translator:
   ([what Hermes sends again](../reference/hermes-messages.md#a-send-that-fails)).
 - The session item lists Hermes's commands, read once from Hermes's command registry, and the session's model,
   asked for once in each session.
+- Hermes's search of past conversations, its scheduled jobs and its Kanban board reach every chat, and cannot be kept
+  to one. So they work only in the owner's own two-person chat
+  ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)),
+  and a job made there may post in no other Marmot chat. Elsewhere the plugin refuses the tools through Hermes's hook
+  `pre_tool_call`, and the typed commands that list or start such things before Hermes gets them. Hermes tells the hook
+  the chat of a turn, its helpers' included. For what `/bg` or `/review` starts it does not, so the plugin notes each
+  message's chat in the context that Hermes keeps for them
+  ([the tools and commands](../reference/hermes-messages.md#what-reaches-the-agents-other-chats)).
 - Hermes can report a turn complete and start it again a moment later, for the first message of a session. The
   end of a turn that showed nothing is held for 10 seconds, and dropped if the turn starts again. Until then
   the turn still counts as running, so it can be interrupted.

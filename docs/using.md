@@ -63,6 +63,13 @@ Codex's subagents each get a thread of their own: the agent sends a subagent's w
 in the chat. Other harnesses' subagents appear in the main chat. A subagent's work is part of the full activity;
 its approvals and questions reach every chat.
 
+On Hermes and OpenClaw, the agent looks things up in its other chats only in your own two-person chat with it. In
+every other chat it sees that chat alone, and cannot write on your other messengers. There it cannot set a reminder or
+another scheduled job either, because a job is tied to no chat: ask a Hermes agent for one in your own chat. That job
+can post in your chat or on another messenger, but in no other Marmot chat. OpenClaw takes none from Marmot. This is
+not a wall: what the agent wrote into its memory it knows in every chat, and one that can run commands can read what
+the gateway saves on its machine.
+
 ## Files and folders
 
 Send it files, and get files back, encrypted. It never sends a file from its own account folder, which holds its

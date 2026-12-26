@@ -90,6 +90,11 @@ pub struct PromptParams {
     /// The session to resume, only when the core resumes one (D-065).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Whether the chat is the owner's own two-person chat with the agent now, the one Marmot chat
+    /// from which the agent may look up its other chats (D-222). Sent only when it is: an older
+    /// core never says it, and that means no.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owners_chat: bool,
 }
 
 /// A chat (D-036).
@@ -744,6 +749,7 @@ impl From<&driver::Prompt> for PromptParams {
             reply_to,
             attachments,
             session,
+            owners_chat,
         } = prompt;
         Self {
             message: message.0.clone(),
@@ -776,6 +782,7 @@ impl From<&driver::Prompt> for PromptParams {
                 },
             ),
             session: session.as_ref().map(|s| s.as_str().to_string()),
+            owners_chat: *owners_chat,
         }
     }
 }
