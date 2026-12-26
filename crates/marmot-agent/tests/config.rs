@@ -76,11 +76,29 @@ fn a_second_core_on_the_same_home_is_refused() {
     let config = Config::parse(&text).unwrap();
     let first = marmot_agent::marmot::open(&config).expect("the first opens it");
     let second = marmot_agent::marmot::open(&config);
-    assert!(second.is_err(), "a second core is refused");
+    assert_eq!(
+        second.err().as_deref(),
+        Some("the account home could not be opened; is another core running on it?")
+    );
     drop(first);
     assert!(
         marmot_agent::marmot::open(&config).is_ok(),
         "free again once the first has gone"
+    );
+}
+
+// Only a home another core holds is said to be: any other reason is named, without its path
+// (D-071, D-228).
+#[test]
+fn a_home_that_cannot_be_opened_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    let home = dir.path().join("file/home");
+    let text = format!("home = {home:?}\nrelays = []\nowner = \"{HEX}\"\n[connector]\n");
+    let config = Config::parse(&text).unwrap();
+    assert_eq!(
+        marmot_agent::marmot::open(&config).err().as_deref(),
+        Some("the account home could not be opened (not a directory)")
     );
 }
 
@@ -129,7 +147,7 @@ fn an_acp_agent_sends_files_only_when_its_settings_say_so() {
     assert!(!acp("send_files = false\n").send_files);
     assert!(matches!(
         Config::parse(&text("send_files = \"yes\"\n")),
-        Err(ConfigError::Invalid)
+        Err(ConfigError::Invalid(_))
     ));
 }
 
@@ -259,21 +277,102 @@ fn codex_setup_maps_sandbox_and_approval_policy() {
     ));
 }
 
-// A settings error explains why it failed without printing any path or value (D-071).
+// A mistake in the settings file is named by its line and its kind, so a person finds it from the
+// log alone. None of the file's own words is shown: one may be a key (D-071, D-228).
 #[test]
-fn config_error_display_explains_the_failure_without_values() {
+fn a_mistake_in_the_settings_file_is_named_by_its_line_and_its_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let missing = Config::read(&path).err().unwrap().to_string();
     assert_eq!(
-        ConfigError::Unreadable(std::io::ErrorKind::NotFound).to_string(),
+        missing,
         "the settings file could not be read (entity not found)"
     );
-    assert_eq!(
-        ConfigError::Invalid.to_string(),
-        "the settings file is not valid"
-    );
-    assert_eq!(
-        ConfigError::Value("owner").to_string(),
-        "the setting `owner` has a value it does not take"
-    );
+
+    let owner = format!("owner = \"{HEX}\"");
+    let good = [
+        "home = \"/secret\"",
+        "relays = [\"wss://secret.a\", \"wss://secret.b\"]",
+        &owner,
+        "name = \"secret\"",
+        "prompt = \"owner\"",
+        "[codex]",
+        "cwd = \"/secret\"",
+    ];
+    std::fs::write(&path, good.join("\n")).unwrap();
+    assert!(Config::read(&path).is_ok(), "the file has no mistake yet");
+    // The line that is wrong, what it says, and what a person is told.
+    let cases = [
+        (
+            2,
+            "relays = [\"wss://secret.a\" \"wss://secret.b\"]",
+            "line 2 lacks a comma",
+        ),
+        (
+            2,
+            "relays = \"wss://secret.a\"",
+            "line 2 has a value of the wrong type",
+        ),
+        (3, "", "`owner` is missing"),
+        (
+            3,
+            "owner = \"secret\"",
+            "line 3 gives `owner` a value it does not take",
+        ),
+        (
+            4,
+            "nam = \"secret\"",
+            "line 4 has a key the core does not know",
+        ),
+        (4, "name \"secret\"", "line 4 has a key without a value"),
+        (4, "name = \"secret", "line 4 lacks a closing quote"),
+        (
+            4,
+            "name = secret",
+            "line 4 has a value that is missing or not in quotes",
+        ),
+        (
+            4,
+            "name =",
+            "line 4 has a value that is missing or not in quotes",
+        ),
+        (
+            4,
+            "home = \"/secret\"",
+            "line 4 has a key that was given before",
+        ),
+        (4, "name = \"\\secret\"", "line 4 is not valid TOML"),
+        (
+            5,
+            "prompt = \"secret\"",
+            "line 5 has a value the setting does not take",
+        ),
+        (
+            5,
+            "full_activity = \"secret\"",
+            "line 5 has a value the setting does not take",
+        ),
+        (6, "[codex", "line 6 lacks a closing bracket"),
+        (
+            6,
+            "[connector]\n[codex]",
+            "it needs exactly one of the sections `[codex]`, `[acp]`, `[pi]` and `[connector]`",
+        ),
+        (6, "[secret]", "line 6 has a key the core does not know"),
+        (7, "", "`cwd` is missing in the section on line 6"),
+        (
+            7,
+            "cwd = \"/\"\nsandbox = \"secret\"",
+            "line 8 gives `codex.sandbox` a value it does not take",
+        ),
+    ];
+    for (line, wrong, told) in cases {
+        let mut lines = good;
+        lines[line - 1] = wrong;
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let error = Config::read(&path).err().unwrap().to_string();
+        assert_eq!(error, format!("the settings file is not valid: {told}"));
+    }
 }
 
 // D-200: per-chat rights changes are on by default and can be turned off in the settings file.

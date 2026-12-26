@@ -242,8 +242,9 @@ fn yes() -> bool {
 pub enum ConfigError {
     /// The file could not be read.
     Unreadable(std::io::ErrorKind),
-    /// The file is not valid TOML, or not these settings.
-    Invalid,
+    /// The file is not valid TOML, or not these settings: on which line, and what kind of mistake
+    /// it is (D-228).
+    Invalid(String),
     /// A setting has a value it does not take.
     Value(&'static str),
 }
@@ -252,7 +253,7 @@ impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreadable(kind) => write!(f, "the settings file could not be read ({kind})"),
-            Self::Invalid => f.write_str("the settings file is not valid"),
+            Self::Invalid(mistake) => write!(f, "the settings file is not valid: {mistake}"),
             Self::Value(setting) => {
                 write!(f, "the setting `{setting}` has a value it does not take")
             }
@@ -262,16 +263,84 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// What is wrong with a settings file that could not be read into the settings: the line, and what
+/// kind of mistake it is. The words are ours, as the parser's can hold the file's (D-071); only the
+/// name of a missing setting is taken from it, which is one of our own.
+fn mistake(text: &str, error: &toml::de::Error) -> String {
+    // How the parser's words for a mistake begin, and ours.
+    const KINDS: [(&str, &str); 9] = [
+        ("unknown field", "has a key the core does not know"),
+        ("invalid type", "has a value of the wrong type"),
+        ("duplicate key", "has a key that was given before"),
+        ("key with no value", "has a key without a value"),
+        ("missing comma", "lacks a comma"),
+        (
+            "string values must be quoted",
+            "has a value that is missing or not in quotes",
+        ),
+        (
+            "invalid basic string, expected `\"`",
+            "lacks a closing quote",
+        ),
+        ("invalid literal string", "lacks a closing quote"),
+        ("unclosed", "lacks a closing bracket"),
+    ];
+    let said = error.message();
+    let at = error.span().map_or(0, |at| at.start);
+    let line = line_at(text, at);
+    if let Some(name) = said.strip_prefix("missing field ") {
+        // One that belongs above every section is missing nowhere in particular.
+        return match at {
+            0 => format!("{name} is missing"),
+            _ => format!("{name} is missing in the section on line {line}"),
+        };
+    }
+    let known = KINDS.iter().find(|(theirs, _)| said.starts_with(theirs));
+    let kind = known.map_or_else(
+        || match toml::from_str::<toml::Table>(text) {
+            Ok(_) => "has a value the setting does not take",
+            Err(_) => "is not valid TOML",
+        },
+        |(_, ours)| ours,
+    );
+    format!("line {line} {kind}")
+}
+
+/// The line of `text` that gives `setting`, such as `codex.sandbox`.
+fn line_of(text: &str, setting: &str) -> Option<usize> {
+    let file = toml::de::DeTable::parse(text).ok()?;
+    let (table, key) = match setting.split_once('.') {
+        Some((section, key)) => (file.get_ref().get(section)?.get_ref().as_table()?, key),
+        None => (file.get_ref(), setting),
+    };
+    let (key, _) = table.get_key_value(key)?;
+    Some(line_at(text, key.span().start))
+}
+
+/// The number of the line `at` bytes into `text`.
+fn line_at(text: &str, at: usize) -> usize {
+    text.bytes().take(at).filter(|b| *b == b'\n').count() + 1
+}
+
 impl Config {
     /// Reads the settings from `path`.
     pub fn read(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Unreadable(e.kind()))?;
-        Self::parse(&text)
+        Self::parse(&text).map_err(|error| match error {
+            ConfigError::Value(setting) => match line_of(&text, setting) {
+                Some(line) => ConfigError::Invalid(format!(
+                    "line {line} gives `{setting}` a value it does not take"
+                )),
+                None => error,
+            },
+            error => error,
+        })
     }
 
     /// Reads the settings from their text.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let mut config: Self = toml::from_str(text).map_err(|_| ConfigError::Invalid)?;
+        let mut config: Self =
+            toml::from_str(text).map_err(|e| ConfigError::Invalid(mistake(text, &e)))?;
         // Every key as MDK gives it, lowercase hex, so the owner and the people listed are
         // recognised; anything else is refused here, not left to match nobody (S6).
         let read = |key: &mut PubKey, setting| match public_key_hex(key.as_str()) {
@@ -308,8 +377,9 @@ impl Config {
             config.pi.is_some(),
         ];
         if drivers.iter().filter(|d| **d).count() != 1 {
-            return Err(ConfigError::Value(
-                "codex, acp, pi or connector, one of them",
+            return Err(ConfigError::Invalid(
+                "it needs exactly one of the sections `[codex]`, `[acp]`, `[pi]` and `[connector]`"
+                    .into(),
             ));
         }
         if let Some(acp) = &config.acp {

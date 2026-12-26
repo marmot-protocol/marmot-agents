@@ -12,7 +12,8 @@ fn titles(records: &[&str]) -> Vec<Option<String>> {
     let events: Vec<AgentEvent> = (records.iter())
         .flat_map(|r| pi.feed(Direction::In, r))
         .collect();
-    assert!(pi.unknown().is_empty(), "{:?}", pi.unknown());
+    let unknown = pi.take_unknown();
+    assert!(unknown.is_empty(), "{unknown:?}");
     events
         .iter()
         .filter_map(|e| match e.body() {

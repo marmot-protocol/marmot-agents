@@ -24,9 +24,11 @@
 //! This crate needs no async runtime. A driver chooses its own.
 
 mod capabilities;
+mod log;
 mod request;
 
 pub use capabilities::{ApprovalCommand, Capabilities, FilesIn, MidTurn, Position, Sessions};
+pub use log::{EXIT_WAIT, Exit, Note, STOP_HEARD, Unknown, Unstarted};
 use marmot_agent_events::AgentEvent;
 pub use request::{
     Action, Answer, Attachment, Chat, ChatId, Control, Given, MessageId, Person, PersonId, Prompt,
@@ -263,6 +265,21 @@ pub trait Driver: Send {
     /// items still open, as it does when a connector's connection drops (D-034), and settles
     /// answers and controls as [`Emitted::settles`] says (D-058).
     fn next_event(&mut self) -> impl Future<Output = Option<Output>> + Send;
+
+    /// How the harness went, once [`next_event`](Driver::next_event) has given `None`: the core
+    /// then says so in its log and ends as failed (D-228). It waits a moment at most for the
+    /// harness's exit code. `None`, the default, for a driver whose harness may go and come back,
+    /// as a connector's does.
+    fn exit(&mut self) -> impl Future<Output = Option<Exit>> + Send {
+        async { None }
+    }
+
+    /// What the driver has for the core's log since the last call (D-228). The core asks every ten
+    /// seconds at least, and once more after the driver ended or as a stop comes. A driver gives
+    /// what a stop may have done to its harness only [`STOP_HEARD`] later, so it is not logged.
+    fn notes(&mut self) -> Vec<Note> {
+        Vec::new()
+    }
 
     /// How a file the driver asked to send went: sent, or refused and why (D-090). The core calls
     /// it once for every [`Output::SendFile`], after the send, and awaits it to the end. A

@@ -4,8 +4,8 @@
 
 use marmot_agent_acp::Acp;
 use marmot_agent_driver::{
-    Action, Answer, Attachment, Chat, Control, Driver, Emitted, FilesIn, Given, MidTurn, Output,
-    Person, Prompt, Reason, Refusal, RequestId,
+    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, FilesIn, Given, MidTurn,
+    Note, Output, Person, Prompt, Reason, Refusal, RequestId, Unstarted,
 };
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
@@ -689,6 +689,84 @@ async fn a_session_request_never_answered_ends_the_connection() {
     );
     let refused = acp.prompt(prompt_in("c-1", "m-2", None)).await;
     assert_eq!(refused.unwrap_err(), Refusal::ended());
+    assert_eq!(acp.exit().await, Some(Exit::GivenUp));
+}
+
+/// An agent that ends says how, by its exit code, also when it ends while it is asked something:
+/// the driver did not end it (D-228).
+#[tokio::test]
+async fn an_agent_that_ends_during_a_request_gives_its_exit_code() {
+    let script = "read hello\n\
+         id=$(printf %s \"$hello\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n\
+         printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$id\"\n\
+         read asked\nexit 3\n";
+    let command = ["sh".into(), "-c".into(), script.into()];
+    let mut acp = Acp::start(&command, "/", "standin").await.unwrap();
+    let refused = acp.prompt(prompt_in("c-1", "m-1", None)).await;
+    assert!(refused.is_err());
+    assert!(acp.next_event().await.is_none());
+    let Some(Exit::Ended(Some(status))) = acp.exit().await else {
+        panic!("the agent ended by itself");
+    };
+    assert_eq!(status.code(), Some(3));
+}
+
+/// An agent that does not start says why, with the code of its refusal and none of its words
+/// (D-071, D-228). `says_why.rs` in the core runs one that is not there and one that ends.
+#[tokio::test]
+async fn an_agent_that_does_not_start_says_why() {
+    let command = ["sh".into(), "-c".into(), "exit 4".into()];
+    let started = Acp::start(&command, "/not/a/folder", "standin").await;
+    let missing = Unstarted::Folder(std::io::ErrorKind::NotFound);
+    assert_eq!(started.err(), Some(missing));
+
+    let refuses = "read hello\n\
+         id=$(printf %s \"$hello\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n\
+         printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"see /home\"}}\\n' \"$id\"\n";
+    let command = ["sh".into(), "-c".into(), refuses.into()];
+    let refused = Acp::start(&command, "/", "standin").await.err();
+    assert_eq!(refused, Some(Unstarted::Refused(Some(-32000))));
+}
+
+/// Every kind of message the driver does not know is noted for the log once, whichever chats it
+/// comes in, and one that names no chat too (D-228).
+#[tokio::test]
+async fn each_unknown_kind_of_message_is_noted_once() {
+    let (mut acp, mut stand) = connected().await;
+    let agent = tokio::spawn(async move {
+        for session in ["s1", "s2"] {
+            let new = stand.next().await;
+            stand.reply(&new, json!({"sessionId": session})).await;
+            let asked = stand.next().await;
+            let params = json!({"sessionId": session, "update": {"sessionUpdate": "mood"}});
+            for message in [
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": params}),
+                json!({"jsonrpc": "2.0", "method": "standin/new", "params": {"sessionId": session}}),
+                json!({"jsonrpc": "2.0", "method": "standin/bare", "params": {}}),
+            ] {
+                stand.send(message).await;
+            }
+            stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
+        }
+        stand
+    });
+    for (chat, message) in [("c-1", "m-1"), ("c-2", "m-2")] {
+        acp.prompt(prompt_in(chat, message, None)).await.unwrap();
+        while event(&mut acp).await.event.header().state != State::Done {}
+    }
+    let named = |kind: &str| Note::Unknown(Some(kind.into()));
+    assert_eq!(
+        acp.notes(),
+        [
+            named("session/update [mood]"),
+            named("standin/new"),
+            named("standin/bare")
+        ]
+    );
+    assert_eq!(acp.notes(), [], "each is noted once");
+    drop(agent.await.unwrap());
+    assert!(acp.next_event().await.is_none());
+    assert_eq!(acp.exit().await, Some(Exit::Ended(None)));
 }
 
 /// A request id may be spelled with escapes: `"\u0061"` is the id `"a"`. The driver must know

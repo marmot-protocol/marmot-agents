@@ -5,12 +5,13 @@
 //! when Pi refuses it or an extension cancels it, and by an error when Pi stops before acting.
 
 use marmot_agent_driver::{
-    Action, Answer, Chat, ChatId, Control, Driver, Emitted, FilesIn, Given, MidTurn, Output,
-    Person, Prompt, Reason, Refusal, Reply, SendFile, Sessions,
+    Action, Answer, Chat, ChatId, Control, Driver, Emitted, FilesIn, Given, MidTurn, Note, Output,
+    Person, Prompt, Reason, Refusal, Reply, SendFile, Sessions, Unstarted,
 };
 use marmot_agent_events::body::{Body, StartedBy};
 use marmot_agent_events::{SessionId, State, TurnId};
 use marmot_agent_pi::{Pi, Setup};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -112,6 +113,18 @@ fn set(request: &str, session: &SessionId, setting: &str, value: &str) -> Contro
 
 fn is_error(e: &Emitted) -> bool {
     matches!(e.event.body(), Body::Error(_))
+}
+
+/// What the core's log is to say, once there is something, within ten seconds (D-228).
+async fn noted(pi: &mut Pi) -> Vec<String> {
+    for _ in 0..100 {
+        let notes = pi.notes();
+        if !notes.is_empty() {
+            return notes.iter().map(Note::to_string).collect();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Vec::new()
 }
 
 #[tokio::test]
@@ -293,6 +306,92 @@ async fn a_pi_that_stops_closes_its_turn_and_the_next_prompt_resumes_the_session
     let resumed = until(&mut pi, |e| is_turn(e, State::Running)).await;
     assert_eq!(session_of(&resumed), session_of(&started));
     assert_eq!(resumed.prompts, vec!["m-2".into()]);
+    assert_eq!(
+        noted(&mut pi).await,
+        ["in one chat, the harness ended (exit status: 1); the next message starts it again"]
+    );
+}
+
+/// A Pi that stopped reading is given up, and the log says that and not how it ended: the driver
+/// stopped it (D-066, D-228).
+#[tokio::test]
+async fn a_pi_that_stops_reading_is_given_up() {
+    let (mut pi, _work) = start().await;
+    pi.prompt(prompt("c-1", "m-1", "deaf")).await.unwrap();
+    until(&mut pi, |e| is_turn(e, State::Done)).await;
+    pi.set_patience(Duration::from_millis(200));
+    let longer_than_a_pipe = "x".repeat(1 << 20);
+    let refused = pi.prompt(prompt("c-1", "m-2", &longer_than_a_pipe)).await;
+    assert_eq!(refused.unwrap_err().reason, Reason::Failed);
+    assert_eq!(
+        noted(&mut pi).await,
+        ["in one chat, the harness stopped answering; the next message starts it again"]
+    );
+}
+
+/// Every kind of record the driver does not know is noted for the log once, whichever chat's Pi
+/// sends it (D-228).
+#[tokio::test]
+async fn each_unknown_kind_of_record_is_noted_once() {
+    let (mut pi, _work) = start().await;
+    for (chat, message) in [("c-1", "m-1"), ("c-2", "m-2")] {
+        pi.prompt(prompt(chat, message, "odd")).await.unwrap();
+        until(&mut pi, |e| is_turn(e, State::Done)).await;
+    }
+    let named = |kind: &str| Note::Unknown(Some(kind.into()));
+    assert_eq!(
+        pi.notes(),
+        [
+            named("mood"),
+            named("extension_ui_request (mood)"),
+            named("message_end [mood]"),
+        ]
+    );
+}
+
+/// A Pi that cannot say its version does not start the driver, and the driver says why (D-228).
+#[tokio::test]
+async fn a_pi_that_is_not_there_or_fails_says_why() {
+    let work = tempfile::tempdir().unwrap();
+    let setup = |program: &str, cwd: &str| Setup {
+        program: program.into(),
+        args: Vec::new(),
+        cwd: work.path().join(cwd),
+        held: work.path().join(".held"),
+    };
+    let missing = Pi::start(setup("/not/a/program", "")).await.err();
+    let why = Unstarted::Program(std::io::ErrorKind::NotFound);
+    assert_eq!(missing, Some(why));
+    let nowhere = Pi::start(setup("true", "not-a-folder")).await.err();
+    let why = Unstarted::Folder(std::io::ErrorKind::NotFound);
+    assert_eq!(nowhere, Some(why));
+    let failed = Pi::start(setup("false", "")).await.err();
+    assert!(matches!(failed, Some(Unstarted::Ended(Some(s))) if s.code() == Some(1)));
+    // A folder that is there and may not be entered.
+    let locked = work.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok(); // as root, nothing is locked
+    let kept_out = Pi::start(setup("true", "locked")).await.err();
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o700)).unwrap();
+    let why = Unstarted::Folder(std::io::ErrorKind::PermissionDenied);
+    assert!(readable || kept_out == Some(why), "{kept_out:?}");
+}
+
+/// A program that hangs before it says Pi's version, as one that runs Pi in a container does when
+/// the container engine hangs, is given up (D-228). The paused clock runs on to the limit by itself.
+#[tokio::test(start_paused = true)]
+async fn a_pi_that_never_says_its_version_is_given_up() {
+    let work = tempfile::tempdir().unwrap();
+    let started = Pi::start(Setup {
+        program: "sh".into(),
+        args: vec!["-c".into(), "exec sleep 600".into()],
+        cwd: work.path().into(),
+        held: work.path().join(".held"),
+    });
+    let started = tokio::time::timeout(Duration::from_secs(3600), started).await;
+    let why = started.expect("the driver gives it up").err();
+    assert_eq!(why, Some(Unstarted::Silent));
 }
 
 #[tokio::test]
@@ -346,6 +445,8 @@ async fn a_session_that_held_messages_and_is_gone_is_not_made_again_after_a_rest
         refused.detail.is_some(),
         "the chat is told the history is gone"
     );
+    let why = "it ended before it answered (exit status: 1)";
+    assert_eq!(noted(&mut pi).await, [not_started(why)]);
     let prompts = std::fs::read_to_string(work.path().join(".fake-prompts")).unwrap();
     assert!(!prompts.contains("again"), "no Pi heard the prompt");
 }
@@ -403,6 +504,19 @@ async fn a_session_that_never_held_a_message_is_made_again_after_a_restart() {
     let done = until(&mut pi, |e| is_turn(e, State::Done)).await;
     assert_eq!(session_of(&done), session);
     assert_eq!(done.prompts, vec!["m-1".into()]);
+
+    // The Pi that found no file for the session ended, as it should: that is nothing for the log.
+    pi.prompt(prompt("c-1", "m-2", "die")).await.unwrap();
+    until(&mut pi, |e| is_turn(e, State::Cancelled)).await;
+    assert_eq!(
+        noted(&mut pi).await,
+        ["in one chat, the harness ended (exit status: 1); the next message starts it again"]
+    );
+}
+
+/// The log's line for a chat's Pi that did not start.
+fn not_started(why: &str) -> String {
+    format!("in one chat, the harness could not be started: {why}")
 }
 
 #[tokio::test]
@@ -423,6 +537,8 @@ async fn a_question_asked_as_pi_starts_fails_the_start_and_stops_pi() {
     {
         assert!(!matches!(event.event.body(), Body::Question(_)));
     }
+    let why = "it asked a question before it was ready";
+    assert_eq!(noted(&mut pi).await, [not_started(why)]);
 }
 
 #[tokio::test]
@@ -437,6 +553,8 @@ async fn a_pi_that_comes_up_in_another_session_is_stopped() {
         gone(work.path()).await,
         "the Pi in the wrong session is stopped"
     );
+    let why = "it did not open the session it was asked for";
+    assert_eq!(noted(&mut pi).await, [not_started(why)]);
 }
 
 #[tokio::test]

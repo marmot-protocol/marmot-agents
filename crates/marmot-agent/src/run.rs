@@ -46,7 +46,8 @@ use crate::stop::{self, Stop, Stopping};
 use crate::updates::{self, Failed, GitHub, Releases};
 use crate::welcome::Welcome;
 use marmot_agent_driver::{
-    Action, Answer, Control, Driver, Output, Prompt, Reason, Refusal, SendFile,
+    Action, Answer, Control, Driver, Exit, Note, Output, Prompt, Reason, Refusal, STOP_HEARD,
+    SendFile, Unstarted,
 };
 use marmot_agent_events::body::LivenessStatus;
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,16 @@ struct Unsaved;
 
 /// What the core says when it stops because it could not save.
 const UNSAVED: &str = "the state file could not be written, so the core stopped";
+/// The same, when the core had said already why it stopped.
+const UNSAVED_AT_THE_END: &str = "the state file could not be written as the core stopped";
+
+/// What the core's loop ended at, though no stop was asked for and every save went well.
+enum End {
+    /// The driver ended.
+    Driver,
+    /// MDK did: nothing more arrives.
+    Mdk,
+}
 
 /// How long the core waits to try publishing the agent's name again after a try that failed, at
 /// first and at most: twice as long after each.
@@ -525,7 +536,10 @@ impl Store {
             return Ok(());
         }
         kept.first_start = Some(since);
-        self.save(&kept).map_err(|_| UNSAVED.into())
+        self.save(&kept).map_err(|error| {
+            let kind = error.kind();
+            format!("the state file could not be written ({kind})")
+        })
     }
 
     /// Writes the state whole: to a file only its owner can read, flushed to disk, then put in
@@ -745,6 +759,16 @@ impl<D: Driver> Driven<D> {
 
     async fn next_event(&mut self) -> Option<Output> {
         self.driver.as_mut()?.next_event().await
+    }
+
+    async fn exit(&mut self) -> Option<Exit> {
+        self.driver.as_mut()?.exit().await
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        (self.driver.as_mut())
+            .map(Driver::notes)
+            .unwrap_or_default()
     }
 
     fn arrived(&self) -> Option<std::time::Instant> {
@@ -1023,8 +1047,9 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// arrives during start-up is missed; and subscribed to before the harness started, since
     /// what a group with no read mark received by then is its history. `stop` gives when the stop
     /// was asked for: the core then ends within its part of the time from there, whatever it waits
-    /// for (D-220). An error when the state file could not be written: the core stopped where it
-    /// was.
+    /// for (D-220). An error, which the log has said already, when the state file could not be
+    /// written, where the core stopped as it was, and when the harness or MDK went by itself
+    /// (D-228).
     pub async fn run(
         mut self,
         live: Subscribed<M::Events>,
@@ -1033,18 +1058,22 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.since = self.first_start.unwrap_or(live.since);
         let stop = pin!(stop);
         let mut stop = Stopping::new(stop);
-        let ran = self.run_until(live.events, &mut stop).await;
-        ran.map_err(|Unsaved| {
-            eprintln!("marmot-agent: {UNSAVED}");
-            UNSAVED.to_string()
-        })
+        match self.run_until(live.events, &mut stop).await {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(why),
+            Err(Unsaved) => {
+                eprintln!("marmot-agent: {UNSAVED}");
+                Err(UNSAVED.to_string())
+            }
+        }
     }
 
+    /// [`Core::run`]. Gives why the core ended, if neither a stop nor a failed save ended it.
     async fn run_until<S>(
         &mut self,
         events: M::Events,
         stop: &mut Stopping<S>,
-    ) -> Result<(), Unsaved>
+    ) -> Result<Option<String>, Unsaved>
     where
         S: Future<Output = Instant> + Unpin,
     {
@@ -1069,10 +1098,19 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
             }
         };
+        // What the driver has to say from before a stop. What the stop does to the harness, it says
+        // only `STOP_HEARD` later (D-228).
+        if stop.since().is_none_or(|time| time < STOP_HEARD) {
+            self.log_notes();
+        }
+        let why = match &ended {
+            Some(Ok(end)) => self.why_it_ended(end, stop).await,
+            _ => None,
+        };
         self.closing = true;
         let mut closed = match ended {
             Some(Err(Unsaved)) => Err(Unsaved),
-            Some(Ok(())) | None => self.close(stop).await,
+            Some(Ok(_)) | None => self.close(stop).await,
         };
         if closed.is_err() {
             // The core stops where it was and saves nothing more, but no upload it started goes on
@@ -1098,7 +1136,39 @@ impl<D: Driver, M: Side> Core<D, M> {
         if let Some(doing) = stop.out_of_time() {
             stop::out_of_time(doing, Some(self.conversation.sends_queued()));
         }
-        closed
+        if closed.is_err() && why.is_some() {
+            eprintln!("marmot-agent: {UNSAVED_AT_THE_END}");
+            return Ok(why);
+        }
+        closed.map(|()| why)
+    }
+
+    /// Why the core ended though nobody asked it to: the harness went by itself, or MDK did. The
+    /// log says it before the core closes what is open, which can take a while. A stop of the
+    /// agent's service ends the harness too, which the core can see before it hears of the stop: so
+    /// it waits a moment, and then has nothing to say (D-228).
+    async fn why_it_ended<S>(&mut self, end: &End, stop: &mut Stopping<S>) -> Option<String>
+    where
+        S: Future<Output = Instant> + Unpin,
+    {
+        let went = async {
+            let went = match end {
+                End::Driver => self.driver.exit().await?.to_string(),
+                End::Mdk => "MDK ended".into(),
+            };
+            tokio::time::sleep(STOP_HEARD).await;
+            Some(went)
+        };
+        let why = format!("{}, so the core stopped", stop.unless_asked(went).await??);
+        eprintln!("marmot-agent: {why}");
+        Some(why)
+    }
+
+    /// Logs what the driver has to say of its harness since the last time (D-228).
+    fn log_notes(&mut self) {
+        for note in self.driver.notes() {
+            eprintln!("marmot-agent: {note}");
+        }
     }
 
     /// Closes what the core has open, and queues and saves all of it before any of it is sent: a
@@ -1193,8 +1263,8 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.history.get(group).copied().unwrap_or(self.since)
     }
 
-    /// Runs until the driver ends, or a save fails. A stop drops it at what it waits for.
-    async fn run_loop(&mut self, mut events: M::Events) -> Result<(), Unsaved> {
+    /// Runs until the driver or MDK ends, or a save fails. A stop drops it at what it waits for.
+    async fn run_loop(&mut self, mut events: M::Events) -> Result<End, Unsaved> {
         // What a stopped core left queued goes first, then what it left open is closed.
         self.flush_all().await?;
         let recovered = self.conversation.recover();
@@ -1206,6 +1276,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         loop {
             // A turn waits for nothing while everything has more ready: a stop is looked at here.
             tokio::task::yield_now().await;
+            self.log_notes();
             // Each group may send a few more events in this turn.
             self.drained.clear();
             let sends = self.retry.values().map(|(at, _)| *at);
@@ -1232,7 +1303,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             // A driver a catch-up, or the files, found ended is handed nothing more, once what it
             // gave before its end is read.
             if self.ended && self.early.is_none() {
-                break;
+                return Ok(End::Driver);
             }
             let woke = {
                 let mut tick = pin!(clock.tick());
@@ -1309,7 +1380,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.take(output).await?;
                     self.settle_overdue().await?;
                 }
-                Woke::Driver(None) => break,
+                Woke::Driver(None) => return Ok(End::Driver),
                 Woke::Uploaded(ended) => {
                     let failed = "It could not be uploaded or sent.";
                     if let Some(done) = self.files.ended(ended, failed) {
@@ -1328,11 +1399,10 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.show_rights().await?;
                     self.catch_up().await?;
                 }
-                Woke::Marmot(Live::Closed) => break,
+                Woke::Marmot(Live::Closed) => return Ok(End::Mdk),
                 Woke::Checked(checked) => self.checked(checked).await?,
             }
         }
-        Ok(())
     }
 
     /// Takes a file the agent asked to send. Where it goes, the chat's group and running turn,
@@ -2937,6 +3007,26 @@ async fn upload(
     })
 }
 
+/// The driver that `starting` gives, or none when the agent is asked to stop first: a harness stopped
+/// while it starts is killed, as each driver's child is when dropped. A `harness` that did not start
+/// is an error only a moment later: a stop of the service can end it before the core has heard of
+/// the stop (D-228).
+pub async fn start_harness<D>(
+    stop: &Stop,
+    harness: &str,
+    starting: impl Future<Output = Result<D, Unstarted>>,
+) -> Result<Option<D>, String> {
+    let started = async {
+        let started = starting.await;
+        if started.is_err() {
+            tokio::time::sleep(STOP_HEARD).await;
+        }
+        started
+    };
+    (stop.unless_asked(started).await.transpose())
+        .map_err(|why| format!("{harness} could not be started: {why}"))
+}
+
 /// Serves connectors on the socket, one at a time, until `stop` resolves, which gives when the stop
 /// was asked for. Each connector that gives a good hello drives the agent until it goes; then the
 /// core closes what it left open, as for any driver that ends (D-058), and waits for the next. What
@@ -2947,7 +3037,7 @@ async fn upload(
 /// The files being read are bounded across connectors: a read a connector's core left going, as
 /// one stalled on a slow folder, holds up no next connector, and keeps its permit until it
 /// returns. Its file reaches no MDK. Every read has returned before this does (D-145), unless the
-/// stop's time is over first (D-220).
+/// stop's time is over first (D-220). An error has been said in the log, as [`Core::run`]'s has.
 pub async fn serve(
     marmot: Marmot,
     config: &Config,
@@ -2983,8 +3073,12 @@ async fn serve_on(
     reads: &Arc<tokio::sync::Semaphore>,
     stop: &mut Stopping<impl Future<Output = Instant> + Unpin>,
 ) -> Result<(), String> {
+    let load = || {
+        let loaded = Prepared::load(config, Store::new(store));
+        loaded.inspect_err(|why| eprintln!("marmot-agent: {why}"))
+    };
     // Reject bad config or saved state before accepting any connector.
-    Prepared::load(config, Store::new(store))?;
+    load()?;
     // Each core is told of the stop, and when it was asked for.
     let (tell, asked) = tokio::sync::watch::channel(None);
     let agent = config.name.clone().unwrap_or_else(|| "agent".into());
@@ -3000,7 +3094,7 @@ async fn serve_on(
         // never receives welcome (or signals readiness) when the core cannot start (#284).
         // Deliberately ordered before `greet`: if state became unreadable between connectors,
         // the core cannot serve any connector and should fail fast on the next accept.
-        let prepared = Prepared::load(config, Store::new(store))?;
+        let prepared = load()?;
         // A session goes on across connectors, and so do its numbers.
         let last = prepared.kept.conversation.last_numbers();
         let greeted = tokio::select! {
@@ -3888,10 +3982,13 @@ mod tests {
 
         async fn next(&self, _events: &mut ()) -> Live {
             self.stored_now.notified().await;
-            let last = self.stored.lock().unwrap().last().cloned().unwrap();
-            Live::Message(Message {
-                order: None,
-                ..last
+            let last = self.stored.lock().unwrap().last().cloned();
+            // Woken with nothing stored, it has ended.
+            last.map_or(Live::Closed, |last| {
+                Live::Message(Message {
+                    order: None,
+                    ..last
+                })
             })
         }
 
@@ -4064,11 +4161,14 @@ mod tests {
     }
 
     /// A driver the test hands outputs to, which passes on each prompt it is given and notes how
-    /// each file went. It ends when the test drops its sender.
+    /// each file went. It ends when the test drops its sender, and says of its harness what `exit`
+    /// holds by then. What `notes` holds is for the core's log.
     struct Hand {
         outputs: mpsc::UnboundedReceiver<Output>,
         prompts: mpsc::UnboundedSender<marmot_agent_driver::Prompt>,
         told: Told,
+        exit: Option<Exit>,
+        notes: Arc<Mutex<Vec<Note>>>,
     }
 
     impl Driver for Hand {
@@ -4108,6 +4208,14 @@ mod tests {
 
         async fn next_event(&mut self) -> Option<Output> {
             self.outputs.recv().await
+        }
+
+        async fn exit(&mut self) -> Option<Exit> {
+            self.exit
+        }
+
+        fn notes(&mut self) -> Vec<Note> {
+            std::mem::take(&mut *self.notes.lock().unwrap())
         }
 
         async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
@@ -4239,6 +4347,8 @@ mod tests {
             outputs: outputs_in,
             prompts: prompts_out,
             told: told.clone(),
+            exit: None,
+            notes: Arc::default(),
         };
         (driver, outputs, prompts, told)
     }
@@ -5393,6 +5503,105 @@ mod tests {
         assert!(last.ends_with(" Done: Running"), "{posted:?}");
     }
 
+    // #489. A harness that did not start is an error that says why. A stop of the service takes the
+    // harness too, and the core can see that before it hears of the stop: heard of within a moment,
+    // it is none.
+    #[tokio::test(start_paused = true)]
+    async fn a_harness_that_does_not_start_is_an_error_unless_a_stop_took_it() {
+        let silent = "Pi could not be started: it did not answer in time".to_string();
+        for (stopped_after, expected) in [(None, Err(silent)), (Some(STOP_HEARD / 2), Ok(None))] {
+            let (tell, asked) = tokio::sync::watch::channel(None);
+            let starting = async { Err::<(), _>(Unstarted::Silent) };
+            let started =
+                tokio::spawn(async move { start_harness(&Stop(asked), "Pi", starting).await });
+            if let Some(after) = stopped_after {
+                tokio::time::sleep(after).await;
+                tell.send_replace(Some(Instant::now()));
+            }
+            assert_eq!(started.await.unwrap(), expected, "{stopped_after:?}");
+        }
+    }
+
+    // #489. A harness that went by itself ends the core with a failure that says how. A stop of the
+    // service takes the harness too, and the core can see that before it hears of the stop: heard
+    // of within a moment, it is no failure. A connector that went away is none either: its driver
+    // has nothing to say of a harness.
+    #[tokio::test(start_paused = true)]
+    async fn a_harness_that_goes_by_itself_is_a_failure_unless_a_stop_took_it() {
+        let given_up = "the harness stopped answering, so the core stopped".to_string();
+        for (exit, stopped_after, expected) in [
+            (Some(Exit::GivenUp), None, Err(given_up)),
+            (Some(Exit::GivenUp), Some(STOP_HEARD / 2), Ok(())),
+            (None, None, Ok(())),
+        ] {
+            let (mut driver, outputs, _prompts, _) = hand();
+            driver.exit = exit;
+            let desk = OnDesk::start(driver);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!desk.running.is_finished());
+            drop(outputs);
+            if let Some(after) = stopped_after {
+                tokio::time::sleep(after).await;
+                desk.stop.send(Instant::now()).unwrap();
+            }
+            let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
+            let ran = ran.expect("the core ends").unwrap();
+            assert_eq!(ran, expected, "{exit:?}, a stop after {stopped_after:?}");
+        }
+    }
+
+    // #489. A harness that went stays the reason the core ended, also when what the core closes
+    // after it cannot be saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_harness_that_goes_stays_the_reason_when_the_last_save_fails() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let fail = failing.clone();
+        let store = move |dir: &Path| Store::failing_when(dir, move |_| fail.load(SeqCst)).0;
+        let (mut driver, outputs, mut prompts, _) = hand();
+        driver.exit = Some(Exit::GivenUp);
+        let desk = OnDesk::start_with(driver, store, None);
+        desk.side.say("go");
+        let chat = prompts.recv().await.unwrap().chat.id;
+        outputs.send(working(&chat)).unwrap();
+        until(|| (desk.side.posted_in("g").len() == 1).then_some(())).await;
+        failing.store(true, SeqCst);
+        drop(outputs);
+        let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
+        let ran = ran.expect("the core ends").unwrap();
+        let why = "the harness stopped answering, so the core stopped";
+        assert_eq!(ran, Err(why.into()));
+    }
+
+    // #489. What the driver has for the log when a stop comes is logged first: it can be up to ten
+    // seconds old, such as why a chat's Pi went before somebody restarted the agent for it. Half a
+    // second into the stop, it can be what the stop itself did to the harness, and is not logged.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_loses_no_note_from_before_it() {
+        for (asked_before, left) in [(Duration::ZERO, 0), (STOP_HEARD, 1)] {
+            let (driver, _outputs, _prompts, _) = hand();
+            let notes = driver.notes.clone();
+            let desk = OnDesk::start(driver);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            notes.lock().unwrap().push(Note::Unknown(None));
+            desk.stop.send(Instant::now() - asked_before).unwrap();
+            let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
+            ran.expect("the core ends").unwrap().unwrap();
+            let unlogged = notes.lock().unwrap().len();
+            assert_eq!(unlogged, left, "a stop asked for {asked_before:?} ago");
+        }
+    }
+
+    // #489. Once MDK has ended, nothing more can arrive: the core ends, and that is a failure too.
+    #[tokio::test(start_paused = true)]
+    async fn a_core_whose_mdk_ended_fails() {
+        let desk = Desked::start();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        desk.side.stored_now.notify_one();
+        let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
+        let ran = ran.expect("the core ends").unwrap();
+        assert_eq!(ran, Err("MDK ended, so the core stopped".into()));
+    }
+
     // #472. A core whose driver ended by itself goes on sending what is left for a while. A stop
     // that comes meanwhile ends that in its time, too.
     #[tokio::test(start_paused = true)]
@@ -5772,13 +5981,7 @@ mod tests {
                 let (_open, gate) = tokio::sync::watch::channel(false);
                 let side = Desk::new(agent, owner, gate);
                 *side.stored.lock().unwrap() = stored;
-                let (_tx_out, outputs) = mpsc::unbounded_channel();
-                let (prompts_tx, mut prompts_rx) = mpsc::unbounded_channel();
-                let driver = Hand {
-                    outputs,
-                    prompts: prompts_tx,
-                    told: Arc::default(),
-                };
+                let (driver, _outputs, mut prompts_rx, _) = hand();
                 let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
                 core.since = 100;
                 core.catch_up_group(group).await.unwrap();
@@ -5958,13 +6161,7 @@ mod tests {
             stored: stored.clone(),
             lineage: lineage.clone(),
         };
-        let (_tx_out, outputs) = mpsc::unbounded_channel();
-        let (prompts_tx, mut prompts_rx) = mpsc::unbounded_channel();
-        let driver = Hand {
-            outputs,
-            prompts: prompts_tx,
-            told: Arc::default(),
-        };
+        let (driver, _outputs, mut prompts_rx, _) = hand();
         let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
         core.since = 100;
 

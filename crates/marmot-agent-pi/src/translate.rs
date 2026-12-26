@@ -111,7 +111,7 @@ pub struct Translator {
     compactions: u64,
     /// Records that could not be read as JSON.
     unreadable: u64,
-    /// Record types with no rule. Each is a gap in the driver.
+    /// Kinds of record with no rule. Each is a gap in the driver.
     unknown: Vec<String>,
 }
 
@@ -126,9 +126,10 @@ impl Translator {
         self.version = version;
     }
 
-    /// Record types Pi sent that the driver has no rule for, in the order they came.
-    pub fn unknown(&self) -> &[String] {
-        &self.unknown
+    /// Kinds of record Pi sent that the driver has no rule for, in the order they came, since the
+    /// last call.
+    pub fn take_unknown(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unknown)
     }
 
     /// How many records could not be read as JSON.
@@ -670,7 +671,7 @@ impl Translator {
                     }
                 }
                 "toolCall" => {} // sent when it runs (tool_execution_start)
-                other => self.unknown.push(format!("message_end block [{other}]")),
+                other => self.unknown.push(format!("message_end [{other}]")),
             }
         }
     }

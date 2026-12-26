@@ -14,6 +14,8 @@ What a prompt does depends on its words:
   Pi 1.6.0 acknowledges a command only after its handler returns;
 - "/veto": an extension command, after which an extension cancels any new session;
 - "auto": Pi compacts the conversation of its own accord before it replies;
+- "odd": Pi sends records of kinds the driver does not know before it replies, each twice;
+- "deaf": Pi replies, and then reads no more of its standard input, which stays open;
 - any other prompt that starts with "/": an extension command, handled with no run;
 - "file:<path>": calls the driver's `send_file` tool with <path>, as Pi does once it has loaded the
   driver's extension (`--extension <file>`, which must be the driver's own); the reply is "sent:"
@@ -154,6 +156,11 @@ def run(text):
         send({"type": "compaction_start", "reason": "threshold"})
         send({"type": "compaction_end", "reason": "threshold", "result": {"summary": "s"},
               "aborted": False, "willRetry": False})
+    if "odd" in text:
+        for _ in range(2):
+            send({"type": "mood"})
+            send({"type": "extension_ui_request", "id": str(uuid.uuid4()), "method": "mood"})
+            assistant([{"type": "mood"}])
     if "sleep" in text or "die" in text or "ask" in text:
         call = f"call-{uuid.uuid4()}"
         assistant([{"type": "toolCall", "id": call, "name": "bash", "arguments": {"command": "sleep 30"}}], "toolUse")
@@ -273,6 +280,9 @@ def main():
                 state["crash_on_abort"] = "crash" in text
                 respond(cmd, data={"disposition": "started"})
                 threading.Thread(target=run, args=(text,), daemon=True).start()
+                if "deaf" in text:
+                    while True:
+                        time.sleep(60)
         elif t == "abort":
             if state["crash_on_abort"]:
                 os._exit(1)

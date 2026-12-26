@@ -5811,6 +5811,47 @@ Decided 2026-12-26. The project owner gave the go-ahead to build
 stays. The builder chose the rest, such as that the file goes too, what counts as a first install, and what an install
 for another agent does.
 
+## D-228 An agent that ends by itself or does not start says why, and ends with a failure
+
+**Decision.** When an agent does not start, or ends though nobody asked it to, its log says why in one line and the core
+ends with a failure. The line is in our words, with a kind of error, an exit code or a signal in it. It never holds
+what the harness, MDK or the settings file says ([D-071](#d-071-what-may-be-logged)).
+
+- **A mistake in the settings** is named by its line and its kind, as in `line 4 has a key the core does not know`. A
+  setting is named too when it is missing, or when it takes other values of that type. An unknown key is not, since it
+  could be anything a person typed.
+- **An account home that cannot be opened** is only said to be in use by another core when it is. Every other reason is
+  named by its kind, such as `permission denied`. So is the reason when MDK, the socket or the state file fails at the
+  start.
+- **A harness that does not start** gets its reason too: its program or its working folder was not found, it ended
+  first, it refused, or it did not answer in time.
+- **A harness that goes by itself** ends the core, as before, and that is now a failure. The line gives its exit code or
+  its signal, or says that it stopped answering. MDK's own end is a failure too, since nothing more can arrive after it.
+  A connector that goes is not one: the core waits for the next. If what the core closes then cannot be saved, a second
+  line says so.
+- **Pi runs once for each chat.** When a chat's Pi goes or does not start, the log says so, and the core runs on, as
+  before.
+- **A stop still ends with success,** also when the harness goes because of it. A service manager can stop both at once,
+  and the core can see its harness go before it hears of the stop. So it waits half a second before it says that the
+  harness went or did not start.
+- **A kind of message that a built-in driver does not know** is logged once for as long as the core runs, by its name,
+  for up to 20 kinds. A name is shown only if it is made of letters, `_`, single slashes and a few digits, as the known
+  kinds are. Anything else could be a person's words, a path, an address or an id. All kinds without a name in the log,
+  and all after the 20th, get one line together. A message for a session that no chat has, or from before the harness
+  has answered the core's greeting, is passed over without a line, as before.
+
+**Why.** The log is where a person looks when an agent does not answer. Most mistakes in the settings gave only "the
+settings file is not valid". A full disk gave "is another core running on it?". A harness that crashed left no line at
+all, and the core ended as if somebody had asked it to. A kind of message that a new version of a harness brings was
+dropped, and nobody could see that ([#489](https://github.com/marmot-protocol/marmot-agents/issues/489)).
+
+**The cost.** An agent whose harness goes by itself is started again half a second later than before. The services start
+it again however it ended, so that stays the same.
+
+Decided 2026-12-26. The project owner gave the go-ahead that day to build
+[#489](https://github.com/marmot-protocol/marmot-agents/issues/489) as it proposes. The builder chose the half second,
+that MDK's end is a failure and that a Pi's is not, how many kinds are named, and which names are left out.
+
 ## D-229 A message sent after `/new` waits for OpenClaw's new session, and the chat is told of a lost one
 
 **Decision.** When OpenClaw starts a new session, it drops every message that still waits there, whoever wrote it, and

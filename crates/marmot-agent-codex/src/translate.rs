@@ -204,7 +204,7 @@ pub struct Translator {
     unreadable: u64,
     /// Messages for a thread that is not the session.
     other_threads: u64,
-    /// Methods with no rule. Each is a gap in the driver.
+    /// Kinds of message with no rule. Each is a gap in the driver.
     unknown: Vec<String>,
 }
 
@@ -305,10 +305,11 @@ impl Translator {
         self.roots.get(self.turn.as_deref()?).map(String::as_str)
     }
 
-    /// Methods Codex sent that the driver has no rule for, in the order they came. A newer Codex
-    /// can add one; it is then the driver's to decide.
-    pub fn unknown(&self) -> &[String] {
-        &self.unknown
+    /// The kinds of message Codex sent that the driver has no rule for, or cannot read, in the
+    /// order they came, since the last call. A newer Codex can add one; it is then the driver's to
+    /// decide.
+    pub fn take_unknown(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unknown)
     }
 
     /// Replies to send to Codex at once, which nobody is asked for: a form the chat cannot show is
@@ -954,8 +955,7 @@ impl Translator {
         match serde_json::from_str(text) {
             Ok(value) => Some(value),
             Err(_) => {
-                self.unknown
-                    .push(format!("{what}: a shape the driver cannot read"));
+                self.unknown.push(format!("{what} (unreadable)"));
                 None
             }
         }
