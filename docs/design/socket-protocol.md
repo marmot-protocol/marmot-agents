@@ -132,9 +132,10 @@ Why each part of a prompt is there:
 - **The message's id.** A gateway's own message tools act on it, for example to react to it.
 
 **Ids are the core's own** ([D-036](../decisions.md#d-036-the-ids-a-connector-sees-are-the-cores-own)). A chat's id and a
-sender's id are stable values the core makes up for this install. They are not the group's id or the person's public key. A gateway keeps its own logs and transcripts,
-and nothing in them should identify a group or a person to anyone else. Names are passed as they are, because
-the model needs them.
+sender's id are stable values the core makes up for this install, and never ones that an earlier agent or an earlier
+state file gave ([D-233](../decisions.md#d-233-no-agent-is-given-the-ids-of-one-before-it)). They are not the
+group's id or the person's public key. A gateway keeps its own logs and transcripts, and nothing in them should
+identify a group or a person to anyone else. Names are passed as they are, because the model needs them.
 
 ### From the connector to the core
 

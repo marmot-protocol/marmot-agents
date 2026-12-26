@@ -266,7 +266,7 @@ impl std::fmt::Debug for Token {
 }
 
 /// A new salt for a state file: 16 random bytes, in hex. Without the system's randomness, the
-/// time: a salt only has to differ from the one of a state file that was lost.
+/// time: a salt only has to differ, from its start, from those of the state files before.
 fn salt() -> String {
     let mut bytes = [0u8; 16];
     if getrandom::fill(&mut bytes).is_err() {
@@ -311,9 +311,9 @@ pub struct Saved {
     outbox: VecDeque<Queued>,
     /// The next number for an id the core makes up.
     next: u64,
-    /// Made once, at random, for this state file, and part of every token handed to MDK: a core
-    /// whose state file was lost starts its names again, and its tokens are not ones MDK already
-    /// holds for the sends of the state file before.
+    /// Made once, at random, for this state file, as each one counts its names and ids from 1. It
+    /// is part of every token handed to MDK, so a core whose state file was lost uses none that MDK
+    /// already holds, and its start is part of the ids of chats and people (D-233).
     #[serde(default)]
     salt: String,
     /// Whether the items' first events went out as kind 1201, which MDK edits. A state file from
@@ -2656,6 +2656,14 @@ impl Conversation {
         format!("{prefix}-{}", self.saved.next)
     }
 
+    /// An id for a chat or a person. A gateway keeps conversations, jobs and settings by these for
+    /// longer than an agent or its state file lasts, and each state file counts from 1. So they
+    /// also hold the start of its salt, and are never ones that another state file gave (D-233).
+    fn make_lasting_id(&mut self, prefix: &str) -> String {
+        let salt: String = self.saved.salt.chars().take(8).collect();
+        self.make_id(&format!("{prefix}-{salt}"))
+    }
+
     /// The driver's view of a chat, with the core's id for it (D-036).
     fn chat(&mut self, chat: &Where) -> Chat {
         let id = self.chat_id(&chat.group);
@@ -2677,7 +2685,7 @@ impl Conversation {
         match self.saved.chats.get(group) {
             Some(id) => id.clone(),
             None => {
-                let id = self.make_id("c");
+                let id = self.make_lasting_id("c");
                 self.saved.chats.insert(group.clone(), id.clone());
                 id
             }
@@ -2689,7 +2697,7 @@ impl Conversation {
         let id = match self.saved.people.get(key) {
             Some(id) => id.clone(),
             None => {
-                let id = self.make_id("u");
+                let id = self.make_lasting_id("u");
                 self.saved.people.insert(key.clone(), id.clone());
                 id
             }

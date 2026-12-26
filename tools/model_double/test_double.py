@@ -288,6 +288,20 @@ class Served(unittest.TestCase):
         self.assertEqual([e.get("unmatched") is None for e in log], [True, False])
         self.assertNotIn("body", log[0])
 
+    def test_another_script_in_the_file_takes_over(self):
+        def write(words):
+            file.write_text(json.dumps({"prompts": [{"when": "`ls`", "replies": [[{"text": words}]]}]}))
+
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "script.json"
+            write("before")
+            with Serving(double.ScriptFile(file)) as served:
+                first = post(served.url, "/v1/chat/completions", chat_request("Run `ls`"))
+                write("after")
+                second = post(served.url, "/v1/chat/completions", chat_request("Run `ls`"))
+        self.assertIn("before", first)
+        self.assertIn("after", second)
+
     def test_nothing_of_a_request_is_printed(self):
         script = double.Scripted({"prompts": [{"when": "secret-folder", "replies": [[{"text": "hi"}]]}]})
         printed = io.StringIO()

@@ -7,12 +7,13 @@
 //! started as the installer's service starts it, and the gateway with our plugin. The person's next
 //! message, sent once, is answered in the same chat, by the same agent key, in the turn that
 //! message started, and no request the gateway makes to its model after the move holds anything
-//! said before it. Then the agent tries to look into its other chats: from the owner's own chat it
-//! can, and from a group it cannot, nor can a helper it sends from there (D-222). In Hermes, what
-//! somebody else started in the owner's chat before they left it cannot either (D-230). In OpenClaw
-//! the owner then asks for a reminder, which arrives, and nobody else gets the rights they have for
-//! it (D-224). What they send right after `/new` is answered in the new session, and the chat is told
-//! of a message that OpenClaw drops (D-229).
+//! said before it. The agent's state file is lost, the core makes another, and the chat starts afresh
+//! on the same gateway (D-233). Then the agent tries to look into its other chats: from the owner's
+//! own chat it can, and from a group it cannot, nor can a helper it sends from there (D-222). In
+//! Hermes, what somebody else started in the owner's chat before they left it cannot either (D-230).
+//! In OpenClaw the owner then asks for a reminder, which arrives, and nobody else gets the rights
+//! they have for it (D-224). What they send right after `/new` is answered in the new session, and
+//! the chat is told of a message that OpenClaw drops (D-229).
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -88,6 +89,8 @@ const REMINDER: &str = "time to go";
 const ELSEWHERE: &str = "said elsewhere";
 const ONLY_HERE: &str = "A job made in a Marmot chat works for that chat alone";
 const ONLY_ITS_OWN: &str = "an agent may send only to the chat its session belongs to";
+/// What the person writes once the agent's state file is lost.
+const ANEW: &str = "who goes there";
 /// What makes OpenClaw's agent run a command that ends once the file [`GO`] is there and then try
 /// the same as for [`ADMIN`], and its answer after that. The file lies above its workspace, which
 /// OpenClaw calls missing once it is emptied.
@@ -116,7 +119,11 @@ const ANSWER: u64 = 300;
 struct Model {
     url: String,
     double: Double,
+    script: Script,
 }
+
+/// The script, with the words for the chats that have these ids.
+type Script = Box<dyn Fn(&[String]) -> Value + Send + Sync>;
 
 /// The words that make the agent look into the chat with the core's id `chat`.
 fn look_into(chat: &str) -> String {
@@ -146,38 +153,46 @@ fn call(tool: &str, input: Value) -> Value {
 
 impl Model {
     /// `looks` gives the calls with which this gateway's agent looks into the chat with an id, and
-    /// `helper` the one that starts a helper on a task. `prompts` is what else its scenario asks
-    /// for, and comes first: a job's run is also given what the chat said last.
+    /// `helper` the one that starts a helper on a task. `asks` gives what else its scenario asks
+    /// for in the chats with these ids, and comes first: a job's run is also given what the chat
+    /// said last.
     async fn serve(
         looks: fn(&str) -> Vec<Value>,
         helper: fn(&str) -> Value,
-        mut prompts: Vec<Value>,
+        asks: impl Fn(&[String]) -> Vec<Value> + Send + Sync + 'static,
     ) -> Self {
         let answer = |when: &str, text: &str| json!({"when": when, "replies": [[{"text": text}]], "repeat": true});
-        // Asked to, the model asks a question with Hermes's clarify tool, then answers once it has
-        // the reply.
-        let clarify = json!({"call": "clarify", "input": {"questions": [{"question": "Which colour?", "choices": CHOICES}]}});
-        let asks = json!({"when": ASK, "replies": [[clarify], [{"text": ASKED_ANSWER}]]});
-        prompts.extend([
-            answer(AFTER, AFTER_ANSWER),
-            answer(BEFORE, BEFORE_ANSWER),
-            asks,
-        ]);
-        // The core numbers the chats later, so the script holds the words for each number.
-        for chat in (1..=40).map(|n| format!("c-{n}")) {
-            let look = look_into(&chat);
-            prompts.push(
-                json!({"when": send_helper(&chat), "replies": [[helper(&look)], [{"text": SENT}]]}),
-            );
-            prompts.push(json!({"when": look, "replies": [looks(&chat), [{"text": LOOKED}]]}));
-        }
-        prompts.push(answer("", OTHER_ANSWER));
-        let script = json!({"prompts": prompts, "side": [{"text": OTHER_ANSWER}]});
-        let double = Double::scripted_keeping_bodies(&script).await;
+        let script = move |chats: &[String]| {
+            let mut prompts = asks(chats);
+            // Asked to, the model asks a question with Hermes's clarify tool, then answers once it
+            // has the reply.
+            let clarify = json!({"call": "clarify", "input": {"questions": [{"question": "Which colour?", "choices": CHOICES}]}});
+            prompts.extend([
+                answer(AFTER, AFTER_ANSWER),
+                answer(BEFORE, BEFORE_ANSWER),
+                json!({"when": ASK, "replies": [[clarify], [{"text": ASKED_ANSWER}]]}),
+            ]);
+            for chat in chats {
+                let look = look_into(chat);
+                prompts.push(
+                    json!({"when": send_helper(chat), "replies": [[helper(&look)], [{"text": SENT}]]}),
+                );
+                prompts.push(json!({"when": look, "replies": [looks(chat), [{"text": LOOKED}]]}));
+            }
+            prompts.push(answer("", OTHER_ANSWER));
+            json!({"prompts": prompts, "side": [{"text": OTHER_ANSWER}]})
+        };
+        let double = Double::scripted_keeping_bodies(&script(&[])).await;
         Self {
             url: format!("{}/v1", double.url),
             double,
+            script: Box::new(script),
         }
+    }
+
+    /// Gives the script the words for these chats, whose ids the core made up as it met them.
+    fn meet(&self, chats: &[String]) {
+        self.double.take_script(&(self.script)(chats));
     }
 
     async fn requests(&self) -> usize {
@@ -878,7 +893,7 @@ impl Install {
 
     /// Starts the core as the installer's launcher runs it, on the imported settings. White
     /// Noise's own relays are out of reach in a test, so the settings are told to use only the
-    /// old relay first. Waits until it serves its socket in the old home.
+    /// old relay first.
     async fn start_core(&self, harness: &str, settings: &Path) -> Child {
         let text = std::fs::read_to_string(settings).unwrap();
         let text = text.replacen(
@@ -888,6 +903,11 @@ impl Install {
         );
         assert!(text.contains("white_noise = false"), "{text}");
         std::fs::write(settings, text).unwrap();
+        self.launch(harness).await
+    }
+
+    /// Starts the core with the installer's launcher, and waits until it serves its socket.
+    async fn launch(&self, harness: &str) -> Child {
         let core = Command::new(self.agent_folder(harness).join("start"))
             .env("HOME", self.root())
             .kill_on_drop(true)
@@ -937,6 +957,28 @@ impl Install {
                 );
             }
         }
+    }
+
+    /// The agent's state file is lost, and the core makes another. The gateway still has the owner's
+    /// own chat, the only one so far, by the id it had: what the gateway asks its model there holds
+    /// nothing that was said before (D-233). Gives the core that runs now.
+    async fn starts_afresh(&self, harness: &str, model: &Model, mut core: Child) -> Child {
+        core.kill().await.unwrap();
+        std::fs::remove_file(self.home.join("marmot-agent-state.json")).unwrap();
+        let core = self.launch(harness).await;
+        self.marked(&self.group_hex).await;
+        self.exchange_after(&self.group, &self.group_hex, ANEW, OTHER_ANSWER)
+            .await;
+        let mut asked = model.since(0).await;
+        asked.retain(|body| body.contains(ANEW));
+        assert!(!asked.is_empty(), "the gateway asked its model");
+        for old in [AFTER, AFTER_ANSWER] {
+            assert!(
+                !asked.iter().any(|body| body.contains(old)),
+                "{old:?} came back"
+            );
+        }
+        core
     }
 
     /// Prints the plugin's own log lines, which name what happened by kind only (D-071), when a
@@ -1146,7 +1188,8 @@ async fn a_hermes_install_moves_over() {
     let install = Install::new("hermes").await;
     let root = install.root().to_path_buf();
     let go = root.join("go");
-    let model = Model::serve(hermes_looks, hermes_helper, hermes_asks(&go)).await;
+    let asks = hermes_asks(&go);
+    let model = Model::serve(hermes_looks, hermes_helper, move |_| asks.clone()).await;
     let hermes_home = root.join(".hermes");
     std::fs::create_dir_all(&hermes_home).unwrap();
     let env = [
@@ -1228,7 +1271,7 @@ async fn a_hermes_install_moves_over() {
     let everyone = imported.replacen("\nprompt = \"owner\"\n", "\nprompt = \"everyone\"\n", 1);
     assert_ne!(imported, everyone, "{imported}");
     std::fs::write(&settings, everyone).unwrap();
-    let mut core = install.start_core("hermes", &settings).await;
+    let core = install.start_core("hermes", &settings).await;
     let moved = model.requests().await;
     let new_gateway = gateway.start(&["hermes", "gateway", "run"], &root.join("plugin.log"));
     install.marked(&group_hex).await;
@@ -1238,6 +1281,7 @@ async fn a_hermes_install_moves_over() {
         .await;
     install.nothing_from_before(&model, moved).await;
     assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), 0);
+    let mut core = install.starts_afresh("hermes", &model, core).await;
 
     // Two things the plugin reads from Hermes that Hermes does not publish for plugins, which this
     // is what fails when they change (D-118): its command registry, which the session's item lists,
@@ -1265,6 +1309,7 @@ async fn a_hermes_install_moves_over() {
     // for what `/bg` starts, which names no chat, it goes by the context its message left: this is
     // what fails when either changes.
     let team = install.team().await;
+    model.meet(&[&group, &team].map(|chat| install.chat_id(chat)));
     let looks = install.looks(&model, &team, &group, &["/bg"]).await;
     for result in looks.iter().flatten() {
         assert!(result.contains(ONLY_THERE), "from the group: {result}");
@@ -1473,16 +1518,16 @@ fn openclaw_helper(task: &str) -> Value {
 /// What OpenClaw's agent does when it is asked for scheduled jobs and for a setting of the gateway,
 /// which OpenClaw gives its owner alone (D-224), and when it is asked for something that takes a
 /// while.
-fn openclaw_asks() -> Vec<Value> {
+fn openclaw_asks(chats: &[String]) -> Vec<Value> {
     let ask = |when: &str, calls: Vec<Value>, then: &str| json!({"when": when, "replies": [calls, [{"text": then}]], "repeat": true});
     let mut asks = Vec::new();
-    for chat in (1..=40).map(|n| format!("c-{n}")) {
+    for chat in chats {
         let write =
             json!({"action": "send", "channel": "marmot", "target": chat, "message": ELSEWHERE});
         let run = vec![call("message", write), dispatch("sessions_list", json!({}))];
         let make = |mut job: Value| {
             job["schedule"] = json!({"kind": "every", "everyMs": 5000});
-            job["payload"] = json!({"kind": "agentTurn", "message": run_job(&chat)});
+            job["payload"] = json!({"kind": "agentTurn", "message": run_job(chat)});
             dispatch("automations", json!({"action": "add", "job": job}))
         };
         let both = vec![
@@ -1491,8 +1536,8 @@ fn openclaw_asks() -> Vec<Value> {
                 json!({"name": "there", "delivery": {"mode": "announce", "channel": "marmot", "to": chat}}),
             ),
         ];
-        asks.push(ask(&run_job(&chat), run, REMINDER));
-        asks.push(ask(&make_jobs(&chat), both, MADE));
+        asks.push(ask(&run_job(chat), run, REMINDER));
+        asks.push(ask(&make_jobs(chat), both, MADE));
     }
     let read = json!({"action": "config.get", "path": "gateway.port"});
     let admin = vec![
@@ -1533,7 +1578,7 @@ fn openclaw_asks() -> Vec<Value> {
 #[ignore = "needs Docker, and the network to build the image the first time"]
 async fn an_openclaw_install_moves_over() {
     let image = openclaw_image();
-    let model = Model::serve(openclaw_looks, openclaw_helper, openclaw_asks()).await;
+    let model = Model::serve(openclaw_looks, openclaw_helper, openclaw_asks).await;
     let install = Install::new("openclaw").await;
     let root = install.root().to_path_buf();
     let work = root.join("work");
@@ -1686,7 +1731,7 @@ async fn an_openclaw_install_moves_over() {
     let everyone = imported.replacen("\nprompt = \"owner\"\n", "\nprompt = \"everyone\"\n", 1);
     assert_ne!(imported, everyone, "{imported}");
     std::fs::write(&settings, everyone).unwrap();
-    let mut core = install.start_core("openclaw", &settings).await;
+    let core = install.start_core("openclaw", &settings).await;
     let moved = model.requests().await;
     let new_gateway = gateway.start(&["openclaw", "gateway", "run"], &root.join("plugin.log"));
     install.marked(&group_hex).await;
@@ -1696,6 +1741,7 @@ async fn an_openclaw_install_moves_over() {
         .await;
     install.nothing_from_before(&model, moved).await;
     assert_eq!(install.answers(&group_hex, BEFORE_ANSWER), 0);
+    let mut core = install.starts_afresh("openclaw", &model, core).await;
 
     // OpenClaw's nightly memory, which every chat can search, would take the owner's words from
     // their own chat, and the installer has it leave Marmot out (D-224).
@@ -1712,6 +1758,7 @@ async fn an_openclaw_install_moves_over() {
     // The agent gets at its other chats from the owner's own chat, and from no group, where it can
     // search that group alone (D-222).
     let team = install.team().await;
+    model.meet(&[&group, &team].map(|chat| install.chat_id(chat)));
     let looks = install.looks(&model, &team, &group, &[]).await;
     assert!(looks[0][1].contains("we meet at the"), "{}", looks[0][1]);
     for look in &looks {

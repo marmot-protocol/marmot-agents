@@ -42,7 +42,8 @@ Modes:
 - scripted: the script says what the model does. `{"prompts": [{"when": "<words in the prompt>",
   "replies": [[part, …], …]}], "side": [part, …]}`: the first entry whose `when` is in the prompt answers, its
   reply number `after` (or its last, for any later one, when the entry has `"repeat": true`); a side request
-  gets `side` (`ok` if none).
+  gets `side` (`ok` if none). The file is read for each request, so a test that learns some of its words only
+  as it runs can put another in its place.
 - replay: a cassette answers. A request matches the exchange with the same key, all four parts; if none has
   it, it is refused with status 400 and logged as unmatched, with what differs from the nearest exchange.
 - record: each request is sent on to a real model at `--upstream`, an OpenAI-compatible Chat Completions
@@ -548,6 +549,18 @@ class Scripted:
         raise Unmatched("no entry of the script is in the prompt")
 
 
+class ScriptFile:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.read()  # one that cannot be read stops the double at its start
+
+    def read(self) -> Scripted:
+        return Scripted(json.loads(self.path.read_text()))
+
+    def answer(self, fmt: str, key: Json, body: Json) -> list[Json]:
+        return self.read().answer(fmt, key, body)
+
+
 class Replay:
     def __init__(self, exchanges: list[Json]) -> None:
         # Two replies for one key: only the first could be served, and the second would pass as used.
@@ -715,7 +728,7 @@ def main() -> None:
               "recorded": datetime.date.today().isoformat(), "format": args.format}
     save = None
     if args.mode == "scripted":
-        mode: Any = Scripted(json.loads(args.file.read_text()))
+        mode: Any = ScriptFile(args.file)
     elif args.mode == "replay":
         _, exchanges = load_cassette(args.file)
         try:

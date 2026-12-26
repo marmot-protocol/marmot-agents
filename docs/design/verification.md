@@ -275,7 +275,9 @@ dropped. Besides those:
 - **A failed save stops the core**, as a crash would, and the next start takes up what is on disk.
 - **The state file** (`marmot-agent-state.json` in the home) keeps, besides what it kept before: a random salt,
   made once, that is part of every token handed to MDK, so a core whose state file was lost never reuses a token
-  MDK holds; the sends not yet made, oldest first, each with a name that stays the same across tries, how many
+  MDK holds, and whose start is part of the ids of chats and people
+  ([D-233](../decisions.md#d-233-no-agent-is-given-the-ids-of-one-before-it)); the sends not yet made, oldest
+  first, each with a name that stays the same across tries, how many
   of its tries MDK dropped (the token MDK keeps it under is a digest of the salt, the name and that count),
   whether it was handed to MDK, when it was first handed to MDK under its token now, the event MDK said it will
   be when it took it under that token,

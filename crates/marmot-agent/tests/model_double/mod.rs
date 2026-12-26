@@ -21,7 +21,7 @@ pub struct Double {
     /// Declared after the child, so the client is stopped first.
     _removal: Option<Container>,
     /// The script, or a recording's output folder, kept while the double runs.
-    _files: tempfile::TempDir,
+    files: tempfile::TempDir,
 }
 
 /// The repository's top folder.
@@ -51,6 +51,15 @@ impl Double {
             .arg(&path)
             .args(args);
         Self::start(command, files).await
+    }
+
+    /// Has a scripted double answer as `script` says from here on: a scenario learns some of its
+    /// words, such as an id the core makes up, only as it runs.
+    pub fn take_script(&self, script: &Value) {
+        // The double reads the file for each request, so it is never there by halves.
+        let next = self.files.path().join("next.json");
+        std::fs::write(&next, script.to_string()).unwrap();
+        std::fs::rename(&next, self.files.path().join("script.json")).unwrap();
     }
 
     /// The whole body of each model request (not a model list) the harness made, oldest first,
@@ -163,7 +172,7 @@ impl Double {
             container: None,
             _child: child,
             _removal: None,
-            _files: files,
+            files,
         }
     }
 
