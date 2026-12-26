@@ -108,6 +108,13 @@ finish_half_done_move() {
         say "would take $leftovers out of channels.marmot in $config, which OpenClaw refuses with our plugin in"
         return 0
     fi
+    # The core first: a run refused for an older one has changed nothing (D-226). Then a look again, as that puts
+    # back what a killed run left, should this one not finish it, and the old plugin's settings are then its own.
+    if [ "$MA_STAGED" -eq 0 ]; then
+        install_core
+        finish_half_done_move
+        return 0
+    fi
     backup_file "$config"
     # shellcheck disable=SC2016 # read by node
     "$NODE" -e '

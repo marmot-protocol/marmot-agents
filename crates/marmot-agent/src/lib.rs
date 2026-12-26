@@ -17,6 +17,7 @@
 //! - [`welcome`]: the message the agent sends its owner once (D-192).
 //! - [`updates`]: the update check, which the owner turns on (D-210).
 //! - [`stop`]: how long the program's stop may take (D-220).
+//! - [`version`]: which core this is, and how new the stores are that it opens (D-226).
 
 pub mod activity;
 pub mod answers;
@@ -35,6 +36,7 @@ pub mod run;
 pub mod socket;
 pub mod stop;
 pub mod updates;
+pub mod version;
 pub mod welcome;
 
 pub use activity::FullActivity;

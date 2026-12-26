@@ -79,6 +79,11 @@ Install nothing yourself: if something is missing or too old, tell the user what
   likely built it from source, on MDK's newest release candidate, and a stable release may be too old to open
   the accounts of the agents already here. Then plan `--from-source`, and say why
   ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+  The script goes by the account stores each core can open, not by the release's number. It refuses a core that can
+  open only older ones than the core here, and changes nothing then; an older release that opens the same ones goes
+  in. If it refuses, tell the user what it said. Never add `--allow-downgrade` on your own: the agents already here
+  may not start again on an older core
+  ([D-226](docs/decisions.md#d-226-an-older-core-is-refused-over-a-newer-one-unless-the-person-asks-for-it)).
 - **Network.** The clone and the download reach GitHub. Claude Code and OpenClaw also fetch packages from npm's
   registry, a `--container` its image's parts, and a build from source Rust's crate registry.
 
@@ -152,7 +157,9 @@ Put each path in single quotes, as shown, so the shell takes it as it is; if a p
 the user for another. Leave out `--cwd` where step 5 says. If the dry run stops or shows anything the approved
 plan did not say, stop and tell the user. Otherwise run the same command without `--dry-run`. `--yes` makes the
 script ask nothing, as it would at a terminal: it stops if a value is missing. Without `--from-source`, the real
-run downloads the core and stops, changing nothing, if it does not match the release's `SHA256SUMS`.
+run downloads the core and stops, changing nothing, if it does not match the release's `SHA256SUMS`. It also stops,
+changing nothing, if the core can open only older account stores than the one already here (step 3); the dry run
+cannot know that yet, and says so.
 
 ## 7. Each harness
 
@@ -175,7 +182,9 @@ One Hermes or OpenClaw serves one agent.
 1. **Ready.** The script ends with "is installed" only once the agent says it is ready
    ([D-178](docs/decisions.md#d-178-an-install-counts-a-start-as-done-once-the-core-and-claude-codes-connector-say-they-are-ready)).
    On Linux, `systemctl --user is-active marmot-agent-NAME` prints `active`; on macOS,
-   `launchctl print gui/$(id -u)/org.marmot.marmot-agent.NAME` shows it.
+   `launchctl print gui/$(id -u)/org.marmot.marmot-agent.NAME` shows it. If its last lines name other agents that
+   may still run the core from before, give the user the names and the command. Do not run it yourself: it ends what
+   those agents are doing, and you may be one of them.
 2. **The owner.** Read the `owner` line of `AGENT/settings.toml`. Compare it with the user's key as a
    key, not as text: `~/.local/bin/marmot-agent key KEY` prints a key, hex or npub, in hex. The two must be
    equal. If not, stop the service and tell the user.

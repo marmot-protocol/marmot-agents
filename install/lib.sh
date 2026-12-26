@@ -967,18 +967,19 @@ upgrade_begin() {
 
 # Before a gateway's script reads whom its gateway serves and which plugin it has, once MA_GATEWAY names
 # the gateway: the lock taken, and an upgrade a run before this one left that this one cannot finish put
-# back, the plugin changes it holds with it, as upgrade_begin would. Read before, another agent's change
-# half made would be taken for the gateway's own: its home named in the settings stops this run, which
-# then never puts that change back (#180). One this run can finish is left to upgrade_begin. The lock
-# is taken on a first install too, with no $MA_DATA yet, so that what this run reads of the gateway
-# stays as it is until it ends: another agent's install into it waits (D-154). A first install that
-# then stops at a check takes $MA_DATA away again (unlock_installs), and leaves nothing.
+# back, the plugin changes it holds with it, by install_core, which first stops a run whose core is
+# older (D-226). Read before, another agent's change half made would be taken for the gateway's own: its
+# home named in the settings stops this run, which then never puts that change back (#180). One this run
+# can finish is left to upgrade_begin. The lock is taken on a first install too, with no $MA_DATA yet,
+# so that what this run reads of the gateway stays as it is until it ends: another agent's install into
+# it waits (D-154). A first install that then stops at a check takes $MA_DATA away again
+# (unlock_installs), and leaves nothing.
 upgrade_recover() {
     [ "$DRY_RUN" -eq 0 ] || return 0
     lock_installs
     [ -d "$MA_UPGRADE" ] || return 0
-    change_restore || die "a plugin change left in $MA_UPGRADE could not be put back in its place"
-    upgrade_ours || upgrade_put_back other || die "fix what stops it, then run this again"
+    # A plugin change moved into the record says whose it is only once upgrade_begin has put it back in its place.
+    if [ -f "$MA_UPGRADE/plugin-change" ] || ! upgrade_ours; then install_core; fi
 }
 
 # Whether this run can finish the upgrade a run before it left: it replaces no part this run does not, it
@@ -1129,6 +1130,7 @@ upgrade_put_back_changes() {
 # before it starts, and the status says whether it could.
 upgrade_put_back() {
     local why=${1:-} kind part found ok=0 plugins record records put="" hints who
+    local did="took the marmot-agent core out again, as there was none before it, and put the support files back as they were"
     # Gone already: upgrade_end took it away, and the upgrade is done.
     [ -f "$MA_UPGRADE/list" ] || return 0
     who="a run of another installer, or for another agent, before this one"
@@ -1152,12 +1154,12 @@ EOF
     if [ "$ok" -eq 1 ]; then
         if [ -n "$why" ]; then
             printf 'error: %s\n' "$who stopped part way through installing marmot-agent, and an account home it \
-kept a copy of could not be put back (above), so the core and support files are left as they are, the new ones, \
+kept a copy of could not be put back (above), so the core and support files are left as they are, \
 and what that run found is in $MA_UPGRADE. Run this again once nothing holds the agent's account home" >&2
             return 1
         fi
         printf 'error: %s\n' "the install did not finish, and an account home could not be put back as it was before \
-it (above), so the marmot-agent core and support files are left as they are, the new ones, and those installed \
+it (above), so the marmot-agent core and support files are left as they are, and those installed \
 before it are in $MA_UPGRADE. Run this again once nothing holds the agent's account home: it finishes the \
 install, or puts them back should it fail" >&2
         return 0
@@ -1203,10 +1205,13 @@ through installing marmot-agent, and putting back the core and support files tha
 are in $MA_UPGRADE" >&2
         return 1
     fi
+    if ! grep -qx "core	absent" "$MA_UPGRADE/list"; then
+        did="put back the marmot-agent core and support files that were installed before it, which every agent on \
+this account starts with"
+    fi
     if [ "$ok" -eq 0 ] && upgrade_retire; then
         rm -rf "$MA_DATA/.upgrade.done.$$"
-        printf 'error: %s\n' "the install did not finish, so this put back the marmot-agent core and support files \
-that were installed before it, which every agent on this account starts with" >&2
+        printf 'error: %s\n' "the install did not finish, so this $did" >&2
         [ -z "$hints" ] || say "$hints" >&2
     else
         printf 'error: %s\n' "the install did not finish, and putting back the marmot-agent core and support files \
@@ -1315,8 +1320,11 @@ store_keep() {
     # put back, should the run fail before it writes them in its turn (D-173).
     write_launchers
     # shellcheck disable=SC2086 # one service a line, without spaces
-    services_stop $services ||
+    services_stop $services || {
+        [ $? -ne 2 ] || die "systemd could not say whether the agent's services stopped (above), so its account home \
+was not copied: run this again where systemctl --user works, as in a login session"
         die "the agent's services did not stop, so its account home was not copied: stop them, then run this again"
+    }
     [ ! -d "$record/home" ] || return 0
     lease_home "$MA_HOME" ||
         die "the agent's core still has its account home $MA_HOME open after its service was stopped: stop it, then run this again"
@@ -1354,7 +1362,8 @@ units_put_back() {
     systemctl --user daemon-reload >/dev/null 2>&1 9>&- || true
 }
 
-# Stops the agent's services named; one that is not running, or not there, is left as it is.
+# Stops the agent's services named; one that is not running, or not there, is left as it is. Fails with 2 when
+# systemd cannot say whether one stopped.
 services_stop() {
     local service state
     [ $# -gt 0 ] || return 0
@@ -1364,7 +1373,7 @@ services_stop() {
     if [ "$OS" = Linux ]; then
         systemctl --user stop "$@" >/dev/null 2>&1 9>&- || true
         for service in "$@"; do
-            state=$(systemctl --user show -p ActiveState --value "$service" 2>/dev/null 9>&-) || return 1
+            state=$(systemctl --user show -p ActiveState --value "$service" 9>&-) || return 2
             case $state in "" | inactive | failed) ;; *) return 1 ;; esac
         done
     else
@@ -1525,7 +1534,7 @@ store_put_back() {
     # A new agent's service that does not stop holds up nothing, unless a home is to be put back.
     # shellcheck disable=SC2046 # one service a line, without spaces
     if { [ ! -f "$record/new" ] || [ -d "$record/home" ]; } && ! services_stop $(sed 1d "$record/where"); then
-        printf 'error: %s\n' "the services of the agent whose account home is $home did not stop, so the home could not be put back as it was before the upgrade" >&2
+        printf 'error: %s\n' "the services of the agent whose account home is $home may still be running, so the home could not be put back as it was before the upgrade" >&2
         return 1
     fi
     # shellcheck disable=SC2046 # one service a line, without spaces
@@ -1889,6 +1898,65 @@ $(list_connector_tags "$CONNECTOR_TRACK" "$bundled_version" "$work"/releases-*.j
 EOF
 }
 
+# What a core says of itself (`marmot-agent version`, D-226): its "marmot-agent", which it is, or its "stores",
+# the newest of each kind it opens. Nothing for one from before that command, which says how it is used instead.
+# "unknown" for any other answer, which is printed: it failed, a signal ended it, or it cannot be run. It makes
+# empty stores to tell, in this run's folder, as the system's temporary one may be full.
+core_says() {
+    local said
+    said=$(TMPDIR=$MA_STAGE "$1" version 2>&1 </dev/null 9>&-) || true
+    case $said in
+        *"stores "[0-9]*) printf '%s\n' "$said" | sed -n "s/^$2 //p" ;;
+        *"usage: marmot-agent "*) ;;
+        *)
+            printf '%s\n' "$1 version: ${said:-no answer}" >&2
+            say unknown
+            ;;
+    esac
+}
+
+# Stops the run, which has changed nothing yet, if the core it staged is older than the one there, or may be, unless
+# --allow-downgrade says to go on (D-226). Every agent on this account runs the one core, and an account's stores
+# only go forward. Older is a core that opens only an older store of any kind, or does not say while the other
+# one does. Between two that do not say, only the stable channel's on a machine from staging counts as older.
+refuse_older() {
+    local offered=$MA_STAGE/.core/marmot-agent there=$MA_CORE new old doubt="" agent agents="" cost
+    # A run killed outright left its core there: the one it replaced goes back first (upgrade_begin).
+    [ ! -f "$MA_UPGRADE/marmot-agent" ] || there=$MA_UPGRADE/marmot-agent
+    [ -e "$there" ] && ! cmp -s "$offered" "$there" || return 0
+    new=$(core_says "$offered" stores) old=$(core_says "$there" stores)
+    if [ "$new" = unknown ] || [ "$old" = unknown ]; then
+        doubt="a marmot-agent that may be the older one"
+    elif [ -n "$new$old" ]; then
+        printf '%s\n' "$old" "$new" | awk '
+            NR == 1 { n = split($0, old); next }
+            { for (i = 1; i <= n; i++) if ($i + 0 < old[i] + 0) older = 1 }
+            END { exit !older }' || return 0
+    elif [ "$CHANNEL" = staging ] || ! grep -qx staging "$MA_CHANNEL_FILE" 2>/dev/null; then
+        return 0
+    fi
+    for agent in "$MA_DATA"/agents/*/settings.toml; do
+        [ -f "$agent" ] || continue
+        agent=$(basename "$(dirname "$agent")")
+        agents="${agents:+$agents, }$agent"
+    done
+    cost="${doubt:+if it is older, }it cannot open an account store the newer one has used\
+${agents:+, so these agents may no longer start: $agents}"
+    if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
+        warn "installing ${doubt:-the older marmot-agent}, as --allow-downgrade says: $cost"
+        MA_OLDER=1
+        return 0
+    fi
+    [ -z "$doubt" ] || die "nothing was installed: the marmot-agent offered, or the one there, did not say which \
+account stores it opens (above), so the one offered may be the older one. Run this again, or give --allow-downgrade \
+to install it without knowing; $cost"
+    new=$(core_says "$offered" marmot-agent) old=$(core_says "$there" marmot-agent)
+    [ -n "$new" ] || new=${VERSION:-${BINARY_FROM:-the latest stable release}}
+    die "nothing was installed: the marmot-agent offered, $new, is older than the one every agent on this account \
+runs, ${old:-one from the staging channel}. Install a newer one, or give --allow-downgrade to install this one all \
+the same; $cost"
+}
+
 # Installs the core and the support files, from wherever they come from.
 install_core() {
     local tree binary stage downloaded_core=0 core_protocol="" connector_tree=""
@@ -1902,7 +1970,7 @@ install_core() {
         program_path cargo >/dev/null || die "--from-source needs cargo: install Rust from https://rustup.rs"
         say "building marmot-agent from source (this takes a while)"
         # shellcheck disable=SC2016 # expanded by that shell
-        act sh -c 'cd "$1" && cargo build --locked --release -p marmot-agent' sh "$MA_ROOT"
+        act sh -c 'cd "$1" && MARMOT_AGENT_BUILD_COMMIT=$(git rev-parse HEAD 2>/dev/null) cargo build --locked --release -p marmot-agent' sh "$MA_ROOT"
         binary="$MA_ROOT/target/release/marmot-agent"
         tree=$MA_ROOT
     elif [ -z "$VERSION" ] && [ "$CHANNEL" != staging ] && [ -x "$MA_ROOT/bin/marmot-agent" ]; then
@@ -1938,6 +2006,9 @@ install_core() {
         say "would download marmot-agent-$CONNECTOR_TRACK.tar.gz ($CONNECTOR_VERSION) from $MA_RELEASES and check it against SHA256SUMS"
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
+        if [ -e "$MA_CORE" ] && [ "$ALLOW_DOWNGRADE" -eq 0 ]; then
+            say "would stop here, with nothing changed, if that marmot-agent is older than $MA_CORE"
+        fi
         say "would copy the support files of $HARNESS_TITLE to $MA_LIB"
         MA_STAGE=$MA_LIB
         return 0
@@ -1962,16 +2033,6 @@ install_core() {
     # a copy an upgrade left under way holds must be kept for, for this run to take that upgrade over.
     MA_CORE_SUM=$(sha256_of "$binary")
     [ -n "$MA_CORE_SUM" ] || die "the checksum of $binary could not be read"
-    # An upgrade a run before this one left under way is finished by this one, or put back should this
-    # one fail before it is.
-    if [ -d "$MA_UPGRADE" ]; then upgrade_begin; fi
-    mkdir -p "$MA_DATA"
-    # What a run killed outright staged, or left of an upgrade's record it was removing, is removed: a
-    # folder named after a process that is gone.
-    for stage in "$MA_DATA"/lib.new.* "$MA_DATA"/.upgrade.done.*; do
-        [ -d "$stage" ] || continue
-        kill -0 "${stage##*.}" 2>/dev/null || rm -rf "$stage"
-    done
     # The core and the support files are prepared in a folder of this run's own, and put in place
     # together once the harness's are ready (publish_support); the exit trap removes the folder if the
     # run stops before then.
@@ -1983,6 +2044,16 @@ install_core() {
     # The core staged is the one the checksum names, which a copy of a store is kept for.
     [ "$(sha256_of "$MA_STAGE/.core/marmot-agent")" = "$MA_CORE_SUM" ] ||
         die "$binary changed while it was being installed: run this again"
+    refuse_older
+    # An upgrade a run before this one left under way is finished by this one, or put back should this
+    # one fail before it is.
+    if [ -d "$MA_UPGRADE" ]; then upgrade_begin; fi
+    # What a run killed outright staged, or left of an upgrade's record it was removing, is removed: a
+    # folder named after a process that is gone.
+    for stage in "$MA_DATA"/lib.new.* "$MA_DATA"/.upgrade.done.*; do
+        [ -d "$stage" ] || continue
+        kill -0 "${stage##*.}" 2>/dev/null || rm -rf "$stage"
+    done
     # shellcheck disable=SC2046 # one part per word
     copy_support "$tree" "$MA_STAGE" $(lib_parts)
     if [ -n "$connector_tree" ]; then
@@ -2484,6 +2555,8 @@ EOF
                        kept for every agent on this machine, which share one core, until changed
   --from-source        build marmot-agent from this checkout instead (needs cargo)
   --binary PATH        install this marmot-agent program instead
+  --allow-downgrade    install marmot-agent even if it is older than the one there, which all agents on
+                       this account run: it cannot open an account store the newer one has used
   --no-service         set up no service
   --no-start           set up the service without starting it
   --uninstall          stop and remove the service, and what the install added to $HARNESS_TITLE;
@@ -2508,7 +2581,7 @@ parse_args() {
     DRY_RUN=0 ASSUME_YES=0 NO_SERVICE=0 NO_START=0 UNINSTALL=0 FROM_SOURCE=0
     BINARY_FROM="" VERSION="" CHANNEL="" CONNECTOR_VERSION="" NAME=$HARNESS DISPLAY=$HARNESS_TITLE OWNER="" OWNER_GIVEN="" RELAYS="" LOCAL_RELAY="" CWD=""
     MODEL_KEY="" MODEL="" MODEL_URL="" PERMISSION_MODE="" GOOSE_MODE="" SET_CWD=0 SET_KEY=""
-    CONTAINER="" REPLACE_PLUGIN=0 CWD_WHAT=""
+    CONTAINER="" REPLACE_PLUGIN=0 CWD_WHAT="" ALLOW_DOWNGRADE=0
     while [ $# -gt 0 ]; do
         case $1 in
             --owner | --cwd | --name | --display-name | --relay | --local-relay | --version | \
@@ -2542,6 +2615,7 @@ parse_args() {
             --container) takes container; CONTAINER=1; shift ;;
             --replace-plugin) takes replace-plugin; REPLACE_PLUGIN=1; shift ;;
             --from-source) FROM_SOURCE=1; shift ;;
+            --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
             --no-service) NO_SERVICE=1; shift ;;
             --no-start) NO_START=1; shift ;;
             --uninstall) UNINSTALL=1; shift ;;
@@ -3023,7 +3097,7 @@ main() {
     check_harness
     # MA_STAGED says whether this run made the folder in MA_STAGE: a dry run names the installed one.
     MA_WORK="" MA_STAGE="" MA_STAGED=0 MA_CHANGING=0 MA_UPGRADING=0 MA_PREPARED=0 MA_CHANGE_STATUS="" MA_LOCKED=0
-    MA_MADE_DATA=0
+    MA_MADE_DATA=0 MA_OLDER=0
     trap 'finish $?' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
@@ -3065,7 +3139,8 @@ main() {
         warn "a real run would stop here, for what is missing above"
     fi
 
-    install_core
+    # Not if a gateway's script had to do it sooner (upgrade_recover, finish_half_done_move).
+    [ "$MA_STAGED" -eq 1 ] || install_core
     MA_PREPARED=1
     harness_prepare
     publish_support
@@ -3094,7 +3169,11 @@ main() {
     fi
     # An upgrade, and a change to the gateway's plugin, are done once the core is set up to start,
     # and started unless --no-start or --no-service said not to.
-    if [ "$MA_UPGRADING" -eq 1 ]; then upgrade_end; fi
+    OTHERS="" RESTART=""
+    if [ "$MA_UPGRADING" -eq 1 ]; then
+        others_note
+        upgrade_end
+    fi
     if [ "$MA_CHANGING" -eq 1 ]; then change_end; fi
     if declare -F harness_done >/dev/null; then harness_done; fi
     moved_done
@@ -3104,6 +3183,28 @@ main() {
         printf '%s\n' "$CHANNEL" | put "$MA_CHANNEL_FILE" 600
     fi
     summary
+}
+
+# Notes for the summary the account's other agents whose services run, if this install brought another core:
+# they run the one before it until they are started again, which is left to the person (D-226), or which their
+# service manager has done meanwhile. Not after a downgrade, on whose core they may not start.
+others_note() {
+    local folder name service
+    [ "$MA_OLDER" -eq 0 ] && ! cmp -s "$MA_UPGRADE/marmot-agent" "$MA_CORE" || return 0
+    for folder in "$MA_DATA"/agents/*/; do
+        name=$(basename "$folder")
+        [ "$name" != "$NAME" ] || continue
+        if [ "$OS" = Linux ]; then
+            service=marmot-agent-$name.service
+            systemctl --user is-active --quiet "$service" 2>/dev/null 9>&- || continue
+            RESTART="${RESTART:-systemctl --user restart} $service"
+        else
+            service=gui/$(id -u)/org.marmot.marmot-agent.$name
+            launchctl print "$service" >/dev/null 2>&1 9>&- || continue
+            RESTART="${RESTART:+$RESTART && }launchctl kickstart -k $service"
+        fi
+        OTHERS="${OTHERS:+$OTHERS, }$name"
+    done
 }
 
 summary() {
@@ -3134,4 +3235,8 @@ summary() {
     fi
     say "To remove the service (the agent's folder is kept): $MA_LIB/install/$HARNESS.sh --uninstall --name $NAME"
     if declare -F harness_summary >/dev/null; then harness_summary; fi
+    if [ -n "$OTHERS" ]; then
+        say "These agents may still run the marmot-agent from before, until they are started again: $OTHERS"
+        say "Restart them, which ends what they are doing: $RESTART"
+    fi
 }

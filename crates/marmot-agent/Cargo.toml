@@ -39,6 +39,10 @@ marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "45
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
 # How MDK goes to an account home's folder: what `import` asks before it stops the old agent.
 fs-private = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
+# The databases of an account home, whose newest schemas `marmot-agent version` prints (D-226).
+storage-sqlite = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
+nostr-directory = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
+tempfile = "3"
 # The update check asks GitHub for the releases (D-210): MDK's HTTP client, at its version, with
 # TLS checked against the usual roots.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -58,7 +62,6 @@ nostr-relay-builder = "0.44"
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
 storage-sqlite = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c", features = ["test-support"] }
-tempfile = "3"
 # The Claude Code scenario runs the driver as a program.
 tokio = { version = "1", features = ["process", "test-util"] }
 # The socket connectors run the driver conformance suite over the socket (tests/conformance_socket.rs).
