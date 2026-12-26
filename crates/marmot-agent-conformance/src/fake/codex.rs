@@ -543,10 +543,7 @@ impl Protocol for Codex {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let attachments = params["input"]
-                    .as_array()
-                    .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
-                    .unwrap_or(0);
+                let attachments = count_attachments(params, &text);
                 // Heard even when refused: a copy turned away still reached the harness.
                 let refused = !matches!(self.threads.get(&thread), Some(None));
                 heard.push(Heard::Prompt {
@@ -565,10 +562,7 @@ impl Protocol for Codex {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let attachments = params["input"]
-                    .as_array()
-                    .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
-                    .unwrap_or(0);
+                let attachments = count_attachments(params, &text);
                 let running = match self.threads.get_mut(&thread) {
                     Some(Some(turn))
                         if params["expectedTurnId"] == turn.id.as_str()
@@ -652,4 +646,16 @@ impl Protocol for Codex {
             self.finish(&thread, "", "completed", out);
         }
     }
+}
+
+fn count_attachments(params: &Value, text: &str) -> usize {
+    let images = params["input"]
+        .as_array()
+        .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
+        .unwrap_or(0);
+    let files = text
+        .lines()
+        .filter(|line| line.starts_with("[attached file: "))
+        .count();
+    images + files
 }

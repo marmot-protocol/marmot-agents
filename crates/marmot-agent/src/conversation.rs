@@ -3471,8 +3471,12 @@ impl Conversation {
             .unwrap_or_default()
     }
 
-    /// Whether `group` is known to be the owner's two-person chat with this agent.
+    /// Whether `group` is known to be the owner's two-person direct chat with this agent.
+    /// A named group of two (`direct == Some(false)`) is a group, not the owner's direct chat.
     fn is_owners_direct(&self, group: &GroupKey) -> bool {
+        if self.direct.get(group) == Some(&false) {
+            return false;
+        }
         if let Some(members) = self.members.get(group) {
             return activity::owners_chat(
                 &self.agent,
