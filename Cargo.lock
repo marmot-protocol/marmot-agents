@@ -2883,6 +2883,7 @@ dependencies = [
  "marmot-agent-events",
  "marmot-agent-pi",
  "marmot-app",
+ "nostr-directory",
  "nostr-relay-builder",
  "proptest",
  "reqwest",

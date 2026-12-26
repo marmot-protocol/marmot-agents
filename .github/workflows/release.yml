@@ -229,7 +229,16 @@ jobs:
           fi
 
       - name: Build marmot-agent
-        run: cargo build --locked --release -p marmot-agent
+        # Which release it is, which `marmot-agent version` prints (D-226). It is run once here, on each
+        # system: the installer refuses a core that cannot say which stores it opens. The commit built may be
+        # from before that command, as nightly's is the one canary verified last.
+        env:
+          MARMOT_AGENT_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          MARMOT_AGENT_BUILD_COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p marmot-agent
+          if [ -f crates/marmot-agent/src/version.rs ]; then target/release/marmot-agent version; fi
 
       - name: Package it
         env:

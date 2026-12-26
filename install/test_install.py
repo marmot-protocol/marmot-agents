@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -66,8 +67,17 @@ SYSTEM_PATH = "/usr/bin:/bin"
 # A model endpoint and a model, which a harness in a container needs and has no default for (D-100).
 MODEL = ["--model-url", "https://models.example/v1", "--model", "some/model"]
 
-FAKE_CORE = f"""#!/bin/sh
+
+def fake_core(version="", stores="", says="") -> str:
+    """A stand-in marmot-agent. Asked for its version, it says which it is and the stores it opens (D-226), for
+    which it needs a temporary folder. One given a version alone fails at the stores, as on a full disk. One given
+    neither is from before that command: it says how it is used. `says` is what it does instead, in shell."""
+    stores = f"[ -w \"${{TMPDIR:-/tmp}}\" ] && echo 'stores {stores}'" if stores else "false"
+    says = says or (f"echo 'marmot-agent {version}'; {stores}; exit" if version
+                    else "echo 'usage: marmot-agent init|run|groups <settings.toml>' >&2; exit 2")
+    return f"""#!/bin/sh
 case $1 in
+    version) {says} ;;
     key)
         case $2 in
             {NPUB}) echo {NPUB_HEX} ;;
@@ -82,8 +92,11 @@ case $1 in
     run) echo "with MODEL_BASE_URL=${{MODEL_BASE_URL:-}}" >> "$FAKE_LOG" ;;
 esac
 """
+
+
+FAKE_CORE = fake_core("0.2.0-rc.12 (commit 11111111, MDK 22222222)", "268 9 7")
 # An older core, which the upgrade tests install first.
-OLDER_CORE = FAKE_CORE + "# an older core\n"
+OLDER_CORE = fake_core("0.2.0-rc.11 (commit 33333333, MDK 44444444)", "268 8 7") + "# an older core\n"
 # A service that starts says it is ready as its launcher asks it to (MARMOT_AGENT_READY_FILE, D-178), unless
 # FAKE_NOT_READY names its launcher: "start", the core's, or "connector". A systemctl that succeeds is a core
 # that said it is ready, as its unit is Type=notify; on macOS the core makes the file too.
@@ -123,6 +136,7 @@ if [ -z "${FAKE_FAIL:-}" ] || [ "${call#"$FAKE_FAIL"}" = "$call" ]; then case "$
     "systemctl --user show "*)
         if has "running $last"; then echo "${FAKE_ACTIVE:-active}"; else echo "${FAKE_ACTIVE:-inactive}"; fi
         exit 0 ;;
+    "systemctl --user is-active "*) if has "running $last"; then exit 0; else exit 3; fi ;;
     "systemctl --user is-enabled "*) if has "enabled $last"; then echo enabled; exit 0; fi; echo disabled; exit 1 ;;
     "systemctl --user enable "*) for unit; do case $unit in *.service) keep "enabled $unit" ;; esac; done ;;
     "systemctl --user disable "*)
@@ -642,12 +656,14 @@ class Machine:
         return result
 
     def start(self, harness: str, *args: str, env=None) -> subprocess.Popen:
-        """Starts an install script and leaves it running, its output going to files beside the log."""
+        """Starts an install script, in a process group of its own, and leaves it running, its output going to
+        files beside the log."""
         environment = {"HOME": str(self.home), "PATH": f"{self.bin}:{SYSTEM_PATH}", "FAKE_LOG": str(self.log),
                        "LANG": "C", **(env or {})}
         out = tempfile.NamedTemporaryFile("w+", dir=self.dir, delete=False)
         process = subprocess.Popen(["bash", str(HERE / f"{harness}.sh"), *args], env=environment,
-                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, text=True)
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, text=True,
+                                   start_new_session=True)
         out.close()
         process.output_path = Path(out.name)
         return process
@@ -708,6 +724,18 @@ class Machine:
                 shutil.copy2(src, dst)
             elif dst.exists():
                 dst.unlink()
+
+    def killed_as_it_ends(self, harness: str, *args: str) -> None:
+        """Runs a gateway's install script, killed as its upgrade ends: the upgrade's record holds that of the change
+        to the gateway's plugin (upgrade_end)."""
+        self.save_state("before")
+        self.run(harness, *args, stop=("KILL", 0))
+        for step in range(int(self.steps.read_text()), 0, -1):
+            self.restore_state("before")
+            self.run(harness, *args, stop=("KILL", step), check=False)
+            if (self.data / "upgrade/plugin-change").exists():
+                return
+        raise AssertionError("no step leaves the record of the change in the upgrade's")
 
     def files(self) -> list:
         """What is in HOME, but for Claude Code's sign-in."""
@@ -1941,6 +1969,12 @@ class Boundaries(unittest.TestCase):
         config_file = m.home / ".openclaw/openclaw.json"
         mine = {"channels": {"marmot": old_channel, "other": {"token": "theirs"}}, "gateway": {"port": 18789}}
         config_file.write_text(json.dumps(mine))
+        # A run whose core is refused has changed nothing there either (D-226).
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service"))
+        m.write(m.dir / "older", OLDER_CORE)
+        self.refused(m, "openclaw", *m.args("openclaw", "--binary", str(m.dir / "older"), "--replace-plugin"),
+                     message="nothing was installed: ")
+        self.assertEqual(json.loads(config_file.read_text()), mine)
         out = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service", "--replace-plugin")).stdout
         config = json.loads(config_file.read_text())
         self.assertEqual(config["channels"]["marmot"], {"enabled": True, "home": str(old_home)})
@@ -1952,6 +1986,29 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(len(kept), 2)
         self.assertEqual(json.loads(kept[0].read_text()), mine)
         self.assertNotIn("openclaw config unset channels.marmot", m.calls())
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_a_half_done_openclaw_move_that_goes_back_keeps_the_old_settings(self):
+        """A run killed while it puts a failed move back can leave the old settings with our plugin still in, which
+        looks like a half-done move. A run with another core puts the old plugin back first (upgrade_begin): then the
+        settings are that plugin's again, and nothing is taken out of them."""
+        m = Machine(self)
+        _, old_channel, old = self.old_openclaw(m)
+        args = m.args("openclaw", "--binary", str(m.core), "--replace-plugin")
+        fails = {"FAKE_OPENCLAW_FAIL": "config set channels.marmot"}
+        m.save_state("before")
+        m.run("openclaw", *args, env=fails, stop=("KILL", 0), check=False)
+        last = int(m.steps.read_text())
+        m.restore_state("before")
+        m.run("openclaw", *args, env=fails, stop=("KILL", last), check=False)
+        # What putting it back does first.
+        _, config_file, copy = (m.data / "agents/openclaw/plugin-change").read_text().splitlines()[0].split("\t")
+        shutil.copy(copy, config_file)
+        self.assertIn("marmot-agent-openclaw", (old / "package.json").read_text())
+        m.write(m.core, FAKE_CORE + "# another\n")
+        m.run("openclaw", *args, env={"FAKE_OPENCLAW_FAIL": "plugins install"}, check=False)
+        self.assertIn("@marmot-protocol/openclaw-marmot", (old / "package.json").read_text())
+        self.assertEqual(json.loads(Path(config_file).read_text())["channels"]["marmot"], old_channel)
 
     @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
     def test_an_openclaw_plugin_found_in_a_load_path_counts(self):
@@ -2599,6 +2656,11 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual(m.services(), [], f"{run}:\n{failed.stderr}")
                     self.assertIn(f"with its settings and identity, is kept: {agent}", failed.stderr.splitlines()[-1], run)
                     self.assertNotIn("start it again with", failed.stderr, run)
+                    self.assertIn("took the marmot-agent core out again, as there was none before it", failed.stderr, run)
+                    self.assertNotIn("did not stop", failed.stderr, run)
+                    if fail == {"FAKE_FAIL": "systemctl"} and run == "again":
+                        self.assertIn("failing, as asked\nerror: systemd could not say whether the agent's services "
+                                      "stopped", failed.stderr)
                     self.assertEqual((agent / "public-key").read_text().strip(), AGENT_KEY)
                     self.assertTrue((agent / "home").is_dir())
                 m.run(self.HARNESS, *self.args(m), env=env)
@@ -3215,20 +3277,26 @@ if args[:2] == ["--user", "restart"]:
 
     def test_a_service_that_does_not_stop_stops_the_upgrade_before_the_copy(self):
         """An upgrade whose agent's services are still running, or waiting to start again, once they were
-        stopped copies nothing and puts nothing new in: the older core and its store stay as they were."""
-        m = Machine(self)
-        self.older_store(m)
-        failed = m.run(self.HARNESS, *self.store_args(m), env={"FAKE_ACTIVE": "activating"}, check=False)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("the agent's services did not stop", failed.stderr)
-        self.assertEqual(self.shared_generations(m), {"core": "older", "install files": "older"})
-        self.assertEqual(self.store_of(m), "older")
-        self.assertFalse((m.data / "upgrade/stores/first/home").exists(), "nothing was copied")
-        # Once the services stop, the next run finishes the upgrade, and the store goes forward.
-        m.run(self.HARNESS, *self.store_args(m))
-        self.assertEqual(self.shared_generations(m), {"core": "new", "install files": "new"})
-        self.assertEqual(self.store_of(m), "new")
-        self.no_copy(m)
+        stopped, or that cannot reach systemd to ask, copies nothing and puts nothing new in: the older core
+        and its store stay as they were."""
+        for env, said in (({"FAKE_ACTIVE": "activating"}, "the agent's services did not stop"),
+                          ({"FAKE_FAIL": "systemctl"}, "systemd could not say whether the agent's services stopped")):
+            with self.subTest(env=env):
+                m = Machine(self)
+                self.older_store(m)
+                failed = m.run(self.HARNESS, *self.store_args(m), env=env, check=False)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(said, failed.stderr)
+                self.assertEqual("did not stop" in failed.stderr, "FAKE_ACTIVE" in env, failed.stderr)
+                self.assertNotIn("the new ones", failed.stderr, "nor says that they are in")
+                self.assertEqual(self.shared_generations(m), {"core": "older", "install files": "older"})
+                self.assertEqual(self.store_of(m), "older")
+                self.assertFalse((m.data / "upgrade/stores/first/home").exists(), "nothing was copied")
+                # Once the services stop, the next run finishes the upgrade, and the store goes forward.
+                m.run(self.HARNESS, *self.store_args(m))
+                self.assertEqual(self.shared_generations(m), {"core": "new", "install files": "new"})
+                self.assertEqual(self.store_of(m), "new")
+                self.no_copy(m)
 
     def test_a_successful_upgrade_removes_the_copy(self):
         """While the upgrade is under way, the copy of the store is in the upgrade's record alone, the
@@ -3513,6 +3581,224 @@ if args[:2] == ["--user", "restart"]:
                               capture_output=True, text=True, check=True).stdout
         self.assertEqual(said.strip(), hashlib.sha256(b"a core\n").hexdigest())
 
+class Older(unittest.TestCase):
+    """An older core does not go over a newer one unless asked to (D-226): every agent on the account runs the
+    one core, and an older one opens no store that a newer one has moved forward."""
+
+    # A core from before `marmot-agent version`, as v0.1.0 and v0.2.0-rc.1 to rc.11 are.
+    SILENT = fake_core()
+    # One that a signal ends before it has answered, and one that cannot be run at all.
+    STOPPED, BROKEN = fake_core(says="kill $$"), "#!/nonexistent\n"
+    NEW, OLD = "0.2.0-rc.12 (commit 11111111, MDK 22222222)", "0.2.0-rc.11 (commit 33333333, MDK 44444444)"
+
+    @staticmethod
+    def installed(m: Machine) -> str:
+        return (m.home / ".local/bin/marmot-agent").read_text()
+
+    @staticmethod
+    def everything(m: Machine) -> tuple:
+        """All that an install changes: what is in HOME, with modes and contents, and what it asked of the service
+        managers and of the programs it runs."""
+        return ({str(p.relative_to(m.home)): (mode(p), p.read_bytes() if p.is_file() else None)
+                 for p in m.home.rglob("*")}, m.services(), m.calls())
+
+    def account(self, m: Machine, text: str, channel: str) -> None:
+        """Two agents on the core given, codex and pi, on a channel."""
+        m.write(m.core, text)
+        for harness in ("pi", "codex"):
+            m.run(harness, *m.args(harness, "--binary", str(m.core), "--channel", channel))
+
+    # The ways to install a core, each made to give the one with the text given: the arguments, and what else
+    # Machine.run takes.
+    def binary(self, m: Machine, text: str) -> tuple:
+        m.write(m.dir / "offered", text)
+        return ["--binary", str(m.dir / "offered")], {}
+
+    def release(self, m: Machine, text: str) -> tuple:
+        m.write(m.core, text)
+        return ["--version", "v0.1.0"], {"env": {"MARMOT_AGENT_RELEASES": Download.release(self, m, tag="v0.1.0")}}
+
+    def unpacked(self, m: Machine, text: str) -> tuple:
+        """The script of a release unpacked by hand, its core beside it."""
+        self.release(m, text)
+        archive, = (m.dir / "releases/download/v0.1.0").glob("*.tar.gz")
+        subprocess.run(["tar", "-xzf", str(archive), "-C", str(m.dir)], check=True)
+        folder, = m.dir.glob("marmot-agent-*")
+        return [], {"here": folder / "install"}
+
+    def source(self, m: Machine, text: str) -> tuple:
+        """A checkout, and a cargo that builds this core from it."""
+        tree = m.dir / "checkout"
+        shutil.copytree(HERE, tree / "install")
+        for name in ("LICENSE", "Cargo.toml"):
+            shutil.copy(ROOT / name, tree)
+        self.binary(m, text)
+        m.write(m.bin / "cargo", f"#!/bin/sh\nmkdir -p target/release && cp '{m.dir}/offered' target/release/marmot-agent\n")
+        return ["--from-source"], {"here": tree / "install"}
+
+    def stable(self, m: Machine, text: str) -> tuple:
+        """The stable channel, whose latest release this core is."""
+        _, how = self.release(m, text)
+        (m.dir / "releases/latest").mkdir()
+        (m.dir / "releases/latest/download").symlink_to(m.dir / "releases/download/v0.1.0")
+        return ["--channel", "stable"], how
+
+    def killed(self, m: Machine, text: str, harness: str = "codex") -> tuple:
+        """--binary again, after an upgrade of codex to a core newer still was killed, with all it had started, as
+        by a power cut, with that one in place."""
+        newest, pause = m.dir / "newest", m.dir / "pause"
+        m.write(newest, fake_core("0.3.0-rc.1 (commit 55555555, MDK 66666666)", "270 9 8"))
+        run = m.start(harness, *m.args(harness, "--binary", str(newest)),
+                      env={"FAKE_PAUSE": "systemctl --user restart", "FAKE_PAUSE_AT": str(pause)})
+        self.addCleanup(run.kill)
+        m.until((m.dir / "pause.reached").exists, lambda: run.poll() is not None)
+        os.killpg(run.pid, signal.SIGKILL)
+        run.wait()
+        self.assertEqual(self.installed(m), newest.read_text(), m.output(run))
+        return self.binary(m, text)
+
+    def test_an_older_core_is_refused_unless_asked_for(self):
+        """Each way #488 names, for one more agent. Refused, the run has changed nothing, and says which core is
+        there, which was offered, and which agents --allow-downgrade may cost; given that, the older core goes in.
+        So too one that may be older, as the one there was ended by a signal when it was asked. A dry run, which
+        has no core to ask, says that the run may stop there."""
+        older = "the marmot-agent offered, {}, is older than the one every agent on this account runs, {}.".format
+        for way, channel, there, offered, why in (
+                (self.binary, "stable", FAKE_CORE, OLDER_CORE, older(self.OLD, self.NEW)),
+                (self.unpacked, "stable", FAKE_CORE, OLDER_CORE, older(self.OLD, self.NEW)),
+                (self.source, "stable", FAKE_CORE, OLDER_CORE, older(self.OLD, self.NEW)),
+                (self.release, "stable", FAKE_CORE, self.SILENT, older("v0.1.0", self.NEW)),
+                (self.stable, "staging", FAKE_CORE, self.SILENT, older("the latest stable release", self.NEW)),
+                (self.stable, "staging", self.SILENT + "# newer\n", self.SILENT,
+                 older("the latest stable release", "one from the staging channel")),
+                (self.killed, "stable", FAKE_CORE, OLDER_CORE, older(self.OLD, self.NEW)),
+                (self.binary, "stable", self.STOPPED, FAKE_CORE, "the marmot-agent offered, or the one there, did not "
+                                                                 "say which account stores it opens (above),")):
+            with self.subTest(way=way.__name__, why=why):
+                m = Machine(self)
+                self.account(m, there, channel)
+                args, how = way(m, offered)
+                args = m.args("codex", "--name", "third", *args)
+                before = self.everything(m)
+                self.assertIn("would stop here, with nothing changed, if that marmot-agent is older than",
+                              m.run("codex", *args, "--dry-run", **how).stdout)
+                refused = m.run("codex", *args, **how, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(self.everything(m), before, refused.stderr)
+                self.assertIn(f"nothing was installed: {why}", refused.stderr)
+                self.assertRegex(refused.stderr, "--allow-downgrade .* may no longer start: codex, pi\n$")
+                unknown = there == self.STOPPED
+                self.assertEqual("marmot-agent version: no answer\n" in refused.stderr, unknown, refused.stderr)
+                allowed = m.run("codex", *args, "--allow-downgrade", **how)
+                self.assertEqual(self.installed(m), offered)
+                goes_in = "a marmot-agent that may be the older one" if unknown else "the older marmot-agent"
+                self.assertRegex(allowed.stderr, f"installing {goes_in}, as --allow-downgrade says: .* may no longer "
+                                                 "start: codex, pi\n")
+                self.assertNotIn("Restart them", allowed.stdout, "started again, they would be on the older core")
+
+    def test_a_refused_update_changes_nothing_for_any_harness(self):
+        """The harness's own steps, such as those for a gateway's plugin, come after the refusal."""
+        for harness in HARNESSES:
+            with self.subTest(harness):
+                m = Machine(self)
+                m.run(harness, *m.args(harness, "--binary", str(m.core)))
+                way, _ = self.binary(m, OLDER_CORE)
+                before = self.everything(m)
+                refused = m.run(harness, *m.args(harness, *way), check=False)
+                self.assertIn("nothing was installed: ", refused.stderr)
+                self.assertEqual(self.everything(m), before)
+
+    def test_a_refused_gateway_install_leaves_a_killed_upgrade_as_it_is(self):
+        """A gateway's script puts back what another harness's killed run left before it reads the gateway, but it
+        compares the cores before that: put back by a run that is then refused, the core before the killed run
+        would be left with stores that agents started since have moved forward."""
+        for harness, killed in (("hermes", "claude-code"), ("openclaw", "claude-code"), ("openclaw", "hermes")):
+            with self.subTest(harness, killed=killed):
+                m = Machine(self)
+                args = m.args(killed, "--binary", str(m.core))
+                m.run(killed, *args)
+                if killed == "hermes":
+                    way, _ = self.binary(m, OLDER_CORE)
+                    m.killed_as_it_ends(killed, *args)
+                else:
+                    way, _ = self.killed(m, OLDER_CORE, killed)
+                before = self.everything(m)
+                refused = m.run(harness, *m.args(harness, *way), check=False)
+                self.assertIn("nothing was installed: ", refused.stderr)
+                self.assertEqual(self.everything(m), before)
+                # One that is not older puts it back, and goes in, fetched once.
+                goes_in = m.run(harness, *m.args(harness, "--binary", str(m.core)))
+                self.assertEqual(goes_in.stdout.count("installing marmot-agent from "), 1, goes_in.stdout)
+                self.assertEqual(self.installed(m), FAKE_CORE)
+                self.assertFalse((m.data / "upgrade").exists())
+
+    def test_the_core_that_is_there_is_not_older(self):
+        """Not even one that does not say what it opens, on a machine that goes from staging to stable."""
+        m = Machine(self)
+        self.account(m, self.SILENT, "staging")
+        m.run("codex", *m.args("codex", "--binary", str(m.core), "--channel", "stable"))
+
+    def test_only_a_core_that_opens_older_stores_is_older(self):
+        """No ordinary update is refused by mistake, and an MDK that moved one of its three kinds of store alone
+        still counts. A None is a core from before `marmot-agent version`, and "" one that fails at it: then, as with
+        any other answer, nothing goes in either. What is refused goes in with --allow-downgrade."""
+        for what, channel, there, args, offered, goes_in in (
+                ("a newer MDK", "staging", "268 8 7", (), "268 9 7", True),
+                ("the same MDK, as from source at the same commit", "staging", "268 9 7", (), "268 9 7", True),
+                ("staging to a stable of the same MDK", "staging", "268 9 7", ("--channel", "stable"), "268 9 7", True),
+                ("staging to a stable of a later MDK", "staging", "268 9 7", ("--channel", "stable"), "270 9 8", True),
+                ("the first core that says it", "staging", None, ("--channel", "stable"), "268 9 7", True),
+                ("staging, before it was said", "staging", None, (), None, True),
+                ("stable, before it was said", "stable", None, (), None, True),
+                ("an older account store", "stable", "268 9 7", (), "264 9 7", False),
+                ("an older shared store", "stable", "268 9 7", (), "268 8 7", False),
+                ("an older cache", "stable", "268 9 7", (), "268 9 6", False),
+                ("one older, though another is newer", "stable", "268 9 7", (), "270 8 7", False),
+                ("the one there fails to say it", "stable", "", (), "268 9 7", False),
+                ("both fail to say it, as on a full disk", "stable", "", (), "", False),
+                ("the one there cannot be run at all", "stable", self.BROKEN, (), "268 9 7", False),
+                ("a signal ends the one offered", "stable", None, (), self.STOPPED, False)):
+            with self.subTest(what):
+                m = Machine(self)
+                cores = [f"{self.SILENT}# {name}\n" if says is None else says if says.endswith("\n") else
+                         fake_core(name, says) for name, says in (("there", there), ("offered", offered))]
+                m.run("codex", *m.args("codex", "--binary", str(m.core), "--no-service", "--channel", channel))
+                m.write(m.home / ".local/bin/marmot-agent", cores[0])
+                way, _ = self.binary(m, cores[1])
+                # A temporary folder nobody can write to, in which a core cannot say it, changes nothing.
+                ran = m.run("codex", *m.args("codex", *way, "--no-service", *args), env={"TMPDIR": "/nonexistent"},
+                            check=False)
+                self.assertEqual((ran.returncode == 0, self.installed(m)), (goes_in, cores[goes_in]), ran.stderr)
+                if not goes_in:
+                    m.run("codex", *m.args("codex", *way, "--no-service", "--allow-downgrade", *args))
+                    self.assertEqual(self.installed(m), cores[1])
+
+    def test_an_update_names_the_other_agents_that_run_the_core_before_it(self):
+        """They run it until they are started again, which the install leaves to the person: it says that they may, as
+        a service may have been started again by itself meanwhile. One that is stopped starts on the new core anyway,
+        and an install that brings no other core changes nothing for any."""
+        for system, restart in (
+                ("Linux", "systemctl --user restart marmot-agent-claude-code.service marmot-agent-goose.service"),
+                ("Darwin", " && ".join(f"launchctl kickstart -k gui/{os.getuid()}/org.marmot.marmot-agent.{name}"
+                                       for name in ("claude-code", "goose")))):
+            with self.subTest(system=system):
+                m = Machine(self)
+                env = {"MARMOT_AGENT_OS": system}
+                if system == "Darwin":
+                    m.write(m.bin / "stat", Ready.BSD_STAT)
+                way, _ = self.binary(m, OLDER_CORE)
+                for harness in ("claude-code", "codex", "goose", "pi"):
+                    out = m.run(harness, *m.args(harness, *way), env=env).stdout
+                    self.assertNotIn("still run", out)
+                services = m.dir / "services"
+                services.write_text("".join(line for line in services.read_text().splitlines(True) if "pi" not in line))
+                args = m.args("codex", "--binary", str(m.core))
+                out = m.run("codex", *args, env=env).stdout
+                self.assertIn("These agents may still run the marmot-agent from before, until they are started again: "
+                              f"claude-code, goose\nRestart them, which ends what they are doing: {restart}\n", out)
+                self.assertNotIn("still run", m.run("codex", *args, env=env).stdout)
+
+
 class Ready(unittest.TestCase):
     """A start counts once the core, and Claude Code's connector, say they are ready (D-178): on Linux the core
     tells systemd (Type=notify), on macOS it makes a file its launcher names, and the connector makes one on
@@ -3767,22 +4053,29 @@ class TwoAgents(unittest.TestCase):
         self.assertEqual(self.under_way(m), [], failed.stderr)
 
     def test_another_agent_into_a_gateway_a_killed_run_named_puts_that_run_back(self):
-        """Agent a's run into a gateway no agent had, killed just after the gateway names a's home, then
-        agent b's into the same gateway: b's puts a's upgrade back, the gateway's settings with it, before
-        it reads whom the gateway serves, and installs. Before, b read a's half-made settings first and
-        stopped, saying the gateway was a's, and the recovery that would take them out never ran."""
+        """Agent a's run into a gateway no agent had, killed just after the gateway names a's home, or as
+        its upgrade ends, then agent b's into the same gateway: b's puts a's upgrade back, the gateway's
+        settings with it, before it reads whom the gateway serves, and installs. Before, b read a's half-made
+        settings first and stopped, saying the gateway was a's, and the recovery that would take them out
+        never ran."""
         for harness, kill in (("hermes", {"FAKE_HERMES_KILL_AFTER": "config set platforms.marmot.home"}),
+                              ("hermes", None),
                               ("openclaw", {"FAKE_OPENCLAW_KILL_AFTER": "config set channels.marmot"})):
             if harness == "openclaw" and not REAL_NODE:
                 continue
-            with self.subTest(harness=harness):
+            with self.subTest(harness=harness, kill=kill):
                 m = Machine(self)
                 first = m.dir / "older-core"
                 m.write(first, OLDER_CORE)
                 m.run("codex", *m.args("codex", "--binary", str(first), "--name", "c"))
                 args = lambda name: m.args(harness, "--binary", str(m.core), "--name", name)
-                killed = m.run(harness, *args("a"), env=kill, check=False)
-                self.assertNotEqual(killed.returncode, 0, killed.stdout)
+                if kill:
+                    killed = m.run(harness, *args("a"), env=kill, check=False)
+                    self.assertNotEqual(killed.returncode, 0, killed.stdout)
+                else:
+                    # Not a's first install, which b's would put back anyway (D-227): it had another Hermes before.
+                    m.run(harness, *args("a"), env=self.own_hermes(m))
+                    m.killed_as_it_ends(harness, *args("a"))
                 self.assertIn(str(m.data / "agents/a/home"), (m.home / CHANGED[harness][0] / CHANGED[harness][1][0]).read_text())
                 ran = m.run(harness, *args("b"), check=False)
                 said = f"{ran.stdout}\n{ran.stderr}"

@@ -5779,6 +5779,69 @@ else. The builder chose the rest, such as who may type commands, that the instal
 memory leaves Marmot out, what a job from a Marmot chat may do, that only the answer to the owner and a job have these
 rights, and that an active goal takes them from the answer. The project owner accepted that on 2026-12-26.
 
+## D-226 An older core is refused over a newer one, unless the person asks for it
+
+**Decision.** All agents on an account run the one core, `~/.local/bin/marmot-agent`. Before the installer puts a core
+in, it now compares it with the one that is there. If the new one is older, the installer stops, and nothing has
+changed. `--allow-downgrade` installs the older one all the same. After an update, the installer names the account's
+other agents that may still run the core from before, with the command that restarts them.
+
+- **`marmot-agent version` says which core it is.** The first line is for people: the release, its commit and its MDK,
+  such as `marmot-agent 0.2.0-rc.12 (commit 3f7a1c85, MDK 4523478c)`, or that the core was built from source. The second
+  line is what the installer compares, such as `stores 268 9 7`.
+- **Older means that the core opens only older stores.** The three numbers are the newest schema that the core knows of
+  each database in an agent's account home: the account's own store, the store its accounts share, and the directory
+  cache. MDK counts each on its own, only ever moves it forward, and refuses one that is newer than it knows
+  ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)). One lower
+  number is enough.
+- **A core from before this command says neither.** It says how it is used instead, as every release so far does, and
+  counts as older than one that has the command. When neither core has it, the installer cannot tell, and goes on as
+  before. There is one exception: when a machine leaves the staging channel for stable, the stable release counts as
+  the older one.
+- **Any other answer stops the installer too,** unless the flag is given: from a core that fails at the command, as on a
+  full disk, that a signal ends, or that cannot be run. The installer shows the answer, as it cannot tell then which of
+  the two is older. With the flag, it warns that the one it installs may be the older one.
+- **The refusal names both cores,** and the agents on the account that the flag may cost. When an earlier update was
+  killed half-way, the core from before that update counts, because it goes back first. A refused run leaves that
+  update as it is.
+- **With the flag, the rest stays as it was.** An agent that cannot start on the older core still fails its install, and
+  then the newer core goes back (D-159). So the older core stays only for an agent that can start on it, such as a new
+  one, or when nothing is started (`--no-start`).
+- **The installer restarts no other agent.** That ends what the agent is doing
+  ([D-070](#d-070-a-restart-closes-the-turn-as-interrupted)), so the person picks the moment. The installer names those
+  that run as a service, and says that they may still run the core from before, because one may have been started again
+  meanwhile. It does not know of one that somebody started by hand. After `--allow-downgrade` it names none, as they may
+  not start on the core that went in.
+
+**Why.** Once a newer core has opened an agent's store, an older one cannot. The installer copies the store only of the
+agent it installs, so the others had nothing to go back to. One command was enough for that, such as adding an agent
+with `--channel stable` on a machine that is on staging
+([#488](https://github.com/marmot-protocol/marmot-agents/issues/488)).
+
+The version alone does not tell two cores apart, because every candidate and every build from source is `0.2.0` in its
+`Cargo.toml`. The three numbers do, and nobody has to keep them: the core asks MDK, by making the three databases empty
+in a temporary folder. A list kept by hand would hold up the daily MDK bump, which merges itself
+([D-205](#d-205-mdk-pin-bumps-merge-themselves-once-ci-passes-and-release-branches-are-protected)), and a mistake in it
+would let the wrong core through without a word. One number would not do either: from v0.1.0 to
+v0.2.0-rc.9 only the account's store moved, and MDK 0.25.0-rc.4 moved only the shared one.
+
+**The cost.** Two cores with the same numbers count as equally new, so the older of them goes in without a word. It opens
+every store, but an agent whose settings have a key it does not know does not start on it. A release with a newer version
+is refused too, if its MDK went back to an earlier one, because it cannot open the stores either. When the core is
+downloaded or built, the refusal comes only after that, and a dry run can only say that it may come. The check is in the
+installer, so the script of a release from before this decision does not have it.
+
+After an update that was killed half-way, the installer compares only with the core from before it, so that going back
+to that one needs no flag. An agent that has already run on the newer core, and of whose home no copy was kept, such as
+one whose first install was killed, then needs a core that new to start again. Its home is kept as it is, and its own
+installer finishes it
+([D-227](#d-227-a-first-install-that-fails-takes-its-service-out-again-and-keeps-the-agents-folder)).
+
+Decided 2026-12-26. The project owner gave the go-ahead to build
+[#488](https://github.com/marmot-protocol/marmot-agents/issues/488), which proposes the command, the refusal, the flag and
+naming the other agents. The builder chose the rest, such as what the command prints, that older means older stores, and
+what happens when neither core says which it opens.
+
 ## D-227 A first install that fails takes its service out again and keeps the agent's folder
 
 **Decision.** When an agent's first install fails or is stopped, the installer stops the agent's service, takes it out

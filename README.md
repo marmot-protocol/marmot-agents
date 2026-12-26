@@ -125,7 +125,7 @@ install/codex.sh --from-source --owner <your public key, hex or npub>
 The first build takes a while. To try what comes next, give `--channel staging`: the script then takes the
 newest release, stable or release candidate. A release candidate is cut from `master` after each nightly run
 that passes. Every install on the machine stays on staging until one is given `--channel stable`. An account
-home a release candidate has opened cannot be opened by an older release.
+home a release candidate has opened may be too new for an older release; the script then refuses to install that one.
 
 The script makes the agent's identity and prints its public key, for you to invite it from White Noise, and runs
 it as a service of your account: systemd `--user` on Linux, launchd on macOS.
@@ -208,7 +208,11 @@ home, makes no new one, and runs the agent as a service.
   those two, the store moves forward uncopied when the agent next starts. One install runs on your account at a
   time; a second waits for the first to end.
   An update that started the agent and finished cannot be undone by installing an older release: the new
-  `marmot-agent` moves the store forward as it starts, and an older one cannot open it.
+  `marmot-agent` moves the store forward as it starts, and an older one cannot open it. The script therefore refuses
+  a `marmot-agent` that can open only older stores than the one you have, and changes nothing. `--allow-downgrade`
+  installs it all the same. `marmot-agent version` says which one you have.
+  Your other agents run the `marmot-agent` from before an update until they are started again. The script ends by
+  naming those that run as a service, with the command that restarts them.
 - A first install that fails or is stopped takes the agent's service out again, so that nothing keeps trying to
   start it. The agent's folder stays, because it holds the agent's identity, and the script says where it is. Run the
   script again once what failed is fixed, and it goes on from there.

@@ -1,0 +1,71 @@
+//! `marmot-agent version` (D-226): which core it is, for people, and the numbers the installer
+//! compares two cores by, as the program prints them.
+
+use cgka_traits::storage::StorageError;
+use nostr_directory::{DirectoryCache, error::DirectoryError};
+use std::path::Path;
+use storage_sqlite::{
+    SqlCipherHardening, SqlCipherKey, SqliteAccountStorage, SqliteSharedStorage,
+    open_hardened_sqlcipher,
+};
+
+/// Each number is the newest schema of one of an account home's databases that this core's MDK
+/// opens, whatever MDK is pinned: it refuses one a step newer, and names the same number.
+#[test]
+fn it_names_its_mdk_and_the_newest_stores_that_mdk_opens() {
+    let said = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+        .arg("version")
+        .output()
+        .unwrap();
+    assert!(said.status.success(), "{said:?}");
+    let said = String::from_utf8(said.stdout).unwrap();
+    let (name, stores) = said.trim_end().split_once('\n').unwrap();
+    let mdk = name.strip_prefix("marmot-agent ").unwrap();
+    let mdk = mdk.split_once("MDK ").unwrap().1.trim_end_matches(')');
+    assert_eq!(mdk.len(), 8, "{name}");
+    let pinned = format!("mdk.git?rev={mdk}");
+    assert!(
+        include_str!("../../../Cargo.lock").contains(&pinned),
+        "{name}"
+    );
+    let stores: Vec<i64> = stores
+        .strip_prefix("stores ")
+        .unwrap()
+        .split(' ')
+        .map(|number| number.parse().unwrap())
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = SqlCipherKey::raw([7; 32]);
+    let account = |path: &Path| SqliteAccountStorage::open_encrypted(path, &key).map(drop);
+    let shared = |path: &Path| SqliteSharedStorage::open(path).map(drop);
+    let cache = |path: &Path| match DirectoryCache::open(path.into(), &key) {
+        Ok(_) => Ok(()),
+        Err(DirectoryError::Storage(error)) => Err(error),
+        Err(error) => panic!("{error}"),
+    };
+    type Open<'a> = &'a dyn Fn(&Path) -> Result<(), StorageError>;
+    let databases: [(&str, Option<&SqlCipherKey>, Open); 3] = [
+        ("cgka_schema_migrations", Some(&key), &account),
+        ("shared_schema_migrations", None, &shared),
+        ("app_cache_schema_migrations", Some(&key), &cache),
+    ];
+    assert_eq!(stores.len(), databases.len());
+    for (newest, (ledger, key, open)) in stores.into_iter().zip(databases) {
+        let path = dir.path().join(ledger);
+        open(&path).unwrap();
+        let database = rusqlite::Connection::open(&path).unwrap();
+        if let Some(key) = key {
+            open_hardened_sqlcipher(&database, key, SqlCipherHardening::cipher_only()).unwrap();
+        }
+        let add = format!("INSERT INTO {ledger} VALUES (?1, 'a step newer', 0)");
+        database.execute(&add, [newest + 1]).unwrap();
+        drop(database);
+        let refused = open(&path).unwrap_err();
+        assert!(
+            matches!(refused, StorageError::UnsupportedSchemaVersion { found, latest_supported }
+                if (found, latest_supported) == (newest + 1, newest)),
+            "{ledger}: {refused:?}"
+        );
+    }
+}

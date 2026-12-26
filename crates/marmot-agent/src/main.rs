@@ -7,6 +7,8 @@
 //! marmot-agent groups <settings.toml> print the groups the agent is in, with their ids, for
 //!                                     `full_activity`; with the agent stopped (D-136)
 //! marmot-agent key <hex or npub>      print a public key in hex, or fail (for the install scripts)
+//! marmot-agent version                print which core this is, and how new the stores are that it
+//!                                     opens, by which the install scripts compare two (D-226)
 //! marmot-agent import <old home> [--harness <name>] [--owner <key>] [--cwd <folder>]
 //!                     [--settings <file>] [--leave-running <service>]... [--dry-run]
 //!                                     take over one of today's connector installs (D-089)
@@ -29,6 +31,9 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|command| command == "version") {
+        return version();
+    }
     let (Some(command), Some(path)) = (args.get(1), args.get(2)) else {
         return usage();
     };
@@ -100,6 +105,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: marmot-agent init|run|groups <settings.toml>, or marmot-agent key <hex or npub>"
     );
+    eprintln!("       marmot-agent version");
     eprintln!(
         "       marmot-agent import <old home> [--harness <name>] [--owner <key>] \
          [--cwd <folder>] [--settings <file>] [--leave-running <service>]... [--dry-run]"
@@ -110,6 +116,18 @@ fn usage() -> ExitCode {
 fn fail(why: &str) -> ExitCode {
     eprintln!("marmot-agent: {why}");
     ExitCode::FAILURE
+}
+
+/// Prints which core this is, and the newest stores it opens (D-226).
+fn version() -> ExitCode {
+    println!("marmot-agent {}", marmot_agent::version::name());
+    match marmot_agent::version::stores() {
+        Ok([account, shared, cache]) => {
+            println!("stores {account} {shared} {cache}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => fail(why),
+    }
 }
 
 /// Makes the agent's identity in its home: keys, relay lists and a key package, so it can be
