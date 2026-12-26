@@ -104,15 +104,40 @@ case "$(basename "$0") $1 $2" in
 esac
 exit 0
 """
+# What systemd and launchd keep of a service, in the file `services` beside FAKE_LOG, a line each: "enabled" and
+# the unit, which systemd starts at login (launchd starts what is in LaunchAgents), and "running" and the unit or
+# label, from its start until it is stopped. One whose start failed runs too: both start it again and again
+# (Restart=always, KeepAlive). A unit's state is FAKE_ACTIVE's, if it says one. Any other command that FAKE_FAIL
+# names changes nothing here.
+FAKE_SERVICES = r"""
+services="$(dirname "$FAKE_LOG")/services"
+call="$(basename "$0") $*"
+has() { grep -qxF "$1" "$services" 2>/dev/null; }
+keep() { has "$1" || echo "$1" >>"$services"; }
+drop() { ! has "$1" || { grep -vxF "$1" "$services" >"$services.new"; mv "$services.new" "$services"; }; }
+for last; do :; done
+case "$call" in "systemctl --user start "* | "systemctl --user restart "*)
+    for unit; do case $unit in *.service) keep "running $unit" ;; esac; done ;;
+esac
+if [ -z "${FAKE_FAIL:-}" ] || [ "${call#"$FAKE_FAIL"}" = "$call" ]; then case "$call" in
+    "systemctl --user show "*)
+        if has "running $last"; then echo "${FAKE_ACTIVE:-active}"; else echo "${FAKE_ACTIVE:-inactive}"; fi
+        exit 0 ;;
+    "systemctl --user is-enabled "*) if has "enabled $last"; then echo enabled; exit 0; fi; echo disabled; exit 1 ;;
+    "systemctl --user enable "*) for unit; do case $unit in *.service) keep "enabled $unit" ;; esac; done ;;
+    "systemctl --user disable "*)
+        for unit; do drop "enabled $unit"; case "$call" in *" --now "*) drop "running $unit" ;; esac; done ;;
+    "systemctl --user stop "*) for unit; do drop "running $unit"; done ;;
+    "launchctl bootstrap "*) keep "running $(basename "$last" .plist)" ;;
+    "launchctl bootout "*) drop "running ${last##*/}" ;;
+    "launchctl print "*) if has "running ${last##*/}"; then exit 0; else exit 113; fi ;;
+esac; fi
+"""
 # A stand-in fails a command that starts as FAKE_FAIL says, such as "systemctl --user restart". One that
 # starts as FAKE_PAUSE says makes the file FAKE_PAUSE_AT.reached, then waits until FAKE_PAUSE_AT is there.
 FAKE_LOGGER = """#!/bin/sh
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
-# A unit's state is FAKE_ACTIVE's, inactive unless it says; a LaunchAgent is never loaded once booted out.
-case "$(basename "$0") $*" in
-    "systemctl --user show"*) echo "${FAKE_ACTIVE:-inactive}"; exit 0 ;;
-    "launchctl print"*) exit 113 ;;
-esac
+""" + FAKE_SERVICES + """
 if [ -n "${FAKE_FAIL:-}" ]; then case "$(basename "$0") $*" in "$FAKE_FAIL"*) echo "failing, as asked" >&2; exit 1 ;; esac; fi
 if [ -n "${FAKE_PAUSE:-}" ]; then case "$(basename "$0") $*" in "$FAKE_PAUSE"*)
     : >"$FAKE_PAUSE_AT.reached"
@@ -497,7 +522,7 @@ MV_EXCHANGES = "--exchange" in subprocess.run(["mv", "--help"], capture_output=T
 # when a connector's unit fails beside it.
 FAKE_SYSTEMCTL_STORE = """#!/bin/sh
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
-case "$*" in "--user show"*) echo "${FAKE_ACTIVE:-inactive}"; exit 0 ;; esac
+""" + FAKE_SERVICES + """
 if [ -n "${FAKE_PAUSE:-}" ]; then case "$(basename "$0") $*" in "$FAKE_PAUSE"*)
     : >"$FAKE_PAUSE_AT.reached"
     n=0; while [ ! -e "$FAKE_PAUSE_AT" ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done ;;
@@ -650,7 +675,14 @@ class Machine:
     def calls(self) -> list:
         return self.log.read_text().splitlines()
 
-    _STATE_FILES = ("calls.log", "calls.log.refused", "docker-tags", "docker-images")
+    def services(self) -> list:
+        """What the service managers have of ours: "enabled" and each service they start at login, and
+        "running" and each they run, or start again and again (FAKE_SERVICES)."""
+        kept = self.dir / "services"
+        launchd = (self.home / "Library/LaunchAgents").glob("*.plist")
+        return sorted([*(kept.read_text().splitlines() if kept.exists() else []), *(f"enabled {p.stem}" for p in launchd)])
+
+    _STATE_FILES = ("calls.log", "calls.log.refused", "docker-tags", "docker-images", "services")
 
     def save_state(self, name: str) -> None:
         """Saves this machine's mutable home and stand-in state beside it, to restore at the same paths."""
@@ -2536,20 +2568,52 @@ class Upgrade(unittest.TestCase):
     def test_a_failure_once_the_new_core_is_in_puts_back_the_older_one(self):
         self.failed("systemctl --user restart")
 
-    def test_a_first_install_that_fails_leaves_no_core(self):
-        m = Machine(self)
-        result = m.run(self.HARNESS, *self.args(m), env={"FAKE_FAIL": "systemctl --user restart"}, check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.snapshot(m), {"core": None})
+    # The services of agent "second", as Machine.services() names them once it is installed.
+    SECOND = {system: sorted(f"{has} {service}" for has in ("enabled", "running") for service in services)
+              for system, services in (
+                  ("Linux", ("marmot-agent-second.service", "marmot-agent-second-connector.service")),
+                  ("Darwin", ("org.marmot.marmot-agent.second", "org.marmot.marmot-agent.second.connector")))}
+
+    def test_a_first_install_that_fails_leaves_no_core_and_no_service(self):
+        """#487: the agent's service, enabled and started before the start failed, is stopped and taken out of
+        what starts at login, or systemd and launchd would try to start it for ever, with no core there. The
+        agent's folder stays, with its identity, and the last line says where. A run again that fails leaves
+        as little, and one that does not finishes the install with the same identity."""
+        for system, fail in (
+                ("Linux", {"FAKE_FAIL": "systemctl --user restart"}),
+                ("Linux", {"FAKE_FAIL": "systemctl"}),  # Out of reach, as in a shell without a login session.
+                ("Linux", {"FAKE_NOT_READY": "connector", "MARMOT_AGENT_READY_WAIT": "1"}),
+                ("Darwin", {"FAKE_FAIL": "launchctl bootstrap"}),
+                ("Darwin", {"FAKE_NOT_READY": "start", "MARMOT_AGENT_READY_WAIT": "1"}),
+                ("Darwin", {"FAKE_NOT_READY": "connector", "MARMOT_AGENT_READY_WAIT": "1"})):
+            with self.subTest(system=system, fail=fail):
+                m = Machine(self)
+                env = {"MARMOT_AGENT_OS": system}
+                if system == "Darwin":
+                    m.write(m.bin / "stat", Ready.BSD_STAT)
+                agent = m.data / "agents/second"
+                for run in ("the first", "again"):
+                    failed = m.run(self.HARNESS, *self.args(m), env={**env, **fail}, check=False)
+                    self.assertNotEqual(failed.returncode, 0, run)
+                    self.assertEqual(self.snapshot(m), {"core": None}, run)
+                    self.assertEqual(m.services(), [], f"{run}:\n{failed.stderr}")
+                    self.assertIn(f"with its settings and identity, is kept: {agent}", failed.stderr.splitlines()[-1], run)
+                    self.assertNotIn("start it again with", failed.stderr, run)
+                    self.assertEqual((agent / "public-key").read_text().strip(), AGENT_KEY)
+                    self.assertTrue((agent / "home").is_dir())
+                m.run(self.HARNESS, *self.args(m), env=env)
+                self.assertEqual(m.services(), self.SECOND[system])
+                self.assertEqual([c for c in m.calls() if c.startswith("marmot-agent init")],
+                                 [f"marmot-agent init {agent}/settings.toml"], "one identity, made once")
 
     def test_another_harness_puts_back_an_upgrade_it_cannot_finish(self):
         """A run of another harness, which has none of Claude Code's files to put in, finds an upgrade a
         killed run left under way, at any step, even before Claude Code's own files were touched: it puts
-        back what that run found, then installs as if none had run."""
+        back what that run found, then installs as if none had run, the killed run's service gone too."""
         reference = Machine(self)
         self.older(reference)
         reference.run("codex", *reference.args("codex", "--binary", str(reference.core)))
-        expected = self.snapshot(reference)
+        expected = self.snapshot(reference), reference.services()
         steps = Machine(self)
         self.older(steps)
         steps.run(self.HARNESS, *self.args(steps), stop=("KILL", 0))
@@ -2558,21 +2622,48 @@ class Upgrade(unittest.TestCase):
             if not (m.data / "upgrade").exists():
                 return step, False, False, None, None, None
             untouched_here = not (m.data / "upgrade/lib/packages").exists()
+            started = "running marmot-agent-second.service" in m.services()
             out = m.run("codex", *m.args("codex", "--binary", str(m.core))).stdout
-            return step, True, untouched_here, out, self.snapshot(m), self.leftovers(m)
+            return step, True, (untouched_here, started), out, (self.snapshot(m), m.services()), self.leftovers(m)
 
-        tried = untouched = 0
-        for step, was_under_way, untouched_here, out, snap, left in map_with_machines(
+        tried = untouched = started = 0
+        for step, was_under_way, at_kill, out, found, left in map_with_machines(
                 self, range(1, int(steps.steps.read_text()) + 1), self.older, one):
             if not was_under_way:
                 continue
             tried += 1
-            untouched += untouched_here
+            untouched += at_kill[0]
+            started += at_kill[1]
             self.assertIn("a run of another installer, or for another agent, before this one stopped part way", out, f"killed at step {step}")
-            self.assertEqual(snap, expected, f"killed at step {step}")
+            self.assertEqual(found, expected, f"killed at step {step}")
             self.assertEqual(left, [])
         self.assertGreater(untouched, 0, "some step leaves the upgrade under way before Claude Code's own files")
         self.assertGreater(tried, untouched)
+        self.assertGreater(started, 0, "some step leaves the killed run's service started")
+
+    def test_another_agent_puts_back_a_first_install_it_cannot_finish(self):
+        """#487: the first install of agent "second" killed as its service starts, then one of agent "third", of
+        the same harness: that one sets up no service but its own, so it takes "second"'s out again before it
+        installs, and says where its folder is. "second" installed again goes on with the same identity."""
+        m = Machine(self)
+        self.older(m)
+        first = m.services()
+        pause = m.dir / "pause"
+        killed = m.start(self.HARNESS, *self.args(m),
+                         env={"FAKE_PAUSE": "systemctl --user restart", "FAKE_PAUSE_AT": str(pause)})
+        self.addCleanup(killed.kill)
+        m.until(pause.with_name("pause.reached").exists, lambda: killed.poll() is not None)
+        killed.kill()
+        killed.wait()
+        pause.touch()
+        self.assertEqual(m.services(), sorted(first + self.SECOND["Linux"]), m.output(killed))
+        out = m.run(self.HARNESS, *m.args(self.HARNESS, "--binary", str(m.core), "--name", "third")).stdout
+        third = [service.replace("second", "third") for service in self.SECOND["Linux"]]
+        self.assertEqual(m.services(), sorted(first + third), out)
+        self.assertIn(f"with its settings and identity, is kept: {m.data}/agents/second.", out)
+        m.run(self.HARNESS, *self.args(m))
+        self.assertEqual(m.services(), sorted(first + third + self.SECOND["Linux"]))
+        self.assertEqual(m.calls().count(f"marmot-agent init {m.data}/agents/second/settings.toml"), 1)
 
     def test_a_second_install_waits_for_one_under_way(self):
         """Two installs in one home at once: the second waits until the first is done, and so never takes
@@ -2967,6 +3058,8 @@ if args[:2] == ["--user", "restart"]:
     def test_every_step(self):
         m = Machine(self)
         self.older(m)
+        # The first agent's services run throughout; the second's are there only once its install is done (#487).
+        services = {"older": m.services(), "new": sorted(m.services() + self.SECOND["Linux"])}
         m.run(self.HARNESS, *self.args(m), stop=("KILL", 0))
         steps = int(m.steps.read_text())
         self.assertGreater(steps, 10)
@@ -2975,7 +3068,7 @@ if args[:2] == ["--user", "restart"]:
         def one(m: Machine, _, case):
             signal, step = case
             stopped = m.run(self.HARNESS, *self.args(m), stop=(signal, step), check=False)
-            after = self.state(m)
+            after = self.state(m), m.services()
             under_way = (m.data / "upgrade").exists()
             failed = after_failure = None
             if signal == "KILL" and under_way:
@@ -2983,10 +3076,11 @@ if args[:2] == ["--user", "restart"]:
                 m.save_state("killed")
                 failed = m.run(self.HARNESS, *self.args(m), env={"FAKE_FAIL": "systemctl --user restart"},
                                check=False)
-                after_failure = (self.state(m), self.leftovers(m))
+                after_failure = (self.state(m), m.services(), self.leftovers(m))
                 m.restore_state("killed")
             again = m.run(self.HARNESS, *self.args(m), check=False)
-            return case, stopped, after, under_way, failed, after_failure, again, self.state(m), self.leftovers(m)
+            return (case, stopped, after, under_way, failed, after_failure, again, (self.state(m), m.services()),
+                    self.leftovers(m))
 
         taken_over = 0
         for (signal, step), stopped, after, under_way, failed, after_failure, again, finished, left in map_with_machines(self, cases, self.older, one):
@@ -2995,14 +3089,15 @@ if args[:2] == ["--user", "restart"]:
                 said = f"after SIG{signal} at step {step}:\n{stopped.stdout}\n{stopped.stderr}"
                 self.assertNotEqual(stopped.returncode, 0, "the run was stopped")
                 if signal == "TERM" or not under_way:
-                    self.assertIn(after, ("older", "new"), said)
+                    self.assertIn(after, services.items(), said)
                 if signal == "TERM":
                     self.assertFalse(under_way, f"an upgrade put back or finished {said}")
                 if failed is not None:
                     self.assertNotEqual(failed.returncode, 0)
-                    self.assertEqual(after_failure, ("older", []), f"{said}\nthen failing:\n{failed.stderr}")
+                    self.assertEqual(after_failure, ("older", services["older"], []),
+                                     f"{said}\nthen failing:\n{failed.stderr}")
                 self.assertEqual(again.returncode, 0, f"{said}\nthen again:\n{again.stderr}")
-                self.assertEqual(finished, "new", again.stdout)
+                self.assertEqual(finished, ("new", services["new"]), again.stdout)
                 self.assertFalse(any(name.startswith((".upgrade", "upgrade")) for name in left), left)
         self.assertGreater(taken_over, 0, "some step leaves an upgrade under way for the next run")
 
@@ -3477,6 +3572,7 @@ exec {shutil.which("stat", path=SYSTEM_PATH)} "$@"
                 m = Machine(self)
                 env = {"MARMOT_AGENT_OS": system}
                 self.older(m, harness, env)
+                enabled = [service for service in m.services() if service.startswith("enabled ")]
                 agent = m.data / "agents" / harness
                 failed = m.run(harness, *m.args(harness, "--binary", str(m.core)),
                                env={**env, "FAKE_NOT_READY": launcher, "MARMOT_AGENT_READY_WAIT": "1"}, check=False)
@@ -3487,6 +3583,7 @@ exec {shutil.which("stat", path=SYSTEM_PATH)} "$@"
                 self.assertIn(f'the agent "{harness}" is left stopped; start it again with: ', failed.stderr)
                 if system == "Darwin":
                     self.assertIn(f"launchctl bootstrap gui/{uid} ", failed.stderr)
+                self.assertEqual(m.services(), enabled, "stopped, and still set up: only a first install's go (#487)")
                 self.assertFalse((m.data / "upgrade").exists())
 
 
@@ -4298,6 +4395,28 @@ class PutBack(unittest.TestCase):
             self.assertEqual([r.exists() for r in records], [True, True], ran.stderr)
             self.assertTrue(copy.exists(), ran.stderr)
             self.assertTrue((upgrade / "plugin-changes").exists(), ran.stderr)
+
+    def test_a_home_waits_for_a_new_agents_service_to_stop(self):
+        """#487: a second try at a first install fails, and the agent's service does not stop: its home, which
+        that try kept a copy of, and the service's file stay as they are however often the put back is tried,
+        as the core may start on the home at any time. Both go back once the service has stopped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            record = tmp / "upgrade/stores/new"
+            for folder in (record / "home", tmp / "home", tmp / "units"):
+                folder.mkdir(parents=True)
+            (record / "where").write_text(f"{tmp / 'home'}\nmarmot-agent-new.service\n")
+            (record / "new").write_text("")
+            (record / "home/store").write_text("older")
+            (tmp / "home/store").write_text("newer")
+            (tmp / "units/marmot-agent-new.service").write_text("")
+            ran = self.lib(
+                'systemctl() { case "$*" in *" show "*) echo "$STATE" ;; esac; }\n'
+                'for STATE in deactivating deactivating inactive; do\n'
+                '    store_put_back "$RECORD" >/dev/null; echo "$? $(cat "$HOME_DIR/store") $(ls "$MA_SYSTEMD_DIR")"\n'
+                'done', OS="Linux", RECORD=str(record), HOME_DIR=str(tmp / "home"),
+                MA_SYSTEMD_DIR=str(tmp / "units"))
+            self.assertEqual(ran.stdout.splitlines(), ["1 newer marmot-agent-new.service"] * 2 + ["0 older "], ran.stderr)
 
     def test_a_change_names_this_gateway_only_when_its_path_is_the_same(self):
         """changes_ours compares the settings file a plugin change names with this run's gateway as they
