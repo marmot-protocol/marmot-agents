@@ -14,7 +14,7 @@ use crate::groups::Listed;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use cgka_traits::GroupId;
 use cgka_traits::engine::GroupEvent;
-use marmot_account::{AccountHome, AccountSummary};
+use marmot_account::{AccountHome, AccountHomeError, AccountSummary};
 use marmot_agent_driver::Refusal;
 use marmot_agent_events::TurnId;
 use marmot_app::{
@@ -59,9 +59,26 @@ pub fn open(config: &Config) -> Result<(AccountHome, MarmotApp, MarmotAppRuntime
         home.clone(),
         settings,
     )
-    .map_err(|_| "the account home could not be opened; is another core running on it?")?;
+    .map_err(|error| match error {
+        // Another process holds the home.
+        AppError::RuntimeBusy => {
+            "the account home could not be opened; is another core running on it?".into()
+        }
+        error => format!("the account home could not be opened ({})", kind(&error)),
+    })?;
     let runtime = MarmotAppRuntime::new(app.clone());
     Ok((home, app, runtime))
+}
+
+/// What kind of error MDK gave, for the log: the system's word for it, or else MDK's own. Its
+/// message can name a path, a relay or a group (D-071).
+pub fn kind(error: &AppError) -> String {
+    match error {
+        AppError::Io(error) | AppError::AccountHome(AccountHomeError::Io(error)) => {
+            error.kind().to_string()
+        }
+        error => error.privacy_safe_kind().into(),
+    }
 }
 
 /// Starts SQLite, and SQLCipher with it, on this thread, once in the process. Call it before
@@ -85,9 +102,10 @@ pub fn start_sqlite() {
 
 /// The home's one identity: one agent identity per core (D-072).
 pub fn identity(home: &AccountHome) -> Result<AccountSummary, String> {
-    let accounts = home
-        .accounts()
-        .map_err(|_| "the account home could not be read")?;
+    let accounts = home.accounts().map_err(|error| {
+        let kind = kind(&AppError::AccountHome(error));
+        format!("the account home could not be read ({kind})")
+    })?;
     let mut signing = accounts.into_iter().filter(|a| a.local_signing);
     match (signing.next(), signing.next()) {
         (Some(account), None) => Ok(account),
@@ -1547,6 +1565,20 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    // D-071. An error of MDK's is named by its kind, never by its message, which can hold a path
+    // or an id.
+    #[test]
+    fn an_error_is_named_by_its_kind_alone() {
+        let denied = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/secret");
+        assert_eq!(kind(&AppError::Io(denied())), "permission denied");
+        let home = AccountHomeError::Io(denied());
+        assert_eq!(kind(&AppError::AccountHome(home)), "permission denied");
+        assert_eq!(
+            kind(&AppError::UnknownGroup("secret".into())),
+            "unknown_group"
+        );
     }
 
     // #429. A file past the old 128 MiB limit goes to MDK as the core's private copy, by its path

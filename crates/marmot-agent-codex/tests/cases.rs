@@ -24,11 +24,8 @@ fn feed(messages: &[(Direction, &str)]) -> Vec<AgentEvent> {
         .iter()
         .flat_map(|(direction, message)| translator.feed(*direction, message))
         .collect();
-    assert!(
-        translator.unknown().is_empty(),
-        "{:?}",
-        translator.unknown()
-    );
+    let unknown = translator.take_unknown();
+    assert!(unknown.is_empty(), "{unknown:?}");
     events
 }
 
@@ -436,7 +433,7 @@ fn a_turn_end_the_driver_cannot_read_closes_nothing() {
     translator.feed(Direction::In, started);
     let odd = r#"{"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "t1", "status": "completed", "error": "a string where an object goes"}}}"#;
     assert!(translator.feed(Direction::In, odd).is_empty());
-    assert_eq!(translator.unknown().len(), 1);
+    assert_eq!(translator.take_unknown(), ["turn/completed (unreadable)"]);
 }
 
 const ASKS_IN_A_MESSAGE: &str = r#"{"method": "item/completed", "params": {"threadId": "th1", "turnId": "t1", "item": {"type": "agentMessage", "id": "msg1", "text": "Hello or Hi?", "phase": "final_answer", "questions": [{"title": "Which greeting?", "options": ["Hello", "Hi"]}]}}}"#;

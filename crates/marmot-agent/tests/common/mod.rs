@@ -21,7 +21,7 @@ use marmot_app::{
     AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -466,6 +466,34 @@ impl Running {
         self.task.abort();
         let _ = self.task.await;
     }
+}
+
+/// An agent made with `marmot-agent init`, on MDK's test relay, driving the ACP agent `command`.
+/// Returns its settings and its home.
+pub fn acp_agent(dir: &Path, url: &str, command: &[String]) -> (PathBuf, PathBuf) {
+    let home = dir.join("home");
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let settings = dir.join("settings.toml");
+    std::fs::write(
+        &settings,
+        format!(
+            "home = {home:?}\nrelays = [{url:?}]\nowner = \"{}\"\nwhite_noise = false\n\
+             allow_loopback_relays = true\n\n[acp]\nname = \"stand-in\"\ncommand = {command:?}\n\
+             cwd = {work:?}\n",
+            "ab".repeat(32),
+            home = home.display().to_string(),
+            work = work.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let init = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+        .arg("init")
+        .arg(&settings)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "the agent's identity is made");
+    (settings, home)
 }
 
 /// MDK's test relay, without the limit it puts by default on how many events each connection may

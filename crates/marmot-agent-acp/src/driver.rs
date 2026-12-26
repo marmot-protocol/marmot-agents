@@ -19,19 +19,21 @@
 //! a request for the core to send the file.
 
 use crate::mcp::{self, Call, Named, Owner, Server, Tokens};
+use crate::translate::{REQUESTS, kind_name};
 use crate::{Direction, Translator};
 use agent_client_protocol_schema::v1 as acp;
 use base64::Engine as _;
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MessageId,
-    MidTurn, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile, Sessions,
+    Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
+    Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile,
+    Sessions, Unknown, Unstarted,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, Command};
@@ -157,8 +159,12 @@ pub struct Acp {
     ready: Ready,
     /// The agent has gone.
     gone: bool,
+    /// The driver gave up on it, before it had gone by itself.
+    given_up: bool,
     /// Messages for no chat.
     unrouted: u64,
+    /// The kinds of message the driver does not know, from every chat.
+    unknown: Unknown,
     /// Chats whose turn the driver asked the agent to cancel, until the turn ends. A request the
     /// agent makes meanwhile is answered as cancelled at once.
     cancelling: HashSet<ChatId>,
@@ -192,10 +198,10 @@ impl Acp {
     /// Starts the agent with `command`, its program and arguments, in `cwd`, and greets it. `name`
     /// is the driver's name for the agent, such as `opencode`, which events carry until the agent
     /// names itself.
-    pub async fn start(command: &[String], cwd: &str, name: &str) -> io::Result<Self> {
+    pub async fn start(command: &[String], cwd: &str, name: &str) -> Result<Self, Unstarted> {
         let (program, args) = command
             .split_first()
-            .ok_or_else(|| io::Error::other("no command to start the agent"))?;
+            .ok_or(Unstarted::Program(io::ErrorKind::NotFound))?;
         let mut child = Command::new(program)
             .args(args)
             .current_dir(cwd)
@@ -203,15 +209,19 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(|error| Unstarted::run_in(Path::new(cwd), &error))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(io::Error::other(
-                "the agent has no standard input or output",
-            ));
+            return Err(Unstarted::Io(io::ErrorKind::BrokenPipe));
         };
-        let mut acp = Self::connect(stdout, stdin, cwd, name).await?;
-        acp.child = Some(child);
-        Ok(acp)
+        match Self::connect(stdout, stdin, cwd, name).await {
+            Ok(mut acp) => {
+                acp.child = Some(child);
+                Ok(acp)
+            }
+            Err(Unstarted::Ended(_)) => Err(Unstarted::Ended(exit_status(&mut child).await)),
+            Err(why) => Err(why),
+        }
     }
 
     /// Greets an agent that is already running, over its output and input.
@@ -220,7 +230,7 @@ impl Acp {
         input: impl AsyncWrite + Unpin + Send + 'static,
         cwd: &str,
         name: &str,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Unstarted> {
         let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(output);
         let (writer, mut lines) = tokio::sync::mpsc::unbounded_channel::<Line>();
         let mut input = input;
@@ -272,7 +282,9 @@ impl Acp {
             early: Vec::new(),
             ready: Ready::default(),
             gone: false,
+            given_up: false,
             unrouted: 0,
+            unknown: Unknown::default(),
             cancelling: HashSet::new(),
             busy: HashSet::new(),
             calls: HashMap::new(),
@@ -304,16 +316,16 @@ impl Acp {
             },
         })
         .to_string();
-        acp.write(&hello).await?;
+        (acp.write(&hello).await).map_err(|_| Unstarted::Ended(None))?;
         let deadline = Instant::now() + ENDING;
         let greeting = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let read = tokio::time::timeout(left, acp.reader.next_line()).await;
             let Ok(read) = read else {
-                return Err(io::Error::other("the agent did not reply in time"));
+                return Err(Unstarted::Silent);
             };
             let Some(line) = read? else {
-                return Err(io::Error::other("the agent ended before it replied"));
+                return Err(Unstarted::Ended(None));
             };
             let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             if message["id"] == id && message.get("method").is_none() {
@@ -322,12 +334,7 @@ impl Acp {
         };
         let (line, message) = greeting;
         if let Some(error) = message.get("error") {
-            // The agent's own words can hold a path, and an error may be logged (D-071).
-            let code = error["code"].as_i64().map(|c| format!(" (code {c})"));
-            return Err(io::Error::other(format!(
-                "the agent refused to start{}",
-                code.unwrap_or_default()
-            )));
+            return Err(Unstarted::Refused(error["code"].as_i64()));
         }
         let result = &message["result"];
         acp.version = result["agentInfo"]["version"].as_str().map(String::from);
@@ -700,7 +707,14 @@ impl Acp {
                     self.early.push((s.clone(), line.to_string()));
                     return;
                 }
-                (None, _) => self.unrouted += 1,
+                (None, _) => {
+                    self.unrouted += 1;
+                    // No translator reads it, which would note a kind it does not know.
+                    if method != "session/update" && !REQUESTS.contains(&method) {
+                        let name = kind_name(method, message.get("id").is_some());
+                        self.unknown.saw(&name);
+                    }
+                }
             }
             if let Some(id) = message.get("id") {
                 // A request no person answers: Cursor's to-do list is taken, anything else is
@@ -862,6 +876,9 @@ impl Acp {
         };
         let before = c.translator.session().map(String::from);
         let events = c.translator.feed(direction, text);
+        for kind in c.translator.take_unknown() {
+            self.unknown.saw(&kind);
+        }
         let after = c.translator.session().map(String::from);
         let turn_request = c.translator.turn_request().map(String::from);
         // Cancelling lasts until the turn ends, and until Goose ends a run of its own.
@@ -977,6 +994,14 @@ impl Acp {
     }
 }
 
+/// How an agent that closed its output ended, unless it has not within a moment.
+async fn exit_status(child: &mut Child) -> Option<ExitStatus> {
+    tokio::time::timeout(EXIT_WAIT, child.wait())
+        .await
+        .ok()?
+        .ok()
+}
+
 /// Whether an Antigravity of this version takes a second `session/prompt` into a running turn:
 /// 1.5.28 and after (D-213).
 fn folds_prompts(version: &str) -> bool {
@@ -1087,8 +1112,12 @@ impl Acp {
     /// and each chat closes what it had open. Nothing the agent says later is read, even when the
     /// driver did not start it and cannot stop it.
     fn end(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
+        // One that went by itself is left to end, for its exit code.
+        if !self.gone {
+            self.given_up = true;
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.start_kill();
+            }
         }
         self.writing.abort();
         let nothing: Box<dyn AsyncRead + Unpin + Send> = Box::new(tokio::io::empty());
@@ -1470,6 +1499,21 @@ impl Driver for Acp {
                 return self.ready.pop();
             }
         }
+    }
+
+    async fn exit(&mut self) -> Option<Exit> {
+        if self.given_up {
+            return Some(Exit::GivenUp);
+        }
+        let status = match &mut self.child {
+            Some(child) => exit_status(child).await,
+            None => None,
+        };
+        Some(Exit::Ended(status))
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        self.unknown.take()
     }
 
     fn arrived(&self) -> Option<std::time::Instant> {

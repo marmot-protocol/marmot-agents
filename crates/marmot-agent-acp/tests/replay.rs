@@ -105,12 +105,9 @@ fn replay(path: &Path) -> Vec<AgentEvent> {
         events.extend(made);
     }
     assert_eq!(translator.unreadable(), 0, "{}", path.display());
-    assert!(
-        translator.unknown().is_empty(),
-        "{}: no rule for {:?}",
-        path.display(),
-        translator.unknown()
-    );
+    let unknown = translator.take_unknown();
+    let path = path.display();
+    assert!(unknown.is_empty(), "{path}: no rule for {unknown:?}");
     events
 }
 

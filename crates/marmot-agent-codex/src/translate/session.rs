@@ -20,7 +20,7 @@ impl Translator {
         if let Some(error) = m.error {
             self.starts.retain(|(id, ..)| Some(id) != m.id.as_ref()); // that request starts no turn
 
-            let Some(e) = self.read::<ErrorReply>("an error reply", error.get()) else {
+            let Some(e) = self.read::<ErrorReply>("reply [error]", error.get()) else {
                 return;
             };
             // Numbered like every item the driver names, not by request id, which Codex reuses.
@@ -46,7 +46,7 @@ impl Translator {
         };
         match method.as_deref() {
             Some("model/list") => {
-                let Some(list) = self.read::<ListReply>("a reply", result) else {
+                let Some(list) = self.read::<ListReply>("reply", result) else {
                     return;
                 };
                 self.models = Some(
@@ -59,7 +59,7 @@ impl Translator {
                 self.publish_lists("model/list", result, out);
             }
             Some("collaborationMode/list") => {
-                let Some(list) = self.read::<ListReply>("a reply", result) else {
+                let Some(list) = self.read::<ListReply>("reply", result) else {
                     return;
                 };
                 self.modes = Some(
@@ -77,7 +77,7 @@ impl Translator {
                 self.close_message_questions(State::Done, "Answered by the next message", out);
             }
             Some(started @ ("thread/start" | "thread/resume")) => {
-                let Some(settings) = self.read::<messages::Settings>("a reply", result) else {
+                let Some(settings) = self.read::<messages::Settings>("reply", result) else {
                     return;
                 };
                 if let Some(thread) = &settings.thread {

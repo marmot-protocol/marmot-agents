@@ -54,6 +54,23 @@ pub enum Direction {
     Out,
 }
 
+/// The agent's requests the driver reads.
+pub(crate) const REQUESTS: [&str; 3] = [
+    "session/request_permission",
+    "elicitation/create",
+    "cursor/update_todos",
+];
+
+/// The name of a kind of message the driver does not know, which says whether the agent waits for
+/// a reply.
+pub(crate) fn kind_name(method: &str, request: bool) -> String {
+    if request {
+        format!("{method} (request)")
+    } else {
+        method.into()
+    }
+}
+
 /// A JSON-RPC message, with its parts kept as the text that arrived.
 #[derive(Deserialize)]
 struct Envelope<'a> {
@@ -239,9 +256,10 @@ impl Translator {
         }
     }
 
-    /// What the agent sent that the driver has no rule for, in the order it came.
-    pub fn unknown(&self) -> &[String] {
-        &self.unknown
+    /// The kinds of message the agent sent that the driver has no rule for, in the order they
+    /// came, since the last call.
+    pub fn take_unknown(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unknown)
     }
 
     /// How many messages could not be read: not JSON-RPC, or not the shape ACP gives them.
@@ -400,10 +418,8 @@ impl Translator {
                 .ok()
                 .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            self.unknown.push(format!(
-                "session/update [{}] with {what} content",
-                kind.name()
-            ));
+            self.unknown
+                .push(format!("session/update [{}] ({what})", kind.name()));
             return;
         };
         let item = match message_id {
@@ -1042,18 +1058,13 @@ impl Translator {
         params: Option<&str>,
         out: &mut Vec<AgentEvent>,
     ) {
-        const READ: [&str; 3] = [
-            "session/request_permission",
-            "elicitation/create",
-            "cursor/update_todos",
-        ];
         let Some(params) = params else {
             // Each request the driver reads holds its `params`; one without says nothing, and
             // changes nothing it has seen, such as the plan a to-do list replaces.
-            if READ.contains(&method) {
+            if REQUESTS.contains(&method) {
                 self.unreadable += 1;
             } else {
-                self.unknown.push(format!("{method} (request)"));
+                self.unknown.push(kind_name(method, id.is_some()));
             }
             return;
         };
@@ -1131,7 +1142,9 @@ impl Translator {
                     return;
                 };
                 let ElicitationMode::Form(form) = &p.mode else {
-                    self.unknown.push(format!("{method} (request)"));
+                    let asked: Value = serde_json::from_str(params).unwrap_or_default();
+                    let mode = asked["mode"].as_str().unwrap_or_default();
+                    self.unknown.push(format!("{method} [{mode}]"));
                     return;
                 };
                 let subject = match &form.scope {
@@ -1279,7 +1292,7 @@ impl Translator {
                 );
             }
             "cursor/update_todos" => self.update_todos(method, params, out),
-            _ => self.unknown.push(format!("{method} (request)")),
+            _ => self.unknown.push(kind_name(method, id.is_some())),
         }
     }
 

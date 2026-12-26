@@ -33,8 +33,9 @@
 use crate::translate::DIALOGS;
 use crate::{Direction, Translator};
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MessageId,
-    MidTurn, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile, Sessions,
+    Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
+    Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId,
+    STOP_HEARD, SendFile, Sessions, Unknown, Unstarted,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -75,9 +76,9 @@ const HISTORY_GONE: &str = "Pi could not open this session's history, which may 
 /// How long a Pi that was asked to stop has before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// How long a starting Pi has to answer what the session item shows. Pi 1.6.0 reads its standard
-/// input only once its extensions' start-up handlers have finished, so one that waits for an
-/// answer would never let it answer.
+/// How long Pi has to say its version, and a starting Pi to answer what the session item shows. Pi
+/// 1.6.0 reads its standard input only once its extensions' start-up handlers have finished, so one
+/// that waits for an answer would never let it answer.
 pub const STARTUP_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long a request waits for its record to be written to a chat's Pi, unless set.
@@ -188,16 +189,6 @@ enum Resume {
     Create,
 }
 
-/// Why a Pi did not start.
-#[derive(PartialEq)]
-enum Unstarted {
-    /// It exited, as Pi does when the session asked for has no file.
-    Exited,
-    /// Anything else: it could not be run, asked a question before it was ready, was too slow,
-    /// or came up in another session.
-    Failed,
-}
-
 /// A record to write to a Pi, by when, and who waits to hear what came of it.
 struct Write {
     bytes: Vec<u8>,
@@ -224,6 +215,18 @@ struct Process {
     child: Option<Child>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
+}
+
+impl Process {
+    /// How a Pi that closed its output ended. One that has not within a moment is stopped, as it
+    /// is dropped.
+    async fn ended(mut self) -> Option<ExitStatus> {
+        let child = self.child.as_mut()?;
+        tokio::time::timeout(EXIT_WAIT, child.wait())
+            .await
+            .ok()?
+            .ok()
+    }
 }
 
 /// Stops Pi: its standard input closes, and the program gets SIGTERM, then SIGKILL if it has not
@@ -282,6 +285,8 @@ struct Chat {
     opening: bool,
     /// The starting Pi asked a question.
     asked_at_start: bool,
+    /// The starting Pi closed its output: the request that started it reads how it ended.
+    ended_at_start: Option<Process>,
     /// The folder the chat's Pi was started in, when the chat chose one (D-101).
     folder: Option<PathBuf>,
 }
@@ -337,11 +342,16 @@ pub struct Pi {
     next_id: u64,
     /// How long a request waits for its record to be written.
     patience: Duration,
+    /// The kinds of record the driver does not know, from every chat.
+    unknown: Unknown,
+    /// What the core's log is to say of a chat's Pi that went or did not start ([`Pi::tell`]).
+    notes: mpsc::UnboundedReceiver<Note>,
+    noting: mpsc::UnboundedSender<Note>,
 }
 
 impl Pi {
     /// Asks Pi its version, which RPC does not say, and is ready to start a Pi for each chat.
-    pub async fn start(setup: Setup) -> io::Result<Self> {
+    pub async fn start(setup: Setup) -> Result<Self, Unstarted> {
         let mut command = Command::new(&setup.program);
         command
             .args(&setup.args)
@@ -350,9 +360,11 @@ impl Pi {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let output = command.output().await?;
+        let output = tokio::time::timeout(STARTUP_LIMIT, command.output()).await;
+        let output = output.map_err(|_| Unstarted::Silent)?;
+        let output = output.map_err(|error| Unstarted::run_in(&setup.cwd, &error))?;
         if !output.status.success() {
-            return Err(io::Error::other("pi --version failed"));
+            return Err(Unstarted::Ended(Some(output.status)));
         }
         let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
         // A folder of the driver's own, which only its user can open, holds the extension.
@@ -363,9 +375,10 @@ impl Pi {
         let held = match std::fs::read_to_string(&setup.held) {
             Ok(text) => text.lines().map(String::from).collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => HashSet::new(),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         let (sender, lines) = mpsc::unbounded_channel();
+        let (noting, notes) = mpsc::unbounded_channel();
         Ok(Self {
             setup,
             version: (!version.is_empty()).then_some(version),
@@ -383,6 +396,9 @@ impl Pi {
             extension,
             next_id: 1,
             patience: PATIENCE,
+            unknown: Unknown::default(),
+            notes,
+            noting,
         })
     }
 
@@ -448,9 +464,12 @@ impl Pi {
             };
             command.args([flag, session]);
         }
-        let mut child = command.spawn().map_err(|_| Unstarted::Failed)?;
+        let mut child = command.spawn().map_err(|error| {
+            let folder = folder.unwrap_or(&self.setup.cwd);
+            Unstarted::run_in(folder, &error)
+        })?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(Unstarted::Failed);
+            return Err(Unstarted::Io(io::ErrorKind::BrokenPipe));
         };
         let version = self.version.clone();
         let c = self.chats.entry(chat.clone()).or_default();
@@ -495,12 +514,16 @@ impl Pi {
         c.asked_at_start = false;
         c.folder = folder.map(Path::to_path_buf);
         let opened = tokio::time::timeout(STARTUP_LIMIT, self.open(chat, session)).await;
-        let opened = opened.unwrap_or(Err(Unstarted::Failed));
-        if opened.is_err() {
-            self.stopped(chat);
-        }
+        let opened = opened.unwrap_or(Err(Unstarted::Silent));
+        let process = opened.err().and_then(|_| self.stopped(chat));
         let c = self.chats.get_mut(chat).expect("a chat");
         c.opening = false;
+        let process = process.or(c.ended_at_start.take());
+        if opened == Err(Unstarted::Ended(None))
+            && let Some(process) = process
+        {
+            return Err(Unstarted::Ended(process.ended().await));
+        }
         opened?;
         let now = c.translator.session().map(String::from).expect("checked");
         if resume == Resume::Open && session.is_some() {
@@ -531,7 +554,7 @@ impl Pi {
                 let state: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
                 let now = state["data"]["sessionId"].as_str();
                 if now.is_none() || wanted.is_some_and(|w| now != Some(w)) {
-                    return Err(Unstarted::Failed);
+                    return Err(Unstarted::Session);
                 }
             }
             self.feed(chat, Direction::In, &response, Vec::new());
@@ -548,23 +571,23 @@ impl Pi {
     ) -> Result<String, Unstarted> {
         let text = record.to_string();
         let written = self.send(chat, Some((id, Waiting::Reply)), &text);
-        let written = written.map_err(|_| Unstarted::Failed)?;
+        let written = written.map_err(|_| Unstarted::Ended(None))?;
         match written.await.unwrap_or(Written::Failed) {
             Written::Yes => {}
-            Written::Failed => return Err(Unstarted::Exited),
-            Written::Stalled => return Err(Unstarted::Failed),
+            Written::Failed => return Err(Unstarted::Ended(None)),
+            Written::Stalled => return Err(Unstarted::Silent),
         }
         self.feed(chat, Direction::Out, &text, Vec::new());
         loop {
             let c = self.chats.get_mut(chat).expect("a chat that was sent to");
             if c.asked_at_start {
-                return Err(Unstarted::Failed);
+                return Err(Unstarted::Asked);
             }
             if let Some(response) = c.responses.remove(id) {
                 return Ok(response);
             }
             if c.process.is_none() {
-                return Err(Unstarted::Exited);
+                return Err(Unstarted::Ended(None));
             }
             self.read().await;
         }
@@ -647,6 +670,7 @@ impl Pi {
         }
         if written == Written::Stalled {
             self.stopped(chat); // Pi stopped reading
+            self.tell(std::future::ready(Note::Went(Exit::GivenUp)));
         }
         Err(Refusal::new(Reason::Failed))
     }
@@ -701,7 +725,14 @@ impl Pi {
             return; // from a Pi the chat has let go
         }
         let Some(text) = line.text else {
-            self.stopped(&chat);
+            let opening = c.opening;
+            let process = self.stopped(&chat);
+            if opening {
+                let c = self.chats.get_mut(&chat).expect("a chat");
+                c.ended_at_start = process;
+            } else if let Some(process) = process {
+                self.tell(async { Note::Went(Exit::Ended(process.ended().await)) });
+            }
             return;
         };
         let record: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -792,6 +823,9 @@ impl Pi {
     fn feed(&mut self, chat: &ChatId, direction: Direction, text: &str, settles: Vec<RequestId>) {
         let c = self.chats.get_mut(chat).expect("a chat that was fed");
         let events = c.translator.feed(direction, text);
+        for kind in c.translator.take_unknown() {
+            self.unknown.saw(&kind);
+        }
         if let Some(session) = c.translator.session() {
             self.owners.insert(session.to_string(), chat.clone());
         }
@@ -903,12 +937,10 @@ impl Pi {
     /// error the driver makes settles it; so does a prompt Pi had not yet taken. The events the
     /// driver makes here settle nothing else. The chat keeps its session, and the next prompt
     /// resumes it in a new Pi. A Pi that stops while it starts leaves its controls to the request
-    /// that started it, which is refused.
-    fn stopped(&mut self, chat: &ChatId) {
+    /// that started it, which is refused. The Pi is given back, and is stopped as it is dropped.
+    fn stopped(&mut self, chat: &ChatId) -> Option<Process> {
         let c = self.chats.get_mut(chat).expect("a chat");
-        if c.process.take().is_none() {
-            return;
-        }
+        let process = c.process.take()?;
         // The tool that asked has gone with its Pi: nothing waits for how its file went.
         self.files.retain(|_, call| call.chat != *chat);
         let c = self.chats.get_mut(chat).expect("a chat");
@@ -930,6 +962,26 @@ impl Pi {
         if let Some(error) = error {
             self.ready_event(chat, error, failed);
         }
+        Some(process)
+    }
+
+    /// Has the core say in its log that a chat's Pi went or did not start, once `note` is known
+    /// and a moment has passed: a stop of the agent's service ends every Pi too, and the core has
+    /// heard of it by then.
+    fn tell(&self, note: impl Future<Output = Note> + Send + 'static) {
+        let noting = self.noting.clone();
+        tokio::spawn(async move {
+            let note = note.await;
+            tokio::time::sleep(STOP_HEARD).await;
+            let _ = noting.send(note);
+        });
+    }
+
+    /// A chat's Pi did not start, which the log says with the reason: what the request that needed
+    /// it is refused with.
+    fn not_started(&self, why: Unstarted) -> Refusal {
+        self.tell(std::future::ready(Note::Unstarted(why)));
+        Refusal::new(Reason::Failed)
     }
 
     /// The chat a session belongs to, among the chats that have it now.
@@ -956,30 +1008,28 @@ impl Pi {
                 Some(w) if current.as_deref() == Some(w) => return Ok(()),
                 Some(_) if c.translator.running() => return Err(Refusal::new(Reason::Busy)),
                 // Pi holds one session: the one asked for is resumed in a new Pi.
-                Some(_) => self.stopped(chat),
+                Some(_) => drop(self.stopped(chat)),
             }
         }
         let Some(resume) = wanted.map(String::from).or(current) else {
             return (self.spawn(chat, None, Resume::Open, folder).await)
-                .map_err(|_| Refusal::new(Reason::Failed));
+                .map_err(|why| self.not_started(why));
         };
         // Pi writes a session's file only once it holds a message. A session that never did, such
         // as a new one the core restarted after, is made again, empty, with its id. One known to
         // have held a message, even before a restart, is not: its history is gone, and the chat
         // is told.
         let mut started = self.spawn(chat, Some(&resume), Resume::Open, folder).await;
-        if started == Err(Unstarted::Exited) {
+        if let Err(why @ Unstarted::Ended(_)) = started {
             if self.held.contains(&resume) {
                 return Err(Refusal {
-                    reason: Reason::Failed,
                     detail: Some(HISTORY_GONE.into()),
-                    unanswered: false,
-                    ended: false,
+                    ..self.not_started(why)
                 });
             }
             started = (self.spawn(chat, Some(&resume), Resume::Create, folder)).await;
         }
-        started.map_err(|_| Refusal::new(Reason::Failed))
+        started.map_err(|why| self.not_started(why))
     }
 
     /// Sends a control that settles once its effect shows. The effect waits only once the control
@@ -1208,7 +1258,7 @@ impl Driver for Pi {
                         let c = self.chats.get_mut(&chat).expect("a chat");
                         c.unsettled(&request);
                     }
-                    return started.map_err(|_| Refusal::new(Reason::Failed));
+                    return started.map_err(|why| self.not_started(why));
                 }
                 // An extension can ask the chat before Pi switches sessions, and the answer can
                 // come only once this request has returned: Pi's response is read later. A
@@ -1264,6 +1314,12 @@ impl Driver for Pi {
             }
             self.read().await;
         }
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        let mut notes = self.unknown.take();
+        notes.extend(std::iter::from_fn(|| self.notes.try_recv().ok()));
+        notes
     }
 
     fn arrived(&self) -> Option<std::time::Instant> {

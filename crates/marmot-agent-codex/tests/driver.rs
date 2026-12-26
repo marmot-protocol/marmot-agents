@@ -4,8 +4,8 @@
 
 use marmot_agent_codex::{Codex, Sandbox, Setup};
 use marmot_agent_driver::{
-    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Given, Output, Person, Prompt,
-    Reason, Refusal,
+    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, Given, Note, Output, Person,
+    Prompt, Reason, Refusal, Unstarted,
 };
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
@@ -1276,7 +1276,103 @@ async fn a_codex_that_never_replies_fails_to_start_in_time() {
         .err()
         .expect("start-up failed");
     assert!(began.elapsed() >= std::time::Duration::from_secs(60));
-    assert!(error.to_string().contains("in time"), "{error}");
+    assert_eq!(error, Unstarted::Silent);
+}
+
+/// A stand-in for the `codex` program: a shell script, in a folder that goes with the first value.
+/// The shell writes it, since a test beside this one that starts a program while this one has the
+/// file open for writing would keep it from being run.
+fn program(script: &str) -> (tempfile::TempDir, String) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("codex").display().to_string();
+    let write = "printf '#!/bin/sh\n%s\n' \"$2\" > \"$1\" && chmod +x \"$1\"";
+    let written = std::process::Command::new("sh")
+        .args(["-c", write, "sh", &path, script])
+        .status();
+    assert!(written.unwrap().success());
+    (folder, path)
+}
+
+/// How a program that ended with this exit code ended.
+fn exited(code: i32) -> Option<std::process::ExitStatus> {
+    use std::os::unix::process::ExitStatusExt;
+    Some(std::process::ExitStatus::from_raw(code << 8))
+}
+
+/// A Codex that ends says how, by its exit code, also when it ends while it is asked something:
+/// the driver did not end it (D-228).
+#[tokio::test]
+async fn a_codex_that_ends_during_a_request_gives_its_exit_code() {
+    let greets = "read hello\n\
+         id=$(printf %s \"$hello\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n\
+         printf '{\"id\":%s,\"result\":{\"userAgent\":\"codex_cli_rs/0.171.0\"}}\\n' \"$id\"\n\
+         read greeted\nread asked\nexit 3";
+    let (_folder, program) = program(greets);
+    let started = Codex::start(&program, Setup::new("/w")).await;
+    let mut codex = started.expect("a greeting");
+    let refused = codex.prompt(prompt("m-1", "hello")).await;
+    assert_eq!(refused.unwrap_err().reason, Reason::Failed);
+    while codex.next_event().await.is_some() {}
+    assert_eq!(codex.exit().await, Some(Exit::Ended(exited(3))));
+}
+
+/// A Codex that is not there, and one that ends before it answers, say so (D-228).
+#[tokio::test]
+async fn a_codex_that_does_not_start_says_why() {
+    let (folder, program) = program("exit 4");
+    let ended = Codex::start(&program, Setup::new("/w")).await;
+    assert_eq!(ended.err(), Some(Unstarted::Ended(exited(4))));
+    let missing = folder.path().join("missing").display().to_string();
+    let missing = Codex::start(&missing, Setup::new("/w")).await;
+    let why = Unstarted::Program(std::io::ErrorKind::NotFound);
+    assert_eq!(missing.err(), Some(why));
+}
+
+/// A Codex that never answers is given up, and that is what the log says of it: not that it ended
+/// (D-066, D-228).
+#[tokio::test]
+async fn a_codex_that_never_answers_is_given_up() {
+    let (mut codex, fake) = connect().await;
+    codex.set_patience(std::time::Duration::from_millis(200));
+    let refused = codex.prompt(prompt("m-1", "hello")).await;
+    assert_eq!(refused.unwrap_err().reason, Reason::Failed);
+    while codex.next_event().await.is_some() {}
+    assert_eq!(codex.exit().await, Some(Exit::GivenUp));
+    drop(fake);
+}
+
+/// Every kind of message the driver does not know is noted for the log once: a method, an item's
+/// type, a shape it cannot read, and a method that reports on no chat. One it knows is not, though
+/// no chat takes it (D-228).
+#[tokio::test]
+async fn each_unknown_kind_of_message_is_noted_once() {
+    let (mut codex, mut fake) = running().await;
+    let of_turn = json!({"threadId": "th1", "turnId": "t1", "item": {"type": "mood", "id": "i1"}});
+    for _ in 0..2 {
+        for message in [
+            json!({"method": "thread/mood", "params": {"threadId": "th1"}}),
+            json!({"method": "item/started", "params": of_turn}),
+            json!({"method": "turn/plan/updated", "params": {"threadId": "th1", "plan": 7}}),
+            json!({"method": "configMood", "params": {}}),
+            json!({"method": "account/updated", "params": {}}),
+            json!({"method": "warning", "params": {"message": "for no chat"}}),
+        ] {
+            fake.say(message).await;
+        }
+    }
+    fake.say(turn("turn/completed", "completed")).await;
+    until(&mut codex, is_turn(State::Done)).await;
+    let named = |kind: &str| Note::Unknown(Some(kind.into()));
+    assert_eq!(
+        codex.notes(),
+        [
+            named("thread/mood"),
+            named("item/started [mood]"),
+            named("turn/plan/updated (unreadable)"),
+            named("configMood"),
+        ]
+    );
+    assert_eq!(codex.notes(), [], "each is noted once");
 }
 
 // -- subagents (D-117)

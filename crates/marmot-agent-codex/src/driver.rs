@@ -42,15 +42,16 @@ use crate::{
     model_list, tool_reply,
 };
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MessageId,
-    MidTurn, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile, Sessions,
+    Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
+    Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile,
+    Sessions, Unknown, Unstarted,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, Command};
@@ -299,12 +300,16 @@ pub struct Codex {
     calls: HashMap<String, (ChatId, Option<String>, Value)>,
     /// Codex has gone.
     gone: bool,
+    /// The driver gave up on it, before it had gone by itself.
+    given_up: bool,
     /// How long a request waits for Codex (D-066).
     patience: Duration,
     /// When the core's request being handled gives up on Codex.
     deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
+    /// The kinds of message the driver does not know, from every chat.
+    unknown: Unknown,
     /// Executable used to spawn isolated one-shot `codex exec` title calls (`None` in `connect`).
     program: Option<String>,
     /// Optional override for the source `CODEX_HOME` checked before spawning (tests only).
@@ -337,23 +342,27 @@ impl Drop for Codex {
 impl Codex {
     /// Starts `codex app-server` from `program`, with Codex's own settings for subagents, and
     /// greets it.
-    pub async fn start(program: &str, setup: Setup) -> io::Result<Self> {
+    pub async fn start(program: &str, setup: Setup) -> Result<Self, Unstarted> {
         let mut child = Command::new(program)
             .args(["app-server"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(|error| Unstarted::Program(error.kind()))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(io::Error::other(
-                "codex app-server has no standard input or output",
-            ));
+            return Err(Unstarted::Io(io::ErrorKind::BrokenPipe));
         };
-        let mut codex = Self::connect(stdout, stdin, setup).await?;
-        codex.child = Some(child);
-        codex.program = Some(program.to_string());
-        Ok(codex)
+        match Self::connect(stdout, stdin, setup).await {
+            Ok(mut codex) => {
+                codex.child = Some(child);
+                codex.program = Some(program.to_string());
+                Ok(codex)
+            }
+            Err(Unstarted::Ended(_)) => Err(Unstarted::Ended(exit_status(&mut child).await)),
+            Err(why) => Err(why),
+        }
     }
 
     /// Sets the executable and source `CODEX_HOME` used for isolated `codex exec` naming (tests).
@@ -368,7 +377,7 @@ impl Codex {
         output: impl AsyncRead + Unpin + Send + 'static,
         input: impl AsyncWrite + Unpin + Send + 'static,
         setup: Setup,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Unstarted> {
         let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(output);
         let (title_tx, title_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut codex = Self {
@@ -396,9 +405,11 @@ impl Codex {
             ready: Ready::default(),
             calls: HashMap::new(),
             gone: false,
+            given_up: false,
             patience: PATIENCE,
             deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
+            unknown: Unknown::default(),
             program: None,
             title_source_home: None,
             title_model: None,
@@ -412,16 +423,16 @@ impl Codex {
         };
         let id = codex.id();
         codex.queue(&initialize(id), None);
-        codex.flush().await?;
+        (codex.flush().await).map_err(|_| Unstarted::Ended(None))?;
         // A Codex that never replies fails start-up, so the program can end and be started again.
         let deadline = tokio::time::Instant::now() + PATIENCE;
         let reply = loop {
             let read = tokio::time::timeout_at(deadline, codex.reader.next_line()).await;
             let Ok(line) = read else {
-                return Err(io::Error::other("codex app-server did not reply in time"));
+                return Err(Unstarted::Silent);
             };
             let Some(line) = line? else {
-                return Err(io::Error::other("codex app-server ended before it replied"));
+                return Err(Unstarted::Ended(None));
             };
             let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             if message["id"] == id && message.get("method").is_none() {
@@ -429,12 +440,7 @@ impl Codex {
             }
         };
         if let Some(error) = reply.get("error") {
-            // Codex's own words can hold a path, and an error may be logged (D-071): only its code.
-            let code = error["code"].as_i64().map(|c| format!(" (code {c})"));
-            return Err(io::Error::other(format!(
-                "codex app-server refused to start{}",
-                code.unwrap_or_default()
-            )));
+            return Err(Unstarted::Refused(error["code"].as_i64()));
         }
         // "codex_cli_rs/0.169.0 (…)": the version is the word after the first slash.
         codex.version = (reply["result"]["userAgent"].as_str())
@@ -442,7 +448,7 @@ impl Codex {
             .and_then(|name| name.split_once('/'))
             .map(|(_, version)| version.to_string());
         codex.queue(&initialized(), None);
-        codex.flush().await?;
+        (codex.flush().await).map_err(|_| Unstarted::Ended(None))?;
         Ok(codex)
     }
 
@@ -640,6 +646,7 @@ impl Codex {
     /// written to it or read from it, and each chat closes what it had open. Nothing Codex says
     /// later is read, even when the driver did not start it and cannot stop it.
     fn give_up(&mut self) {
+        self.given_up = true;
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
@@ -705,6 +712,13 @@ impl Codex {
                 // Codex waits for a reply to its request, so one for no chat is refused.
                 None => {
                     self.unrouted += 1;
+                    if thread.is_none() {
+                        // It reports on no chat, so no chat's translator reads it: one of its own
+                        // says whether its kind is known.
+                        let mut translator = Translator::new();
+                        translator.feed(Direction::In, line);
+                        self.note_unknown(translator.take_unknown());
+                    }
                     if request {
                         self.refuse_unrouted(&message["id"], thread);
                     }
@@ -1201,6 +1215,7 @@ impl Codex {
         let before = translator.session().map(String::from);
         let turn = translator.turn().map(String::from);
         let events = translator.feed(direction, text);
+        let unknown = translator.take_unknown();
         let after = translator.session().map(String::from);
         let started = (translator.turn())
             .filter(|t| turn.as_deref() != Some(*t))
@@ -1215,6 +1230,7 @@ impl Codex {
         let reported = named.is_some();
         let ended = named.or_else(|| turn.filter(|t| translator.turn() != Some(t.as_str())));
         let replies = translator.take_replies();
+        self.note_unknown(unknown);
         if before != after && who.is_none() {
             if let Some(old) = before {
                 self.threads.remove(&old);
@@ -1261,6 +1277,13 @@ impl Codex {
                 settles: Vec::new(),
             };
             self.queue(&reply, Some(then));
+        }
+    }
+
+    /// Keeps the kinds of message a translator did not know, each once, for the core's log.
+    fn note_unknown(&mut self, kinds: Vec<String>) {
+        for kind in kinds {
+            self.unknown.saw(&kind);
         }
     }
 
@@ -1517,6 +1540,14 @@ impl Codex {
         self.calls.clear(); // a reply has nobody to go to
         self.unwritten.clear(); // never written: nothing follows from them
     }
+}
+
+/// How a Codex that closed its output ended, unless it has not within a moment.
+async fn exit_status(child: &mut Child) -> Option<ExitStatus> {
+    tokio::time::timeout(EXIT_WAIT, child.wait())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// The thread a message from Codex names, if it names one.
@@ -2105,6 +2136,21 @@ impl Driver for Codex {
                 return self.ready.pop();
             }
         }
+    }
+
+    async fn exit(&mut self) -> Option<Exit> {
+        if self.given_up {
+            return Some(Exit::GivenUp);
+        }
+        let status = match &mut self.child {
+            Some(child) => exit_status(child).await,
+            None => None,
+        };
+        Some(Exit::Ended(status))
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        self.unknown.take()
     }
 
     fn arrived(&self) -> Option<std::time::Instant> {

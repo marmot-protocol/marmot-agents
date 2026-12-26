@@ -2946,6 +2946,7 @@ dependencies = [
  "marmot-agent-events",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

@@ -17,7 +17,7 @@ use marmot_agent::PubKey;
 use marmot_agent::config::Config;
 use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
-use marmot_agent::run::{Core, Prepared, Store, serve};
+use marmot_agent::run::{Core, Prepared, Store, serve, start_harness};
 use marmot_agent::socket::Endpoint;
 use marmot_agent::stop::Stop;
 use marmot_agent_acp::Acp;
@@ -61,8 +61,14 @@ fn main() -> ExitCode {
         .enable_all()
         .thread_stack_size(4 * 1024 * 1024)
         .build();
-    let Ok(runtime) = runtime else {
-        return fail("the async runtime could not start");
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return fail(&format!(
+                "the async runtime could not start ({})",
+                error.kind()
+            ));
+        }
     };
     let outcome = match command.as_str() {
         "init" => runtime.block_on(init(&config)),
@@ -74,7 +80,7 @@ fn main() -> ExitCode {
             };
             let ran = runtime.block_on(run(&config, &stop));
             // Why it failed is said first: the program may end with its runtime.
-            if let Err(why) = &ran {
+            if let Err(Some(why)) = &ran {
                 let _ = fail(why);
             }
             let status = u8::from(ran.is_err());
@@ -129,10 +135,8 @@ async fn init(config: &Config) -> Result<(), String> {
         publish_initial_key_package: true,
         ..AccountSetupRequest::default()
     };
-    let made = runtime
-        .create_identity(setup)
-        .await
-        .map_err(|_| "the identity could not be made")?;
+    let made = (runtime.create_identity(setup).await)
+        .map_err(|error| format!("the identity could not be made ({})", marmot::kind(&error)))?;
     runtime.shutdown().await;
     // The agent's own public key, for its owner to invite it.
     println!("{}", made.account.account_id_hex);
@@ -161,8 +165,8 @@ async fn groups(config: &Config) -> Result<(), String> {
 
 /// Runs the agent until it is asked to stop or its harness ends. A stop ends start-up too, so an
 /// MDK or a harness that is slow to start is not waited for, and it ends MDK in the time it has
-/// left (D-220).
-async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
+/// left (D-220). An error says why, or nothing when the log has said it already.
+async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
     let (home, app, runtime) = marmot::open(config)?;
     let account = marmot::identity(&home)?;
     // Subscribe before starting, so what MDK delivers while it starts is not missed, and before
@@ -176,7 +180,10 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
             .await;
         return Ok(());
     };
-    started.map_err(|_| "MDK could not start the account")?;
+    started.map_err(|error| {
+        let kind = marmot::kind(&error);
+        format!("MDK could not start the account ({kind})")
+    })?;
     let marmot = Marmot {
         runtime: runtime.clone(),
         app,
@@ -184,13 +191,11 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
         agent: PubKey(account.account_id_hex),
         faults: Default::default(),
     };
-    // A harness stopped while it starts is killed: each driver's child is killed when dropped.
     let ran = match (&config.codex, &config.acp, config.pi_setup()) {
         (Some(codex), _, _) => {
             let setup = config.setup().map_err(|e| e.to_string())?;
-            match (stop.unless_asked(Codex::start(&codex.program, setup))).await {
+            match start_harness(stop, "Codex", Codex::start(&codex.program, setup)).await? {
                 Some(driver) => {
-                    let driver = driver.map_err(|_| "Codex could not be started")?;
                     let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
                     ready();
                     core.run(live, stop.asked()).await
@@ -205,11 +210,10 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
                 if acp.send_files {
                     driver.serve_files().await?;
                 }
-                Ok::<_, std::io::Error>(driver)
+                Ok(driver)
             };
-            match stop.unless_asked(starting).await {
+            match start_harness(stop, "the ACP agent", starting).await? {
                 Some(driver) => {
-                    let driver = driver.map_err(|_| "the ACP agent could not be started")?;
                     let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
                     ready();
                     core.run(live, stop.asked()).await
@@ -217,9 +221,8 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
                 None => Ok(()),
             }
         }
-        (None, None, Some(setup)) => match stop.unless_asked(Pi::start(setup)).await {
+        (None, None, Some(setup)) => match start_harness(stop, "Pi", Pi::start(setup)).await? {
             Some(driver) => {
-                let driver = driver.map_err(|_| "Pi could not be started")?;
                 let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
                 ready();
                 core.run(live, stop.asked()).await
@@ -233,9 +236,8 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
             // matching the built-in drivers (#284).
             Prepared::load(config, Store::new(&config.home))?;
             let endpoint = Endpoint::in_home(&config.home);
-            let (listener, token) = endpoint
-                .listen()
-                .map_err(|_| "the socket could not be opened")?;
+            let (listener, token) = (endpoint.listen())
+                .map_err(|error| format!("the socket could not be opened ({})", error.kind()))?;
             // A connector can connect from now on: the core is ready, whether or not one has.
             ready();
             let stop = stop.asked();
@@ -244,7 +246,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
     };
     stop.shut_down(async move { runtime.shutdown().await })
         .await;
-    ran
+    ran.map_err(|_said| None)
 }
 
 /// Tells the service manager, if there is one, that the store is open and the driver started

@@ -158,6 +158,11 @@ impl<S: Future<Output = Instant> + Unpin> Stopping<S> {
         *self.at.insert(at)
     }
 
+    /// How long ago the stop was asked for, once the core has seen that it was.
+    pub(crate) fn since(&self) -> Option<Duration> {
+        self.at.map(|at| at.elapsed())
+    }
+
     /// Whether the stop has been asked for by now.
     pub(crate) async fn is_asked(&mut self) -> bool {
         at_once(self.asked()).await.is_some()

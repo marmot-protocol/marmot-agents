@@ -77,11 +77,11 @@ fn replay(path: &Path) -> Vec<AgentEvent> {
     assert_eq!(translator.unreadable(), 0, "{}", path.display());
     // Each recording is one chat: every message is for the session it follows.
     assert_eq!(translator.other_threads(), 0, "{}", path.display());
+    let unknown = translator.take_unknown();
     assert!(
-        translator.unknown().is_empty(),
-        "{}: no rule for {:?}",
-        path.display(),
-        translator.unknown()
+        unknown.is_empty(),
+        "{}: no rule for {unknown:?}",
+        path.display()
     );
     events
 }

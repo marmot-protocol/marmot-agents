@@ -330,8 +330,7 @@ impl Translator {
         // Two questions with one id could not be answered apart. The request is refused, as one
         // the driver cannot show (`codex_sent`).
         let Ok(question) = Question::new(AnswerVia::Request, subject, asked) else {
-            self.unknown
-                .push("a question with two questions of one id".into());
+            self.unknown.push("question (repeated_id)".into());
             return;
         };
         if let Some(id) = id {
@@ -370,7 +369,7 @@ impl Translator {
                 let Some(prev) = self.open_event(&item) else {
                     return;
                 };
-                let Some(reply) = self.read::<ApprovalReply>("a reply", result) else {
+                let Some(reply) = self.read::<ApprovalReply>("reply", result) else {
                     return;
                 };
                 let (decision, chosen) = match replied_by {
@@ -435,7 +434,7 @@ impl Translator {
                 let Body::Question(question) = prev.body().clone() else {
                     return;
                 };
-                let Some(reply) = self.read::<QuestionReply>("a reply", result) else {
+                let Some(reply) = self.read::<QuestionReply>("reply", result) else {
                     return;
                 };
                 let answers = answered(question.questions(), reply);
