@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "state": "red",
-  "updated_at": "2026-12-26T15:36:13Z",
-  "reason": "could not cleanly auto-revert culprit bb0ab1677 for `CI / Rust tests (core)` (revert_conflict)",
-  "run_url": "https://github.com/marmot-protocol/marmot-agents/actions/runs/51959236705/attempts/2"
+  "state": "green",
+  "updated_at": "2026-12-26T15:46:29Z",
+  "reason": "canary verified 2123bdb5c",
+  "run_url": "https://github.com/marmot-protocol/marmot-agents/actions/runs/51967033744/attempts/1"
 }
