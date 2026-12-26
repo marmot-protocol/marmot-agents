@@ -17,10 +17,12 @@ use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::socket::{Endpoint, PROTOCOL};
 use marmot_agent::stop::{LIMIT, Stop, leave};
 use marmot_agent_events::State;
+use marmot_agent_events::body::Body;
 use marmot_app::{
     AccountSetupRequest, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -750,26 +752,34 @@ async fn moved_over_and_first_start(ends: Ends) {
             Err(_) => prompts.lock().unwrap().clone(),
         }
     };
-    let answered = |text: &str| {
+    // How many turns the person has seen the agent finish. One that a stop cuts short is not.
+    let finished = || {
         let query = AppMessageQuery {
             group_id_hex: Some(group_hex.clone()),
-            kinds: Some(vec![9]),
-            limit: Some(100),
+            kinds: Some(vec![ITEM_KIND, EDIT_KIND]),
+            limit: Some(500),
         };
         let said = person_runtime.messages_with_query(&person, query).unwrap();
-        let answer = format!("ok: {text}");
-        (said.iter()).any(|m| m.sender == agent && m.plaintext == answer)
+        let done: HashSet<_> = (said.iter())
+            .filter(|m| m.sender == agent)
+            .filter_map(|m| read_item(m.kind, &m.plaintext, &m.tags))
+            .filter(|read| matches!(read.item.event.body(), Body::Turn(_)))
+            .filter(|read| read.item.event.header().state == State::Done)
+            .map(|read| read.item.event.header().item.clone())
+            .collect();
+        done.len()
     };
     let run_until_handed = async |text: &str| {
+        let before = finished();
         let core = start_core(dir);
         let connector = match ends {
             Ends::HarnessFails => None,
             Ends::NoConnector => Some(connect(&home, prompts.clone()).await),
         };
         within(60, || handed().iter().any(|t| t == text).then_some(())).await;
-        // Once the person has the answer, the turn is over. The scripted connector gives none.
+        // The scripted connector finishes no turn.
         if ends == Ends::HarnessFails && !holds.exists() {
-            within(60, || answered(text).then_some(())).await;
+            within(60, || (finished() > before).then_some(())).await;
         }
         stop_core(core).await;
         if let Some(connector) = connector {
@@ -786,6 +796,13 @@ async fn moved_over_and_first_start(ends: Ends) {
     say("last").await;
     run_until_handed("last").await;
     assert_eq!(handed(), ["new", "later", "last"]);
+    if ends == Ends::HarnessFails {
+        assert_eq!(
+            finished(),
+            2,
+            "all but the turn on \"new\", which was cut short"
+        );
+    }
     person_runtime.shutdown().await;
 }
 
