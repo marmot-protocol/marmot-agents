@@ -277,6 +277,18 @@ const ENTRY_SETTINGS: [string, string, string, boolean][] = [
 ];
 const ENTRY_FIELDS = new Set(ENTRY_SETTINGS.map(([field]) => field));
 
+/** Why OpenClaw calls its hook `session_end` when the conversation goes on. */
+const GOES_ON = new Set<unknown>(["compaction", "shutdown", "restart"]);
+
+/**
+ * Whether a `session_end` says that a conversation is over. OpenClaw also calls the hook when it stops, when it shortens a
+ * long conversation, and when somebody starts another session from this one.
+ */
+export function endsSession(event: unknown): boolean {
+  const { reason, sessionKey, nextSessionKey } = object(event);
+  return !GOES_ON.has(reason) && (!truthy(nextSessionKey) || nextSessionKey === sessionKey);
+}
+
 const HOOKS_NOT_SENT = new Map<unknown, string>([
   ["session_start", "a session started, which the next run also says"],
   ["before_reset", "the conversation that is about to be dropped"],
@@ -355,8 +367,17 @@ export class Translator {
   private turnBody: Json = {};
   /** The open turn was opened by the driver, not reported by OpenClaw. */
   private driverTurn = false;
+  /** The run whose end is also the open turn's, if the plugin names runs. */
+  private turnRun: string | null = null;
   /** The last turn, if it failed: its error text arrives after it. */
   private failedTurn: string | null = null;
+  /**
+   * OpenClaw has taken up a turn that no message started, such as the next one towards a goal. Its words come after its
+   * outcome, as a send of their own, so it ends only once OpenClaw has settled it.
+   */
+  private following = false;
+  /** The outcome of such a turn, until it is settled. */
+  private outcome: { state: "done" | "failed" | "cancelled"; nativeKind: string; native: unknown } | null = null;
   private routeSession: string | null = null;
   private model: string | null = null;
   private think: unknown = null;
@@ -382,7 +403,7 @@ export class Translator {
    * presses, and what a resolution names. It stays with the plugin; the item shows only the ids.
    */
   private readonly natives = new Map<string, Map<string, unknown>>();
-  /** Notice item -> the slash command it answers, which stays with the plugin too. */
+  /** Notice or error item -> the slash command it answers, which stays with the plugin too. */
   private readonly answering = new Map<string, string>();
   /** Tool calls whose approval was denied. */
   private readonly denied = new Set<unknown>();
@@ -404,7 +425,6 @@ export class Translator {
   private lastRun: string | null = null;
   /** The run the line being fed came from, if the plugin named it. */
   private lineRun: string | null = null;
-  private resetByHook = false;
 
   constructor(options: TranslatorOptions = {}) {
     this.version = options.version ?? RECORDED_VERSION;
@@ -431,18 +451,6 @@ export class Translator {
     this.made = [];
     this.lineRun = line.run ?? null;
     this.handle(line);
-    return this.shaped();
-  }
-
-  /**
-   * The plugin knows the turn will report nothing more: OpenClaw's run for it threw, or the plugin is
-   * stopping. The driver closes the open items and the turn as cancelled. Replays never call this.
-   */
-  stopped(reason: string): AgentEvent[] {
-    this.made = [];
-    if (this.ending !== null) this.finishTool();
-    if (this.turn !== null) this.closeTurn("cancelled", BY_DRIVER, { reason });
-    else this.closeOpenItems(reason);
     return this.shaped();
   }
 
@@ -588,6 +596,11 @@ export class Translator {
         return this.runStart(name, object(p));
       case "onAgentRunTerminalOutcome":
         return this.runEnd(name, p);
+      case "onQueuedFollowupAdmitted":
+        this.following = true;
+        return this.skip("onQueuedFollowupAdmitted: a turn that no message started comes next");
+      case "onQueuedFollowupSettled":
+        return this.settled(name, p);
       case "gateway.abort":
         return this.accountStopped(name, p);
       case "onItemEvent":
@@ -668,9 +681,9 @@ export class Translator {
     } else if (method === "inbound.run") {
       const dropped = truthy(object(or(result["dispatchResult"], {}))["beforeAgentRunBlocked"]);
       const ran = this.ran();
-      if (dropped && ran !== null) {
-        // OpenClaw took the message as a command from someone who may not use commands. It ran
-        // nothing and sent nothing, so no reply will answer it.
+      if (ran !== null && (dropped || this.lineRun !== null)) {
+        // No reply will answer a command whose run is over, such as one from someone who may not use commands. A replay
+        // cannot tell whose run it is, but for one that OpenClaw dropped.
         this.removeCommand(ran);
       }
       this.lastRun = null;
@@ -678,6 +691,13 @@ export class Translator {
       if (this.driverTurn) {
         // With no run callbacks registered, the return of inbound.run is the only end there is.
         return this.closeTurn("done", "result of inbound.run", result);
+      }
+      if (this.turnRun !== null && this.turnRun === this.lineRun && !this.following) {
+        // OpenClaw reports no outcome for a run that was cancelled, such as in its own app, or that failed as a whole.
+        const stop = this.commands.find(({ text }) => words(text)[0] === "/stop");
+        if (stop === undefined) return this.closeTurn("cancelled", "result of inbound.run", or(m["error"], result));
+        // To a `/stop` it replies next, and that ends the turn, or else the end of that command's own run.
+        this.turnRun = stop.run;
       }
     } else if (
       method.startsWith("native-command-registry.") ||
@@ -774,14 +794,15 @@ export class Translator {
   /** OpenClaw started this chat's session afresh. Its key and its id stay the same. */
   private sessionReplaced(key: string | null, nativeKind: string, native: unknown): void {
     if (key === null) return this.noRule("a session replaced with no session key");
-    let name = this.name(key)!;
-    const prev = this.last(`session:${name}`);
+    const old = (key === this.routeKey ? this.routeSession : this.name(key))!;
+    const prev = this.last(`session:${old}`);
     if (prev !== undefined && prev.state === "running") {
-      this.emit(prev.item, "session", "done", "Session ended", prev.text, prev.body, nativeKind, native, [name, null]);
+      this.emit(prev.item, "session", "done", "Session ended", prev.text, prev.body, nativeKind, native, [old, null]);
     }
-    this.ended.add(name);
-    this.generation.set(key, (this.generation.get(key) ?? 1) + 1);
-    name = this.name(key)!;
+    this.ended.add(old);
+    // Another chat that shares the session may have counted it already.
+    if (old === this.name(key)) this.generation.set(key, (this.generation.get(key) ?? 1) + 1);
+    const name = this.name(key)!;
     this.known.set(name, new Map());
     this.sendSession(name, nativeKind, native);
     if (key === this.routeKey) {
@@ -794,13 +815,10 @@ export class Translator {
     const hook = m["hook"];
     const event = object(m["event"]);
     if (hook === "session_end") {
-      const reason = event["reason"];
-      if (reason === "new" || reason === "reset") {
-        this.resetByHook = true;
-        const key = event["sessionKey"];
-        return this.sessionReplaced(typeof key === "string" ? key : null, `${hook} [${reason}]`, m);
-      }
-      return this.skip(`plugin hook session_end [${word(reason)}]: the gateway stopped, and the session is kept`);
+      const reason = word(event["reason"]);
+      if (!endsSession(event)) return this.skip(`plugin hook session_end [${reason}]: the session goes on`);
+      const key = event["sessionKey"];
+      return this.sessionReplaced(typeof key === "string" ? key : null, `${hook} [${reason}]`, m);
     }
     const reason = HOOKS_NOT_SENT.get(hook);
     if (reason !== undefined) return this.skip(`plugin hook ${word(hook)}: ${reason}`);
@@ -883,6 +901,7 @@ export class Translator {
     }
     this.turnN += 1;
     this.turn = truthy(turn) ? String(turn) : `${word(this.session)}:${this.ids}${this.turnN}`;
+    this.turnRun = this.lineRun;
     this.failedTurn = null;
     this.turnBody = { started_by: "user" };
   }
@@ -914,9 +933,24 @@ export class Translator {
     if (state === undefined) return this.noRule(`onAgentRunTerminalOutcome [${word(p)}]`);
     if (this.turn === null) {
       if (state !== "failed") return this.noRule("onAgentRunTerminalOutcome with no turn open");
-      this.openTurn(); // the run failed before OpenClaw reported it as started
+      // The run failed before OpenClaw reported it as started. If a command started it, what comes next is no answer to
+      // that. A replay cannot tell whose run it is.
+      if (this.lineRun !== null) this.removeCommand("");
+      this.openTurn();
+    } else if (this.following) {
+      this.outcome = { state, nativeKind: method, native: p };
+      return this.skip("onAgentRunTerminalOutcome, kept until the turn is settled");
     }
     this.closeTurn(state, method, p);
+  }
+
+  /** OpenClaw is through with a turn that no message started. It makes this call for each that it has taken up. */
+  private settled(method: string, p: unknown): void {
+    this.following = false;
+    if (this.turn === null) return this.skip("onQueuedFollowupSettled: the turn never ran, or a Stop has ended it");
+    // One that was cancelled has reported no outcome.
+    const { state, nativeKind, native } = this.outcome ?? { state: "cancelled", nativeKind: method, native: p };
+    this.closeTurn(state, nativeKind, native);
   }
 
   private closeTurn(state: "done" | "failed" | "cancelled", nativeKind: string, native: unknown, text = ""): void {
@@ -930,6 +964,8 @@ export class Translator {
     this.emit(`turn:${this.turn}`, "turn", state, title, text, this.turnBody, nativeKind, native);
     this.failedTurn = state === "failed" ? this.turn : null;
     this.turn = null;
+    this.turnRun = null;
+    this.outcome = null;
     this.driverTurn = false;
     this.asking = null;
     this.sending.clear();
@@ -1173,9 +1209,13 @@ export class Translator {
     }
     if (this.ending !== null) this.finishTool();
     if (truthy(payload["isError"])) {
+      // OpenClaw refuses a command like this, and that belongs to no turn. A replay cannot tell whose run it is.
+      const at = this.lineRun !== null ? this.pendingCommandIndex() : -1;
+      const refused = at !== -1 ? this.commands.splice(at, 1)[0]! : null;
       // A failed run reports its outcome first and its error text after.
-      const turn = this.turn ?? this.failedTurn;
-      this.emit(this.next("error"), "error", "failed", "Error", text, {}, `${method} [${word(kind)}, isError]`, p, [this.session, turn]);
+      const turn = refused !== null ? null : (this.turn ?? this.failedTurn);
+      const ev = this.emit(this.next("error"), "error", "failed", "Error", text, {}, `${method} [${word(kind)}, isError]`, p, [this.session, turn]);
+      if (refused !== null) this.answering.set(ev.item, words(refused.text)[0] ?? "");
       return;
     }
     if (truthy(payload["isStatusNotice"]) && kind !== "final" && !("assistantMessageIndex" in info)) {
@@ -1217,14 +1257,9 @@ export class Translator {
     const { text: typed, starts } = this.commands.splice(cmdIdx, 1)[0]!;
     const command = words(typed)[0] ?? "";
     if (command !== "/stop") {
+      // The session's end is no part of the reply: the hook `session_end` says so, if there was one to end.
+      const title = starts && truthy(object(list(p)[0])["isStatusNotice"]) ? "New session" : "Command output";
       const body: Json = { kind: "command_output" };
-      let title = "Command output";
-      if (starts && truthy(object(list(p)[0])["isStatusNotice"])) {
-        // The session was started afresh. Without the plugin hook this reply is the only sign.
-        title = "New session";
-        if (!this.resetByHook) this.sessionReplaced(this.routeKey, `${method} [final, isStatusNotice, reply to ${command}]`, p);
-        this.resetByHook = false;
-      }
       const ev = this.emit(this.next("notice"), "notice", "done", title, text, body, `${method} [final, reply to ${command}]`, p);
       this.answering.set(ev.item, command);
       return;
@@ -1373,7 +1408,7 @@ export class Translator {
     return this.natives.get(item) ?? new Map();
   }
 
-  /** The slash command a notice answers, such as `/new`, if it answers one. */
+  /** The slash command that a notice or an error answers, such as `/new`, if it answers one. */
   commandAnswered(item: string): string | null {
     return this.answering.get(item) ?? null;
   }

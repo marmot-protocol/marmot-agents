@@ -12,8 +12,8 @@
 //! own chat it can, and from a group it cannot, nor can a helper it sends from there (D-222). In
 //! Hermes, what somebody else started in the owner's chat before they left it cannot either (D-230).
 //! In OpenClaw the owner then asks for a reminder, which arrives, and nobody else gets the rights
-//! they have for it (D-224). What they send right after `/new` is answered in the new session, and
-//! the chat is told of a message that OpenClaw drops (D-229).
+//! they have for it (D-224). What they send right after `/new`, or behind it, is answered in the new
+//! session (D-235), and the chat is told of a message that OpenClaw drops (D-229).
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -101,10 +101,12 @@ const GO: &str = "../go";
 const ERRAND: &str = "run an errand";
 const BACK: &str = "../back";
 /// The goal (`/goal`) for which it does both, what OpenClaw says to it when it goes on with a goal by
-/// itself and when the owner resumes one, and what makes it say that the goal is reached and then try
-/// the same. While there is a goal, the plugin refuses it to an answer to the owner with these words.
+/// itself, what the scripted model says then, what OpenClaw says when the owner resumes one, and what
+/// makes the agent say that the goal is reached and then try the same. While there is a goal, the
+/// plugin refuses it to an answer to the owner with these words.
 const GOAL: &str = "find the lighthouse";
 const ADVANCE: &str = "Advance the active goal";
+const ADVANCED: &str = "one step further";
 const RESUME: &str = "Continue pursuing the current goal";
 const REACHED: &str = "you have found it";
 const HAS_A_GOAL: &str =
@@ -1563,7 +1565,7 @@ fn openclaw_asks(chats: &[String]) -> Vec<Value> {
         (ADMIN, json!([&admin, [{"text": TRIED}]])),
         (REACHED, json!([done, &admin, [{"text": TRIED}]])),
         (LONG, json!([wait(GO), &admin, &over])),
-        (ADVANCE, json!([nap, &admin, &over])),
+        (ADVANCE, json!([nap, &admin, [{"text": ADVANCED}]])),
         (RESUME, json!([&admin, &over])),
         (ERRAND, json!([wait(BACK), &admin, &over])),
         (
@@ -1982,6 +1984,21 @@ async fn an_openclaw_install_moves_over() {
         .await;
     all_say(&model.tried(ADMIN, tries + 2).await[tries + 1], HAS_A_GOAL);
     refused(&model.tried(ADVANCE, 1).await[0]);
+    // OpenClaw sends what the agent says there on its own, once the turn has its outcome. The message
+    // still names the turn.
+    let in_its_turn = || {
+        chat_messages(&install.person_runtime, &install.person, &group_hex)
+            .iter()
+            .filter(|m| m.plaintext == ADVANCED)
+            .any(|m| m.tags.iter().any(|t| t.len() >= 2 && t[0] == "turn"))
+    };
+    for _ in 0..ANSWER * 2 {
+        if in_its_turn() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(in_its_turn(), "what the agent says there names no turn");
 
     // Once the owner has paused the goal, the next answer has them again. When they resume it, neither
     // that turn has them, nor an answer in which the agent first says that the goal is reached. The
@@ -2023,19 +2040,22 @@ async fn an_openclaw_install_moves_over() {
         })
         .await;
     // It does the same when it starts a new session. So what is sent after `/new` is held back until
-    // then, and is answered in the new session.
+    // then, and is answered in the new session. What stands behind a `/new` is, too, and there OpenClaw
+    // does not say in the chat that it has started one (D-235).
     long_turn().await;
     arrives("/new").await;
-    let next = arrives(AFTER).await;
-    std::fs::write(work.join(GO), "").unwrap();
-    install
-        .wait_for(&group_hex, "an answer in the new session", |r| {
-            let header = r.item.event.header();
-            r.item.started_by.as_ref() == Some(&next)
-                && header.state == marmot_agent_events::State::Done
-                && (header.session.as_ref()).is_some_and(|s| s.as_str().ends_with("#2"))
-        })
-        .await;
+    for (text, session) in [(AFTER, "#2"), (&format!("/new {AFTER}"), "#3")] {
+        let next = arrives(text).await;
+        std::fs::write(work.join(GO), "").unwrap();
+        install
+            .wait_for(&group_hex, "an answer in the new session", |r| {
+                let header = r.item.event.header();
+                r.item.started_by.as_ref() == Some(&next)
+                    && header.state == marmot_agent_events::State::Done
+                    && (header.session.as_ref()).is_some_and(|s| s.as_str().ends_with(session))
+            })
+            .await;
+    }
 
     let _ = core.kill().await;
     // While it runs it writes in the folder that goes away next, and part of that would stay.

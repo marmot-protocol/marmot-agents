@@ -346,8 +346,9 @@ What the edits were:
    was loosened, its next edit did not.
 7. **No harness says clearly that a session is over.** A second Codex thread and a second Claude Code session
    each started clean, and nothing was sent about the first. Hermes says so in a line of text. OpenClaw sends
-   a status notice, and its session key and id stay the same, so a connector has to count the resets itself.
-   The driver ends the session item in every case.
+   a status notice for some, and calls a hook for each, if the plugin asks for it
+   ([D-235](../decisions.md#d-235-the-chat-shows-a-new-openclaw-session-whoever-started-it)). Its session key and id
+   stay the same, so a connector has to count the resets itself. The driver ends the session item in every case.
 8. **A setting cannot be changed during a running turn in Codex.** `turn/settings/update` was refused, because
    it needs a feature that is off by default. The refusal becomes the "not supported" reply.
 9. **The lists change.** Codex listed eight models on 2026-11-17 and ten the next day.

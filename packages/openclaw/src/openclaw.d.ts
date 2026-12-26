@@ -35,6 +35,14 @@ declare module "openclaw/plugin-sdk/question-gateway-runtime" {
   };
 }
 
+declare module "openclaw/plugin-sdk/model-session-runtime" {
+  export function resolveSessionModelRef(cfg: unknown, entry: unknown, agentId: string): { provider: string; model: string };
+}
+
+declare module "openclaw/plugin-sdk/command-auth-native" {
+  export function resolveEffectiveAgentRuntime(params: Record<string, unknown>): string;
+}
+
 declare module "openclaw/plugin-sdk/native-command-registry" {
   export function listChatCommands(): Record<string, unknown>[];
   export function resolveCommandArgChoices(params: Record<string, unknown>): unknown;
@@ -49,6 +57,8 @@ declare module "openclaw/plugin-sdk/session-store-runtime" {
 }
 
 declare module "openclaw/plugin-sdk/agent-runtime" {
+  export function loadPreparedModelCatalog(params: Record<string, unknown>): Promise<unknown>;
+  export function resolveAgentDir(cfg: unknown, agentId: string): string;
   export function resolveAgentWorkspaceDir(cfg: unknown, agentId: string): string;
   export function resolveDefaultAgentId(cfg: unknown): string;
 }

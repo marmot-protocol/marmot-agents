@@ -24,6 +24,10 @@ export const questionGatewayRuntime = { resolveOption: (params: Json): Promise<u
 export const getSessionEntryAsync = async (): Promise<unknown> => ({ sessionId: "s-1" });
 export const listChatCommands = (): Json[] => [{ key: "new", description: "Start a new session.", textAliases: ["/new"] }];
 export const resolveCommandArgChoices = (): unknown[] => [];
+export const resolveSessionModelRef = (): Json => ({ provider: "p", model: "m" });
+export const resolveEffectiveAgentRuntime = (): string => "openclaw";
+export const loadPreparedModelCatalog = async (): Promise<unknown[]> => [];
+export const resolveAgentDir = (_cfg: unknown, agentId: string): string => `/agents/${agentId}`;
 export const buildModelsProviderData = async (): Promise<unknown> => ({
   byProvider: { p: ["m"] },
   providers: ["p"],

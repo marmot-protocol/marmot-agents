@@ -3,12 +3,12 @@
 // adapters, end to end to the core. Every value here is made up.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import { OWNER } from "../src/scope.ts";
 import { eventMessageProblems, problems } from "./protocol.ts";
 
@@ -29,6 +29,15 @@ const startAccount = object(base["gateway"])["startAccount"] as (ctx: Json) => P
 function object(value: unknown): Json {
   return typeof value === "object" && value !== null ? (value as Json) : {};
 }
+
+/** OpenClaw's home, where the plugin keeps its session counts: a new one for each test, and never the real one. */
+let openclawHome: string;
+beforeEach(() => {
+  openclawHome = mkdtempSync(join(tmpdir(), "marmot-openclaw-home-"));
+  mkdirSync(join(openclawHome, ".openclaw"));
+  process.env["OPENCLAW_HOME"] = openclawHome;
+});
+afterEach(() => rmSync(openclawHome, { recursive: true, force: true }));
 
 /** How the fake core answers a `send_file`: done, refused, or by closing the socket. */
 type Answer = "sent" | "refused" | "close";
@@ -150,14 +159,19 @@ test("what OpenClaw sends through the channel goes to the core, a caption before
   }
 });
 
-/** The plugin as OpenClaw loads it: whether a tool call from a session runs, and the service that is given the scheduler. */
+/**
+ * The plugin as OpenClaw loads it: whether a tool call from a session runs, what it does when a session ends, and the
+ * service that is given the scheduler.
+ */
 function loaded() {
   type Hook = (event: Json, context: Json) => Promise<Json | undefined>;
+  let ends = (_event: Json, _context: Json): unknown => assert.fail("the plugin registered no hook");
   let runs = async (_from: string, _tool?: string, _params?: Json, _run?: string): Promise<boolean> => assert.fail("the plugin registered no hook");
   let serve = (_context: Json): void => assert.fail("the plugin registered no service");
   const register = entry["registerFull"] as (api: unknown) => void;
   register({
-    on: (name: string, hook: Hook, { matcher }: { matcher: string[] }) => {
+    on: (name: string, hook: Hook, { matcher }: { matcher: string[] } = { matcher: [] }) => {
+      if (name === "session_end") return void (ends = hook);
       assert.equal(name, "before_tool_call");
       runs = async (from, toolName = "sessions_list", params = {}, runId = "r-1") => {
         assert.ok(matcher.includes(toolName), "OpenClaw calls a hook only for the tools its matcher names");
@@ -170,7 +184,7 @@ function loaded() {
       serve = start;
     },
   });
-  return { runs, serve };
+  return { runs, ends, serve };
 }
 
 const chat = (id: string) => `agent:main:marmot:group:${id}`;
@@ -244,6 +258,47 @@ test("the agent looks its other chats up only while it answers the owner, in the
     abort.abort();
     await running;
     assert.equal(await looks("c-1", "m-4"), false, "the core has gone");
+    assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
+  } finally {
+    abort.abort();
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session that OpenClaw ends is over in its chat, and each session offers the levels of the model it uses", async () => {
+  delete process.env["MARMOT_AGENT_HOME"];
+  const { ends } = loaded();
+  const over = () => ends({ sessionKey: chat("c-1"), reason: "idle" }, { sessionKey: chat("c-1") });
+  assert.equal(over(), undefined, "no core is connected");
+
+  const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
+  const core = await fakeCore(dir);
+  const abort = new AbortController();
+  try {
+    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime: gateway(), abortSignal: abort.signal });
+    await until(() => core.state.welcomed);
+    for (const id of ["c-1", "c-2"]) {
+      await core.ask("prompt", { message: `m-${id}`, chat: { id, group: true }, sender: { id: "u-1", name: "Alice" }, text: "Hello", attachments: [] });
+    }
+    over();
+    const sessions = () => core.lines.map((m) => object(m["params"])).filter((e) => e["type"] === "session");
+    await until(() => sessions().some((e) => e["state"] === "done"));
+    assert.deepEqual(sessions().map((e) => [e["session"], e["state"]]), [
+      [chat("c-1"), "running"],
+      [chat("c-2"), "running"],
+      [chat("c-1"), "done"],
+      [`${chat("c-1")}#2`, "running"],
+    ]);
+    assert.deepEqual(JSON.parse(readFileSync(join(openclawHome, ".openclaw", "marmot-sessions.json"), "utf8")), { [chat("c-1")]: 2, [chat("c-2")]: 1 });
+    // It asks as OpenClaw's own chat menus do: for the session's model, for what runs it, and with the models known.
+    const levels = (e: Json) => (object(e["body"])["settings"] as Json[]).find((setting) => setting["id"] === "think")!["options"];
+    assert.deepEqual(sessions().slice(0, 2).map(levels), [
+      ["p", "the model of main", `what runs the model of main in ${chat("c-1")}`, "the models in /agents/main"],
+      ["p", "m2", `what runs m2 in ${chat("c-2")}`, "the models in /agents/main"],
+    ]);
+    abort.abort();
+    await running;
     assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
   } finally {
     abort.abort();

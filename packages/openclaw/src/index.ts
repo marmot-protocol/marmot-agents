@@ -30,9 +30,11 @@ import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runti
 import { resolveApprovalOverGateway } from "openclaw/plugin-sdk/approval-gateway-runtime";
 import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
 import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
+import { resolveSessionModelRef } from "openclaw/plugin-sdk/model-session-runtime";
+import { resolveEffectiveAgentRuntime } from "openclaw/plugin-sdk/command-auth-native";
 import { listChatCommands, resolveCommandArgChoices } from "openclaw/plugin-sdk/native-command-registry";
 import { buildModelsProviderData } from "openclaw/plugin-sdk/models-provider-runtime";
-import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "openclaw/plugin-sdk/agent-runtime";
+import { loadPreparedModelCatalog, resolveAgentDir, resolveAgentWorkspaceDir, resolveDefaultAgentId } from "openclaw/plugin-sdk/agent-runtime";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 
 import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.ts";
@@ -188,11 +190,14 @@ function port(gw: Gateway): Port {
       });
     },
     stops: (text, agentId) => isAbortRequestText(unnamed(text, agentId)),
-    // As the recorder's `sdk` step asks: a command whose choices depend on the model gets them for the
-    // configured one.
-    commands: async () => {
-      const [provider, ...rest] = String(object(object(object(cfg["agents"])["defaults"])["model"])["primary"] ?? "").split("/");
-      const model = rest.join("/");
+    // As OpenClaw's own chat menus ask: a command whose choices depend on the model gets them for the one that the session
+    // uses, and for what runs it.
+    commands: async ({ agentId: agent, sessionKey }) => {
+      const agentId = String(agent);
+      const sessionEntry = await getSessionEntryAsync({ agentId, sessionKey });
+      const { provider, model } = resolveSessionModelRef(cfg, sessionEntry, agentId);
+      const agentRuntime = resolveEffectiveAgentRuntime({ cfg, provider, modelId: model, agentId, sessionKey, sessionEntry });
+      const catalog = await loadPreparedModelCatalog({ config: cfg, agentId, agentDir: resolveAgentDir(cfg, agentId), readOnly: true });
       return listChatCommands().map((command) => {
         const args = command["args"];
         if (!Array.isArray(args)) return command;
@@ -200,7 +205,7 @@ function port(gw: Gateway): Port {
           ...command,
           args: args.map((arg: Json) =>
             typeof arg["choices"] === "function"
-              ? { ...arg, choices: "<function>", resolvedChoices: resolveCommandArgChoices({ cfg, provider, model, command, arg }) }
+              ? { ...arg, choices: "<function>", resolvedChoices: resolveCommandArgChoices({ cfg, provider, model, agentRuntime, catalog, command, arg }) }
               : arg,
           ),
         };
@@ -307,6 +312,7 @@ function drawn(method: string): (params: unknown) => null {
 /** The parts of the plugin's API that take hooks and services. */
 interface Host {
   on(hook: "before_tool_call", handler: (event: unknown, context: unknown) => Promise<unknown>, options: { matcher: string[] }): void;
+  on(hook: "session_end", handler: (event: unknown, context: unknown) => void): void;
   registerService(service: { id: string; start(context: { getCron?: () => unknown }): void }): void;
 }
 
@@ -446,9 +452,11 @@ export default defineChannelPluginEntry({
   registerFull(api: unknown) {
     const version = object(object(api)["runtime"])["version"];
     if (typeof version === "string" && version !== "") openclawVersion = version;
-    // Without the hook every chat would reach every other, so a plugin that cannot have it does not load.
+    // Without this hook every chat would reach every other, so a plugin that cannot have it does not load.
     const host = api as Host;
     host.on("before_tool_call", (event, context) => scoped(event, context, chats), { matcher: SCOPED_TOOLS });
+    // Of a new session OpenClaw's replies tell only after a bare `/new` or `/reset`.
+    host.on("session_end", (event, context) => current?.sessionEnded(event, context));
     host.registerService({ id: "marmot-jobs", start: ({ getCron }) => void (scheduler = getCron) });
   },
 });
