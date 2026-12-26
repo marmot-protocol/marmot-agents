@@ -324,7 +324,7 @@ the members MDK names as the core hands the prompt over
 2026-12-25, and since 2026-12-26 for the owner's prompts alone). An older core never sends it, so a connector reads a
 prompt without it as no. `from_owner` comes with it, also only as `true` (added 2026-12-26). A core built between the
 two dates sends `owners_chat` alone, and also for what somebody else wrote in that chat before they left it. So a
-connector that gives the owner rights of the harness's own asks for both.
+connector that has to know that it was the owner asks for both.
 
 **`answer`**: `request`, `item`, `by` (`id`, `name`) and `given`: `{"choice": <id>}` for an approval, or
 `{"questions": [{"question", "options", "text"}]}`.

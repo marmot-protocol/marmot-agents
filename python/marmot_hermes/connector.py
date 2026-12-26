@@ -135,7 +135,8 @@ class Connector:
         self.message_chat: dict[str, str] = {}  # message id -> its chat
         self.sources: dict[str, tuple[dict, dict]] = {}  # message id -> (chat, sender) it came from
         self.prompted: set[str] = set()  # the core's prompts not yet tied to a turn
-        self.owners: set[str] = set()  # the owner's own two-person chats whose last prompt they wrote, as the core said
+        # The owner's own two-person chats whose last prompt they wrote, as the core said -> the owner's id
+        self.owners: dict[str, str] = {}
         self.session_sender: dict[str, dict] = {}  # session -> the sender whose session it is
         self.cards: dict[str, tuple[str, str]] = {}  # approval item -> (Hermes's session key, request id)
         # A command typed for a request -> (its chat, the request, whether Hermes's reply settles it, the
@@ -445,11 +446,12 @@ class Connector:
         sender = obj(params.get("sender"))
         if not message or not text_of(chat.get("id")) or not text_of(sender.get("id")):
             raise Refusal("invalid")
-        # An older core never says it, and that means no (D-222).
-        if params.get("owners_chat") is True:
-            self.owners.add(chat["id"])
+        # An older core never says it, and that means no (D-222). One built before D-224 says `owners_chat` alone, and
+        # also of what somebody else wrote there before they left: it names nobody as the owner (D-230).
+        if params.get("owners_chat") is True and params.get("from_owner") is True:
+            self.owners[chat["id"]] = sender["id"]
         else:
-            self.owners.discard(chat["id"])
+            self.owners.pop(chat["id"], None)
         raw_attachments = params.get("attachments")
         attachments = [obj(a) for a in raw_attachments] if isinstance(raw_attachments, list) and raw_attachments else None
         # Hermes keeps its own sessions (`sessions: own`): a session the core names is not used.
@@ -457,6 +459,11 @@ class Connector:
         reply = params.get("reply_to")
         await self.type(chat, sender, text_of(params.get("text")), message, obj(reply) if reply else None,
                         attachments=attachments)
+
+    def is_owner(self, chat: str, person: str | None) -> bool:
+        """Whether `chat` is now the owner's own two-person chat with the agent, as the core last said, and `person`
+        the owner (D-222, D-230)."""
+        return bool(person) and self.owners.get(chat) == person
 
     def find(self, item: str) -> Chat | None:
         return next((c for c in self.chats.values() if item in c.translator.last), None)
