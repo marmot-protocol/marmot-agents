@@ -92,7 +92,7 @@ terminal before going on: a plain question, answered.
 
 | Harness | Release | Why that one | Sign-in or key |
 | --- | --- | --- | --- |
-| Claude Code | the current release, at least 2.1.0; note which | MDK's connector needs 2.1.0 or newer. After the move the driver runs the Claude Code its SDK brings (`@anthropic-ai/claude-agent-sdk` 0.3.331), not this one | `claude`, then `/login`. An `ANTHROPIC_API_KEY` in the shell does not reach a service |
+| Claude Code | the current release, at least 2.1.0; note which | MDK's connector needs 2.1.0 or newer. After the move the driver runs the Claude Code its SDK brings (`@anthropic-ai/claude-agent-sdk` 0.3.354), not this one | `claude`, then `/login`. An `ANTHROPIC_API_KEY` in the shell does not reach a service |
 | Codex | 0.171.0 | What CI runs (`.github/actions/harnesses`) | `codex login` |
 | OpenCode | 2.3.2 | What the ACP driver was checked on ([`harness-interfaces.md`](reference/harness-interfaces.md)) | a model provider, with `opencode auth login` |
 | Pi | 1.6.0 | `PI_TESTED` in `install/pi.sh` | a model provider key, as Pi asks |
