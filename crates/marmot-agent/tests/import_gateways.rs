@@ -10,7 +10,8 @@
 //! said before it. Then the agent tries to look into its other chats: from the owner's own chat it
 //! can, and from a group it cannot, nor can a helper it sends from there (D-222). In OpenClaw the
 //! owner then asks for a reminder, which arrives, and nobody else gets the rights they have for it
-//! (D-224).
+//! (D-224). What they send right after `/new` is answered in the new session, and the chat is told of
+//! a message that OpenClaw drops (D-229).
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -1835,12 +1836,16 @@ async fn an_openclaw_install_moves_over() {
         .unwrap();
     // The job's run was told of these words too.
     let tries = model.tried(ADMIN, 1).await.len();
-    let numbered = || install.kept()["next"].as_u64();
-    let before = numbered();
-    install.say(&group, ADMIN).await;
-    while numbered() == before {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let arrives = async |text: &str| {
+        let numbered = || install.kept()["next"].as_u64();
+        let before = numbered();
+        let sent = install.say(&group, text).await;
+        while numbered() == before {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        sent
+    };
+    arrives(ADMIN).await;
     std::fs::write(work.join(GO), "").unwrap();
     refused(&model.tried(GOAL, 1).await[0]);
     all_say(&model.tried(ADMIN, tries + 1).await[tries], HAS_A_GOAL);
@@ -1881,6 +1886,36 @@ async fn an_openclaw_install_moves_over() {
     all_say(&model.tried(REACHED, 1).await[0], HAS_A_GOAL);
     works(&model.tried(ADMIN, tries + 4).await[tries + 3]);
     somebody.shutdown().await;
+
+    // OpenClaw drops what waits when it stops a turn, and tells nobody. The chat is told (D-229).
+    std::fs::remove_file(work.join(GO)).unwrap();
+    let long_turn = async || {
+        let asked = model.asked(LONG, 1).await.len();
+        install.say(&group, LONG).await;
+        model.asked(LONG, asked + 1).await;
+    };
+    long_turn().await;
+    arrives(AFTER).await;
+    install.say(&group, "/stop").await;
+    install
+        .wait_for(&group_hex, "that a message was lost", |r| {
+            r.item.event.header().title == "OpenClaw dropped a message"
+        })
+        .await;
+    // It does the same when it starts a new session. So what is sent after `/new` is held back until
+    // then, and is answered in the new session.
+    long_turn().await;
+    arrives("/new").await;
+    let next = arrives(AFTER).await;
+    std::fs::write(work.join(GO), "").unwrap();
+    install
+        .wait_for(&group_hex, "an answer in the new session", |r| {
+            let header = r.item.event.header();
+            r.item.started_by.as_ref() == Some(&next)
+                && header.state == marmot_agent_events::State::Done
+                && (header.session.as_ref()).is_some_and(|s| s.as_str().ends_with("#2"))
+        })
+        .await;
 
     let _ = core.kill().await;
     install.end().await;

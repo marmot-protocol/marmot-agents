@@ -33,6 +33,8 @@ section, which is not designed. What becomes of a text that OpenClaw sends and t
 ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)). That an
 agent on Hermes or OpenClaw looks up its other chats only in the owner's own two-person chat is decided
 ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
+So is what becomes of a message sent to OpenClaw while a new session starts
+([D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)).
 
 ## What a driver does
 
@@ -946,6 +948,15 @@ the translator reads in use what it was tested on:
   second is `key#2`) and keeps the count in OpenClaw's state folder, so a restart does not bring back a
   session that ended. An id the translator makes up from a count carries a mark of the plugin's start, so it
   is never used for another item.
+- **What is sent while a new session starts waits in the plugin**
+  ([D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)).
+  OpenClaw drops [everything that waits](../reference/openclaw-messages.md#what-a-new-session-drops) when it starts
+  one. So once a message that starts a new session has gone to OpenClaw, the plugin holds back what else is typed in that
+  chat, and hands it on in order when the command is over. A Stop and a typed `/approve` go on at once. The command waits
+  for the turns before it, so its time, a minute, counts only while nothing else runs in the chat.
+- **The chat is told of a message that OpenClaw drops**, with an `error` item outside any turn. OpenClaw does not say so
+  itself. The plugin takes a message for dropped when its run ends with no turn, no answer, and no sign that OpenClaw put
+  it into the turn that was running.
 - **When the socket closes**, the core has already ended the turns on it. The plugin cancels the runs it
   started through that connection, starts none for a message still on its way, and waits for every run to
   end before it connects again, however long that takes, so an old run never shares a session with a new

@@ -644,6 +644,8 @@ and Antigravity through a second `session/prompt`
 ([D-213](#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)).
 A message Codex refuses gets a turn of its own
 ([D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)).
+What is sent to OpenClaw after `/new` waits in the plugin until the new session has started
+([D-229](#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)).
 
 Each connector states which of these its harness does, so an app can say what will happen before the message
 is sent.
@@ -5802,6 +5804,51 @@ Decided 2026-12-26. The project owner gave the go-ahead to build
 [#487](https://github.com/marmot-protocol/marmot-agents/issues/487), which asks that the service goes and the folder
 stays. The builder chose the rest, such as that the file goes too, what counts as a first install, and what an install
 for another agent does.
+
+## D-229 A message sent after `/new` waits for OpenClaw's new session, and the chat is told of a lost one
+
+**Decision.** When OpenClaw starts a new session, it drops every message that still waits there, whoever wrote it, and
+tells nobody. So the plugin holds back what is sent after `/new`, `/reset` or the app's New session button until that
+command is over. Then it is answered in the new conversation, in the order it was sent.
+
+- **The plugin takes a held message at once.** The core waits for each request
+  ([D-066](#d-066-the-core-finishes-every-request-it-starts)), so an answer that came late would hold up every other
+  chat and a Stop. The core still keeps no queue
+  ([D-040](#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). So the plugin takes a message that
+  OpenClaw does not have yet, which narrows [D-058](#d-058-the-driver-trait-and-the-capability-flags) as
+  [D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one) does for Codex.
+- **OpenClaw's settings say which words start a new session** (`session.resetTriggers`). If they do not, the words are
+  `/new` and `/reset`. As in OpenClaw, capitals make no difference, and more text may follow.
+- **Only that chat waits, with everything that is typed there:** messages, other commands, and a setting changed in the
+  app. A Stop, a typed `/approve`, and a press on an approval or a question go on at once, because the turn that the
+  command waits for may need them.
+- **Nothing waits for ever.** OpenClaw first finishes the turn that is running and what was sent before the command,
+  however long that takes. From then on the command has a minute. After that, or when it fails, the plugin hands on what
+  it held.
+- **A Stop also drops a command that still waits**, so no new session starts. What was sent after it still gets its turn,
+  in the conversation as it was.
+- **The chat is told of each message that OpenClaw drops**, once, whatever made OpenClaw do it, with the words of D-218.
+  None is sent again ([D-037](#d-037-a-prompt-is-delivered-at-most-once)).
+- **A turn is shown as the answer to the message that started it, and to no other.**
+
+**Why.** To write the next question right after `/new` is a normal thing to do. In three of three tries on a real
+OpenClaw it got no answer, and the chat said nothing but "New session started."
+([#553](https://github.com/marmot-protocol/marmot-agents/issues/553)). A later turn that OpenClaw started by itself could
+then be shown as the answer to it. To send the message again is no way out, because OpenClaw had it (D-037). To always
+hand on one message at a time would put a queue of ours in front of OpenClaw's own (D-040).
+
+**The cost.** If the core or OpenClaw's gateway stops while the plugin holds a message, the message is lost and nobody is
+told, as today for one that waits in OpenClaw. A notice says that a message was lost, and not which one.
+[#466](https://github.com/marmot-protocol/marmot-agents/issues/466) is about both. A new session that starts in another
+way still drops what waits: from OpenClaw's own page, by itself after a while (`session.reset`, off unless somebody set
+it), or from another chat that a binding has put into the same session. And when something that the plugin does not see
+keeps the command waiting for more than a minute, such as a scheduled job in the chat's own session, the message goes on
+too early and is dropped. The chat is told each time.
+
+Decided 2026-12-26. The project owner gave the go-ahead that day to build
+[#553](https://github.com/marmot-protocol/marmot-agents/issues/553) as it proposes. The builder's choices are the minute
+and when it starts, that other commands and settings wait too, what a Stop does, and that the chat is told of every
+message that OpenClaw drops, not only when a new session drops it.
 
 ## D-231 The first start counts for what is history, also when it ended early
 

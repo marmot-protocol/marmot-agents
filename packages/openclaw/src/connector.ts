@@ -77,6 +77,10 @@ export interface Port {
   jobMaker(job: string): Promise<string>;
   /** Whether a message is a command OpenClaw answers itself. */
   hasControlCommand(text: string): boolean;
+  /** Whether an agent's session starts anew with a message, such as `/new`. */
+  startsSession(text: string, agentId: string): boolean;
+  /** Whether OpenClaw takes a message to an agent as a Stop. */
+  stops(text: string, agentId: string): boolean;
   /** OpenClaw's typed commands, with the choices each one offers. */
   commands(): Promise<unknown>;
   /** The models an agent may use, and its default. */
@@ -94,6 +98,9 @@ export interface RunInput {
   replyOptions: Json;
   log: (...args: unknown[]) => void;
 }
+
+/** What OpenClaw calls for a message it answers. For one it drops it calls none of these, and says nothing of it. */
+const ANSWERS = new Set(["deliver", "onPreparedAgentRunStart", "onAgentRunTerminalOutcome"]);
 
 /** An event as it goes to the core: the translator's, with `chat`, `prompts` and `settles` added. */
 export type CoreEvent = Omit<AgentEvent, "harness" | "seq"> & {
@@ -275,6 +282,26 @@ interface Asking {
   natives: Map<string, unknown>;
 }
 
+/** One message on its way to OpenClaw. */
+interface Inbound {
+  messageId: string;
+  text: string;
+  sender: { id: string; name: string };
+  replyTo: Json | null;
+  attachments?: InboundAttachment[];
+  /** A person's message, which a turn responds to; not a control typed by the plugin. */
+  prompt: boolean;
+  vouch: string | null;
+  /** Where to note the run that answers the message, if it is the owner's in their own two-person chat. */
+  owners?: Chat["owners"];
+  after?: () => void;
+  /** Where the run's notices are kept, instead of being sent, until `after` sends them. */
+  hold?: AgentEvent[];
+}
+
+/** How many seconds a command that starts a new session gets once nothing else runs in its chat, before others go on. */
+const PATIENCE = 60;
+
 /** The setting commands a `set` control is typed as. */
 const SET_COMMANDS = new Map([
   ["model", "/model"],
@@ -297,10 +324,14 @@ class Chat {
   route: Json | null = null;
   /** The command and model lists have been asked for. */
   catalogued = false;
-  /** Runs of `inbound.run` still going. */
-  running = 0;
-  /** People's messages handed over and not yet claimed by a turn. */
-  unclaimed: string[] = [];
+  /** Runs of `inbound.run` still going, but for a command whose time was up (`holdFor`). */
+  readonly runs = new Set<Promise<unknown>>();
+  /** The run of the command that starts a new session here. What is typed meanwhile is held back. */
+  starting: Promise<unknown> | null = null;
+  /** What is held back, oldest first: each hands one message on. */
+  readonly held: (() => Promise<void>)[] = [];
+  /** What was held back is being handed on. */
+  releasing = false;
   readonly turns = new Set<string>();
   /** Requests settled by the next event of an item. */
   readonly byItem = new Map<string, string[]>();
@@ -448,47 +479,24 @@ export class Connector {
     // The core sends a typed approval only from someone with the right to approve (D-032), and OpenClaw
     // will ask whether the sender may approve while the message runs.
     const approves = /^\s*\/approve(\s|$)/.test(said);
-    chat.unclaimed.push(message);
-    try {
-      await this.inbound(chat, {
-        messageId: message,
-        text: said,
-        sender: { id, name: text(sender["name"]) },
-        replyTo: params["reply_to"] === undefined || params["reply_to"] === null ? null : object(params["reply_to"]),
-        attachments,
-        prompt: true,
-        vouch: approves ? id : null,
-        owners: chat.owners,
-      });
-    } catch (e) {
-      // The run never started, so no turn will respond to the message.
-      chat.unclaimed = chat.unclaimed.filter((m) => m !== message);
-      throw e;
-    }
+    await this.inbound(chat, {
+      messageId: message,
+      text: said,
+      sender: { id, name: text(sender["name"]) },
+      replyTo: params["reply_to"] === undefined || params["reply_to"] === null ? null : object(params["reply_to"]),
+      attachments,
+      prompt: true,
+      vouch: approves ? id : null,
+      owners: chat.owners,
+    });
   }
 
   /**
-   * Hands one message to OpenClaw, as a channel does: the route, the verdict on the sender, the
-   * context, and the run. Resolves once the run has started; the run goes on.
+   * Hands one message to OpenClaw, as a channel does: the route, the verdict on the sender, its files, the
+   * context, and the run. Resolves once the run has started, and the run goes on; or once the message is held back,
+   * because a new session starts in the chat.
    */
-  private async inbound(
-    chat: Chat,
-    m: {
-      messageId: string;
-      text: string;
-      sender: { id: string; name: string };
-      replyTo: Json | null;
-      attachments?: InboundAttachment[];
-      /** A person's message, which a turn responds to; not a control typed by the plugin. */
-      prompt: boolean;
-      vouch: string | null;
-      /** Where to note the run that answers the message, if it is the owner's in their own two-person chat. */
-      owners?: Chat["owners"];
-      after?: () => void;
-      /** Where the run's notices are kept, instead of being sent, until `after` sends them. */
-      hold?: AgentEvent[];
-    },
-  ): Promise<void> {
+  private async inbound(chat: Chat, m: Inbound): Promise<void> {
     const { channel, accountId, port } = this.options;
     const kind = "group";
     this.feed(chat, {
@@ -550,6 +558,22 @@ export class Connector {
         throw new Refusal("failed", "The attachment could not be staged for OpenClaw.");
       }
     }
+    // A Stop and a typed approval never wait: the turn that the command waits for may need them.
+    const holds = chat.starting !== null || chat.releasing;
+    if (!holds || m.vouch !== null || port.stops(m.text, text(route["agentId"]))) return this.hand(chat, m, route, ingress, media);
+    // The core has its answer by the time the message goes on, so one that OpenClaw then refuses is lost.
+    chat.held.push(() =>
+      this.hand(chat, m, route, ingress, media).catch(() => {
+        this.lost(chat, m);
+        m.after?.();
+      }),
+    );
+  }
+
+  /** Has OpenClaw build the context of a message it let in, and run it. Resolves once the run has started. */
+  private async hand(chat: Chat, m: Inbound, route: Json, ingress: Json, media: InboundMediaFacts[]): Promise<void> {
+    const { channel, accountId, port } = this.options;
+    const kind = "group";
     const contextParams: Json = {
       channel,
       accountId,
@@ -587,9 +611,11 @@ export class Connector {
     // Every line a callback of this run makes names the run, so a reply and its effect are this
     // message's, however the runs of a chat overlap.
     const run = m.messageId;
+    let answered = false;
     const tap =
       (method: string, returns: (...args: unknown[]) => unknown = () => undefined) =>
       (...args: unknown[]): unknown => {
+        answered ||= ANSWERS.has(method);
         this.feed(chat, { dir: "in", via: "hook", msg: { method, params: jsonable(args.length === 1 ? args[0] : args) }, run }, from, hold);
         const out = returns(...args);
         if (out instanceof Promise) {
@@ -639,11 +665,11 @@ export class Connector {
       },
     };
 
+    const starts = port.startsSession(m.text, text(route["agentId"]));
     // The connection closed while the message was on its way: it does not run.
     if (this.closed) throw new Refusal("failed", "The connection to the core closed.");
-    this.feed(chat, { dir: "out", via: "call", msg: { method: "inbound.run", params: { messageId: m.messageId } } }, from);
+    this.feed(chat, { dir: "out", via: "call", msg: { method: "inbound.run", params: { messageId: m.messageId, startsSession: starts } } }, from);
     if (m.vouch) this.vouch(m.vouch, +1);
-    chat.running += 1;
     const running = port.run({
       messageId: m.messageId,
       text: m.text,
@@ -655,8 +681,10 @@ export class Connector {
       log: tap("inbound.log"),
     });
     this.runs.add(running);
+    chat.runs.add(running);
     const over = () => {
       this.runs.delete(running);
+      chat.runs.delete(running);
       // Nor is what starts after this an answer.
       m.owners?.delete((answer ??= ""));
     };
@@ -665,21 +693,64 @@ export class Connector {
       (result) => {
         const r = object(result);
         const msg = { method: "inbound.run", result: jsonable({ admission: r["admission"], dispatched: r["dispatched"], dispatchResult: r["dispatchResult"] }) };
-        this.ran(chat, m, () => this.feed(chat, { dir: "in", via: "call", msg, run }, from, hold));
+        // OpenClaw takes a typed approval without a word. Nor is a message lost that it put into the turn that runs.
+        const taken = answered || m.vouch !== null || object(r["dispatchResult"])["deferredToActiveRun"] !== undefined;
+        this.ran(m, () => {
+          this.feed(chat, { dir: "in", via: "call", msg, run }, from, hold);
+          if (!taken) this.lost(chat, m);
+        });
       },
       () => {
         this.warn("OpenClaw's run of a message failed");
-        this.ran(chat, m, () => {
+        this.ran(m, () => {
           this.feed(chat, { dir: "in", via: "call", msg: { method: "inbound.run", error: { _error: "Error" } }, run }, from, hold);
+          if (!answered) this.lost(chat, m);
           // Nothing more will come for a turn this run held, unless another run in the chat holds it.
-          if (chat.running === 0 && chat.translator.currentTurn !== null) this.dispatch(chat, chat.translator.stopped("the run failed"));
+          if (chat.runs.size === 0 && chat.translator.currentTurn !== null) this.dispatch(chat, chat.translator.stopped("the run failed"));
         });
       },
     );
+    if (starts) this.holdFor(chat, running);
   }
 
-  private ran(chat: Chat, m: { vouch: string | null; after?: () => void }, then: () => void): void {
-    chat.running -= 1;
+  /**
+   * Holds back what is typed in a chat until this run, which starts a new session there, is over: OpenClaw drops all that
+   * waits when it starts one, and does not say so (D-229). The command itself waits for the turns before it, however
+   * long they take. So its time counts only while nothing else runs in the chat.
+   */
+  private holdFor(chat: Chat, running: Promise<unknown>): void {
+    const over = () => {
+      clearInterval(timer);
+      // One whose time is up may never end, and holds up no later one.
+      chat.runs.delete(running);
+      if (chat.starting !== running) return;
+      chat.starting = null;
+      void this.release(chat);
+    };
+    let seconds = 0;
+    const timer = setInterval(() => {
+      seconds = chat.runs.size <= 1 && chat.translator.currentTurn === null ? seconds + 1 : 0;
+      if (seconds === PATIENCE) over();
+    }, 1000);
+    timer.unref();
+    chat.starting = running;
+    void running.then(over, over);
+  }
+
+  /** Hands on what was held back in a chat, oldest first, up to the next command that starts a new session. */
+  private async release(chat: Chat): Promise<void> {
+    if (chat.releasing) return;
+    chat.releasing = true;
+    while (chat.starting === null && chat.held.length > 0) await chat.held.shift()!();
+    chat.releasing = false;
+  }
+
+  /** Tells the chat that a person's message is lost. A control's request is settled in other ways. */
+  private lost(chat: Chat, m: Inbound): void {
+    if (m.prompt) this.dispatch(chat, chat.translator.lost(m.messageId));
+  }
+
+  private ran(m: { vouch: string | null; after?: () => void }, then: () => void): void {
     if (m.vouch) this.vouch(m.vouch, -1);
     then();
     m.after?.();
@@ -999,10 +1070,8 @@ export class Connector {
       let prompts: string[] = [];
       if (event.type === "turn" && event.turn !== undefined && !chat.turns.has(event.turn)) {
         chat.turns.add(event.turn);
-        // The run that started the turn says which message it was. A turn OpenClaw started from no
-        // run of a message responds to every message not yet claimed.
-        prompts = from !== null ? [from] : chat.unclaimed;
-        chat.unclaimed = chat.unclaimed.filter((m) => !prompts.includes(m));
+        // The run that started the turn says which message it answers. One of a control answers none.
+        if (from !== null) prompts = [from];
       }
       const { harness: _h, seq: _s, ...rest } = event;
       const out: CoreEvent = { ...rest, chat: chat.id };

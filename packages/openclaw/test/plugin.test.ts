@@ -175,26 +175,40 @@ function loaded() {
 
 const chat = (id: string) => `agent:main:marmot:group:${id}`;
 
+/**
+ * OpenClaw's channel runtime. It starts a run for each message, here with the message's id, and it goes on until the core
+ * has gone. `given` keeps the text of each message.
+ */
+const gateway = (given: unknown[] = []) => ({
+  routing: { resolveAgentRoute: ({ peer }: Json) => ({ agentId: "main", accountId: "default", sessionKey: chat(String(object(peer)["id"])) }) },
+  session: { resolveStorePath: () => "/state", recordInboundSession: async () => undefined },
+  inbound: {
+    ingress: { resolveStable: () => ({ ingress: { admission: "dispatch" } }) },
+    buildContext: ({ messageId, message }: Json) => {
+      given.push(object(message)["rawBody"]);
+      return { messageId };
+    },
+    run: ({ adapter }: { adapter: { resolveTurn(): { runDispatch(): unknown } } }) => adapter.resolveTurn().runDispatch(),
+  },
+  reply: {
+    dispatchReplyWithBufferedBlockDispatcher: ({ ctx, replyOptions }: { ctx: Json; replyOptions: { onPreparedAgentRunStart(start: Json): void; abortSignal: AbortSignal } }) => {
+      replyOptions.onPreparedAgentRunStart({ runId: ctx["messageId"] });
+      return new Promise((ends) => replyOptions.abortSignal.addEventListener("abort", ends, { once: true }));
+    },
+  },
+  mentions: {
+    // The agent's name, as the settings give it.
+    buildMentionRegexes: (cfg: Json, agentId: string) => {
+      const { list = [] } = object(cfg["agents"]) as { list?: { id: string; identity: { name: string } }[] };
+      return list.filter((agent) => agent.id === agentId).map((agent) => new RegExp(`@?${agent.identity.name}`, "iu"));
+    },
+  },
+});
+
 test("the agent looks its other chats up only while it answers the owner, in the chat the core last called their own", async () => {
   delete process.env["MARMOT_AGENT_HOME"];
   const { runs } = loaded();
   const looks = (id: string, run: string) => runs(chat(id), "sessions_list", {}, run);
-  // OpenClaw starts a run for each message, here with the message's id, and it goes on until the core has gone.
-  const channelRuntime = {
-    routing: { resolveAgentRoute: ({ peer }: Json) => ({ agentId: "main", accountId: "default", sessionKey: chat(String(object(peer)["id"])) }) },
-    session: { resolveStorePath: () => "/state", recordInboundSession: async () => undefined },
-    inbound: {
-      ingress: { resolveStable: () => ({ ingress: { admission: "dispatch" } }) },
-      buildContext: ({ messageId }: Json) => ({ messageId }),
-      run: ({ adapter }: { adapter: { resolveTurn(): { runDispatch(): unknown } } }) => adapter.resolveTurn().runDispatch(),
-    },
-    reply: {
-      dispatchReplyWithBufferedBlockDispatcher: ({ ctx, replyOptions }: { ctx: Json; replyOptions: { onPreparedAgentRunStart(start: Json): void; abortSignal: AbortSignal } }) => {
-        replyOptions.onPreparedAgentRunStart({ runId: ctx["messageId"] });
-        return new Promise((ends) => replyOptions.abortSignal.addEventListener("abort", ends, { once: true }));
-      },
-    },
-  };
 
   const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
   const core = await fakeCore(dir);
@@ -210,7 +224,7 @@ test("the agent looks its other chats up only while it answers the owner, in the
     });
   try {
     assert.equal(await looks("c-1", "m-1"), false, "no core is connected");
-    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime, abortSignal: abort.signal });
+    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime: gateway(), abortSignal: abort.signal });
     await until(() => core.state.welcomed);
     assert.equal(await looks("c-1", "m-1"), false, "the core has said nothing of the chat yet");
 
@@ -293,6 +307,39 @@ test("each chat has a session of its own, also when OpenClaw is set to put every
     abort.abort();
     core.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a message is held behind what OpenClaw takes as a new session, by default or by its settings, and never a Stop", async () => {
+  delete process.env["MARMOT_AGENT_HOME"];
+  const set = { session: { resetTriggers: ["/fresh", "Start over"] }, agents: { list: [{ id: "main", identity: { name: "Nova" } }] } };
+  for (const [settings, chats] of [
+    [{}, [["/new", "held", "/stop"], ["/RESET hello", "held", "stop"], ["/news", "goes on"]]],
+    [set, [["/Fresh: hello", "held", "@nova stop"], ["Nova start over", "held", "stop"], ["/freshen up", "goes on", "/new", "goes on"]]],
+  ] as [Json, string[][]][]) {
+    const given: unknown[] = [];
+    const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
+    const core = await fakeCore(dir);
+    const abort = new AbortController();
+    try {
+      const cfg = { ...settings, channels: { marmot: { home: dir } } };
+      const running = startAccount({ cfg, accountId: "default", channelRuntime: gateway(given), abortSignal: abort.signal });
+      await until(() => core.state.welcomed);
+      for (const [c, said] of chats.entries()) {
+        given.length = 0;
+        for (const [n, text] of said.entries()) {
+          await core.ask("prompt", { message: `m-${c}-${n}`, chat: { id: `c-${c}`, group: true }, sender: { id: "u-1", name: "Alice" }, text, attachments: [] });
+        }
+        assert.deepEqual(given, said.filter((text) => text !== "held"));
+      }
+      abort.abort();
+      await running;
+      assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
+    } finally {
+      abort.abort();
+      core.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

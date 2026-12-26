@@ -210,8 +210,12 @@ turn, Hermes does so by itself, OpenClaw holds it until the turn ends, and the o
 start another.
 
 The core keeps no queue of its own. It passes the message on at once, and the harness does what it does
-natively ([D-040](../decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). Each
-connector states which behaviour its harness has, so an app can say what will happen before the message is
+natively ([D-040](../decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). A connector
+holds messages back only where its harness would lose them. Codex's does so with one that Codex refused and what comes
+after it ([D-218](../decisions.md#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)),
+and OpenClaw's with what is sent while a new session starts
+([D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)).
+Each connector states which behaviour its harness has, so an app can say what will happen before the message is
 sent. In a group, with a harness that ends the turn, a second person's message cuts off the first person's turn.
 
 ### 9. Who may send what
