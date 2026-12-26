@@ -738,9 +738,10 @@ async fn moved_over_and_first_start(ends: Ends) {
         }
     }
 
-    // From now on its harness comes up. It is handed what came in, and after one more start only
+    // From now on its harness comes up. It is handed what came in, and after each more start only
     // what came since.
     std::fs::write(work.join("works"), "").unwrap();
+    let holds = work.join(".stand-in-holds");
     let handed = || -> Vec<String> {
         match std::fs::read_to_string(work.join(".stand-in-prompts")) {
             Ok(lines) => (lines.lines())
@@ -749,6 +750,16 @@ async fn moved_over_and_first_start(ends: Ends) {
             Err(_) => prompts.lock().unwrap().clone(),
         }
     };
+    let answered = |text: &str| {
+        let query = AppMessageQuery {
+            group_id_hex: Some(group_hex.clone()),
+            kinds: Some(vec![9]),
+            limit: Some(100),
+        };
+        let said = person_runtime.messages_with_query(&person, query).unwrap();
+        let answer = format!("ok: {text}");
+        (said.iter()).any(|m| m.sender == agent && m.plaintext == answer)
+    };
     let run_until_handed = async |text: &str| {
         let core = start_core(dir);
         let connector = match ends {
@@ -756,15 +767,25 @@ async fn moved_over_and_first_start(ends: Ends) {
             Ends::NoConnector => Some(connect(&home, prompts.clone()).await),
         };
         within(60, || handed().iter().any(|t| t == text).then_some(())).await;
+        // Once the person has the answer, the turn is over. The scripted connector gives none.
+        if ends == Ends::HarnessFails && !holds.exists() {
+            within(60, || answered(text).then_some(())).await;
+        }
         stop_core(core).await;
         if let Some(connector) = connector {
             connector.await.unwrap();
         }
     };
+    // The first stop comes in the middle of a turn, the second after the end of one. The chat goes
+    // on after both, by the second one in a session that the harness takes up again.
+    std::fs::write(&holds, "").unwrap();
     run_until_handed("new").await;
+    std::fs::remove_file(&holds).unwrap();
     say("later").await;
     run_until_handed("later").await;
-    assert_eq!(handed(), ["new", "later"]);
+    say("last").await;
+    run_until_handed("last").await;
+    assert_eq!(handed(), ["new", "later", "last"]);
     person_runtime.shutdown().await;
 }
 
