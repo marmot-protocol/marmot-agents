@@ -200,7 +200,7 @@ was seen in its scenario, where Hermes went on in the same session after a crash
 | `sessions`: who picks the session | `core` or `own` | `core` | `core` | `own` | `own` |
 | `resume`: a session survives a restart | yes or no | Yes | Yes | Yes | Yes, in its state folder |
 | `approvals` | yes or no | Yes | Yes | Yes | Yes, if the owner switched forwarding on |
-| `files_in`: attachments on a prompt ([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)) | `none`, `images` or `any` | `images` | `any` | `any` | `any` |
+| `files_in`: attachments on a prompt ([D-197](../decisions.md#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted), [D-234](../decisions.md#d-234-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file)) | `none`, `images` or `any` | `any` | `any` | `any` | `any` |
 | `approval_commands`: typed commands that need the right to approve | a list; each entry says whether it counts anywhere in a message or only at the start | None | None | `/approve`, `/deny`, `/yolo`, `/approvals`, `/memory`, `/skills`, `/codex-runtime`, `/codex_runtime`, each at the start | `/approve`, `/exec` anywhere in a message, `/elevated` and more |
 
 `approval_commands` exists because Hermes and OpenClaw accept an approval typed as a message. A typed message

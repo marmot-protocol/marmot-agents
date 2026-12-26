@@ -1079,6 +1079,9 @@ Extended by [D-123](#d-123-stop-and-writing-in-a-subagents-thread) and
 driver states two more flags, whether a person can write to a running subagent and whether its harness tells
 subagents apart. Both are named when built.
 
+Replaced in part by [D-234](#d-234-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file):
+Codex now advertises `files_in = "any"`.
+
 Narrowed by [D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one):
 the Codex driver takes a message sent after one that Codex refused before Codex has it.
 
@@ -4500,6 +4503,10 @@ beside the text then.
 Decided 2026-11-27. The project owner accepted the builder's recommendation to name the files; the builder
 chose the form.
 
+Extended by [D-234](#d-234-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file):
+an admitted non-slash reply to an active message now also forwards its quoted attachments through the inbound
+file path.
+
 ## D-189 A waiting approval keeps the action an answer agrees to
 
 **Decision.** A later version of an approval item that is still `waiting` keeps its `subject` and its choices'
@@ -4713,6 +4720,9 @@ plugin the exact same harness-agnostic core and socket seam
 parity with the previous integration so OpenClaw's media tools accept the path under their allowlist.
 
 Provisional, 2026-12-08, recommended by the builder for the project owner's review (#287, #293).
+
+Replaced in part by [D-234](#d-234-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file):
+Codex now advertises `files_in = "any"` and passes non-image files as staged path notes in the prompt text.
 
 ## D-198 The session item carries how full the context window is, and the core throttles mid-turn edits
 
@@ -6074,3 +6084,39 @@ Decided 2026-12-26. The project owner gave the go-ahead that day to build
 [#550](https://github.com/marmot-protocol/marmot-agents/issues/550) as it proposes. The builder chose to take the random
 characters from the salt, that there are eight, which two state files share about once in four billion times, and that
 messages and requests keep their numbers.
+
+## D-234 Addressed replies forward active quoted attachments, and Codex accepts any inbound file
+
+**Decision.** Extending [D-188](#d-188-a-quote-names-the-files-of-the-message-it-quotes) and
+[D-197](#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted):
+
+- **Quoted attachments on admitted replies.** When an incoming non-slash chat message replies to an earlier message
+  (`e` tag) that the chat still shows (neither deleted nor invalidated,
+  [D-185](#d-185-a-replys-quote-is-what-the-chat-shows-now-and-a-message-no-longer-shown-is-quoted-without-its-text)),
+  the core appends the quoted message's `imeta` attachment descriptors after any direct attachments on the replying
+  message, using the quoted message's own `source_epoch`. They pass through the exact same prompt admission rules
+  ([D-075](#d-075-in-a-group-the-agent-answers-when-mentioned-or-replied-to-in-a-direct-chat-always),
+  [D-204](#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)), `files_in`, 16-file
+  per-message cap, authorization, download, and staging path as direct attachments: in mentions-only mode unaddressed
+  replies download nothing, in `every_message` mode replies from authorized humans are admitted as prompts, slash
+  commands do not pull in quoted attachments ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness)), and
+  unauthorized, deleted, or invalidated replies download nothing and leak no metadata.
+- **Codex advertises `files_in = "any"`.** Raster images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`) still
+  go to `codex app-server` as `localImage` inputs; all other staged attachments (PDFs, text files, logs, SVGs, and
+  other documents) are appended to the prompt text as `[attached file: <name> (<media_type>) at <path>]` lines,
+  matching Claude Code. A slash command keeps its own text item exact as typed ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness),
+  [D-062](#d-062-what-codex-reads-for-a-chat-message)), placing any directly attached non-image file notes in a
+  separate text item. Relative paths and paths containing control characters (`char::is_control`) are refused as
+  `invalid`.
+- **Sequential burst delivery.** Rapid multi-message attachment sends from the same author in a group stay serialized
+  by per-group `busy_groups` and `Downloads` ordering rather than introducing a coalescing timer, preserving 1:1
+  event/prompt/read-mark/notice attribution and per-message size and file budgets.
+
+**Why.** In groups, people often send a document first and then reply to it with `@agent` to ask the agent to inspect
+it, and Codex users frequently attach PDFs, logs, and text files alongside screenshots
+([#575](https://github.com/marmot-protocol/marmot-agents/issues/575)). Passing non-image staged inbox paths in the
+prompt text matches Claude Code without changing the socket protocol or Codex's `UserInput` schema, and Codex's
+`read-only`, `workspace-write`, and `danger-full-access` sandboxes all allow reading files owned by the same user in
+the per-account inbox.
+
+Provisional, 2026-12-26, recommended by the builder for the project owner's review (#575).

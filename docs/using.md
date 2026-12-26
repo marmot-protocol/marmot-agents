@@ -116,10 +116,11 @@ keys, unless you allow it.
 - **It sends files** as encrypted attachments, only from the folders its settings allow (`files_from`), by
   default the chat's folder. It never sends one from its own account folder, which holds its keys, unless you
   allow it (`send_files_from_agent_home = true`).
-- **Files you send it** reach the harness once your message is taken as a prompt: images for Codex, none for Pi,
-  any file for the others. A message carries up to 16, of at most 64 MiB together; one the harness cannot take
-  is named in the prompt, so it can tell you. They are kept outside its account folder, and removed when the
-  chat starts a new session or the core stops.
+- **Files you send it** reach the harness once your message is taken as a prompt: none for Pi, any file for the
+  others. An admitted non-slash reply to an active message carrying files passes on those quoted files too. A
+  message carries up to 16, of at most 64 MiB together; one the harness cannot take is named in the prompt, so
+  it can tell you. They are kept outside its account folder, and removed when the chat starts a new session or
+  the core stops.
 - **Each chat has a folder.** Codex, Claude Code, OpenCode, Cursor, Antigravity, Goose and Pi work in the folder
   given at install. Someone who may approve can move a chat to another folder from its session settings; that
   starts a new session there. The `folders` setting lists where chats may go: `~` allows any folder in your

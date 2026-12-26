@@ -387,14 +387,23 @@ impl Marmot {
             .tags
             .iter()
             .any(|t| t.len() >= 2 && t[0] == "p" && t[1] == self.agent.as_str());
-        let reply_to = self.quoted(&message)?;
-        let incoming_files = incoming_files_of(&message.tags, message.source_epoch);
+        let text = without_mention(&message.content, &self.agent);
+        let (reply_to, quoted_files) = match self.quoted(&message)? {
+            Some((quote, files)) => (Some(quote), files),
+            None => (None, Vec::new()),
+        };
+        let mut incoming_files = incoming_files_of(&message.tags, message.source_epoch);
+        // A slash command goes to the harness as typed (D-031): do not pull quoted attachments
+        // into a command like `/compact`.
+        if !text.starts_with('/') {
+            incoming_files.extend(quoted_files);
+        }
         Ok(Some(Incoming::Heard(Heard {
             chat,
             event: message.event,
             author: message.sender,
             author_name,
-            text: without_mention(&message.content, &self.agent),
+            text,
             reply_to,
             mentions_agent,
             attachments: Vec::new(),
@@ -475,10 +484,12 @@ impl Marmot {
             .unwrap_or_else(|| "Someone".into())
     }
 
-    /// The message a chat message replies to: the first `e` tag, read from storage. `None` when
-    /// it replies to nothing, or to a message not stored here; [`NotNow`] when storage could not be
-    /// read. A message the chat no longer shows is quoted by its author alone (D-185).
-    fn quoted(&self, message: &Message) -> Result<Option<HeardQuote>, NotNow> {
+    /// The message a chat message replies to: the first `e` tag, read from storage, together with
+    /// any inbound attachment descriptors on that message while it is still shown. `None` when it
+    /// replies to nothing, or to a message not stored here; [`NotNow`] when storage could not be
+    /// read. A message the chat no longer shows is quoted by its author alone, with no attachments
+    /// (D-185, D-234).
+    fn quoted(&self, message: &Message) -> Result<Option<(HeardQuote, Vec<IncomingFile>)>, NotNow> {
         let Some(target) = (message.tags.iter())
             .find(|t| t.len() >= 2 && t[0] == "e")
             .map(|t| t[1].clone())
@@ -498,20 +509,21 @@ impl Marmot {
             .runtime
             .message_target(&self.label, message.group.as_str(), &target)
             .map_err(|_| NotNow)?;
-        let text = match shown {
-            Some(shown) if shown.deleted => QUOTE_DELETED.to_owned(),
-            Some(shown) if !shown.invalidated => {
-                quote_of(shown.plaintext, files_of(&record.tags, record.source_epoch))
-            }
-            _ => QUOTE_GONE.to_owned(),
-        };
+        let (text, files) = quoted_content(
+            shown.map(|s| (s.deleted, s.invalidated, s.plaintext)),
+            &record.tags,
+            record.source_epoch,
+        );
         let author = PubKey(record.sender);
-        Ok(Some(HeardQuote {
-            event: EventKey(target),
-            author_name: self.name(&author, None),
-            author,
-            text,
-        }))
+        Ok(Some((
+            HeardQuote {
+                event: EventKey(target),
+                author_name: self.name(&author, None),
+                author,
+                text,
+            },
+            files,
+        )))
     }
 
     /// Sends something to a group under `token`, and gives back the id of the event it became.
@@ -886,6 +898,24 @@ fn excerpt(text: String, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
+    }
+}
+
+/// Turns a quoted message's timeline state (`deleted`, `invalidated`, `plaintext`) and original
+/// event tags into the quote text and any forwardable attachment descriptors. Deleted, invalidated,
+/// or missing timeline targets drop both text and attachments (D-185, D-234).
+fn quoted_content(
+    shown: Option<(bool, bool, String)>,
+    tags: &[Vec<String>],
+    source_epoch: Option<u64>,
+) -> (String, Vec<IncomingFile>) {
+    match shown {
+        Some((true, _, _)) => (QUOTE_DELETED.to_owned(), Vec::new()),
+        Some((false, false, plaintext)) => (
+            quote_of(plaintext, files_of(tags, source_epoch)),
+            incoming_files_of(tags, source_epoch),
+        ),
+        _ => (QUOTE_GONE.to_owned(), Vec::new()),
     }
 }
 
@@ -1669,5 +1699,43 @@ mod tests {
             SendFailed::Refused { gone: false },
             "any other payload MDK will not take is refused"
         );
+    }
+
+    // Contract (D-185, D-234): quoted attachments are forwarded only when the quoted message is
+    // active (neither deleted nor invalidated nor absent from the timeline).
+    #[test]
+    fn quoted_content_forwards_attachments_only_when_active() {
+        let tags = vec![vec![
+            "imeta".into(),
+            "locator blossom https://example.org/blob".into(),
+            format!("ciphertext_sha256 {}", "11".repeat(32)),
+            format!("plaintext_sha256 {}", "22".repeat(32)),
+            format!("nonce {}", "33".repeat(12)),
+            "m application/pdf".into(),
+            "filename spec.pdf".into(),
+            format!("v {}", marmot_app::ENCRYPTED_MEDIA_VERSION),
+        ]];
+
+        let (text, files) =
+            quoted_content(Some((false, false, "see attached".into())), &tags, Some(7));
+        assert_eq!(text, "see attached\n[file: spec.pdf (application/pdf)]");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "spec.pdf");
+        assert_eq!(files[0].media_type, "application/pdf");
+        assert_eq!(files[0].source_epoch, Some(7));
+
+        let (text, files) =
+            quoted_content(Some((true, false, "see attached".into())), &tags, Some(7));
+        assert_eq!(text, QUOTE_DELETED);
+        assert!(files.is_empty());
+
+        let (text, files) =
+            quoted_content(Some((false, true, "see attached".into())), &tags, Some(7));
+        assert_eq!(text, QUOTE_GONE);
+        assert!(files.is_empty());
+
+        let (text, files) = quoted_content(None, &tags, Some(7));
+        assert_eq!(text, QUOTE_GONE);
+        assert!(files.is_empty());
     }
 }

@@ -4,8 +4,8 @@
 
 use marmot_agent_codex::{Codex, Sandbox, Setup};
 use marmot_agent_driver::{
-    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, Given, Note, Output, Person,
-    Prompt, Reason, Refusal, Unstarted,
+    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, FilesIn, Given, Note, Output,
+    Person, Prompt, Reason, Refusal, Unstarted,
 };
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
@@ -647,10 +647,10 @@ async fn a_prompt_codex_cannot_take_is_refused_while_another_waits() {
     file.attachments.push(Attachment {
         name: "a.pdf".into(),
         media_type: "application/pdf".into(),
-        path: "/files/a.pdf".into(),
+        path: "relative/a.pdf".into(),
     });
     let refused = codex.prompt(file).await.unwrap_err();
-    assert_eq!(refused.reason, Reason::NotSupported);
+    assert_eq!(refused.reason, Reason::Invalid);
 }
 
 // A Stop names one turn, and a waiting message is not part of it: the message still gets a turn of
@@ -3155,4 +3155,37 @@ async fn new_session_control_records_provider_and_names_itself() {
     assert_eq!(set["params"]["threadId"], "th-new");
     assert_eq!(set["params"]["name"], "Fresh Control Title");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Contract (D-197, #575): Codex advertises `FilesIn::Any` and delivers mixed raster-image and
+// non-image attachments cleanly to `codex app-server`.
+#[tokio::test]
+async fn codex_advertises_any_files_in_and_delivers_non_image_attachments() {
+    let (mut codex, mut fake) = running().await;
+    assert_eq!(codex.capabilities().files_in, FilesIn::Any);
+    let mut msg = prompt("m-files", "inspect these");
+    msg.attachments.push(Attachment {
+        name: "shot.png".into(),
+        media_type: "image/png".into(),
+        path: "/tmp/inbox/shot.png".into(),
+    });
+    msg.attachments.push(Attachment {
+        name: "spec.pdf".into(),
+        media_type: "application/pdf".into(),
+        path: "/tmp/inbox/spec.pdf".into(),
+    });
+    codex.prompt(msg).await.unwrap();
+    let steer = fake.answer("turn/steer", json!({"turnId": "t1"})).await;
+    let input = steer["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert!(
+        input[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[attached file: spec.pdf (application/pdf) at /tmp/inbox/spec.pdf]")
+    );
+    assert_eq!(
+        input[1],
+        json!({"type": "localImage", "path": "/tmp/inbox/shot.png"})
+    );
 }
