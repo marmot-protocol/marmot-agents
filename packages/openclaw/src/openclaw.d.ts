@@ -21,6 +21,10 @@ declare module "openclaw/plugin-sdk/command-detection" {
   export function hasControlCommand(text: string, cfg: unknown): boolean;
 }
 
+declare module "openclaw/plugin-sdk/command-primitives-runtime" {
+  export function isAbortRequestText(text: string): boolean;
+}
+
 declare module "openclaw/plugin-sdk/approval-gateway-runtime" {
   export function resolveApprovalOverGateway(params: Record<string, unknown>): Promise<unknown>;
 }

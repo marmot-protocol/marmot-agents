@@ -26,6 +26,7 @@ import { randomBytes } from "node:crypto";
 import { createChatChannelPlugin, defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { defineChannelMessageAdapter } from "openclaw/plugin-sdk/channel-outbound";
 import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
+import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
 import { resolveApprovalOverGateway } from "openclaw/plugin-sdk/approval-gateway-runtime";
 import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
 import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
@@ -122,6 +123,9 @@ function port(gw: Gateway): Port {
     // Called on what holds it, as `rt.inbound.run(…)` would be.
     return (at as (...args: unknown[]) => unknown).bind(owner);
   };
+  /** A message without the agent's name, as OpenClaw's settings give it: that is no part of a command. */
+  const unnamed = (text: string, agentId: string) =>
+    (fn("mentions.buildMentionRegexes")(cfg, agentId) as RegExp[]).reduce((left, name) => left.replace(name, " "), text).trim();
   return {
     // Each chat has a session of its own (D-092, D-222), also when `session.groupScope` puts every group into the agent's
     // main one. Only a binding that says so for a Marmot chat still puts it there.
@@ -172,6 +176,18 @@ function port(gw: Gateway): Port {
     sessionEntry: (params) => getSessionEntryAsync(params),
     jobMaker,
     hasControlCommand: (text) => hasControlCommand(text, cfg),
+    // As OpenClaw's `resolveSessionResetCommand` does, which the SDK does not export: the message starts with one of the
+    // words set as `session.resetTriggers`, in any case.
+    startsSession: (text, agentId) => {
+      const set = object(cfg["session"])["resetTriggers"];
+      const words: unknown[] = Array.isArray(set) && set.length > 0 ? set : ["/new", "/reset"];
+      const said = unnamed(text, agentId).toLowerCase();
+      return words.some((word) => {
+        const start = String(word).trim().toLowerCase();
+        return said.startsWith(start) && /^(\s|:|$)/.test(said.slice(start.length));
+      });
+    },
+    stops: (text, agentId) => isAbortRequestText(unnamed(text, agentId)),
     // As the recorder's `sdk` step asks: a command whose choices depend on the model gets them for the
     // configured one.
     commands: async () => {

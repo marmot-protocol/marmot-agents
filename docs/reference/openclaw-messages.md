@@ -359,6 +359,9 @@ owner's either: `sessions_send` with `mode: "steer"` was refused with
 `sessions_send`, neither a hidden one nor a visible one. A typed `/stop` and the app's Stop do not wait. They ended the
 owner's turn, from everybody who may write there.
 
+A message that waits is not safe, though. OpenClaw drops it without a word when somebody stops the turn, or starts a new
+session: see [what a new session drops](#what-a-new-session-drops).
+
 **A helper's result does not wait.** OpenClaw puts it into the turn that is running in the chat, whoever had the helper
 started (`docs/tools/subagents/slash-command.md`). Tried that day with a helper that a second person had started before
 they left the owner's own chat: its result came into a long turn of the owner's, marked as data and not instructions.
@@ -1171,6 +1174,59 @@ marked `isStatusNotice`. The hooks fired with `reason: "reset"`. The key and the
 longer knew the code word. OpenClaw's documentation describes `/new` as archiving the session and `/reset` as
 resetting it in place. In a group chat these two recordings show no difference a plugin can see.
 
+### What a new session drops
+
+Tried on 2026-12-26 in release 2026.11.5, on a real gateway with a scripted model, through the plugin as it was at
+`master` commit `5563c36`, and read in the bundled code. When the command came, a turn was running that took about 25
+seconds. `/new`, `/reset` and the app's New session button, for which the plugin types `/new`, all went the same way:
+
+| Message | What became of it |
+| --- | --- |
+| Sent before the command, during the turn | Answered after that turn, in the old session |
+| The command | Waited for that turn and for what was sent before it. Then it started the new session within a second |
+| Sent 4 and 5 seconds after the command, while it waited | Dropped, in every run. The chat said only `✅ New session started.` The same when the turn that ran belonged to a goal (`/goal`) |
+| Sent after `✅ New session started.` | Answered, in the new session |
+
+- **It drops everything that waits in the session, whoever wrote it.** In the code, starting the session cancels what
+  waits (`runReplySessionRolloverMutation` in `src/auto-reply/reply/session-rollover-mutation.ts`, `waitingInputs:
+  "cancel"`). The same code runs when a session ends by itself (`session.reset`, off by default). A reset from OpenClaw's
+  own page drops what waits too, and `/compact` keeps it. These three were read, and not tried.
+- **A Stop drops what waits as well.** A message that was sent during a turn, before a `/stop`, got no answer, and the
+  chat was not told. A message sent after the `/stop` was answered.
+- **OpenClaw does not tell the plugin that it dropped a message.** `inbound.run` returns `dispatched: true`, as always,
+  with every one of `dispatchResult.counts` at 0. Of the plugin's callbacks only the dispatcher's `onIdle` and
+  `onSettled` are called, and `log` with the reason `zero-count-visible-dispatch`. That reason also comes for a turn
+  that said nothing. Neither `onSkip` nor `onFollowupQueueDisposition` nor `onQueuedFollowupSettled` is called. Only
+  OpenClaw's own log has the cause, `skipped:reply_operation_aborted`. A comment in the code says that the plugin is not
+  to see it (`src/auto-reply/reply/dispatch-processed-outcome.ts`).
+- **A command that OpenClaw carries out is not mistaken for a dropped one.** 58 commands were typed, six of them during a
+  turn. `deliver` was called for each, also for one that is switched off or does not exist. A typed `/approve` that
+  OpenClaw takes is the exception: nothing is called for it (`approval_allowed`).
+- **A message that joins the running turn would look the same as a dropped one**, apart from
+  `dispatchResult.deferredToActiveRun`, which then says `steer` or `followup`. That field is in the published type.
+  With this plugin no message joins a turn, not even `/steer <text>` ([why it waits](#controls-are-chat-messages)).
+
+**Which messages start a new session.** Those that begin with one of the words in `session.resetTriggers`
+(`docs/gateway/config-agents/sessions.md`), by default `/new` and `/reset`. Capitals make no difference. The agent's name
+may stand in front, and a blank, a line break or a colon may follow, with more text. OpenClaw's own reading
+(`resolveSessionResetCommand` in `src/auto-reply/reply/session-reset-command.ts`) is not in the plugin SDK, so the
+plugin has a reading of its own. The two were compared inside the image on 77 texts under 8 settings, 616 cases, and
+agreed in 570, on whether a text starts a new session and on whether it is a Stop. The others are of two kinds:
+
+- The plugin takes a text for such a command, and OpenClaw does not: `/reset soft`, `start over: please` with `start
+  over` as a word, and a word that is set with blanks around it. Then the plugin holds back what follows without need,
+  until that message's run is over.
+- OpenClaw first strips something in front that the plugin does not: `[note] /new`, `Alice: /new` with the sender's name,
+  or `@12345678 /new`. What is sent after such a message is still dropped, and the chat is told. A Stop with such a thing
+  in front, such as `[note] stop`, is held back like any other message.
+
+**OpenClaw announces a new session only when nothing follows the command.** `/NEW`, `/new:` and `@Pip /new`, where `pip`
+is set as the agent's name, are each answered with `✅ New session started.` The plugin tells its translator that the
+message starts a new session, so the chat shows one after each of them. With more text, as in `/New: <text>`, OpenClaw
+answers the text in the new session and does not say that there is one. The chat then still shows the old session. All
+this was tried on the same day. In the code the same goes for every word but `/new` and `/reset` that the settings name
+(`maybeHandleResetCommand` in `src/auto-reply/reply/commands-reset.ts`, read and not tried).
+
 ### Changing the model
 
 In `model_switch` the configuration listed two models. Alice sent `/models recorded`, then
@@ -1519,3 +1575,13 @@ Since 2026-12-26, for
 | That the first run which `onPreparedAgentRunStart` names for a message is its answer, and is named before the answer's first tool call. The callback and the hook's `runId` are published, and this is not | Which calls have the owner's reach | The move-over test: the owner's own look into another chat is refused |
 | `goal.status` of a stored session, and that OpenClaw names a goal to the agent only while it is `active`. The field is in the published type, and OpenClaw's page on goals says the rest | Whether an answer to the owner has the owner's reach | The move-over test: the answer to the owner is no longer refused while somebody else's goal is active |
 | The names of the fifteen tools that OpenClaw keeps to its owner | The plugin's table, which refuses them to all but the answers to the owner | The move-over test, for `gateway`, `automations` and `plugins`. Nothing for the others, or for one that OpenClaw adds |
+
+Since 2026-12-26, for
+[D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one), also
+([what a new session drops](#what-a-new-session-drops)):
+
+| What | Read for | What fails when it changes |
+| --- | --- | --- |
+| How OpenClaw reads a message that starts a new session. The setting that names the words is documented | From when on the plugin holds back what is sent | The move-over test, for `/new`. Nothing for the rest: OpenClaw then drops what follows such a message, and the chat is told |
+| That OpenClaw has dropped what waits by the time the run of that message ends | When the plugin hands on what it held | The move-over test: what was sent after `/new` is not answered |
+| That a run was dropped when it ends without `deliver`, `onPreparedAgentRunStart`, `onAgentRunTerminalOutcome` and `deferredToActiveRun`. All four are published, and that this means so is not | Telling the chat of a lost message | The move-over test: the chat is not told of a message that a Stop dropped |

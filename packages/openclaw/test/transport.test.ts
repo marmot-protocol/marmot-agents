@@ -43,7 +43,7 @@ class FakeRun {
   /** A turn, as OpenClaw starts one. */
   start(runId: string): void {
     this.on("onModelSelected", { provider: "p", model: "m", thinkLevel: "low" });
-    this.on("onPreparedAgentRunStart", { runId, transcriptStart: { sessionKey: KEY, sessionId: "s-1" } });
+    this.on("onPreparedAgentRunStart", { runId, transcriptStart: { sessionKey: this.input.route["sessionKey"], sessionId: "s-1" } });
   }
   end(result: Json = { admission: "dispatch", dispatched: true }): void {
     this.finish(result);
@@ -121,6 +121,12 @@ class FakeOpenClaw implements Port {
   hasControlCommand(text: string): boolean {
     return text.startsWith("/");
   }
+  startsSession(text: string): boolean {
+    return /^(@Pip )?\/(new|reset)(\s|$)/i.test(text);
+  }
+  stops(text: string): boolean {
+    return text === "/stop";
+  }
   async commands(): Promise<unknown> {
     return [
       { key: "think", description: "Set the thinking level.", textAliases: ["/think"], args: [{ name: "level", choices: ["off", "low", "high"] }] },
@@ -132,6 +138,71 @@ class FakeOpenClaw implements Port {
   }
   last(): FakeRun {
     return this.runs.at(-1)!;
+  }
+}
+
+/** What `inbound.run` gives back for a message OpenClaw answered, or for one it dropped: it does not say why. */
+function result(answered: boolean): Json {
+  const counts = { tool: 0, block: 0, final: answered ? 1 : 0 };
+  return { admission: { kind: "dispatch" }, dispatched: true, dispatchResult: { queuedFinal: answered, counts, settledReceipt: { anyVisibleDelivered: answered } } };
+}
+
+/**
+ * OpenClaw as its gateway takes what is typed in a session (`docs/reference/openclaw-messages.md`, "A new session"): one
+ * message at a time, in order, and the rest wait. A command that starts a new session drops all that waits once its turn
+ * comes. A Stop comes at once, ends the turn that runs, and drops all that waits. A dropped message ends with no word.
+ * "a long turn" goes on until `finish`; every other message is answered as soon as its turn comes, and `/model` sets it.
+ */
+class BusyOpenClaw extends FakeOpenClaw {
+  /** The message each session is at, and those that wait behind it. */
+  private readonly lines = new Map<unknown, FakeRun[]>();
+  override async run(input: RunInput): Promise<unknown> {
+    const run = new FakeRun(input);
+    this.runs.push(run);
+    const session = input.route["sessionKey"];
+    const line = this.lines.get(session) ?? [];
+    this.lines.set(session, line);
+    if (this.stops(input.text)) {
+      for (const dropped of line.splice(0)) dropped.end(result(false));
+      this.reply(run, "Agent was aborted.");
+    } else if (line.push(run) === 1) void this.take(line);
+    return run.done;
+  }
+  /** The long turn a session is at ends. */
+  finish(session = KEY): void {
+    const line = this.lines.get(session)!;
+    this.answer(line[0]!);
+    line.shift();
+    void this.take(line);
+  }
+  private async take(line: FakeRun[]): Promise<void> {
+    for (let run = line[0]; run !== undefined; run = line[0]) {
+      const { text, messageId } = run.input;
+      if (this.startsSession(text)) {
+        const dropped = line.splice(1);
+        await tick();
+        this.reply(run, "New session started.", { isStatusNotice: true });
+        for (const other of dropped) other.end(result(false));
+      } else if (text.startsWith("/")) {
+        const [, providerOverride, modelOverride] = /^\/model (\w+)\/(\w+)$/.exec(text) ?? [];
+        if (modelOverride !== undefined) this.entry = { ...this.entry, providerOverride, modelOverride };
+        this.reply(run, `${text} is done.`);
+      } else {
+        run.start(`turn-${messageId}`);
+        if (text === "a long turn") return;
+        this.answer(run);
+      }
+      line.shift();
+    }
+  }
+  private answer(run: FakeRun): void {
+    run.deliver({ text: `answer to ${run.input.text}` }, { kind: "final", assistantMessageIndex: 0 });
+    run.on("onAgentRunTerminalOutcome", "completed");
+    run.end(result(true));
+  }
+  private reply(run: FakeRun, text: string, more: Json = {}): void {
+    run.deliver({ text, ...more }, { kind: "final" });
+    run.end(result(true));
   }
 }
 
@@ -156,8 +227,11 @@ function line(m: Json): string {
   return JSON.stringify(m) + "\n";
 }
 
-function setUp(generations: [string, number][] = [], more: Partial<ConnectorOptions> = {}) {
-  const openclaw = new FakeOpenClaw();
+function setUp<T extends FakeOpenClaw = FakeOpenClaw>(
+  generations: [string, number][] = [],
+  more: Partial<ConnectorOptions> = {},
+  openclaw: T = new FakeOpenClaw() as T,
+) {
   const events: CoreEvent[] = [];
   const saved: [string, number][][] = [];
   const connector = new Connector({
@@ -287,6 +361,9 @@ test("only the runs that answer the owner's messages in their own two-person cha
   await connector.serve("control", { request: "r-1", by: alice, action: { type: "new_session", chat } });
   openclaw.last().start("r-control");
   assert.deepEqual(theirs(), ["r-2"]);
+  // What is written next waits until the new session has started (D-229).
+  openclaw.last().end();
+  await settle();
 
   const waits = await write(own);
   const somebodys = await write({ sender: { id: "u-2", name: "Bob" } });
@@ -352,8 +429,7 @@ test("a message OpenClaw does not let in is refused, and no later turn claims it
   await refused(connector.serve("prompt", prompt("m-1", "hello")), "failed");
   assert.equal(openclaw.runs.length, 0);
   openclaw.admission = "dispatch";
-  // A turn started outside the run of a person's message, here by a typed /new, responds to every
-  // message not yet claimed: there are none.
+  // A turn started outside the run of a person's message, here by a typed /new, responds to none.
   await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
   openclaw.last().start("r-1");
   const turn = events.find((e) => e.type === "turn")!;
@@ -476,6 +552,12 @@ test("a new session is /new, settled by the session's end, and its count outlive
   run.on("onAgentRunTerminalOutcome", "completed");
   run.end();
   await tick();
+  // OpenClaw may answer it without its mark for a new session: then there is none.
+  await connector.serve("control", { request: "r-6", by: alice, action: { type: "new_session", chat } });
+  openclaw.last().deliver({ text: "Not here." }, { kind: "final" });
+  openclaw.last().end();
+  await settle();
+  assert.deepEqual(settled(events), [["r-6", "notice"]]);
   await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
   const typed = openclaw.last();
   assert.equal(typed.input.text, "/new");
@@ -541,16 +623,19 @@ test("two chats that OpenClaw keeps in one session count its sessions together",
   );
 });
 
-test("a run that fails ends its turn as cancelled", async () => {
+test("a run that fails ends its turn as cancelled, and no other run's", async () => {
   const { openclaw, events, connector } = setUp();
   await connector.serve("prompt", prompt("m-1", "hello"));
   const run = openclaw.last();
   run.start("r-1");
+  await connector.serve("prompt", prompt("m-2", "waits"));
+  const turns = () => events.filter((e) => e.type === "turn").map((e) => e.state);
+  openclaw.last().crash();
+  await settle();
+  assert.deepEqual(turns(), ["running"]);
   run.crash();
-  await tick();
-  await tick();
-  const end = events.at(-1)!;
-  assert.deepEqual([end.type, end.state], ["turn", "cancelled"]);
+  await settle();
+  assert.deepEqual(turns(), ["running", "cancelled"]);
 });
 
 test("a question is answered by one option, as a press", async () => {
@@ -927,6 +1012,231 @@ test("overlapping commands are each answered and settled by their own run, whate
     [["New session", "New session started."], ["Command output", "Unrecognized thinking level."]],
   );
   assert.ok(events.some((e) => e.type === "session" && e.session === KEY && e.state === "done"), "the session was replaced");
+});
+
+// -- what is typed while a new session starts (D-229)
+
+const other = { id: "c-2", group: true, name: "Work" };
+const button = (request: string): Json => ({ request, by: alice, action: { type: "new_session", chat } });
+
+/** What the chats see, in order: which message each turn answers, in which session, and each message told as lost. */
+function seen(events: CoreEvent[]): string[] {
+  return events.flatMap((e) => {
+    if (e.type === "error") return [`${e.item} ${e.turn === undefined ? "" : "in a turn "}${e.state}: ${e.text}`];
+    if (e.type !== "turn" || e.state !== "running") return [];
+    return [`${e.prompts?.join(" and ") ?? "nothing"} in ${e.session!.split("#")[1] ?? "1"}`];
+  });
+}
+
+const lost = (message: string): string => `lost:${message} failed: A message was not passed to the agent. It is not sent again.`;
+
+/** What OpenClaw was given, in order. */
+const given = (openclaw: FakeOpenClaw): string[] => openclaw.runs.map((r) => r.input.text);
+
+for (const [command, method, params] of [
+  ["/new", "prompt", prompt("m-3", "/new")],
+  ["/reset", "prompt", prompt("m-3", "/reset")],
+  ["/NEW", "prompt", prompt("m-3", "/NEW")],
+  ["@Pip /new", "prompt", prompt("m-3", "@Pip /new")],
+  ["the app's New session", "control", button("r-3")],
+] as const) {
+  test(`what is sent after ${command} is answered in the new session, in the order it was sent`, async () => {
+    const { openclaw, events, connector } = setUp([], {}, new BusyOpenClaw());
+    await connector.serve("prompt", prompt("m-1", "a long turn"));
+    await connector.serve("prompt", prompt("m-2", "waits already"));
+    await connector.serve(method, params);
+    // The core waits for each answer, so the plugin takes these at once, while the turn still runs.
+    for (const message of ["m-4", "m-5", "m-6"]) await connector.serve("prompt", prompt(message, "after it"));
+    openclaw.finish();
+    await settle();
+    assert.deepEqual(seen(events), ["m-1 in 1", "m-2 in 1", "m-4 in 2", "m-5 in 2", "m-6 in 2"]);
+  });
+}
+
+test("a new session asked for behind another starts after what was sent before it", async () => {
+  const { openclaw, events, connector } = setUp([], {}, new BusyOpenClaw());
+  await connector.serve("prompt", prompt("m-1", "a long turn"));
+  await connector.serve("prompt", prompt("m-2", "/new"));
+  await connector.serve("prompt", prompt("m-3", "a long turn"));
+  await connector.serve("control", button("r-4"));
+  await connector.serve("prompt", prompt("m-5", "after both"));
+  for (let turn = 0; turn < 2; turn += 1) {
+    openclaw.finish();
+    await settle();
+  }
+  assert.deepEqual(seen(events), ["m-1 in 1", "m-3 in 2", "m-5 in 3"]);
+  assert.deepEqual(settled(events), [["r-4", "session"]]);
+});
+
+test("the chat is told once of each message OpenClaw drops", async () => {
+  const { openclaw, events, connector } = setUp([], {}, new BusyOpenClaw());
+  // A binding can put two chats into one session of OpenClaw's: a new session in one drops what waits from the other.
+  openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: KEY });
+  await connector.serve("prompt", prompt("m-1", "a long turn"));
+  await connector.serve("prompt", prompt("m-2", "/new"));
+  await connector.serve("prompt", { ...prompt("m-3", "hello"), chat: other });
+  openclaw.finish();
+  await settle();
+  assert.deepEqual(seen(events), ["m-1 in 1", lost("m-3")]);
+  assert.equal(events.at(-1)!.chat, "c-2");
+
+  // So does a Stop, with what waits behind the turn it stops.
+  await connector.serve("prompt", prompt("m-4", "a long turn"));
+  await connector.serve("prompt", prompt("m-5", "one"));
+  await connector.serve("prompt", prompt("m-6", "two"));
+  // A control is no message: its request is settled as it always is.
+  await connector.serve("control", { request: "r-7", by: alice, action: { type: "set", session: `${KEY}#2`, setting: "model", value: "p/m2" } });
+  await connector.serve("prompt", prompt("m-8", "/stop"));
+  await settle();
+  assert.deepEqual(seen(events).slice(2), ["m-4 in 2", lost("m-5"), lost("m-6")]);
+});
+
+test("a message is told as lost outside the turn that runs; not one put into that turn, nor one whose own turn failed", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  openclaw.last().start("r-1");
+  await connector.serve("prompt", prompt("m-2", "joins it"));
+  openclaw.last().end({ ...result(false), dispatchResult: { queuedFinal: false, deferredToActiveRun: "steer" } });
+  await connector.serve("prompt", prompt("m-3", "dropped"));
+  openclaw.last().end(result(false));
+  await settle();
+  openclaw.runs[0]!.crash();
+  // OpenClaw got no answer from any model, and does not say that the run started.
+  await connector.serve("prompt", prompt("m-4", "hello"));
+  openclaw.last().on("onAgentRunTerminalOutcome", "failed");
+  openclaw.last().end(result(false));
+  await settle();
+  assert.deepEqual(seen(events), ["m-1 in 1", lost("m-3")]);
+});
+
+test("a later turn that no message started is not shown as the answer to a dropped one", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  openclaw.last().end(result(false));
+  await settle();
+  await connector.serve("control", button("r-2"));
+  openclaw.last().start("r-1");
+  assert.deepEqual(seen(events), [lost("m-1"), "nothing in 1"]);
+});
+
+test("a Stop, an approval's answer and another chat's message go on while a new session starts", async () => {
+  const { openclaw, events, connector } = setUp([], {}, new BusyOpenClaw());
+  await connector.serve("prompt", prompt("m-1", "a long turn"));
+  const run = openclaw.last();
+  run.on("onItemEvent", { toolCallId: "t-1", phase: "start", name: "exec", status: "running", commandBearing: true });
+  run.on("onToolStart", { toolCallId: "t-1", name: "exec", phase: "start", args: { command: "touch x" } });
+  const request = { id: "ap-1", request: { command: "touch x", toolCallId: "t-1", allowedDecisions: ["allow-once", "deny"] } };
+  connector.adapterCall("approvalCapability.render.exec.buildPendingPayload", { request, target: { channel: "marmot", to: "c-1" } }, null);
+  await connector.serve("prompt", prompt("m-2", "/new"));
+  await connector.serve("prompt", prompt("m-3", "held"));
+
+  await connector.serve("answer", { request: "r-4", item: "approval:ap-1", by: alice, given: { choice: "c0" } });
+  assert.equal(openclaw.approvals.length, 1);
+  await connector.serve("prompt", prompt("m-5", "/approve ap-1 allow-once"));
+  await connector.serve("prompt", { ...prompt("m-6", "elsewhere"), chat: other });
+  assert.deepEqual(given(openclaw), ["a long turn", "/new", "/approve ap-1 allow-once", "elsewhere"]);
+  await connector.serve("control", { request: "r-7", by: alice, action: { type: "interrupt", turn: "turn-m-1" } });
+  await settle();
+  // The Stop drops the command, so no new session starts. The message held behind it is no part of the turn it stops.
+  assert.deepEqual(given(openclaw).slice(4), ["/stop", "held"]);
+  assert.deepEqual(seen(events), ["m-1 in 1", "m-6 in 1", lost("m-2"), "m-3 in 1"]);
+});
+
+test("a message is held no longer than a minute once nothing runs in the chat but the command", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { openclaw, connector } = setUp();
+  const said = ["/goal", "/new", "one", "/reset", "two", "/new", "three"];
+  for (const [n, words] of said.entries()) await connector.serve("prompt", prompt(`m-${n}`, words));
+  const [goal, first] = openclaw.runs;
+  const after = async (seconds: number): Promise<string[]> => {
+    await settle();
+    t.mock.timers.tick(seconds * 1000);
+    await settle();
+    return given(openclaw).slice(2);
+  };
+  // The command waits for what runs, however long that takes: a message handed on meanwhile would be dropped.
+  assert.deepEqual(await after(3600), []);
+  // So it does for a goal's later turns, which come with the callbacks of a message whose own run is over.
+  goal!.start("r-1");
+  goal!.end();
+  assert.deepEqual(await after(3600), []);
+  goal!.on("onAgentRunTerminalOutcome", "completed");
+  assert.deepEqual(await after(59), []);
+  assert.deepEqual(await after(1), ["one", "/reset"]);
+  // A command whose minute is over may never end. The next one still gets no more than its own.
+  openclaw.runs[2]!.end();
+  assert.deepEqual(await after(60), ["one", "/reset", "two", "/new"]);
+  // It ends after all. What waits for a later one still does.
+  first!.end();
+  assert.deepEqual(await after(0), ["one", "/reset", "two", "/new"]);
+});
+
+test("when a command that starts a new session fails, what it held goes on, and the chat is told of the command", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "/new"));
+  await connector.serve("prompt", prompt("m-2", "held"));
+  openclaw.last().crash();
+  await settle();
+  assert.deepEqual(given(openclaw), ["/new", "held"]);
+  assert.deepEqual(seen(events), [lost("m-1")]);
+});
+
+test("what OpenClaw refuses once it is no longer held is told, and the rest goes on in order", async () => {
+  const { openclaw, events, connector } = setUp([], {}, new BusyOpenClaw());
+  const context = openclaw.context.bind(openclaw);
+  let refuse!: (why: Error) => void;
+  const refusal = new Promise<never>((_, no) => (refuse = no));
+  openclaw.context = async (params) => (["m-2", "r-3"].includes(String(params["messageId"])) ? refusal : context(params));
+  await connector.serve("prompt", prompt("m-1", "/new"));
+  await connector.serve("prompt", prompt("m-2", "one"));
+  await connector.serve("control", { request: "r-3", by: alice, action: { type: "set", session: KEY, setting: "model", value: "p/m3" } });
+  await connector.serve("prompt", prompt("m-4", "two"));
+  await settle();
+  // The new session has started, and this comes while the others are being handed on.
+  await connector.serve("prompt", prompt("m-5", "three"));
+  refuse(new Error("busy"));
+  await settle();
+  assert.deepEqual(seen(events), [lost("m-2"), "m-4 in 2", "m-5 in 2"]);
+  assert.deepEqual(settled(events), [["r-3", "notice"]]);
+});
+
+test("a held message's files are stored in OpenClaw as it comes: the core may clear them for a new session", async () => {
+  const { openclaw, connector } = setUp();
+  const staged: string[] = [];
+  const stage = openclaw.stageMedia;
+  openclaw.stageMedia = async (attachment) => (staged.push(attachment.path), stage(attachment));
+  await connector.serve("prompt", prompt("m-1", "/new"));
+  const attachments = [{ path: "/inbox/photo.jpg", name: "photo.jpg", media_type: "image/jpeg" }];
+  await connector.serve("prompt", { ...prompt("m-2", "look"), attachments });
+  assert.deepEqual([staged, given(openclaw)], [["/inbox/photo.jpg"], ["/new"]]);
+  openclaw.last().end(result(true));
+  await settle();
+  const media = openclaw.contexts.at(-1)!["media"] as Json[];
+  assert.deepEqual(media.map((m) => m["path"]), ["/state/.openclaw/media/inbound/photo.jpg"]);
+});
+
+test("a setting changed while a new session starts is set there, and its request is settled", async () => {
+  const { openclaw, events, connector } = setUp([], {}, new BusyOpenClaw());
+  openclaw.entry = { sessionId: "s-1", providerOverride: "p", modelOverride: "m" };
+  await connector.serve("prompt", prompt("m-1", "a long turn"));
+  await connector.serve("control", button("r-2"));
+  await connector.serve("control", { request: "r-3", by: alice, action: { type: "set", session: KEY, setting: "model", value: "p/m2" } });
+  openclaw.finish();
+  await settle();
+  assert.deepEqual(given(openclaw), ["a long turn", "/new", "/model p/m2"]);
+  assert.deepEqual(settled(events), [["r-2", "session"], ["r-3", "session"]]);
+  assert.equal(events.find((e) => e.settles?.includes("r-3"))!.session, `${KEY}#2`);
+});
+
+test("nothing that is held goes on once the connection to the core has closed", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "/new"));
+  await connector.serve("prompt", prompt("m-2", "held"));
+  const sent = events.length;
+  await connector.stopped(0, false);
+  openclaw.last().end(result(false));
+  await settle();
+  assert.deepEqual([given(openclaw), events.length], [["/new"], sent]);
 });
 
 // -- files the agent sends (D-090)

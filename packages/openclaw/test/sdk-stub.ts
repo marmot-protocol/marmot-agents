@@ -11,6 +11,7 @@ export const createChatChannelPlugin = (plugin: Json): Json => plugin;
 export const defineChannelPluginEntry = (entry: Json): Json => entry;
 export const defineChannelMessageAdapter = (adapter: Json): Json => adapter;
 export const hasControlCommand = (text: string): boolean => text.startsWith("/");
+export const isAbortRequestText = (text: string): boolean => /^\/?stop$/i.test(text);
 export const resolveApprovalOverGateway = absent;
 export const questionGatewayRuntime = { resolveOption: absent };
 /** Every session asked for here is a helper that one chat started. */

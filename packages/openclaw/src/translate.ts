@@ -306,6 +306,8 @@ interface Ending {
 interface PendingCommand {
   run: string | null;
   text: string;
+  /** Whether OpenClaw starts a new session with it. */
+  starts: boolean;
 }
 
 export interface TranslatorOptions {
@@ -451,6 +453,17 @@ export class Translator {
   notice(title: string, text: string, body: Json): AgentEvent[] {
     this.made = [];
     this.emit(this.next("notice"), "notice", "done", title, text, body, BY_DRIVER, null, [this.session, null]);
+    return this.shaped();
+  }
+
+  /**
+   * A person's message that OpenClaw was to have is lost, which nothing OpenClaw sends says. Named after the message, it
+   * is an item of its own, outside any turn. Replays never call this.
+   */
+  lost(message: string): AgentEvent[] {
+    this.made = [];
+    const text = "A message was not passed to the agent. It is not sent again.";
+    this.emit(`lost:${message}`, "error", "failed", "OpenClaw dropped a message", text, {}, BY_DRIVER, null, [this.session, null]);
     return this.shaped();
   }
 
@@ -627,11 +640,14 @@ export class Translator {
   private callOut(method: string, m: Json): void {
     if (method === "inbound.run") {
       // Only a message that is run can be answered. A command is answered by OpenClaw itself.
-      const messageId = object(m["params"])["messageId"] ?? null;
+      const params = object(m["params"]);
+      const messageId = params["messageId"] ?? null;
       const text = this.inboundText.get(messageId) ?? "";
       this.lastRun = text;
-      if (text.startsWith("/") || text.startsWith("!")) {
-        this.commands.push({ run: typeof messageId === "string" ? messageId : null, text });
+      // The plugin says what OpenClaw takes as a new session, such as `/NEW`. A recording does not.
+      const starts = params["startsSession"] === true || ["/new", "/reset"].includes(words(text)[0] ?? "");
+      if (starts || text.startsWith("/") || text.startsWith("!")) {
+        this.commands.push({ run: typeof messageId === "string" ? messageId : null, text, starts });
         const parts = words(text);
         if (parts[0] === "/approve" && parts.length >= 3) this.decisions.set(parts[1], parts[2]);
       }
@@ -1198,11 +1214,12 @@ export class Translator {
    * the answer to the oldest command still waiting.
    */
   private ownReply(method: string, text: unknown, p: unknown, cmdIdx: number): void {
-    const command = words(this.commands.splice(cmdIdx, 1)[0]!.text)[0] ?? "";
+    const { text: typed, starts } = this.commands.splice(cmdIdx, 1)[0]!;
+    const command = words(typed)[0] ?? "";
     if (command !== "/stop") {
       const body: Json = { kind: "command_output" };
       let title = "Command output";
-      if ((command === "/new" || command === "/reset") && truthy(object(list(p)[0])["isStatusNotice"])) {
+      if (starts && truthy(object(list(p)[0])["isStatusNotice"])) {
         // The session was started afresh. Without the plugin hook this reply is the only sign.
         title = "New session";
         if (!this.resetByHook) this.sessionReplaced(this.routeKey, `${method} [final, isStatusNotice, reply to ${command}]`, p);

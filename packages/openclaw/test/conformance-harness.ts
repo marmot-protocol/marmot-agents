@@ -192,6 +192,7 @@ const channelRuntime: Json = {
     recordInboundSession: async () => undefined,
   },
   reply: { dispatchReplyWithBufferedBlockDispatcher: dispatch },
+  mentions: { buildMentionRegexes: () => [] },
 };
 
 await startAccount({

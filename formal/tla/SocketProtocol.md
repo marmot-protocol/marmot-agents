@@ -30,7 +30,7 @@ writes a counterexample.
 | --- | --- |
 | `Connect`, `Hello` | `run.rs` `serve` takes one connection at a time; `socket.rs` `greet` answers the hello, and nothing is sent before it |
 | `Hand(r)` | The core sends a request (`SocketDriver::request`), one at a time. An interrupt of a turn the chat no longer shows running is refused at once (`conversation.rs` `open_turn`) |
-| `Take` | The connector reads a request and answers once its harness has it: Hermes `inject`, OpenClaw's run started, Claude Code's input queued or `interrupt()` sent. An interrupt of a turn it does not know is refused (`nothing_to_do`) |
+| `Take` | The connector reads a request and answers once its harness has it: Hermes `inject`, OpenClaw's run started (or the message held back, while a new session starts in the chat, D-229), Claude Code's input queued or `interrupt()` sent. An interrupt of a turn it does not know is refused (`nothing_to_do`) |
 | `Read` | The core reads what the connector wrote, in order; while it waits on a request it holds the events it reads and takes the answer first (`request`, `held`). An event changes its item's row and settles what it names that is pending |
 | `Tick` | The core's net for a control whose effect never shows (D-087) |
 | `Run`, `EndTurn(hold)`, `Release` | The harness runs the prompt and ends its turn, stopped when it has `r1`; the end settles what waits on it. Hermes may hold a quiet end and let it go later (`send_held`) |
@@ -71,7 +71,7 @@ writes a counterexample.
 | --- | --- | --- | --- |
 | S1 | The control is settled at most once in the chat | invariant `S1` | D-028, D-070, D-087 |
 | S2 | An item the core closed when its connection went is never changed again | invariant `S2` | D-058, D-070 |
-| S11 | A request the core counts as taken is one the harness has, and the core gives up only a connector that has not taken a request in time | invariant `S11` | D-058, D-066 |
+| S11 | A request the core counts as taken is one the harness has, and the core gives up only a connector that has not taken a request in time. The model leaves out the one exception, a message that the OpenClaw plugin holds back while a new session starts | invariant `S11` | D-058, D-066, D-229 |
 | L1 | The control is eventually settled; the prompt is eventually handed over or told as not delivered | `~>`, `<>` | D-028, D-037 |
 | L2 | An item the chat shows open eventually closes | `~>` | D-058, D-070 |
 | L4 | A connector that goes away is eventually replaced, and the core goes on | `~>` | |

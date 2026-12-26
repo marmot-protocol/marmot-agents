@@ -65,7 +65,7 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | S8 | No log, debug output or recording holds message text, model output, keys, identifiers or paths | D-071 |
 | S9 | No file outside the allowed folders is ever read or sent | D-090 |
 | S10 | Catch-up delivers every message once, in storage order, with no gaps | D-037 |
-| S11 | A request is handed to the harness before the driver returns, but for a message that waits behind one Codex refused, and dropping a wait never loses or halves anything | D-066, D-218 |
+| S11 | A request is handed to the harness before the driver returns, but for a message that waits behind one Codex refused, or behind a new session of OpenClaw's, and dropping a wait never loses or halves anything | D-066, D-218, D-229 |
 | S12 | A prompt names a session only to resume it, never an ended one | D-065 |
 | S13 | Item ids never repeat for a chat, across sessions and restarts | D-059 |
 | S14 | A subagent's item is in its thread, under its `task` item sent before it. It is in the main chat only when that `task` item never went out to that chat, or MDK reports the thread gone. The place a send took is kept for every retry under its token and every later version: an edit never moves it | D-121, D-133, D-142 |
