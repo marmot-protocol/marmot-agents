@@ -5765,3 +5765,38 @@ Decided 2026-12-25. The project owner decided that the owner counts as OpenClaw'
 else. The builder chose the rest, such as who may type commands, that the installer lists the id only once, that the
 memory leaves Marmot out, what a job from a Marmot chat may do, that only the answer to the owner and a job have these
 rights, and that an active goal takes them from the answer. The project owner accepted that on 2026-12-26.
+
+## D-227 A first install that fails takes its service out again and keeps the agent's folder
+
+**Decision.** When an agent's first install fails or is stopped, the installer stops the agent's service, takes it out
+of what starts at login, and removes its file: the systemd unit on Linux, the LaunchAgent on macOS. For Claude Code
+the connector's service goes too. The agent's folder stays, because it holds the agent's identity, and the installer
+ends by saying where it is. Running the installer again finishes the install with the same identity.
+
+- **It is a first install** as long as the agent has no service file. So a second try that fails leaves no service
+  either, and neither does an install after `--uninstall`.
+- **An upgrade that fails is handled as before:** the service stays set up and is left stopped, and the installer
+  prints the command that starts it
+  ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)). An agent
+  moved over from an old connector keeps the rule for its first start
+  ([D-160](#d-160-the-coding-installers-take-an-install-moved-over-and-run-it-as-a-service)).
+- **When a first install was killed outright,** the agent's own installer goes on with it, as before. An install for
+  any other agent takes the service out first and says where the folder is. That adds to
+  [D-154](#d-154-an-install-takes-over-a-killed-upgrade-only-for-the-same-agent-and-the-same-gateway): until now such
+  an install could take over what the killed one had left, though it sets up no service but its own agent's.
+- **If a service may still be running,** for example because the installer cannot reach systemd, an error names it.
+  The rest is put back all the same, unless the agent's account home has to go back too, as on a second try. Then
+  everything stays as it is until the service has stopped, as for an upgrade (D-159).
+
+**Why.** The installer took out the core it had put in, but left the service enabled and started. On a real systemd we
+saw it try again every 5 seconds to start an agent that had no core, and it would have done so after every login too.
+launchd is told the same by its file; we have no Mac to watch it on. The file has to go as well: if it stayed, the next
+try would count as an upgrade, and one that failed would leave the service enabled again.
+
+**The cost.** `systemctl --user status` no longer knows the agent after a failed first install. What its core logged is
+still there: the error names the `journalctl` command, or the log file on macOS.
+
+Decided 2026-12-26. The project owner gave the go-ahead to build
+[#487](https://github.com/marmot-protocol/marmot-agents/issues/487), which asks that the service goes and the folder
+stays. The builder chose the rest, such as that the file goes too, what counts as a first install, and what an install
+for another agent does.

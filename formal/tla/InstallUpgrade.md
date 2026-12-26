@@ -74,8 +74,14 @@ call `image_commit` and `change_begin` alike).
   Hermes in the order A, B, A, the last failing, and one agent into a second Hermes. The order of the replay,
   the last first, which matters there, is checked on lib.sh's own functions (`PutBack`).
 - **OpenClaw's agents**, which work as Hermes's do (`MA_GATEWAY` is the file `openclaw config file` names).
-- **What the agent's own folder holds** (settings, launchers, services, `before-move`): written by one agent's
-  install only, and put back by none.
+- **What the agent's own folder holds** (settings, launchers, `before-move`): written by one agent's install only,
+  and put back by none.
+- **The agent's service**, which its first install sets up, and which whatever puts that install back takes out again
+  ([D-227](../../docs/decisions.md#d-227-a-first-install-that-fails-takes-its-service-out-again-and-keeps-the-agents-folder)).
+  The upgrade's record marks such an agent (`stores/<name>/new`), and a run for another agent puts the upgrade back
+  first, where `Begin` here may take it over; the model has both ways on. `install/test_install.py` stops a first
+  install at every step and checks that the service is there only once the install is done (`Upgrade`,
+  `test_every_step`). Not modelled as of 2026-12-26.
 - **The old connector's plugin replaced on a move** (`--replace-plugin`): its put back is the same as our own
   plugin's, and the old connector speaks to MDK's connector, not to this core, so no mismatch follows from it.
   `install/test_install.py` `Interrupted` stops such a move at every step.

@@ -893,6 +893,7 @@ publish_support() {
         return 0
     fi
     upgrade_begin
+    if service_new; then store_note; fi
     if store_wanted; then store_keep; fi
     mkdir -p "$MA_BIN_DIR"
     install -m 0755 "$MA_STAGE/.core/marmot-agent" "$MA_CORE.new"
@@ -980,15 +981,21 @@ upgrade_recover() {
     upgrade_ours || upgrade_put_back other || die "fix what stops it, then run this again"
 }
 
-# Whether this run can finish the upgrade a run before it left: it replaces no part this run does not,
-# and every plugin change it holds is this run's (changes_ours).
+# Whether this run can finish the upgrade a run before it left: it replaces no part this run does not, it
+# is not of another agent's first install, whose service only that agent's own run can finish setting up
+# (service_new), and every plugin change it holds is this run's (changes_ours).
 upgrade_ours() {
-    local kind part
+    local kind part record
     while IFS='	' read -r kind part _; do
         [ "$kind" = part ] || continue
         # Not grep -q: one that leaves at the first match, with pipefail, fails lib_parts still writing.
         lib_parts | grep -xF "$part" >/dev/null || return 1
     done <"$MA_UPGRADE/list"
+    while IFS= read -r record; do
+        [ -z "$record" ] || [ ! -f "$record/new" ] || return 1
+    done <<EOF
+$(store_records others)
+EOF
     changes_ours
 }
 
@@ -1228,6 +1235,10 @@ install, or puts them back should it fail" >&2
 # is copied: another agent whose core restarts while the new one is in place, before the upgrade ends,
 # moves its store forward uncopied; and with --no-start none is, so a core of this agent's that its service
 # manager starts again meanwhile moves it forward uncopied too (D-159).
+#
+# An agent that has no service yet, as before its first install, gets a record too, marked `new`, and a copy
+# only if it has a home, as after a first install that failed. Whatever puts the upgrade back then takes the
+# service out again (services_remove), and leaves the agent's folder, which holds its identity (D-227).
 
 # The agent's services: its systemd units, or its launchd labels.
 agent_services() {
@@ -1240,13 +1251,28 @@ agent_services() {
     fi
 }
 
+# The file that sets a service up: its systemd unit, or its LaunchAgent.
+service_file() {
+    if [ "$OS" = Linux ]; then printf '%s' "$MA_SYSTEMD_DIR/$1"; else printf '%s' "$MA_LAUNCHD_DIR/$1.plist"; fi
+}
+
+# Whether the agent has no service yet: before its first install, and after one that failed, which took its
+# service out again. An agent moved over that no install has started yet has rules of its own (first_start).
+service_new() {
+    local service
+    ! first_start || return 1
+    for service in $(agent_services); do
+        [ ! -e "$(service_file "$service")" ] || return 1
+    done
+}
+
 # Whether this run, about to put the new core in place, keeps the agent's store first: an upgrade that
 # starts the agent, for an agent with a home, and a core that is not the one there before, or an agent
-# moved over that no install has started yet (first_start), whatever core was there. One a run before
-# this one began is taken over with the upgrade.
+# moved over that no install has started yet (first_start), whatever core was there. A copy a run before
+# this one made is taken over with the upgrade.
 store_wanted() {
     [ "${MA_UPGRADING:-0}" -eq 1 ] && [ "$NO_SERVICE" -eq 0 ] && [ "$NO_START" -eq 0 ] || return 1
-    [ ! -d "$MA_UPGRADE/stores/$NAME" ] || return 0
+    [ ! -d "$MA_UPGRADE/stores/$NAME/home" ] || return 0
     [ -d "$MA_HOME" ] || return 1
     ! first_start || return 0
     ! { [ -f "$MA_UPGRADE/marmot-agent" ] && cmp -s "$MA_UPGRADE/marmot-agent" "$MA_STAGE/.core/marmot-agent"; }
@@ -1267,18 +1293,24 @@ moved_done() {
     printf '%s\n' "the agent was moved over and first started by install/$HARNESS.sh" | put "$MA_AGENT_DIR/moved" 600
 }
 
+# The agent's record, made once: its home and its services, named before any of them changes, so that
+# whatever puts the upgrade back stops the services again and says how to start them, or takes them out.
+store_note() {
+    local record="$MA_UPGRADE/stores/$NAME"
+    [ ! -d "$record" ] || return 0
+    rm -rf "$record.new"
+    { (umask 077 && mkdir -p "$record.new" && printf '%s\n' "$MA_HOME" "$(agent_services)" >"$record.new/where") &&
+        { ! first_start || : >"$record.new/moved"; } && { ! service_new || : >"$record.new/new"; } &&
+        units_keep "$record.new" && mv "$record.new" "$record"; } ||
+        die "the record of the agent's account home could not be written in $MA_UPGRADE"
+}
+
 # Before the new core is put in place: the agent's services stopped, and the copy of its home made,
-# once, under MDK's lock. The record names the home and the services before they are stopped, so that
-# whatever puts the upgrade back stops them again and says how to start them.
+# once, under MDK's lock.
 store_keep() {
     local record="$MA_UPGRADE/stores/$NAME" services
     services=$(agent_services)
-    if [ ! -d "$record" ]; then
-        rm -rf "$record.new"
-        { (umask 077 && mkdir -p "$record.new" && printf '%s\n' "$MA_HOME" "$services" >"$record.new/where") &&
-            { ! first_start || : >"$record.new/moved"; } && units_keep "$record.new" &&
-            mv "$record.new" "$record"; } || die "the record of the agent's account home could not be written in $MA_UPGRADE"
-    fi
+    store_note
     # The launchers first: one an older release wrote would start the core on the home while its copy is
     # put back, should the run fail before it writes them in its turn (D-173).
     write_launchers
@@ -1355,10 +1387,11 @@ launchd_bootout() {
     done
 }
 
-# Takes the services of an agent moved over out of what starts at login, as they were before its first
-# start, which is being put back (D-160): enabled, they would start a core on the home as the import left
-# it, uncopied, at the next login, before its installer runs again and enables them. On macOS, its
-# LaunchAgents go, which that run writes again. One that cannot be taken out is said.
+# Takes services out of what starts at login: a new agent's (services_remove), and those of an agent moved
+# over, as they were before its first start, which is being put back (D-160): enabled, they would start a
+# core on the home as the import left it, uncopied, at the next login, before its installer runs again and
+# enables them. On macOS, its LaunchAgents go, which that run writes again. One that cannot be taken out is
+# said.
 services_disable() {
     local service
     for service in "$@"; do
@@ -1370,6 +1403,24 @@ services_disable() {
         fi
         printf 'error: %s\n' "$service could not be taken out of what starts at login: disable it yourself before you log in again" >&2
     done
+}
+
+# Takes out again the services of an agent that had none before the upgrade being put back: each stopped, out
+# of what starts at login, and its file gone, so that a run after this one finds none there either. Left
+# there, systemd and launchd would try to start it for ever, on a core that may be gone by then (D-227). One
+# whose file is not there was not set up yet. One that may still be running is said.
+services_remove() {
+    local service file removed=""
+    for service in "$@"; do
+        file=$(service_file "$service")
+        [ -e "$file" ] || continue
+        services_stop "$service" ||
+            printf 'error: %s\n' "$service may still be running: check, and stop it yourself" >&2
+        services_disable "$service"
+        rm -f "$file"
+        removed="$removed $service"
+    done
+    [ -z "$removed" ] || say "took the agent's new service out again, so that nothing tries to start it:$removed"
 }
 
 # The command that starts the services named.
@@ -1386,9 +1437,17 @@ start_command() {
 }
 
 # Says how to start the services of the agent a store record names, which are left stopped: an install
-# starts no agent because of an upgrade that was put back or that it did not make (D-159).
+# starts no agent because of an upgrade that was put back or that it did not make (D-159). One whose service was
+# taken out has none to start: its folder is named, which its installer goes on from.
 services_hint() {
-    local command
+    local command folder kept=""
+    if [ -f "$1/new" ]; then
+        folder="$MA_DATA/agents/${1##*/}"
+        [ -d "$folder" ] || return 0
+        [ ! -s "$folder/public-key" ] || kept=", with its settings and identity,"
+        say "the install of the agent \"${1##*/}\" did not finish. Its folder$kept is kept: $folder. Run its installer again once what failed is fixed, and it goes on from there"
+        return 0
+    fi
     # Its home is as the import left it, and its new service was never started on it: starting that would
     # open the store, uncopied, with whatever core is in place by then.
     if [ -f "$1/moved" ]; then
@@ -1463,11 +1522,14 @@ copy_home() {
 store_put_back() {
     local record=$1 home entry ok=0
     home=$(sed -n 1p "$record/where") && [ -n "$home" ] || return 1
+    # A new agent's service that does not stop holds up nothing, unless a home is to be put back.
     # shellcheck disable=SC2046 # one service a line, without spaces
-    if ! services_stop $(sed 1d "$record/where"); then
+    if { [ ! -f "$record/new" ] || [ -d "$record/home" ]; } && ! services_stop $(sed 1d "$record/where"); then
         printf 'error: %s\n' "the services of the agent whose account home is $home did not stop, so the home could not be put back as it was before the upgrade" >&2
         return 1
     fi
+    # shellcheck disable=SC2046 # one service a line, without spaces
+    [ ! -f "$record/new" ] || services_remove $(sed 1d "$record/where")
     units_put_back "$record" ||
         printf 'error: %s\n' "the agent's systemd units could not be put back as they were before the upgrade: run the installer again before you start it" >&2
     # shellcheck disable=SC2046 # one service a line, without spaces

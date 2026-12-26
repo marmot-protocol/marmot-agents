@@ -209,6 +209,9 @@ home, makes no new one, and runs the agent as a service.
   time; a second waits for the first to end.
   An update that started the agent and finished cannot be undone by installing an older release: the new
   `marmot-agent` moves the store forward as it starts, and an older one cannot open it.
+- A first install that fails or is stopped takes the agent's service out again, so that nothing keeps trying to
+  start it. The agent's folder stays, because it holds the agent's identity, and the script says where it is. Run the
+  script again once what failed is fixed, and it goes on from there.
 - `--uninstall` stops and removes the service, and keeps the agent's folder. For Hermes and OpenClaw, one that
   fails part way is finished by running it again: the platform or channel that names the agent goes last.
 - `--no-service` sets up no service; run the agent with the `start` script in its folder (and `connector`, for
