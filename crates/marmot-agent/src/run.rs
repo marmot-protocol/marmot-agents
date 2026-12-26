@@ -363,6 +363,11 @@ pub struct Kept {
     /// anything, so it holds after a restart too, also one that comes before the group is read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history: BTreeMap<GroupKey, u64>,
+    /// The second a start subscribed in, kept until each group has a mark or a time in `history`:
+    /// what arrived by then is the history of a group with neither, for every start after it too
+    /// (D-231).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_start: Option<u64>,
 }
 
 /// The core's state as a save writes it, borrowed: the same JSON as [`Kept`], without copying the
@@ -373,6 +378,8 @@ struct KeptNow<'a> {
     read: &'a BTreeMap<GroupKey, i64>,
     #[serde(skip_serializing_if = "no_history")]
     history: &'a BTreeMap<GroupKey, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_start: Option<u64>,
 }
 
 fn no_history(history: &&BTreeMap<GroupKey, u64>) -> bool {
@@ -385,6 +392,7 @@ impl KeptNow<'_> {
             conversation: &kept.conversation,
             read: &kept.read,
             history: &kept.history,
+            first_start: kept.first_start,
         }
     }
 
@@ -393,6 +401,7 @@ impl KeptNow<'_> {
             conversation: self.conversation.clone(),
             read: self.read.clone(),
             history: self.history.clone(),
+            first_start: self.first_start,
         }
     }
 }
@@ -404,9 +413,14 @@ struct Written {
     from: Option<MadeFrom>,
 }
 
-/// The conversation's state number ([`Conversation::saved_state`]), the read marks and the
-/// history, as a save found them.
-type MadeFrom = (u64, BTreeMap<GroupKey, i64>, BTreeMap<GroupKey, u64>);
+/// The conversation's state number ([`Conversation::saved_state`]), the read marks, the history
+/// and the start still kept, as a save found them.
+type MadeFrom = (
+    u64,
+    BTreeMap<GroupKey, i64>,
+    BTreeMap<GroupKey, u64>,
+    Option<u64>,
+);
 
 /// Which save fails: one that would write a state it matches.
 type FailWhen = dyn Fn(&Kept) -> bool + Send + Sync;
@@ -501,6 +515,19 @@ impl Store {
         }
     }
 
+    /// Saves `since`, the second this start subscribed to MDK in, unless an earlier start's is
+    /// still kept ([`Kept::first_start`]). The program does this before it waits for MDK or its
+    /// harness: a start can end there, and what arrived meanwhile is no history for the next one
+    /// (D-231).
+    pub fn note_start(&self, since: u64) -> Result<(), String> {
+        let mut kept = self.load()?;
+        if kept.first_start.is_some() {
+            return Ok(());
+        }
+        kept.first_start = Some(since);
+        self.save(&kept).map_err(|_| UNSAVED.into())
+    }
+
     /// Writes the state whole: to a file only its owner can read, flushed to disk, then put in
     /// place of the old one, so a crash leaves the old file or the new one and never half of one.
     /// A state the same as the last one this store wrote is on disk already, so nothing is
@@ -515,19 +542,8 @@ impl Store {
     /// JSON again, which on a large state cost more than the write (#461). Tests and the
     /// simulator run with debug checks, which make the JSON anyway and stop on a state that
     /// changed without its number.
-    fn save_core(
-        &self,
-        conversation: &Saved,
-        state: u64,
-        read: &BTreeMap<GroupKey, i64>,
-        history: &BTreeMap<GroupKey, u64>,
-    ) -> std::io::Result<()> {
-        let kept = KeptNow {
-            conversation,
-            read,
-            history,
-        };
-        self.save_now(&kept, Some(state))
+    fn save_core(&self, kept: &KeptNow<'_>, state: u64) -> std::io::Result<()> {
+        self.save_now(kept, Some(state))
     }
 
     fn save_now(&self, kept: &KeptNow<'_>, state: Option<u64>) -> std::io::Result<()> {
@@ -538,13 +554,11 @@ impl Store {
             failed.store(true, SeqCst);
             return Err(std::io::Error::other("a save made to fail"));
         }
-        let from = state.map(|state| (state, kept.read, kept.history));
+        let from = state.map(|state| (state, kept.read, kept.history, kept.first_start));
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(last), Some((state, read, history))) = (written.as_ref(), from)
-            && last
-                .from
-                .as_ref()
-                .is_some_and(|(s, r, h)| *s == state && r == read && h == history)
+        if let (Some(last), Some((state, read, history, start))) = (written.as_ref(), from)
+            && (last.from.as_ref())
+                .is_some_and(|(s, r, h, f)| (*s, r, h, *f) == (state, read, history, start))
         {
             #[cfg(debug_assertions)]
             assert!(
@@ -553,7 +567,8 @@ impl Store {
             );
             return Ok(());
         }
-        let from = from.map(|(state, read, history)| (state, read.clone(), history.clone()));
+        let from =
+            from.map(|(state, read, history, start)| (state, read.clone(), history.clone(), start));
         let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
         if let Some(last) = written.as_mut()
             && last.bytes == bytes
@@ -771,9 +786,13 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// Whether the core is ending: everything it closes is queued and saved before any of it is
     /// sent, and before the driver hears how its files went.
     closing: bool,
-    /// When this core subscribed to MDK's live events ([`Subscribed`]), by the machine's clock,
-    /// in whole seconds as MDK gives the time a message arrived; zero until it runs.
+    /// When this core subscribed to MDK's live events ([`Subscribed`]), or the earlier start that
+    /// the state file still kept, by the machine's clock, in whole seconds as MDK gives the time
+    /// a message arrived; zero until it runs.
     since: u64,
+    /// The start the state file keeps ([`Kept::first_start`]), until [`Core::note_history`] has
+    /// noted it for each group.
+    first_start: Option<u64>,
     /// For each group the core had no read mark for when it started, as on an imported account's
     /// first run or after a lost state file, the second the core had subscribed in then: what
     /// arrived in it by that second is its history, marked read and never handed on, in this run
@@ -934,6 +953,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             conversation,
             read: kept.read,
             history: kept.history,
+            first_start: kept.first_start,
             store,
             folders,
             inbox: Inbox::for_home(Some(&config.home)),
@@ -1010,7 +1030,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         live: Subscribed<M::Events>,
         stop: impl Future<Output = Instant>,
     ) -> Result<(), String> {
-        self.since = live.since;
+        self.since = self.first_start.unwrap_or(live.since);
         let stop = pin!(stop);
         let mut stop = Stopping::new(stop);
         let ran = self.run_until(live.events, &mut stop).await;
@@ -1144,21 +1164,27 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Notes, for each group with no read mark, what is its history: what arrived by the time this
-    /// core subscribed, unless an earlier core noted a time of its own. It is saved before the core
-    /// waits for anything, as a stop or a crash can come at any wait: the next core subscribes
-    /// later, and would take what arrived in between as history too (D-111, D-220).
+    /// core subscribed, or by the earlier start the state file still kept, unless an earlier core
+    /// noted a time of its own. It is saved before the core waits for anything, as a stop or a
+    /// crash can come at any wait: the next core subscribes later, and would take what arrived in
+    /// between as history too (D-111, D-220). From then on the state file keeps no start.
     fn note_history(&mut self) -> Result<(), Unsaved> {
         // First any group MDK replaced via ReInit while the core was stopped gets the marks of the
         // one it replaced, before anything is sent there. While MDK cannot say which those are, a
-        // group with no mark may be one of them, and nothing is noted.
+        // group with no mark may be one of them, and nothing is noted: the start stays kept, for
+        // the next catch-up to try again, or the next core (D-231).
         if !self.reconcile_reinit()? {
             return Ok(());
         }
-        for group in self.marmot.groups().unwrap_or_default() {
+        let Ok(groups) = self.marmot.groups() else {
+            return Ok(());
+        };
+        for group in groups {
             if !self.read.contains_key(&group) {
                 self.history.entry(group).or_insert(self.since);
             }
         }
+        self.first_start = None;
         self.save()
     }
 
@@ -1876,7 +1902,12 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// cannot list the groups, the whole catch-up is tried again later: a failed list is not an
     /// account with no groups.
     async fn catch_up(&mut self) -> Result<(), Unsaved> {
-        let _ = self.reconcile_reinit()?;
+        if self.first_start.is_some() {
+            // MDK could not say yet which groups there are, or which it replaced.
+            self.note_history()?;
+        } else {
+            let _ = self.reconcile_reinit()?;
+        }
         let groups = match self.marmot.groups() {
             Ok(groups) => groups,
             Err(NotNow) => {
@@ -2813,14 +2844,14 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     fn save(&self) -> Result<(), Unsaved> {
-        let conversation = &self.conversation;
+        let kept = KeptNow {
+            conversation: self.conversation.saved(),
+            read: &self.read,
+            history: &self.history,
+            first_start: self.first_start,
+        };
         (self.store)
-            .save_core(
-                conversation.saved(),
-                conversation.saved_state(),
-                &self.read,
-                &self.history,
-            )
+            .save_core(&kept, self.conversation.saved_state())
             .map_err(|_| Unsaved)
     }
 }
@@ -3523,9 +3554,7 @@ mod tests {
         let file = dir.path().join("marmot-agent-state.json");
         let inode = || std::fs::metadata(&file).unwrap().ino();
         let mut kept = Kept::default();
-        let save = |kept: &Kept, state| {
-            (store.save_core(&kept.conversation, state, &kept.read, &kept.history)).unwrap()
-        };
+        let save = |kept: &Kept, state| store.save_core(&KeptNow::of(kept), state).unwrap();
         save(&kept, 1);
         let first = inode();
         save(&kept, 1);
@@ -3542,13 +3571,16 @@ mod tests {
         save(&kept, 2);
         assert_eq!(writes.count(), 3, "a new history is written");
         assert_eq!(store.load().unwrap().history, kept.history);
+        kept.first_start = Some(5);
+        save(&kept, 2);
+        assert_eq!(writes.count(), 4, "a first start is written");
         let mut changed = serde_json::to_value(&kept).unwrap();
         changed["conversation"]["kind_1201"] = serde_json::json!(true);
         let kept: Kept = serde_json::from_value(changed).unwrap();
         save(&kept, 3);
         assert_eq!(
             writes.count(),
-            4,
+            5,
             "a conversation in a new state is written"
         );
         let loaded = serde_json::to_value(store.load().unwrap()).unwrap();
@@ -3567,10 +3599,8 @@ mod tests {
         let mut changed = serde_json::to_value(&a).unwrap();
         changed["conversation"]["kind_1201"] = serde_json::json!(true);
         let b: Kept = serde_json::from_value(changed).unwrap();
-        store
-            .save_core(&a.conversation, 1, &a.read, &a.history)
-            .unwrap();
-        let _ = store.save_core(&b.conversation, 1, &b.read, &b.history);
+        store.save_core(&KeptNow::of(&a), 1).unwrap();
+        let _ = store.save_core(&KeptNow::of(&b), 1);
     }
 
     // The borrowed state a save writes is the same JSON as the state the store loads.
@@ -3581,13 +3611,15 @@ mod tests {
         let mut kept = Kept::default();
         kept.read.insert(GroupKey::from("g"), 7);
         kept.history.insert(GroupKey::from("g"), 3);
+        kept.first_start = Some(5);
         let made = serde_json::to_vec(&kept).unwrap();
-        (store.save_core(&kept.conversation, 1, &kept.read, &kept.history)).unwrap();
+        store.save_core(&KeptNow::of(&kept), 1).unwrap();
         let file = dir.path().join("marmot-agent-state.json");
         assert_eq!(std::fs::read(&file).unwrap(), made);
         kept.history.clear();
+        kept.first_start = None;
         let made = serde_json::to_vec(&kept).unwrap();
-        (store.save_core(&kept.conversation, 2, &kept.read, &kept.history)).unwrap();
+        store.save_core(&KeptNow::of(&kept), 2).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), made);
     }
 

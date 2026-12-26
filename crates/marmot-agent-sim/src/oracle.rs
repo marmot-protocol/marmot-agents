@@ -96,7 +96,7 @@ fn msg_of(world: &World, event: &EventKey) -> Option<usize> {
 }
 
 /// The safety properties, after a step: S1 (at most once, and by the right event), S3, S4, S5,
-/// S10 and S12. The first that fails.
+/// S10, S12, S14 and S15. The first that fails.
 pub fn safety(world: &World) -> Option<Failure> {
     s1(world)
         .or_else(|| s3(world))
@@ -105,6 +105,7 @@ pub fn safety(world: &World) -> Option<Failure> {
         .or_else(|| s10(world))
         .or_else(|| s12(world))
         .or_else(|| s14(world))
+        .or_else(|| s15(world))
 }
 
 /// The earliest the core's `no_effect` net may settle a request after the harness took it, in
@@ -456,6 +457,21 @@ fn s14(world: &World) -> Option<Failure> {
     None
 }
 
+/// S15: what an agent moved over finds in its chats from before its first start is history: it
+/// reaches no harness, and nothing the agent sends answers it (D-111, D-231).
+fn s15(world: &World) -> Option<Failure> {
+    world.history_until?;
+    let handed = world.harness.deliveries.iter().filter_map(|d| d.msg);
+    let settled = settling(world).into_iter().flat_map(|(_, settles)| settles);
+    let begun = versions(world).into_iter().filter_map(|v| v.started_by);
+    let answered = settled.chain(begun).filter_map(|e| msg_of(world, &e));
+    let msg = handed.chain(answered).find(|&m| world.is_history(m))?;
+    Some(fail(
+        "S15",
+        format!("m{msg}, from before the first start, is no history to the agent"),
+    ))
+}
+
 /// S12: a prompt names a session only to resume it: one the chat had, that has not ended, on the
 /// first prompt of a driver's life.
 fn s12(world: &World) -> Option<Failure> {
@@ -536,6 +552,10 @@ pub fn liveness(world: &World) -> Vec<Failure> {
                 property,
                 format!("m{msg} is never stored: c{} is not joined", m.posted.chat),
             ));
+            continue;
+        }
+        // Never handled, by design (S15).
+        if world.is_history(msg) {
             continue;
         }
         if m.posted.is_request() {

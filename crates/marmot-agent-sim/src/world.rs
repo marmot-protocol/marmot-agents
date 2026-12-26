@@ -388,6 +388,9 @@ pub struct World {
     pub unsaved: bool,
     /// The request message the core read last, until the harness is handed what it became.
     pub reading: Option<usize>,
+    /// For an agent moved over ([`crate::schedule::Family::Moved`]): the second its first start
+    /// was saved in. What arrived in its chats by then is history (D-111, D-231).
+    pub history_until: Option<u64>,
 }
 
 /// A 64-character hex id.
@@ -435,7 +438,15 @@ impl World {
             stopping: false,
             unsaved: false,
             reading: None,
+            history_until: None,
         }
+    }
+
+    /// Whether the message `msg` is history to an agent moved over.
+    pub fn is_history(&self, msg: usize) -> bool {
+        self.history_until.is_some_and(|until| {
+            (self.rows.iter()).any(|r| r.msg == Some(msg) && Self::secs_at(r.ms) <= until)
+        })
     }
 
     /// Whether the next read of kind `at` fails, which it then does, noted.

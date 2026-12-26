@@ -41,13 +41,14 @@ fn stranger() -> PubKey {
     PubKey(format!("0f{:062x}", 1))
 }
 
-/// What the stand-in MDK stored, and how many of the next reads of it fail, after how many that
-/// do not.
+/// What the stand-in MDK stored, how many of the next reads of it fail, after how many that do
+/// not, and whether its groups cannot be listed.
 #[derive(Default)]
 struct Storage {
     rows: Vec<Message>,
     fails: usize,
     first_ok: usize,
+    unlisted: bool,
 }
 
 /// How a try at publishing the agent's name goes.
@@ -178,6 +179,11 @@ impl Mdk {
         (storage.first_ok, storage.fails) = (ok, n);
     }
 
+    /// Whether the groups can be listed from now on.
+    fn lists_groups(&self, can: bool) {
+        self.storage.lock().unwrap().unlisted = !can;
+    }
+
     fn read_fails(&self) -> bool {
         let mut storage = self.storage.lock().unwrap();
         if storage.first_ok > 0 {
@@ -259,6 +265,9 @@ impl Side for Mdk {
     }
 
     fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
+        if self.storage.lock().unwrap().unlisted {
+            return Err(NotNow);
+        }
         let mut groups = vec![group()];
         groups.extend(self.invites.lock().unwrap().accepted.iter().cloned());
         Ok(groups)
@@ -359,6 +368,12 @@ impl Driver for Taker {
     }
 }
 
+/// What the program does with its state in `state` before it waits for MDK or its harness, having
+/// subscribed in second `since`.
+fn begin(state: &tempfile::TempDir, since: u64) {
+    Store::new(state.path()).note_start(since).unwrap();
+}
+
 /// The core running on a stand-in MDK, with no read mark for its group.
 struct Running {
     live: mpsc::UnboundedSender<Live>,
@@ -404,6 +419,7 @@ impl Running {
             prompts: Arc::clone(&prompts),
             slow,
         };
+        begin(&state, since);
         let core = Core::new(mdk.clone(), driver, &config, Store::new(state.path())).unwrap();
         let (announce, events) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -583,6 +599,77 @@ async fn history_is_history_after_a_restart() {
     assert_eq!(core.prompts(), ["new"]);
     assert_eq!(core.mark(), Some(2), "the history is marked read");
     core.stop().await;
+}
+
+// #543. A start can end before the core runs: the harness does not come up and the service starts
+// the program again, or a stop comes first. Only what arrived before the first of those starts is
+// history (D-231): the core that runs at last reads the rest, once.
+#[tokio::test(start_paused = true)]
+async fn what_came_since_a_start_that_never_ran_the_core_is_read_once() {
+    let mdk = Mdk::new();
+    let state = tempfile::tempdir().unwrap();
+    mdk.store("old", SINCE);
+    begin(&state, SINCE);
+    mdk.store("one", SINCE + 1);
+    begin(&state, SINCE + 10);
+    mdk.store("two", SINCE + 11);
+    let core = Running::start_in(mdk.clone(), state, SINCE + 20, None);
+    core.settle().await;
+    assert_eq!(core.prompts(), ["one", "two"]);
+    let state = core.stop().await;
+    let core = Running::start_in(mdk, state, SINCE + 60, None);
+    core.settle().await;
+    assert!(core.prompts().is_empty(), "each is read once");
+    core.stop().await;
+}
+
+// #543. MDK cannot list its groups for as long as the first core runs, so that core reads none and
+// can note for none where its history ends. The next one still goes by the first one's start.
+#[tokio::test(start_paused = true)]
+async fn what_came_while_mdk_could_not_list_its_groups_is_read_once() {
+    let mdk = Mdk::new();
+    mdk.store("old", SINCE);
+    mdk.lists_groups(false);
+    let core = Running::start(mdk.clone());
+    let new = mdk.store("new", SINCE + 1);
+    core.announce(new);
+    core.settle().await;
+    assert!(core.prompts().is_empty(), "nothing can be read");
+    let state = core.stop().await;
+    mdk.lists_groups(true);
+    let core = Running::start_in(mdk.clone(), state, SINCE + 60, None);
+    core.settle().await;
+    assert_eq!(core.prompts(), ["new"]);
+    let state = core.stop().await;
+    let core = Running::start_in(mdk, state, SINCE + 120, None);
+    core.settle().await;
+    assert!(core.prompts().is_empty(), "it is read once");
+    core.stop().await;
+}
+
+// D-231. The first start's time counts no longer once each chat has one of its own, also when MDK
+// could list the chats only later in that run: a chat that only a later start finds, as one another
+// program joined, has its history up to that start (D-220).
+#[tokio::test(start_paused = true)]
+async fn a_chat_a_later_start_finds_has_its_history_up_to_that_start() {
+    for listed_at_once in [true, false] {
+        let mdk = Mdk::new();
+        mdk.lists_groups(listed_at_once);
+        let core = Running::start(mdk.clone());
+        core.settle().await;
+        mdk.lists_groups(true);
+        core.settle().await;
+        let state = core.stop().await;
+        let found = GroupKey::from("c3");
+        (mdk.invites.lock().unwrap().accepted).push(found.clone());
+        mdk.store_in(found.clone(), "old", SINCE + 60);
+        let core = Running::start_in(mdk.clone(), state, SINCE + 60, None);
+        core.settle().await;
+        core.announce(mdk.store_in(found, "new", SINCE + 61));
+        core.settle().await;
+        assert_eq!(core.prompts(), ["new"], "listed at once: {listed_at_once}");
+        core.stop().await;
+    }
 }
 
 // A long catch-up for a harness slow to take prompts does not hold up the core: a stop asked for

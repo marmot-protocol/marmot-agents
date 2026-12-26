@@ -70,3 +70,16 @@ fn mark_from_live_is_found() {
         "{property} at {index}"
     );
 }
+
+#[test]
+fn start_saved_late_is_found() {
+    let bugs = BugSet {
+        start_saved_late: true,
+        ..BugSet::default()
+    };
+    let (property, index) = found(Family::Moved, bugs, 40);
+    assert!(
+        ["L1", "L3"].contains(&property.as_str()),
+        "{property} at {index}"
+    );
+}

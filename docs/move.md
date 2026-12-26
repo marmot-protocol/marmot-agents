@@ -175,6 +175,9 @@ answered: the core takes it as a prompt only if it reaches the agent after the s
 in; one received through that second is history
 ([D-111](decisions.md#d-111-a-group-the-core-has-never-read-starts-after-what-arrived-before-the-core-did)).
 Keep the gap short, and ask again afterwards if no answer comes.
+What reaches the agent after that second is answered, also when this first start ends early, because the harness does
+not come up or somebody stops the agent. The next start that gets through answers it
+([D-231](decisions.md#d-231-the-first-start-counts-for-what-is-history-also-when-it-ended-early)).
 
 Up to MDK 0.19.0, a `wn-agent` stopped in the moment after a message reached it left the home deaf to that chat
 for the core ([MDK #3602](https://github.com/marmot-protocol/mdk/issues/3602)). MDK fixed that, and the import

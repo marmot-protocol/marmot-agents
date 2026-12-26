@@ -2011,7 +2011,8 @@ in a rare case (no mark, at start) is better than acting on history. The project
 recommendation.
 
 [D-220](#d-220-the-core-ends-a-stop-by-itself-within-4-seconds) adds which start counts when a stop came before the
-core had read the group: the first one that found it.
+core had read the group: the first one that found it. [D-231](#d-231-the-first-start-counts-for-what-is-history-also-when-it-ended-early)
+replaces that: the first start counts, also one that ended before it had found the group.
 
 Decided 2026-11-22. The project owner decided.
 
@@ -5451,7 +5452,8 @@ whatever MDK, the harness or a file is doing, so no service manager has to kill 
 - **In a chat the core has never read,** what arrived before the first start that found the chat is its history
   ([D-111](#d-111-a-group-the-core-has-never-read-starts-after-what-arrived-before-the-core-did)). The core saves
   that time before it waits for anything. So a stop that comes before the core has read the chat loses nothing that
-  arrived since.
+  arrived since. *(Replaced in part by [D-231](#d-231-the-first-start-counts-for-what-is-history-also-when-it-ended-early): the
+  first start counts, also one that ended before it had found the chat.)*
 - **A request the driver has not answered yet** gets one more second. Then the core gives up the request and the
   driver together ([D-066](#d-066-the-core-finishes-every-request-it-starts)). An answer or a control is settled as
   failed. The sender of a message is told that it may not have been passed to the agent
@@ -5800,3 +5802,36 @@ Decided 2026-12-26. The project owner gave the go-ahead to build
 [#487](https://github.com/marmot-protocol/marmot-agents/issues/487), which asks that the service goes and the folder
 stays. The builder chose the rest, such as that the file goes too, what counts as a first install, and what an install
 for another agent does.
+
+## D-231 The first start counts for what is history, also when it ended early
+
+**Decision.** In a chat the core has never read, what arrived before its first start is history, and what arrived
+after it is answered ([D-111](#d-111-a-group-the-core-has-never-read-starts-after-what-arrived-before-the-core-did)).
+The first start now also counts when it ended before the core ran. That replaces what
+[D-220](#d-220-the-core-ends-a-stop-by-itself-within-4-seconds) says about which start counts.
+
+- **A start saves its time at once,** when it subscribes to MDK, before it waits for MDK or the harness. Later starts
+  go by that time and not by their own, until each chat has a read mark or a time of its own.
+- **The rest of D-111 stays.** Nothing from before the first start is answered, nothing is answered twice, and what
+  arrived in the very second of that start counts as history.
+- **The time is one entry in the state file,** and goes from it once it is no longer needed. A core from before this
+  decision skips the entry, so an upgrade that fails can still put the old core back
+  ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)). A state
+  file without the entry is read as before.
+- **Every start that finds no saved time saves its own,** and not only the first one after a move. It cannot know yet
+  whether there is a chat that the core has never read, because MDK lists the chats only later.
+- **A start that cannot save its time ends and says so,** as the core does whenever it cannot write its state file.
+
+**Why.** The core saved the time only once the harness ran and MDK had listed the chats. A start can end before that:
+the harness does not come up and the service starts the core again and again, somebody stops the agent, or MDK cannot
+list the chats at that moment. The next start then counted from its own time. It took what people had written in
+between for history, and nobody was told ([#543](https://github.com/marmot-protocol/marmot-agents/issues/543)). It
+could happen to an agent that was moved over, and to one whose state file was lost. A new agent notes each chat as it
+joins.
+
+**The cost.** Each start writes the state file once more. And the time is the machine's: when its clock was ahead at
+the first start and is set right later, what arrives until it gets there again counts as history. That was so before.
+
+Decided 2026-12-26. The project owner gave the go-ahead that day to build
+[#543](https://github.com/marmot-protocol/marmot-agents/issues/543) as it proposes. The builder chose how the time is
+kept, that every start saves it, and that a start ends when it cannot.

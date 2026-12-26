@@ -138,6 +138,9 @@ impl<'a> Sim<'a> {
         );
         let mut world = world;
         world.faults = schedule.faults;
+        for chat in &mut world.chats {
+            chat.accepted = schedule.name.family.moved();
+        }
         Self {
             schedule,
             world: Arc::new(Mutex::new(world)),
@@ -151,7 +154,9 @@ impl<'a> Sim<'a> {
     }
 
     async fn run(mut self) -> Report {
-        self.start();
+        if !self.schedule.name.family.moved() {
+            self.start();
+        }
         self.settle().await;
         for (at, action) in self.schedule.steps.iter().enumerate() {
             lock(&self.world).step = Some(at);
@@ -186,30 +191,18 @@ impl<'a> Sim<'a> {
         }
     }
 
-    /// Starts the core from its saved state, with a new driver (`Restart`).
-    fn start(&mut self) {
-        let (life, events) = {
+    /// What the program does before it waits for MDK or its harness, as `main.rs` does it: it
+    /// subscribes, and saves when that was (D-231). Gives the store for its core and the second it
+    /// subscribed in, or `None` when that save failed, or the program died before it: it is down.
+    fn begin(&mut self) -> Option<(Store, u64)> {
+        self.stats.starts += 1;
+        let since = {
             let mut world = lock(&self.world);
             world.live.clear();
             world.listening = true;
             world.stopping = false;
             world.unsaved = false;
-            let (life, events) = world.new_life();
-            world.note(format!("Restart(life {life})"));
-            (life, events)
-        };
-        self.stats.starts += 1;
-        let agent = lock(&self.world).agent.clone();
-        let side = SimSide {
-            world: self.world.clone(),
-            notify: self.notify.clone(),
-            agent,
-        };
-        let driver = SimDriver {
-            world: self.world.clone(),
-            life,
-            events,
-            arrived: None,
+            world.secs()
         };
         let saves = self.world.clone();
         let (store, _) = Store::failing_when(self.dir.path(), move |_| {
@@ -226,6 +219,44 @@ impl<'a> Sim<'a> {
             world.note("Save");
             false
         });
+        if !self.schedule.bugs.start_saved_late && store.note_start(since).is_err() {
+            let crashed = std::mem::take(&mut lock(&self.world).crashed);
+            self.down(if crashed {
+                "Down(crashed)"
+            } else {
+                "Down(could not save)"
+            });
+            return None;
+        }
+        if self.schedule.name.family.moved() {
+            lock(&self.world).history_until.get_or_insert(since);
+        }
+        Some((store, since))
+    }
+
+    /// Starts the core from its saved state, with a new driver (`Restart`).
+    fn start(&mut self) {
+        let (life, events) = {
+            let mut world = lock(&self.world);
+            let (life, events) = world.new_life();
+            world.note(format!("Restart(life {life})"));
+            (life, events)
+        };
+        let Some((store, since)) = self.begin() else {
+            return;
+        };
+        let agent = lock(&self.world).agent.clone();
+        let side = SimSide {
+            world: self.world.clone(),
+            notify: self.notify.clone(),
+            agent,
+        };
+        let driver = SimDriver {
+            world: self.world.clone(),
+            life,
+            events,
+            arrived: None,
+        };
         let core = Core::new(side, driver, &self.config, store).expect("the core starts");
         #[cfg(feature = "bugs")]
         let core = {
@@ -243,8 +274,7 @@ impl<'a> Sim<'a> {
             "this schedule puts bugs back: build with the `bugs` feature"
         );
         let (stop, stopped) = oneshot::channel::<()>();
-        // Subscribed as it starts: the simulated harness starts at once.
-        let since = lock(&self.world).secs();
+        // The simulated harness starts at once.
         let live = Subscribed {
             events: SimEvents,
             since,
@@ -387,6 +417,14 @@ impl<'a> Sim<'a> {
             Action::Restart => {
                 if !up {
                     self.start();
+                }
+            }
+            Action::StartFails => {
+                if !up {
+                    lock(&self.world).note("StartFails");
+                    if self.begin().is_some() {
+                        self.down("Down(no core ran)");
+                    }
                 }
             }
             Action::Stop => {

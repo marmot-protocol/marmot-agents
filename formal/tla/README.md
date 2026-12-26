@@ -58,7 +58,9 @@ tries a send again is not modelled: a send may be tried again at once.
   at once (unknown item, not waiting, already answered). The new session the driver starts is not an item of its
   own: what matters to S12 is that the chat is taken once the driver took the control.
 - **Rights, chats and people** (S5, S6): everyone may do everything. **Invitations**: every group is joined at
-  start with mark 0. Every chat is the owner's two-person chat, so is sent the agent's full activity: the
+  start with mark 0. So what is history in a group with no mark, as an agent moved over has them (D-111, D-231), is
+  not modelled either; the simulator's `moved` family checks it.
+  Every chat is the owner's two-person chat, so is sent the agent's full activity: the
   members `flush` reads before each send, and the sends it holds back from any other chat with what they
   settle moved to the turn (D-136), are not modelled.
 - **Sizes and caps** (S7): `SETTLES_MAX`, the eight sends per group per turn, the cache of finished items

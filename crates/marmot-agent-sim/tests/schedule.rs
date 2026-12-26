@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 // stored.
 #[test]
 fn no_step_hears_a_message_twice_or_before_it_is_stored() {
-    for family in [Family::Live, Family::Mixed] {
+    for family in [Family::Live, Family::Mixed, Family::Moved] {
         for index in 0..300 {
             let schedule = generate(&RunName::new(family, 0, index));
             let mut stored: BTreeSet<usize> = BTreeSet::new();

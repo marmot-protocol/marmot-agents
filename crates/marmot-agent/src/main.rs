@@ -168,6 +168,9 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), String> {
     // Subscribe before starting, so what MDK delivers while it starts is not missed, and before
     // the harness starts, so what arrives while it starts is not taken as history.
     let live = marmot::subscribe(&runtime);
+    // Saved before anything is waited for: this start can end before the core runs, and what
+    // arrived meanwhile is no history for the next one (D-231).
+    Store::new(&config.home).note_start(live.since)?;
     let Some(started) = stop.unless_asked(runtime.start()).await else {
         stop.shut_down(async move { runtime.shutdown().await })
             .await;

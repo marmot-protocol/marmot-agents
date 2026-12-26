@@ -31,6 +31,7 @@ emitted (`src/oracle.rs`).
 | S10 | every step | What reaches the harness from a chat comes in storage order, each message once: a prompt by its text, an answer or a control as the request message the core read last, which it hands on before reading another |
 | S12 | every step | A prompt names a session only on a driver's first prompt for the chat, only one the chat had, never one whose end was stored before the prompt reached the harness (by storage order) |
 | S14 | every step | A subagent's item, which every third scripted turn makes with a command and words, is in its thread or in the main chat: a first event with NIP-22's tags names, as its parent, the first event of its subagent's `task` item in the chat, stored before it, and that item's root as its root; an edit carries the root its first event carries |
+| S15 | every step | In a run of an agent moved over (`moved`), what arrived in its chats by the second its first start was saved in is history (D-111, D-231): it reaches no harness, and nothing the agent sends answers it |
 | L1, L2, L3 | at the end | Every chat joined and everything posted stored; every request settled once; every turn ended, the latest emission of each item of the running driver stored or refused, known by its `seq` (nothing waits in the outbox for good), no harness work left and no send still to land; every prompt handled; within 900 s of virtual time from the start of the fair part |
 | S2 | at the end | Before the last stop, nothing an earlier driver left is open; after it, nothing at all |
 
@@ -38,6 +39,7 @@ The end is fair: faults stop, everything posted is stored and heard, a harness t
 harness finishes its turns, a send that lands late lands, and the clock runs. By design, and so not counted as failures:
 
 - A prompt whose delivery a crash cut off is lost (D-037: at most once, not at least once).
+- What S15 counts as history is never handled.
 - A request with no target read more than five minutes late is dropped (D-028), also when it was read in time and a
   crash undid that before it was saved.
 - A send MDK refuses, or that the core gives up after its tries, is answered once, and what answers it is the last: a
@@ -75,9 +77,10 @@ makes raises the family's version.
 | `mixed` | all of the above | yes |
 | `disorder` | beyond MDK's contract: a message heard before it is stored | no: shows what the core does. Since the core reads every group from its mark on its tick, it loses nothing here (200 of 200 runs pass, seed 0, 2026-11-22) |
 | `late` | a send of unknown outcome that lands 20 to 90 s later, while the core tries it again under its token; it found the accepted duplicate while the core looked sends up instead | yes |
+| `moved` | an agent moved over: it is in its chats, with what people wrote there, before its core first starts. Up to three starts come to nothing, each with more written meanwhile: `StartFails` (the program ends before its core runs), or a core that ends while MDK cannot list its groups; the save of when it started can fail too. Then crashes, stops, failed reads and saves, late and repeated live messages, and more `StartFails` | yes |
 
 The steps are named as the shared vocabulary names them (`Hear`, `Store`, `Ask`, `Reannounce`, `Emit`, `Send`, `ReadFails`,
-`SaveFails`, `Crash`, `Restart`, `DriverStops`, `Stop`, `Tick`), and so is the trace, which adds what the core did:
+`SaveFails`, `Crash`, `Restart`, `StartFails`, `DriverStops`, `Stop`, `Tick`), and so is the trace, which adds what the core did:
 `CatchUp`, `Deliver` with `Take` or `Refuse`, `Save`, the outcome of each `Send` (and, for a send tried again under a
 token MDK keeps, `Sent before, same token`, `still to land, same token` or `Rejected again`), and each read that failed
 (`Place`, `Groups` or `Stored`: `Error`). A read that finds nothing new, as most of the tick's do, is not traced.
@@ -121,7 +124,9 @@ the steps that matter and named after its run and issue, so every test run cover
 With the `bugs` feature (which turns on `marmot-agent`'s `sim-bugs`), a schedule's `bugs` puts back a bug fixed before:
 `save_after_send`, `retry_ambiguous_with_new_token` (a send whose outcome is not known is tried again under a new
 token, which MDK cannot know for the send it has), `settles_only_from_items`, `mark_from_live` (a live message moves
-the read mark to its place, as before MDK #3606, so one announced before a message stored earlier passes it). `tests/bugs.rs` shows the simulator finds
+the read mark to its place, as before MDK #3606, so one announced before a message stored earlier passes it),
+`start_saved_late` (when the program started is saved only once its core runs, as before D-231, so what came
+meanwhile is taken for history). `tests/bugs.rs` shows the simulator finds
 each. No release has the feature: the release builds `-p marmot-agent` alone, and nothing outside this crate calls
 `Core::with_bugs`.
 

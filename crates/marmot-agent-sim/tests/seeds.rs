@@ -153,3 +153,18 @@ fn late() {
         &["send again, still to land", "send again, same event"],
     );
 }
+
+#[test]
+fn moved() {
+    gate(
+        Family::Moved,
+        &[
+            "start that runs no core",
+            "groups error",
+            "save fails",
+            "crash before a save",
+            "live event again",
+            "catch-up that reads something",
+        ],
+    );
+}

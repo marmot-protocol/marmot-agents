@@ -14,8 +14,8 @@ usage:
   marmot-agent-sim schedule FILE
   marmot-agent-sim show FAMILY SEED INDEX
 
-families: calm crash sends live driver mixed (the gate), disorder late
-bugs (with the `bugs` feature): save_after_send retry_ambiguous_with_new_token settles_only_from_items mark_from_live";
+families: calm crash sends live driver mixed late moved (the gate), disorder
+bugs (with the `bugs` feature): save_after_send retry_ambiguous_with_new_token settles_only_from_items mark_from_live start_saved_late";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,6 +71,7 @@ fn run_campaigns(args: &[String]) -> Result<bool, String> {
                 }
                 Some("settles_only_from_items") => bugs.settles_only_from_items = true,
                 Some("mark_from_live") => bugs.mark_from_live = true,
+                Some("start_saved_late") => bugs.start_saved_late = true,
                 _ => return Err(format!("no such bug\n{USAGE}")),
             },
             _ => return Err(USAGE.into()),
