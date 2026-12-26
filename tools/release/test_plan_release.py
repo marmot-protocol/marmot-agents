@@ -429,6 +429,8 @@ class PlanReleaseTests(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    # The revert agent runs these tests on an export of a commit, which has no history to plan from.
+    @unittest.skipUnless((planner.ROOT / ".git").exists(), "needs the repository's history")
     def test_cli_json_and_markdown_output_on_live_repo(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):

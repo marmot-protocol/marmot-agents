@@ -38,6 +38,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
@@ -115,7 +116,7 @@ ALLOWED_CHECK_ENV_KEYS = (
 
 @dataclass(frozen=True)
 class JobSpec:
-    command: str
+    command: str  # steps with ` && ` between them, and no brackets: a failed run names its step
     required_bins: tuple[str, ...] = ()
 
 
@@ -185,16 +186,16 @@ JOB_SPECS: dict[str, JobSpec] = {
         required_bins=("python3",),
     ),
     "TypeScript (claude-code)": JobSpec(
-        command="(cd packages/claude-code && npm ci && npm run check && TMPDIR=/tmp npm test)",
+        command="cd packages/claude-code && npm ci && npm run check && TMPDIR=/tmp npm test",
         required_bins=("npm", "node"),
     ),
     "TypeScript (openclaw)": JobSpec(
-        command="(cd packages/openclaw && npm ci && npm run check && TMPDIR=/tmp npm test)",
+        command="cd packages/openclaw && npm ci && npm run check && TMPDIR=/tmp npm test",
         required_bins=("npm", "node"),
     ),
     "Python": JobSpec(
         command=(
-            "(cd python && python3 -m unittest discover -s tests) && "
+            "cd python && python3 -m unittest discover -s tests && cd .. && "
             "python3 tools/ci/check_socket_compat.py && "
             "python3 -m unittest discover -s tools/release -p 'test_*.py'"
         ),
@@ -778,6 +779,7 @@ class BisectAgent:
         self._which = which_fn
         self._alert = alert_fn
         self._sandbox_backend = detect_sandbox_backend(which_fn)
+        self.local_runs: list[str] = []  # what became of each local run, for the canary issue
 
         # Validate directory separation before creating directories so rejected layouts leave nothing behind.
         self._validate_directory_separation()
@@ -982,6 +984,10 @@ class BisectAgent:
         env["TMPDIR"] = "/tmp"
         env["CARGO_TERM_COLOR"] = "never"
         env["CARGO_INCREMENTAL"] = "0"
+        # Each check starts an sccache server of its own, behind a socket in the sandbox's private /tmp. On sccache's
+        # standard port it would use the server of MDK's canary while that builds on this host. That one runs as
+        # another user, who cannot write here, so every build failed. MDK's builds failed on ours the same way (#523).
+        env["SCCACHE_SERVER_UDS"] = "/tmp/sccache.sock"
         return env
 
     def _export_tree(self, source_repo: Path, ref: str, dest: Path) -> None:
@@ -1079,12 +1085,18 @@ class BisectAgent:
     def _run_check_in_export(self, source_repo: Path, ref: str, command: str) -> tuple[bool, str]:
         export_dir = self.worktrees_dir / "sandbox-export"
         sandbox_home = (self.worktrees_dir / ".check-home").resolve()
+        # A step that fails ends the run with a code of its own, by which the report can name it.
+        steps = dict(enumerate(command.split(" && "), 200))
+        script = "\n".join(f"{step} || exit {code}" for code, step in steps.items())
+        job = next((name for name, spec in self.job_specs.items() if spec.command == command), "A check")
+        run = f"{job} on `{ref[:9]}`"
+        began = time.monotonic()
         try:
             # Recreate .check-home fresh every run so no checked-out commit leaks state to the next.
             shutil.rmtree(sandbox_home, ignore_errors=True)
             sandbox_home.mkdir(parents=True, exist_ok=True)
             self._export_tree(source_repo, ref, export_dir)
-            argv = self._build_sandbox_argv(export_dir, command)
+            argv = self._build_sandbox_argv(export_dir, script)
             proc = subprocess.run(
                 argv,
                 cwd=str(export_dir),
@@ -1094,9 +1106,18 @@ class BisectAgent:
                 timeout=self.step_timeout_sec,
                 check=False,
             )
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            return (proc.returncode == 0, combined[-4000:])
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or ""))[-4000:]
+            took = f"{time.monotonic() - began:.0f} s"
+            if proc.returncode == 0:
+                self.local_runs.append(f"{run} passed in {took}")
+                return (True, tail)
+            step = steps.get(proc.returncode)
+            self.local_runs.append(f"{run} failed after {took}" + (f" at `{step}`" if step else ""))
+            # The output stays in the log of this host: the canary issue is public.
+            print(f"bisect_agent: local run: {self.local_runs[-1]}. It ended with:\n{tail}", file=sys.stderr)
+            return (False, tail)
         except subprocess.TimeoutExpired as exc:
+            self.local_runs.append(f"{run} was stopped after {self.step_timeout_sec} s")
             return (False, f"command timed out after {self.step_timeout_sec}s: {exc}")
         finally:
             shutil.rmtree(export_dir, ignore_errors=True)
@@ -1264,9 +1285,9 @@ class BisectAgent:
                 self._git(["revert", "--abort"], cwd=wt, check=False)
                 return False, "revert_conflict", branch, None
 
-            ok, tail = self._run_check_in_export(wt, "HEAD", command)
+            ok, _ = self._run_check_in_export(wt, "HEAD", command)
             if not ok:
-                return False, f"revert_still_fails: {tail[-500:]}", branch, None
+                return False, "revert_still_fails", branch, None
 
             commit_msg = (
                 f'Revert "{subject}"\n\n'
@@ -1348,6 +1369,10 @@ class BisectAgent:
                 summary["failed"].append(url)
         return summary
 
+    def _local_runs_line(self) -> str:
+        """How long each local run of a check took and which step failed, for a comment on the canary issue."""
+        return f"- **Local runs:** {'; '.join(self.local_runs)}\n" if self.local_runs else ""
+
     def _enter_meltdown(
         self,
         reason: str,
@@ -1420,6 +1445,7 @@ class BisectAgent:
                 f"- **Canary run:** {run_info.html_url}\n"
                 f"- **Range:** `{canary_sha[:9]}..{run_info.head_sha[:9]}`\n"
                 f"- **Job:** `{failed_job or 'unknown'}`\n"
+                + self._local_runs_line()
                 + (f"- **Culprit:** `{culprit_sha}`\n" if culprit_sha else "")
                 + disarm_comment_lines
                 + "\n`tree-state` is now `red` (enforced on team PRs once the Phase 3 gate is active). "
@@ -1506,7 +1532,7 @@ class BisectAgent:
             )
         comment = (
             f"### Only known flaky tests failed\n\n"
-            f"In {run_info.html_url} on `{run_info.head_sha[:9]}`:\n\n{failed}\n{then}"
+            f"In {run_info.html_url} on `{run_info.head_sha[:9]}`:\n\n{failed}{self._local_runs_line()}\n{then}"
         )
 
         done = bool(retried) if again else self._on_github(self.gh.comment_canary_issue, comment)
@@ -1788,7 +1814,7 @@ class BisectAgent:
                     try:
                         self.gh.comment_canary_issue(
                             f"Bisect agent classified `{chosen.job.name}` on `{run_info.head_sha[:9]}` "
-                            f"as **suspected new race** ({chosen.reason}). {retried}"
+                            f"as **suspected new race** ({chosen.reason}). {retried}\n\n{self._local_runs_line()}"
                         )
                     except RuntimeError as exc:
                         print(f"bisect_agent: warning: canary issue comment failed: {exc}", file=sys.stderr)
