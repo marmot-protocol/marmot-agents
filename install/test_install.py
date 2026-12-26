@@ -284,10 +284,12 @@ def walk(c, path, make=False):
 
 
 def valid():
-    """OpenClaw checks the whole of its settings before it reads or changes one: the marmot channel against
-    the schema of the plugin installed, ours (packages/openclaw/openclaw.plugin.json) taking only these.
-    Of the commands the installer runs, only `config file` and `agents bindings` work without (as
-    OpenClaw 2026.11.5 does)."""
+    """OpenClaw checks the whole of its settings before it reads or changes one: here the gateway's port, and the
+    marmot channel against the schema of the plugin installed, ours (packages/openclaw/openclaw.plugin.json)
+    taking only these. Of the commands the installer runs, only `config file` and `agents bindings` work without
+    (as OpenClaw 2026.11.5 does)."""
+    if not isinstance(load().get("gateway", {}).get("port", 0), int):
+        sys.exit("OpenClaw config is invalid: gateway.port: Invalid input: expected number, received string")
     ours = plugin / "package.json"
     if ours.is_file() and json.loads(ours.read_text()).get("name") == "marmot-agent-openclaw":
         extra = set(load().get("channels", {}).get("marmot", {})) - {"enabled", "home"}
@@ -365,7 +367,7 @@ elif args[:2] == ["agents", "list"] and "--json" in args:
 elif args[:2] == ["agents", "bindings"] and "--json" in args:
     print(json.dumps(load().get("bindings", []), indent=2))
 elif args[:2] == ["plugins", "install"]:
-    # Installing enables the plugin, unless --no-enable. A failed one may have taken the old one out.
+    # Installing enables the plugin, but not one that is switched off. A failed one may have taken the old one out.
     note()
     valid()
     shutil.rmtree(plugin, ignore_errors=True)
@@ -374,7 +376,16 @@ elif args[:2] == ["plugins", "install"]:
     (plugin / "package.json").write_text(json.dumps({"name": "marmot-agent-openclaw"}))
     shutil.copy(args[-1], plugin / "packed.tgz")
     c = load()
-    c.setdefault("plugins", {}).setdefault("entries", {})["marmot"] = {"enabled": True, "config": {}}
+    c.setdefault("plugins", {}).setdefault("entries", {}).setdefault("marmot", {}).setdefault("enabled", True)
+    save(c)
+elif args[:2] == ["plugins", "enable"]:
+    note()
+    valid()
+    fail()
+    if not plugin.is_dir():
+        sys.exit("Plugin not found: marmot")
+    c = load()
+    c["plugins"]["entries"]["marmot"]["enabled"] = True
     save(c)
 elif args[:2] == ["plugins", "inspect"]:
     # One found in a folder of plugins.load.paths wins, and has no install record.
@@ -392,7 +403,7 @@ elif args[:2] == ["plugins", "uninstall"]:
     shutil.rmtree(plugin, ignore_errors=True)
     c = load()
     c.get("channels", {}).pop("marmot", None)
-    c.get("plugins", {}).get("entries", {}).pop("marmot", None)
+    c.setdefault("plugins", {}).setdefault("entries", {})["marmot"] = {"enabled": False}
     save(c)
 else:
     sys.exit(f"the openclaw stand-in does not know: {args}")
@@ -1178,6 +1189,58 @@ class Install(unittest.TestCase):
         self.assertIn(self.LEFT_OUT, out)
         self.assertNotIn("exec", config.get("approvals", {}))
         self.assertFalse((state / "extensions/marmot").exists())
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_has_the_plugin_on_for_an_agent_new_to_it(self):
+        """OpenClaw keeps a plugin off that was uninstalled, also once it is installed again, and an agent whose
+        plugin is off answers nobody (#572). An update leaves one off that the person switched off, and says so."""
+        m = Machine(self)
+        config = m.home / ".openclaw/openclaw.json"
+        args = m.args("openclaw", "--binary", str(m.core), "--no-service", "--name", "again")
+
+        def switch() -> bool:
+            return json.loads(config.read_text())["plugins"]["entries"]["marmot"]["enabled"]
+
+        m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service"))
+        m.run("openclaw", "--uninstall")
+        self.assertFalse(switch(), "OpenClaw leaves it off")
+        self.assertIn("openclaw plugins enable", m.run("openclaw", *args, "--dry-run").stdout)
+        m.run("openclaw", *args)
+        self.assertTrue(switch())
+        off = json.loads(config.read_text())
+        off["plugins"]["entries"]["marmot"]["enabled"] = False
+        config.write_text(json.dumps(off))
+        out = m.run("openclaw", *args).stdout
+        self.assertFalse(switch())
+        self.assertIn("openclaw plugins enable marmot", out)
+        # Today's connector switched off, and then replaced: its channel names the same home, but this is no update.
+        m = Machine(self)
+        config = m.home / ".openclaw/openclaw.json"
+        Boundaries.old_openclaw(m)
+        old = json.loads(config.read_text())
+        config.write_text(json.dumps({**old, "plugins": {"entries": {"marmot": {"enabled": False}}}}))
+        m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service", "--replace-plugin"))
+        self.assertTrue(switch())
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_an_openclaw_that_refuses_its_settings_is_not_taken_for_one_without_the_agent(self):
+        """For one setting that is wrong, OpenClaw tells nothing about any of them. An uninstall then took it for an
+        OpenClaw without this agent, and left the plugin in without a word (#573)."""
+        m = Machine(self)
+        config = m.home / ".openclaw/openclaw.json"
+        m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service"))
+        good = json.loads(config.read_text())
+        config.write_text(json.dumps({**good, "gateway": {"port": "a word"}}))
+        stopped = m.run("openclaw", "--uninstall", check=False)
+        self.assertNotEqual(stopped.returncode, 0, stopped.stdout)
+        self.assertIn("openclaw doctor", stopped.stderr)
+        plugin = m.home / ".openclaw/extensions/marmot"
+        self.assertIn("marmot", json.loads(config.read_text())["channels"])
+        self.assertTrue(plugin.exists())
+        config.write_text(json.dumps(good))
+        m.run("openclaw", "--uninstall")
+        self.assertNotIn("marmot", json.loads(config.read_text())["channels"])
+        self.assertFalse(plugin.exists())
 
     # What an install adds to an OpenClaw with no owner: the owner in their own chat, and everybody's commands (D-224).
     OPENCLAW_COMMANDS = {"allowFrom": {"marmot": ["*"]}, "ownerAllowFrom": ["marmot:owner-in-own-chat"]}

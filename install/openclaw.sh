@@ -148,10 +148,10 @@ oc_get() {
     if out=$("$OPENCLAW" config get "$@" 2>/dev/null); then printf '%s' "$out"; fi
 }
 
-# The same for lists about to be changed, as JSON. OpenClaw fails for one that is not set and for one it could
-# not read, and only its message says which: for the second, this stops the run. An invalid setting can have it
-# advise "config unset" for another path, so the path counts too.
-oc_lists() {
+# The same as JSON, for what a change depends on. OpenClaw fails for a setting that is not set and for one it
+# could not read, and only its message says which: for the second, this stops the run. An invalid setting can have
+# it advise "config unset" for another path, so the path counts too.
+oc_read() {
     local out
     if ! out=$("$OPENCLAW" config get "$1" --json 2>/dev/null); then
         case $out in *"unset: $1"*) return 0 ;; esac
@@ -324,10 +324,18 @@ put_plugin_in() {
     if [ -n "$OLD_PLUGIN" ] && [ -n "$(oc_get channels.marmot)" ]; then
         act "$OPENCLAW" config unset channels.marmot || return 1
     fi
-    # Installing a plugin enables it too.
     say "adding the Marmot plugin to your OpenClaw"
     act "$OPENCLAW" plugins install --force --accept-capabilities "$MA_LIB/packages/openclaw/marmot-agent-openclaw.tgz" ||
         return 1
+    # That switches the plugin on, unless it was switched off, which is how OpenClaw leaves one it uninstalled.
+    if [ "$(oc_get plugins.entries.marmot.enabled)" = false ]; then
+        if [ -n "$OUR_FOLDER" ] && [ "$CHANNEL_HOME" = "$MA_HOME" ]; then
+            say "your OpenClaw has the Marmot plugin switched off, and an update leaves it off: the agent answers"
+            say "nobody until you switch it on: openclaw plugins enable marmot"
+        else
+            act "$OPENCLAW" plugins enable --accept-capabilities marmot || return 1
+        fi
+    fi
     act "$OPENCLAW" config set channels.marmot "$1" --strict-json
 }
 
@@ -342,7 +350,7 @@ list_owner() {
     local allow typing owners list left_out
     if [ -f "$MA_AGENT_DIR/openclaw-commands" ] && [ "$CHANNEL_HOME" = "$MA_HOME" ]; then return 0; fi
     OWNER_LISTED=1 OUR_COMMANDS=""
-    allow=$(oc_lists commands.allowFrom)
+    allow=$(oc_read commands.allowFrom)
     typing=$(printf '%s' "$allow" | json_field marmot)
     case $typing in
         "")
@@ -358,9 +366,9 @@ list_owner() {
             oc_set_list commands.allowFrom.marmot "$typing" "$list"
             ;;
     esac
-    owners=$(oc_lists commands.ownerAllowFrom)
+    owners=$(oc_read commands.ownerAllowFrom)
     list=$(changed_list add "marmot:$OUR_OWNER" "$owners")
-    left_out=$(oc_lists "$LEFT_OUT")
+    left_out=$(oc_read "$LEFT_OUT")
     oc_set_list "$LEFT_OUT" "$left_out" "$(changed_list add marmot "$left_out")"
     oc_set_list commands.ownerAllowFrom "$owners" "$list"
     say "in your own two-person chat with the agent, OpenClaw now takes you for its owner: you can ask it for"
@@ -383,8 +391,8 @@ harness_done() {
 # plugin neither, when OpenClaw could not read the lists.
 unlist_owner() {
     local record="$MA_AGENT_DIR/openclaw-commands" allow typing owners list
-    owners=$(oc_lists commands.ownerAllowFrom)
-    allow=$(oc_lists commands.allowFrom)
+    owners=$(oc_read commands.ownerAllowFrom)
+    allow=$(oc_read commands.allowFrom)
     list=$(changed_list drop "marmot:$OUR_OWNER" "$owners")
     if [ "$list" = "[]" ]; then
         act "$OPENCLAW" config unset commands.ownerAllowFrom
@@ -399,7 +407,7 @@ unlist_owner() {
         # Theirs, without our id. An empty list stays one: with none, others may type commands.
         oc_set_list commands.allowFrom.marmot "$typing" "$(changed_list drop "$OUR_OWNER" "$typing")"
     fi
-    allow=$(oc_lists commands.allowFrom)
+    allow=$(oc_read commands.allowFrom)
     if [ "$allow" = "{}" ]; then act "$OPENCLAW" config unset commands.allowFrom; fi
     act rm -f "$record"
 }
@@ -434,7 +442,11 @@ harness_uninstall() {
         return 0
     }
     NODE=$(program_path node) || NODE=node
-    if [ "$(oc_get channels.marmot.home)" != "$MA_HOME" ]; then
+    local channel ours
+    # Stops here if OpenClaw cannot read its settings, which is not the same as having no agent of ours.
+    channel=$(oc_read channels.marmot)
+    ours=$("$NODE" -e 'process.stdout.write(JSON.stringify(process.argv[1]))' "$MA_HOME")
+    if [ "$(printf '%s' "$channel" | json_field home)" != "$ours" ]; then
         say "your OpenClaw does not connect to this agent; it is left as it is"
         return 0
     fi

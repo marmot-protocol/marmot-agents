@@ -882,8 +882,10 @@ A [channel plugin](#channel-plugins) named `marmot`, in TypeScript, that runs in
 packed archive, as a release is. The core is started with a `[connector]` section, as for Claude Code.
 
 **In the person's own OpenClaw.** `install/openclaw.sh` builds the plugin, packs it, and adds it to the OpenClaw
-the person already has, with OpenClaw's own commands (`openclaw plugins install`, which enables it, and
-`config set`) ([D-102](../decisions.md#d-102-the-installers-connect-to-the-harness-the-person-already-has)). It sets the
+the person already has, with OpenClaw's own commands (`openclaw plugins install` and `config set`)
+([D-102](../decisions.md#d-102-the-installers-connect-to-the-harness-the-person-already-has)). A plugin that is still
+switched off after that, as OpenClaw leaves one it uninstalled, it switches on (`plugins enable`), but not in an update:
+then the person switched it off, and the installer says so. It sets the
 `marmot` channel's `home` to the agent's home, where the plugin finds the core's socket and its token, and,
 when OpenClaw forwards no approvals, forwards those of a Marmot chat's sessions to their own chat
 (`approvals.exec`, mode `session`, filtered to session keys holding `:marmot:`), since an approval otherwise
