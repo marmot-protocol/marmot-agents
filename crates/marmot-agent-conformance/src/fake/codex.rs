@@ -648,14 +648,23 @@ impl Protocol for Codex {
     }
 }
 
-fn count_attachments(params: &Value, text: &str) -> usize {
-    let images = params["input"]
+fn count_attachments(params: &Value, _text: &str) -> usize {
+    params["input"]
         .as_array()
-        .map(|items| items.iter().filter(|i| i["type"] == "localImage").count())
-        .unwrap_or(0);
-    let files = text
-        .lines()
-        .filter(|line| line.starts_with("[attached file: "))
-        .count();
-    images + files
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| match item["type"].as_str() {
+                    Some("localImage") => 1,
+                    Some("text") => item["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .lines()
+                        .filter(|line| line.starts_with("[attached file: "))
+                        .count(),
+                    _ => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
 }

@@ -946,11 +946,28 @@ async fn quoted_attachments_are_forwarded_only_for_active_addressed_replies() {
     let orig_id = original.message_ids[0].clone();
 
     // 2. Unaddressed reply to that file message: must NOT trigger a download either.
-    world
+    let unaddressed_reply = world
         .runtime
         .reply_to_message(&world.person, &group, &orig_id, "fyi everyone")
         .await
         .unwrap();
+    let unaddressed_reply_id = unaddressed_reply.message_ids[0].clone();
+    // Wait until the agent's MDK storage has stored both unaddressed messages before sending the
+    // sentinel so the zero-GET assertion cannot race ahead of their arrival.
+    eventually(|| {
+        let has_orig = world
+            .runtime
+            .message_by_id(&world.marmot.label, &group_hex, &orig_id)
+            .unwrap()
+            .is_some();
+        let has_reply = world
+            .runtime
+            .message_by_id(&world.marmot.label, &group_hex, &unaddressed_reply_id)
+            .unwrap()
+            .is_some();
+        (has_orig && has_reply).then_some(())
+    })
+    .await;
     // Sentinel addressed message so we know the core processed both unaddressed messages above.
     world
         .runtime
@@ -976,6 +993,38 @@ async fn quoted_attachments_are_forwarded_only_for_active_addressed_replies() {
         gets.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "unaddressed attachment and unaddressed reply must not download"
+    );
+
+    // 2b. Slash-command reply to an active file message: keeps exact command text (D-031) and
+    //     must NOT download or attach the quoted file.
+    world
+        .runtime
+        .submit_tagged_text(
+            &world.person,
+            &group,
+            format!("@{agent_npub} /compact"),
+            vec![
+                vec!["e".into(), orig_id.clone()],
+                vec!["p".into(), world.agent.clone()],
+            ],
+            "reply-slash".into(),
+        )
+        .await
+        .unwrap();
+    let slash_prompt = eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.text == "/compact")
+            .cloned()
+    })
+    .await;
+    assert!(slash_prompt.files.is_empty());
+    assert_eq!(
+        gets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "slash-command reply must not download quoted attachments"
     );
 
     // 3. Addressed reply to the active file message: downloads and delivers the quoted file.
@@ -1109,13 +1158,274 @@ async fn quoted_attachments_are_forwarded_only_for_active_addressed_replies() {
     world.runtime.shutdown().await;
 }
 
-// Contract (D-197, #575): a burst of consecutive addressed attachment messages from the same
-// sender in a group is serialized by `busy_groups` and delivers every file in storage order with
+// Contract (D-188, D-197, D-234): replying to a file the agent itself sent (addressed implicitly
+// because the quoted author is the agent) downloads and delivers that file cleanly with no failure
+// notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_to_agent_sent_file_forwards_quoted_attachment() {
+    struct SendThenReceive {
+        out: mpsc::UnboundedReceiver<Output>,
+        to_self: mpsc::UnboundedSender<Output>,
+        send_path: std::path::PathBuf,
+        sent_once: bool,
+        received: Arc<Mutex<Vec<ReceivedPrompt>>>,
+    }
+
+    impl Driver for SendThenReceive {
+        fn harness(&self) -> Harness {
+            Harness {
+                name: "send-recv".into(),
+                version: None,
+            }
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                interrupt: false,
+                mid_turn: MidTurn::Queue,
+                sessions: Sessions::Own,
+                resume: true,
+                approvals: false,
+                files_in: FilesIn::Any,
+                subagents: false,
+                stop_subagent: false,
+                approval_commands: Vec::new(),
+            }
+        }
+
+        async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
+            let mut files = Vec::new();
+            for att in prompt.attachments {
+                let bytes = std::fs::read(&att.path).expect("staged attachment is readable");
+                files.push(ReceivedFile {
+                    name: att.name,
+                    media_type: att.media_type,
+                    bytes,
+                    path: att.path,
+                });
+            }
+            if !self.sent_once {
+                self.sent_once = true;
+                let _ = self.to_self.send(Output::SendFile(SendFile {
+                    id: "send-1".into(),
+                    chat: prompt.chat.id.clone(),
+                    path: self.send_path.clone(),
+                }));
+            }
+            self.received.lock().unwrap().push(ReceivedPrompt {
+                text: prompt.text,
+                reply_to: prompt.reply_to.map(|q| q.text),
+                files,
+            });
+            Ok(())
+        }
+
+        async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<Output> {
+            self.out.recv().await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let outbound = dir.path().join("outbound.txt");
+    std::fs::write(&outbound, b"agent-made-file").unwrap();
+    let extra = format!("files_from = [\"{}\"]\n[connector]\n", dir.path().display());
+    let world = World::new(&extra).await;
+    world.runtime.start().await.unwrap();
+
+    let (to_self, out) = mpsc::unbounded_channel();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let core = world.start(SendThenReceive {
+        out,
+        to_self,
+        send_path: outbound,
+        sent_once: false,
+        received: received.clone(),
+    });
+    let group = world
+        .runtime
+        .create_group(
+            &world.person,
+            "AgentFile",
+            std::slice::from_ref(&world.agent),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = world.joined(&group).await;
+    let agent_npub = marmot_app::npub_for_account_id(&world.agent).unwrap();
+
+    // Ask the agent to send `outbound.txt`.
+    world
+        .runtime
+        .submit_tagged_text(
+            &world.person,
+            &group,
+            format!("@{agent_npub} generate report"),
+            vec![vec!["p".into(), world.agent.clone()]],
+            "ask-send".into(),
+        )
+        .await
+        .unwrap();
+    let agent_file_msg = eventually(|| {
+        let mut sent = world.sent_by_agent(&group_hex, 9);
+        sent.retain(|m| m.tags.iter().any(|t| t[0] == "imeta"));
+        sent.into_iter().next()
+    })
+    .await;
+
+    // Reply directly to the agent's file message (no explicit @mention needed).
+    world
+        .runtime
+        .reply_to_message(
+            &world.person,
+            &group,
+            &agent_file_msg.message_id_hex,
+            "revise section 2",
+        )
+        .await
+        .unwrap();
+    let reply_prompt = eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.text == "revise section 2")
+            .cloned()
+    })
+    .await;
+    assert_eq!(reply_prompt.files.len(), 1);
+    assert_eq!(reply_prompt.files[0].name, "outbound.txt");
+    assert_eq!(reply_prompt.files[0].bytes, b"agent-made-file");
+
+    // Verify no failed attachment notice was sent.
+    let failed_notices: Vec<_> = world
+        .items(&group_hex)
+        .into_iter()
+        .map(|(_, read)| read.item.event)
+        .filter(|e| {
+            matches!(
+                e.body(),
+                Body::Notice(n) if n.kind == NoticeKind::Refused && n.reason.as_deref() == Some("failed")
+            )
+        })
+        .collect();
+    assert!(
+        failed_notices.is_empty(),
+        "reply to agent's own file must not produce a failed-download notice"
+    );
+
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
+// Contract (D-197, #575): covers existing sequential serialization of a multi-message attachment
+// burst via `busy_groups`. While the first attachment download is held, two more addressed
+// attachment messages arrive and are stored; `busy_groups` prevents overlapping per-group
+// downloads, and once released every file is delivered once in the agent's storage order with
 // zero drops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_message_attachment_burst_delivers_all_files_in_order() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let world = World::new("[connector]\n").await;
     world.runtime.start().await.unwrap();
+
+    let (allow_gets_tx, allow_gets_rx) = tokio::sync::watch::channel(false);
+    let (get_started_tx, mut get_started_rx) = mpsc::unbounded_channel::<String>();
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let gated_blossom = {
+        let gets = gets.clone();
+        let blobs = blobs.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve_base = base.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut rx = allow_gets_rx.clone();
+                let started = get_started_tx.clone();
+                let gets = gets.clone();
+                let blobs = blobs.clone();
+                let serve_base = serve_base.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..end]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req.len() < end + len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let body = req[end..end + len].to_vec();
+                    let line = head.lines().next().unwrap_or("");
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, ctype, reply) = match (method, path) {
+                        ("PUT", "/upload") => {
+                            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+                            blobs.lock().unwrap().insert(hash.clone(), body.clone());
+                            let url = format!("{serve_base}/{hash}");
+                            let json = format!(
+                                r#"{{"url":"{url}","sha256":"{hash}","size":{},"type":"application/octet-stream","uploaded":1}}"#,
+                                body.len()
+                            );
+                            (200, "application/json", json.into_bytes())
+                        }
+                        ("GET", p) => {
+                            gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = started.send(p.to_string());
+                            let _ = rx.wait_for(|&ok| ok).await;
+                            let hash = p.trim_start_matches('/');
+                            match blobs.lock().unwrap().get(hash) {
+                                Some(b) => (200, "application/octet-stream", b.clone()),
+                                None => (404, "text/plain", b"not found".to_vec()),
+                            }
+                        }
+                        _ => (404, "text/plain", b"not found".to_vec()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&reply).await;
+                });
+            }
+        });
+        base
+    };
 
     let received = Arc::new(Mutex::new(Vec::new()));
     let core = world.start(Receiver {
@@ -1133,45 +1443,105 @@ async fn multi_message_attachment_burst_delivers_all_files_in_order() {
         .unwrap()
         .operation
         .unwrap();
-    world.joined(&group).await;
+    let group_hex = world.joined(&group).await;
     let agent_npub = marmot_app::npub_for_account_id(&world.agent).unwrap();
 
-    for (i, (name, body)) in [
-        ("doc1.txt", b"first-doc".as_slice()),
-        ("doc2.txt", b"second-doc".as_slice()),
-        ("doc3.txt", b"third-doc".as_slice()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        world
+    let items = [
+        ("batch item 1", "doc1.txt", b"first-doc".as_slice()),
+        ("batch item 2", "doc2.txt", b"second-doc".as_slice()),
+        ("batch item 3", "doc3.txt", b"third-doc".as_slice()),
+    ];
+    let mut sent_ids = Vec::new();
+    for (i, (caption, name, body)) in items.iter().enumerate() {
+        let sent = world
             .runtime
             .upload_media(
                 &world.person,
                 &group,
                 marmot_app::MediaUploadRequest {
                     attachments: vec![marmot_app::MediaUploadAttachmentRequest {
-                        file_name: name.into(),
+                        file_name: (*name).into(),
                         media_type: "text/plain".into(),
                         plaintext: body.to_vec(),
                         dim: None,
                         thumbhash: None,
                     }],
-                    caption: Some(format!("@{agent_npub} batch item {}", i + 1)),
+                    caption: Some(format!("@{agent_npub} {caption}")),
                     send: true,
-                    blossom_server: None,
+                    blossom_server: Some(gated_blossom.clone()),
                     message_tags: vec![vec!["p".into(), world.agent.clone()]],
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .sent
+            .expect("burst item uploaded");
+        sent_ids.push(sent.message_ids[0].clone());
+        if i == 0 {
+            // Wait until the first message's download is in flight and held.
+            tokio::time::timeout(std::time::Duration::from_secs(15), get_started_rx.recv())
+                .await
+                .expect("first download started")
+                .expect("server still running");
+        }
     }
 
+    // Wait until all three messages are stored on the agent's side while download 1 is still held.
+    eventually(|| {
+        sent_ids
+            .iter()
+            .all(|id| {
+                world
+                    .runtime
+                    .message_by_id(&world.marmot.label, &group_hex, id)
+                    .unwrap()
+                    .is_some()
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        gets.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "busy_groups must serialize per-group downloads while the first is in flight"
+    );
+
+    // Record the exact storage order on the agent's side before releasing the gate.
+    let expected_order: Vec<&str> = world
+        .marmot
+        .stored(
+            &marmot_agent::GroupKey::from(group_hex.as_str()),
+            i64::MIN,
+            100,
+        )
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter_map(|m| {
+            sent_ids
+                .iter()
+                .position(|id| id == &m.event.0)
+                .map(|idx| items[idx].0)
+        })
+        .collect();
+    assert_eq!(expected_order.len(), 3);
+
+    // Release the Blossom gate: all three prompts arrive once each in storage order.
+    allow_gets_tx.send_replace(true);
     let got = eventually(|| {
         let got = received.lock().unwrap();
         (got.len() == 3).then(|| got.clone())
     })
     .await;
+    let expected: Vec<(&str, &str, &[u8])> = expected_order
+        .iter()
+        .map(|caption| {
+            *items
+                .iter()
+                .find(|(c, _, _)| c == caption)
+                .expect("known item")
+        })
+        .collect();
     let summary: Vec<(&str, &str, &[u8])> = got
         .iter()
         .map(|p| {
@@ -1183,14 +1553,7 @@ async fn multi_message_attachment_burst_delivers_all_files_in_order() {
             )
         })
         .collect();
-    assert_eq!(
-        summary,
-        [
-            ("batch item 1", "doc1.txt", b"first-doc".as_slice()),
-            ("batch item 2", "doc2.txt", b"second-doc".as_slice()),
-            ("batch item 3", "doc3.txt", b"third-doc".as_slice()),
-        ]
-    );
+    assert_eq!(summary, expected);
 
     core.stop().await;
     world.runtime.shutdown().await;

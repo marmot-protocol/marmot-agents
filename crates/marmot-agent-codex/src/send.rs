@@ -242,8 +242,12 @@ pub(crate) fn request(id: i64, method: &str, params: Value) -> String {
 
 /// A prompt as Codex's input: its text (with non-image attachments noted by their staged inbox
 /// paths), followed by each raster image as a `localImage` input (D-062, D-197, D-234).
+/// A slash command's own text item stays exact as typed (D-031); any directly attached non-image
+/// file notes go in a separate text item.
 pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
+    let slash = prompt.text.starts_with('/');
     let mut body = text(prompt);
+    let mut slash_notes = String::new();
     let mut images = Vec::new();
     for attachment in &prompt.attachments {
         if !attachment.path.is_absolute() {
@@ -252,7 +256,7 @@ pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
         let Some(path) = attachment.path.to_str() else {
             return Err(Refusal::new(Reason::Invalid));
         };
-        if path.is_empty() || path.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        if path.is_empty() || path.chars().any(char::is_control) {
             return Err(Refusal::new(Reason::Invalid));
         }
         let media_type = normalize_media_type(&attachment.media_type);
@@ -260,14 +264,18 @@ pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
             images.push(json!({"type": "localImage", "path": path}));
         } else {
             let name = sanitize_attachment_name(&attachment.name, &attachment.path);
-            if !body.is_empty() {
-                body.push('\n');
+            let target = if slash { &mut slash_notes } else { &mut body };
+            if !target.is_empty() {
+                target.push('\n');
             }
-            body.push_str(&format!("[attached file: {name} ({media_type}) at {path}]"));
+            target.push_str(&format!("[attached file: {name} ({media_type}) at {path}]"));
         }
     }
-    let mut input = Vec::with_capacity(1 + images.len());
+    let mut input = Vec::with_capacity(1 + usize::from(!slash_notes.is_empty()) + images.len());
     input.push(json!({"type": "text", "text": body, "text_elements": []}));
+    if !slash_notes.is_empty() {
+        input.push(json!({"type": "text", "text": slash_notes, "text_elements": []}));
+    }
     input.extend(images);
     Ok(input.into())
 }
