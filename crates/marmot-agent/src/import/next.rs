@@ -7,7 +7,16 @@
 //! identity of its own.
 
 use super::{Connector, PAGE, Places, Plan, quote, shell, shell_path};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// What is left once the import is done.
+#[derive(Default)]
+pub struct Next {
+    /// What to do, in order.
+    pub steps: Vec<Step>,
+    /// Where the first step moves the settings, if it does.
+    pub moved: Option<PathBuf>,
+}
 
 /// One thing to do: in words, and then the commands that do it, if any does.
 pub struct Step {
@@ -34,13 +43,19 @@ impl Connector {
     }
 }
 
-/// `path` with every link in it followed, as far as it is there.
+/// `path` with every link and `..` in it followed, and what is not there yet taken by its words, as
+/// the installer has it (`canonical`).
 fn resolved(path: &Path) -> PathBuf {
-    match (std::fs::canonicalize(path), path.parent(), path.file_name()) {
-        (Ok(own), _, _) => own,
-        (Err(_), Some(parent), Some(name)) => resolved(parent).join(name),
-        _ => path.to_path_buf(),
+    let mut own = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            own.pop();
+        } else {
+            own.push(part);
+            own = std::fs::canonicalize(&own).unwrap_or(own);
+        }
     }
+    own
 }
 
 /// Whether the installer refuses `cwd` as the folder the harness works in. The harness may read
@@ -94,18 +109,22 @@ fn free_name(installer: &str, agents: &Path) -> String {
     name
 }
 
-/// The steps after the import that `plan` is for, in their order. `cwd` is the folder the harness
-/// works in, as the person gave it or by default.
-pub(super) fn steps(plan: &Plan, cwd: &str, places: &Places) -> Vec<Step> {
+/// What is left after the import that `plan` is for. `cwd` is the folder the harness works in, as
+/// the person gave it or by default.
+pub(super) fn after(plan: &Plan, cwd: &str, places: &Places) -> Next {
     let title = plan.connector.title();
     let Some(installer) = plan.connector.installer() else {
-        return vec![Step {
+        let start = Step {
             what:
                 "Start the agent. A custom client of wn-agent's socket does not work with it: it \
                    speaks another protocol, on another socket."
                     .into(),
             commands: vec![format!("marmot-agent run {}", shell_path(&plan.settings))],
-        }];
+        };
+        return Next {
+            steps: vec![start],
+            moved: None,
+        };
     };
 
     let mut steps = Vec::new();
@@ -119,12 +138,13 @@ pub(super) fn steps(plan: &Plan, cwd: &str, places: &Places) -> Vec<Step> {
         steps.push(Step {
             what:
                 "Put the settings where the installer looks for them. Without them it makes a new \
-                   agent, which is in none of your chats."
+                   agent, which is in none of your chats. If `mv` asks whether to overwrite a \
+                   file, answer no and stop: another agent has this name by now."
                     .into(),
             commands: vec![
                 format!("mkdir -p {}", shell_path(&folder)),
                 format!(
-                    "mv {} {}",
+                    "mv -i {} {}",
                     shell_path(&plan.settings),
                     shell_path(&settings)
                 ),
@@ -199,5 +219,8 @@ pub(super) fn steps(plan: &Plan, cwd: &str, places: &Places) -> Vec<Step> {
         commands: vec![run],
     });
     steps.extend(restart);
-    steps
+    Next {
+        steps,
+        moved: moves.then_some(settings),
+    }
 }

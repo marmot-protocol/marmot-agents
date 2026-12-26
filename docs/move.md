@@ -77,12 +77,14 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
 
      ```sh
      mkdir -p ~/.local/share/marmot-agent/agents/codex
-     mv ~/.marmot-agents/codex/marmot-agent.toml ~/.local/share/marmot-agent/agents/codex/settings.toml
+     mv -i ~/.marmot-agents/codex/marmot-agent.toml ~/.local/share/marmot-agent/agents/codex/settings.toml
      ```
 
      `codex` here is the agent's name, the installer's `--name`, which is the harness's by default: `codex`,
      `claude-code`, `opencode`, `pi`, `goose`, `hermes` or `openclaw`. Where another agent has that name already,
-     the import gives this one the next that is free, such as `codex-2`.
+     the import gives this one the next that is free, such as `codex-2`. If you import two homes of one harness
+     before you do the steps for either, both are given the same name. `mv` then asks whether to overwrite the
+     settings of the first: answer no, use another name in these steps, and give it to the installer with `--name`.
    - **Choose the folder the harness works in**, for Codex, OpenCode, Pi and Goose. The settings name your home
      folder, which the installer refuses, as the agent's keys are in it. Change `cwd` in them to a folder of its
      own, by its whole path. Claude Code's installer is told the folder instead, and Hermes and OpenClaw keep the
@@ -167,7 +169,8 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    and takes the old plugin's own settings out of the gateway's (for OpenClaw, its socket, account and sender
    policy, which OpenClaw would refuse once the new plugin is in). The gateway may keep running while it does. Then
    restart the gateway, which loads the new plugin: `hermes gateway restart` or `openclaw gateway restart`. Without
-   settings in the agent's folder, `--replace-plugin` stops before changing anything. If your OpenClaw loads the old plugin from a folder its settings point it at
+   settings in the agent's folder, `--replace-plugin` stops before changing anything. If your OpenClaw loads the
+   old plugin from a folder its settings point it at
    (`plugins.load.paths`), as a checkout of it does, take that folder out of `plugins.load.paths` before you
    run the installer, once the import has stopped the old services: OpenClaw would load it in place of the
    new one, so the installer refuses it, even with `--replace-plugin`. A plugin OpenClaw installed itself, as
@@ -388,8 +391,9 @@ place of what its line names, a folder as a whole: for Hermes, `config.yaml`, `.
 OpenClaw, its settings file and the old plugin's folder. A line with no copy names what the move added: remove
 it. If an installer said it could not put them back itself, it named the copies and where they go.
 
-Before the core has run, delete the settings file and start the old services again, as the import said when
-it finished (`systemctl --user enable --now` each one it stopped, or on a Mac `launchctl enable` and
-`launchctl bootstrap`). Once it has run, MDK has upgraded the store, which only goes forward: put the backup in place of the home, and start
-the old services. Do that only if the agent has done nothing since, because an older store can reuse keys or
-run a prompt twice. For Hermes and OpenClaw, then restart the gateway.
+Before the core has run, delete the settings file, which is in the agent's folder once you have put it there, and
+start the old services again, as the import said when it finished (`systemctl --user enable --now` each one it
+stopped, or on a Mac `launchctl enable` and `launchctl bootstrap`). Once it has run, MDK has upgraded the store,
+which only goes forward: put the backup in place of the home, and start the old services. Do that only if the
+agent has done nothing since, because an older store can reuse keys or run a prompt twice. For Hermes and
+OpenClaw, then restart the gateway.

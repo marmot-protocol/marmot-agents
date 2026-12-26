@@ -272,8 +272,8 @@ pub struct Plan {
     pub mapped: Vec<String>,
     /// What was not, in words.
     pub not_mapped: Vec<String>,
-    /// What the person does after the import, in order.
-    pub next: Vec<next::Step>,
+    /// What the person does after the import.
+    pub next: next::Next,
     /// Old settings to check by hand, where only the owner may prompt now.
     pub review: Vec<String>,
     /// The backups of this home that earlier imports left, for the person to remove.
@@ -763,7 +763,7 @@ fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> 
         settings_text: String::new(),
         mapped,
         not_mapped,
-        next: Vec::new(),
+        next: next::Next::default(),
         review: senders.review,
         earlier_backups: backup::backups_of(home),
         unfinished_backups: backup::partials_of(home),
@@ -772,7 +772,7 @@ fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> 
     Config::parse(&plan.settings_text).map_err(|e| format!("the settings made are wrong: {e}"))?;
     plan.not_mapped
         .extend(next::refused_folder(&plan, &cwd, places));
-    plan.next = next::steps(&plan, &cwd, places);
+    plan.next = next::after(&plan, &cwd, places);
     Ok(plan)
 }
 
@@ -1884,18 +1884,23 @@ pub fn carry_out(
         out,
         "\nThe old agent is off, and the new one does not run yet. Next:".into(),
     );
-    for (at, step) in plan.next.iter().enumerate() {
+    for (at, step) in plan.next.steps.iter().enumerate() {
         say(out, format!("\n{}. {}", at + 1, step.what));
         for command in &step.commands {
             say(out, format!("     {command}"));
         }
     }
+    let settings = match &plan.next.moved {
+        Some(to) => format!("{} after step 1", to.display()),
+        None => plan.settings.display().to_string(),
+    };
     say(
         out,
         format!(
             "\nTo go back to the old agent before the new one has started, delete the settings file, \
-             and {}.\nOnce the new one has started, going back takes more, and is safe only if the \
-             agent has done nothing since: {PAGE}#going-back says how. The home as it was is in {}.",
+             which is {settings}, and {}.\nOnce the new one has started, going back takes more, and \
+             is safe only if the agent has done nothing since: {PAGE}#going-back says how. The home as \
+             it was is in {}.",
             start_again(plan.services.iter().collect()),
             plan.backup.display()
         ),
@@ -2306,7 +2311,7 @@ mod tests {
                     "{setting}: {:?}",
                     plan.review
                 );
-                assert!(plan.next.iter().any(|s| s.what.contains(setting)));
+                assert!(plan.next.steps.iter().any(|s| s.what.contains(setting)));
             }
             if settings.is_empty() {
                 return;
@@ -2727,14 +2732,14 @@ mod tests {
         asked.owner = Some(people(root.path(), 1).remove(0));
         asked.cwd = Some("/w $x".into());
         let next = commands(&plan(&asked).unwrap());
-        let moved = format!("mv '{}/marmot-agent.toml' ", home.display());
+        let moved = format!("mv -i '{}/marmot-agent.toml' ", home.display());
         assert!(next[1].starts_with(&moved), "{next:?}");
         assert!(next[2].ends_with(" --cwd '/w $x'"), "{next:?}");
     }
 
     /// The commands of the steps after the import, in order.
     fn commands(plan: &Plan) -> Vec<String> {
-        let steps = plan.next.iter();
+        let steps = plan.next.steps.iter();
         steps.flat_map(|step| step.commands.clone()).collect()
     }
 
@@ -2758,7 +2763,7 @@ mod tests {
         let moved = |from: &Path| {
             vec![
                 format!("mkdir -p {}", own.display()),
-                format!("mv {} {}/settings.toml", shell_path(from), own.display()),
+                format!("mv -i {} {}/settings.toml", shell_path(from), own.display()),
                 "install/codex.sh --name codex-2".to_string(),
             ]
         };
@@ -2771,6 +2776,36 @@ mod tests {
         let from = agents.join("My Codex/settings.toml");
         asked.settings = Some(from.clone());
         assert_eq!(commands(&plan(&asked).unwrap()), moved(&from));
+    }
+
+    /// Two agents of one harness are given the same name when both are imported before the steps of
+    /// either are done. Then the second does not get the place of the first, whose settings would be
+    /// gone, and whose service would run the second.
+    #[test]
+    fn the_steps_do_not_replace_the_settings_of_an_agent_that_came_since() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = people(root.path(), 1).remove(0);
+        let plans = ["one", "two"].map(|name| {
+            let (home, _) = home_with(root.path(), name, &["codex-harness-agent"]);
+            let mut asked = options(root.path(), &home);
+            asked.owner = Some(owner.clone());
+            asked.cwd = Some("/work".into());
+            plan(&asked).unwrap()
+        });
+        for plan in &plans {
+            std::fs::write(&plan.settings, &plan.settings_text).unwrap();
+            for command in &commands(plan)[..2] {
+                // Nobody answers what it asks, which it takes for a no.
+                let mut shell = std::process::Command::new("sh");
+                shell.args(["-c", command]).output().unwrap();
+            }
+        }
+        let [first, second] = &plans;
+        let moved = first.next.moved.as_ref().unwrap();
+        assert_eq!(Some(moved), second.next.moved.as_ref());
+        assert_eq!(std::fs::read_to_string(moved).unwrap(), first.settings_text);
+        let left = std::fs::read_to_string(&second.settings).unwrap();
+        assert_eq!(left, second.settings_text);
     }
 
     /// The installer refuses a work folder that holds an agent's keys or lies among them, as the
@@ -2791,6 +2826,7 @@ mod tests {
             (under("data/marmot-agent/agents/other"), true),
             (under("codex/work"), true),
             (under("link/work"), true),
+            (under("new/../codex/work"), true),
             (Some(backup), true),
             (under("codex-work"), false),
         ] {
@@ -2802,7 +2838,8 @@ mod tests {
                     .not_mapped
                     .iter()
                     .any(|l| l.contains("installer refuses"));
-                let step = plan.next.iter().find(|s| s.what.contains("change `cwd = "));
+                let mut steps = plan.next.steps.iter();
+                let step = steps.find(|s| s.what.contains("change `cwd = "));
                 assert_eq!(said, refused && harness == "codex", "{cwd:?}");
                 assert_eq!(step.is_some(), said, "{cwd:?}");
                 // Claude Code's installer is told the folder.

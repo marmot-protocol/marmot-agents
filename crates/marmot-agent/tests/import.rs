@@ -555,8 +555,13 @@ fn the_steps_it_prints_end_in_a_service_with_the_same_identity() {
         assert_eq!(made, ["codex"], "{heard}");
         let agent = agents.join("codex");
         assert!(!agent.join("home").exists(), "{heard}");
-        let config = Config::read(&agent.join("settings.toml")).unwrap();
+        let settings = agent.join("settings.toml");
+        let config = Config::read(&settings).unwrap();
         assert_eq!(config.home, old.home);
+        // Whoever goes back instead deletes them, and is told where they are by then.
+        let (_, back) = said.split_once("To go back").unwrap();
+        let there = format!(", which is {} after step 1,", settings.display());
+        assert!(back.contains(&there), "{back}");
         let accounts = AccountHome::open(&config.home).accounts().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].account_id_hex, old.agent);
