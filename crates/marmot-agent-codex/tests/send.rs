@@ -573,6 +573,34 @@ fn codex_passes_non_image_attachments_as_path_notes_and_refuses_invalid_paths() 
         translator.prompt(5, &newline_path).unwrap_err().reason,
         Reason::Invalid
     );
+
+    let mut tab_path = prompt("read this", false);
+    tab_path.attachments.push(Attachment {
+        path: "/tmp/bad\tpath.pdf".into(),
+        name: "bad.pdf".into(),
+        media_type: "application/pdf".into(),
+    });
+    assert_eq!(
+        translator.prompt(6, &tab_path).unwrap_err().reason,
+        Reason::Invalid
+    );
+
+    // Slash commands preserve exact command text in input[0] (D-031, D-062); any directly
+    // attached non-image file note goes in a separate text item rather than mutating the command.
+    let mut slash = prompt("/review", true);
+    slash.attachments.push(Attachment {
+        path: "/tmp/000001-diff.txt".into(),
+        name: "diff.txt".into(),
+        media_type: "text/plain".into(),
+    });
+    let built = json(&translator.prompt(7, &slash).unwrap());
+    let input = built["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["text"], "/review");
+    assert_eq!(
+        input[1]["text"],
+        "[attached file: diff.txt (text/plain) at /tmp/000001-diff.txt]"
+    );
 }
 
 #[test]

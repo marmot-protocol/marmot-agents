@@ -387,18 +387,23 @@ impl Marmot {
             .tags
             .iter()
             .any(|t| t.len() >= 2 && t[0] == "p" && t[1] == self.agent.as_str());
+        let text = without_mention(&message.content, &self.agent);
         let (reply_to, quoted_files) = match self.quoted(&message)? {
             Some((quote, files)) => (Some(quote), files),
             None => (None, Vec::new()),
         };
         let mut incoming_files = incoming_files_of(&message.tags, message.source_epoch);
-        incoming_files.extend(quoted_files);
+        // A slash command goes to the harness as typed (D-031): do not pull quoted attachments
+        // into a command like `/compact`.
+        if !text.starts_with('/') {
+            incoming_files.extend(quoted_files);
+        }
         Ok(Some(Incoming::Heard(Heard {
             chat,
             event: message.event,
             author: message.sender,
             author_name,
-            text: without_mention(&message.content, &self.agent),
+            text,
             reply_to,
             mentions_agent,
             attachments: Vec::new(),
