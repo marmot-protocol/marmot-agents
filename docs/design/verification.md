@@ -69,6 +69,7 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | S12 | A prompt names a session only to resume it, never an ended one | D-065 |
 | S13 | Item ids never repeat for a chat, across sessions and restarts | D-059 |
 | S14 | A subagent's item is in its thread, under its `task` item sent before it. It is in the main chat only when that `task` item never went out to that chat, or MDK reports the thread gone. The place a send took is kept for every retry under its token and every later version: an edit never moves it | D-121, D-133, D-142 |
+| S15 | An agent that was in its chats before its core first started never acts on what arrived there before that start | D-111, D-231 |
 
 **Liveness** (eventually happens, if the network, MDK and the harness keep working):
 
@@ -170,8 +171,9 @@ fixed on 2026-11-21, each with a test that failed first.
   only for the run, so a core that stopped after saving where a new group starts and before it could read the group
   left the next run to read, as a prompt, history stored after a new prompt. The state file now keeps the second
   with the group's first mark, and every run after goes by it (`history_is_history_after_a_restart`, which failed
-  first). The simulator does not reach this: its groups always
-  start from an invitation, with a mark. The import test's check that the agent answers after the move waited for
+  first). The simulator did not reach this, as its groups always
+  started from an invitation, with a mark; its `moved` family does (see the next entry).
+  The import test's check that the agent answers after the move waited for
   MDK: on an imported home, MDK up to 0.19.0 delivered nothing sent once the core had started, even after the pause
   meant to avoid [MDK #3602](https://github.com/marmot-protocol/mdk/issues/3602), and the check passed before only
   because its message arrived in the second the core started, which is now history. MDK's fix for #3602 is in the
@@ -181,6 +183,17 @@ fixed on 2026-11-21, each with a test that failed first.
   each of the six that run it, in `tests/import.rs` and `tests/import_coding.rs`, passed 10 runs of 10. Since MDK
   removed `wn-agent` (MDK pull request 4329), the import tests run no `wn-agent`: each starts from a stand-in legacy
   home, made with MDK's runtime, with `wn-agent`'s welcomer allow-list and installer files.
+- **A first start that ended early took the time with it** (L3). **Fixed** on 2026-12-26
+  ([#543](https://github.com/marmot-protocol/marmot-agents/issues/543),
+  [D-231](../decisions.md#d-231-the-first-start-counts-for-what-is-history-also-when-it-ended-early)). The second that tells
+  history from what is new was saved only once the harness ran and MDK had listed the groups. When the first start of
+  an agent moved over ended before that, the next one counted from its own second, and what had come in between was
+  history. Now each start saves its second as it subscribes, and later ones go by it until every group has a mark or
+  a second of its own. Four tests failed first: two run the real program against MDK's test relay, with a harness
+  that fails and with a stop before a connector came (`tests/stop.rs`), and two run the core on a stand-in MDK, one
+  of them with groups that cannot be listed (`tests/new_groups.rs`). The simulator's `moved` family begins with an
+  agent that is in its chats before its core first starts, and with starts that come to nothing; put back, the old
+  way failed L1 or L3 in 120 of 200 runs (seed 0).
 - **A live notice could move the mark past a message** (S10, L3). **Fixed** on 2026-11-22, on MDK master after
   0.19.0 (`7f7dcc6ca`), which can page a chat forward from a saved place in the order messages were stored here
   ([MDK #3603](https://github.com/marmot-protocol/mdk/issues/3603)). The core moved a chat's read mark to the place of
@@ -354,21 +367,22 @@ clock, from a seed. It owns S1 to S4, S10, L1 to L3 for the core.
 **Built** (2026-11-22): [`crates/marmot-agent-sim`](../../crates/marmot-agent-sim/README.md). The seam is
 `marmot::Side`, which the real `Marmot` implements; the clock is tokio's, paused in a run; the run loop looks at
 what it waits for in turn rather than at random, so a schedule replays exactly. It checks S1, S3, S4, S5, S10,
-S12 and S14 after every step (every third scripted turn starts a subagent, which runs a command and speaks in its thread), and L1, L2, L3 and S2 at the end within 900 s of virtual time, from what the simulated MDK
+S12, S14 and S15 after every step (every third scripted turn starts a subagent, which runs a command and speaks in its thread), and L1, L2, L3 and S2 at the end within 900 s of virtual time, from what the simulated MDK
 stored and what the harness saw. Its MDK refuses an item that MDK's own reading of an item refuses
 (`cgka_traits::agent_events`, at the revision the core depends on), and S3 fails on any such send. Runs are named `family/vVERSION/SEED/INDEX`; a failure leaves a capsule that
-replays exactly, shrunk greedily. Seven families form the gate and run on every pull request. One more shows
+replays exactly, shrunk greedily. Eight families form the gate and run on every pull request. One more shows
 what lies beyond an assumption: `disorder` (a message heard before MDK stores it, which MDK does not do) lost
 messages until the core read every chat from its mark on its tick, and loses none since. `late` (a send that lands long after it was handed over) found the accepted duplicate
 until the sends took MDK's tokens, and joined the gate then.
-Four bugs fixed before are put back behind a test-only feature, and each is found. Bounded result, 2026-11-22:
+Five bugs fixed before are put back behind a test-only feature, and each is found. Bounded result, 2026-11-22:
 36,000 runs of the gate (6 families, 1,000 runs each, seeds 0 to 5), one or two chats, up to about 120 steps
 each, all passing. After `ReadFails` joined `live` and `mixed` (version 3 of each), the same day: 18,000 runs
 (seeds 1 to 3), all passing; after it gained a failed list of groups, 6,000 runs of `live` and `mixed` (seeds 1 to
 3), all passing. After the sends took MDK's tokens (version 2 of `sends`, 4 of `mixed`, and `late` in the
 gate): 21,000 runs (7 families, 1,000 runs each, seeds 0 to 2), all passing. After the core read each chat from its mark in
 MDK's insertion order (version 4 of `live`, 5 of `mixed`, and `Reannounce`): 17,600 runs (8 families with
-`disorder`, 200 runs each at seed 0 and 1,000 each at seeds 1 and 2), all passing. Not yet: the connector that
+`disorder`, 200 runs each at seed 0 and 1,000 each at seeds 1 and 2), all passing. After `moved` joined the gate, on
+2026-12-26: 24,000 runs (8 families, 1,000 runs each, seeds 1 to 3), all passing. Not yet: the connector that
 drops mid-request and the one that reconnects (left to the conformance suite, which owns the socket), files, and
 the second lane on MDK's real relay.
 

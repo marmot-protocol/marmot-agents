@@ -38,11 +38,14 @@ pub enum Family {
     /// found a duplicate here; now that MDK keeps each send's token, it finds none, and the
     /// family is part of the gate.
     Late,
+    /// An agent moved over: it is in its chats, with what people wrote there, before its core first
+    /// starts, and its first starts can come to nothing while more is written (#543).
+    Moved,
 }
 
 impl Family {
     /// Every family.
-    pub const ALL: [Family; 8] = [
+    pub const ALL: [Family; 9] = [
         Family::Calm,
         Family::Crash,
         Family::Sends,
@@ -51,10 +54,11 @@ impl Family {
         Family::Mixed,
         Family::Disorder,
         Family::Late,
+        Family::Moved,
     ];
 
     /// The families every pull request runs, which must pass.
-    pub const GATE: [Family; 7] = [
+    pub const GATE: [Family; 8] = [
         Family::Calm,
         Family::Crash,
         Family::Sends,
@@ -62,6 +66,7 @@ impl Family {
         Family::Driver,
         Family::Mixed,
         Family::Late,
+        Family::Moved,
     ];
 
     /// The family's name, as a run's name gives it.
@@ -75,6 +80,7 @@ impl Family {
             Family::Mixed => "mixed",
             Family::Disorder => "disorder",
             Family::Late => "late",
+            Family::Moved => "moved",
         }
     }
 
@@ -105,6 +111,12 @@ impl Family {
     /// Whether the simulated MDK keeps its contract: a message is heard only once it is stored.
     pub fn within_contract(self) -> bool {
         self != Family::Disorder
+    }
+
+    /// Whether the agent was moved over: it is in its chats from the start, and the schedule's
+    /// steps start its core.
+    pub fn moved(self) -> bool {
+        self == Family::Moved
     }
 
     /// How often each kind of step is generated.
@@ -175,6 +187,16 @@ impl Family {
                 ambiguous: 2,
                 crash_after_send: 2,
                 crash: 1,
+                ..none
+            },
+            Family::Moved => Mix {
+                start_fails: 3,
+                crash: 3,
+                save: 1,
+                stop: 2,
+                read: 3,
+                late_hear: 3,
+                reannounce: 3,
                 ..none
             },
         }
@@ -390,6 +412,9 @@ pub enum Action {
     },
     /// The core starts again from its saved state, with a new driver (`Restart`).
     Restart,
+    /// The program starts and ends before its core runs, as when its harness does not come up
+    /// (`StartFails`).
+    StartFails,
     /// A clean stop (`Stop`).
     Stop,
 }
@@ -427,6 +452,9 @@ pub struct BugSet {
     /// A live message moves the read mark to its place, as before MDK #3606.
     #[serde(default)]
     pub mark_from_live: bool,
+    /// When the program started is saved only once its core runs, as before D-231.
+    #[serde(default)]
+    pub start_saved_late: bool,
 }
 
 impl BugSet {
@@ -436,6 +464,7 @@ impl BugSet {
             || self.retry_ambiguous_with_new_token
             || self.settles_only_from_items
             || self.mark_from_live
+            || self.start_saved_late
     }
 }
 
@@ -559,6 +588,89 @@ struct Mix {
     driver_stops: u32,
     disorder: u32,
     late: u32,
+    /// How many of ten restarts come only after a start that ends before its core runs.
+    start_fails: u32,
+}
+
+/// A message arrives live.
+fn hear(msg: usize, messages: &[Posted]) -> Action {
+    if messages[msg].is_request() {
+        Action::Ask { msg }
+    } else {
+        Action::Hear { msg }
+    }
+}
+
+/// What a person posts next, to one of `chats` chats.
+fn posting(rng: &mut Rng, chats: u8) -> Posted {
+    let chat = rng.below(u64::from(chats)) as u8;
+    let what = match rng.weighted(&[55, 20, 8, 5, 12]) {
+        0 => What::Prompt {
+            approval: rng.one_in(3),
+        },
+        1 => What::Answer,
+        2 => What::Interrupt,
+        3 => What::NewSession,
+        _ => What::Set,
+    };
+    Posted { chat, what }
+}
+
+/// How the run of an agent moved over begins: what people wrote in its chats before, then up to
+/// three starts that come to nothing, each with more written after it. Such a start ends before
+/// its core runs, or its core ends while MDK cannot list its groups, and the save of when it
+/// started can fail. What is stored and not announced goes in `unheard`.
+fn moved_over(
+    rng: &mut Rng,
+    chats: u8,
+    messages: &mut Vec<Posted>,
+    unheard: &mut [Vec<usize>],
+) -> Vec<Action> {
+    let mut steps = Vec::new();
+    // Something is written, and time passes: less than the second MDK tells apart, or more.
+    let mut write = |rng: &mut Rng, steps: &mut Vec<Action>| {
+        for _ in 0..1 + rng.below(2) {
+            let msg = messages.len();
+            messages.push(posting(rng, chats));
+            steps.push(Action::Store { msg });
+            if rng.one_in(2) {
+                unheard[usize::from(messages[msg].chat)].push(msg);
+            } else {
+                steps.push(hear(msg, messages));
+            }
+        }
+        steps.push(Action::Tick {
+            ms: rng.pick(&[100, 1_000, 5_000]),
+        });
+    };
+    write(rng, &mut steps);
+    for _ in 0..rng.below(4) {
+        match rng.below(6) {
+            0 => steps.push(Action::SaveFails),
+            1 => steps.push(Action::Crash { after: 1 }),
+            _ => {}
+        }
+        let runs = rng.one_in(3);
+        if runs {
+            let unlisted = Action::ReadFails {
+                at: ReadStep::Groups,
+            };
+            steps.extend([unlisted; 12]);
+            steps.push(Action::Restart);
+        } else {
+            steps.push(Action::StartFails);
+        }
+        steps.push(Action::Tick { ms: 1_000 });
+        write(rng, &mut steps);
+        if runs {
+            steps.push(if rng.one_in(2) {
+                Action::Stop
+            } else {
+                Action::Crash { after: 0 }
+            });
+        }
+    }
+    steps
 }
 
 /// Makes the schedule a run's name stands for.
@@ -573,16 +685,18 @@ pub fn generate(name: &RunName) -> Schedule {
     // Steps until a restart, after a fault that may stop the core.
     let mut restart_in: Option<u32> = None;
     let length = 30 + rng.below(90) as usize;
-    let hear = |msg: usize, messages: &[Posted]| {
-        if messages[msg].is_request() {
-            Action::Ask { msg }
-        } else {
-            Action::Hear { msg }
-        }
-    };
+    if name.family.moved() {
+        steps = moved_over(&mut rng, chats, &mut messages, &mut unheard);
+        restart_in = Some(rng.below(4) as u32);
+    }
     while steps.len() < length {
         if let Some(n) = restart_in {
             if n == 0 {
+                if mix.start_fails > 0 && rng.below(10) < u64::from(mix.start_fails) {
+                    steps.push(Action::StartFails);
+                    restart_in = Some(rng.below(4) as u32);
+                    continue;
+                }
                 steps.push(Action::Restart);
                 restart_in = None;
                 continue;
@@ -624,18 +738,10 @@ pub fn generate(name: &RunName) -> Schedule {
         let mut down = |rng: &mut Rng| restart_in = Some(rng.below(4) as u32);
         match rng.weighted(&weights) {
             0 => {
-                let chat = rng.below(u64::from(chats)) as u8;
-                let what = match rng.weighted(&[55, 20, 8, 5, 12]) {
-                    0 => What::Prompt {
-                        approval: rng.one_in(3),
-                    },
-                    1 => What::Answer,
-                    2 => What::Interrupt,
-                    3 => What::NewSession,
-                    _ => What::Set,
-                };
+                let posted = posting(&mut rng, chats);
+                let chat = posted.chat;
                 let msg = messages.len();
-                messages.push(Posted { chat, what });
+                messages.push(posted);
                 if mix.disorder > 0 && rng.below(10) < u64::from(mix.disorder) {
                     // Heard before it is stored, which MDK does not do.
                     steps.push(hear(msg, &messages));

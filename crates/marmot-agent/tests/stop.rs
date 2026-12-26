@@ -2,7 +2,8 @@
 //! starting: a stop during start-up is not left waiting for the harness to answer. It also stops
 //! in time while its relay is silent, and sends what is left when it is started again. A core
 //! stopped after a message arrives hears the chat again when it is started on the same home;
-//! stopped just after one, or just after one, does too, since MDK's fix for its #3602.
+//! stopped just after one, or just after one, does too, since MDK's fix for its #3602. What arrives
+//! while a start ends before its core runs is answered by a later start.
 
 mod common;
 
@@ -286,6 +287,17 @@ async fn connect(home: &Path, prompts: Prompts) -> JoinHandle<()> {
     })
 }
 
+/// Writes the settings of the agent whose home is in `dir`, with `harness`, the section that names
+/// its harness.
+fn settings(dir: &Path, url: &str, owner: &str, harness: &str) {
+    let home = dir.join("agent").display().to_string();
+    let settings = format!(
+        "home = {home:?}\nrelays = [{url:?}]\nowner = \"{owner}\"\nwhite_noise = false\n\
+         allow_loopback_relays = true\n\n{harness}"
+    );
+    std::fs::write(dir.join("settings.toml"), settings).unwrap();
+}
+
 /// A person on the relay at `url`, and an agent of theirs, made as `marmot-agent init` makes it,
 /// with its settings and its home in `dir`, for a connector on its socket: the person's MDK,
 /// started, and the ids of both.
@@ -315,16 +327,7 @@ async fn person_and_agent(dir: &Path, url: &str) -> (MarmotAppRuntime, String, S
         .account_id_hex;
     person_runtime.start().await.unwrap();
 
-    let home = dir.join("agent");
-    std::fs::write(
-        dir.join("settings.toml"),
-        format!(
-            "home = {home:?}\nrelays = [{url:?}]\nowner = \"{person}\"\nwhite_noise = false\n\
-             allow_loopback_relays = true\n\n[connector]\n",
-            home = home.display().to_string(),
-        ),
-    )
-    .unwrap();
+    settings(dir, url, &person, "[connector]\n");
     let init = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
         .arg("init")
         .arg(dir.join("settings.toml"))
@@ -646,4 +649,133 @@ async fn a_core_whose_relay_is_silent_stops_in_time_and_sends_the_rest_later() {
         assert_eq!(words(hex), ["one", "two"], "each once");
     }
     person_runtime.shutdown().await;
+}
+
+/// How the first start of an agent moved over ends before its core runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    /// The harness the core starts gives up, and the program with it.
+    HarnessFails,
+    /// It is stopped before its connector has come.
+    NoConnector,
+}
+
+/// An agent moved over is in its chats before its core ever starts. Its first start ends as `ends`
+/// says, after a message arrived; then it is started again, and now its harness comes up.
+async fn moved_over_and_first_start(ends: Ends) {
+    storage_sqlite::relax_storage_for_test_process();
+    marmot_agent::marmot::start_sqlite();
+    let relay = relay().await;
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (person_runtime, person, agent) = person_and_agent(dir, &url).await;
+    let home = dir.join("agent");
+
+    // Before the move the agent is in a chat with the person and has read what they wrote. The
+    // connector it is moved over from keeps no state file of the core's.
+    let group = person_runtime
+        .start_direct_conversation(&person, &agent)
+        .await
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    let say = async |text: &str| {
+        let text = text.as_bytes().to_vec();
+        let sent = person_runtime.send_message(&person, &group, text).await;
+        sent.unwrap();
+    };
+    say("old").await;
+    let prompts = Prompts::default();
+    let core = start_core(dir);
+    let connector = connect(&home, prompts.clone()).await;
+    within(60, || (*prompts.lock().unwrap() == ["old"]).then_some(())).await;
+    stop_core(core).await;
+    connector.await.unwrap();
+    prompts.lock().unwrap().clear();
+    std::fs::remove_file(home.join("marmot-agent-state.json")).unwrap();
+
+    // A harness the core starts says that it does, and waits to be told how that goes.
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let script = "touch starts\nwhile sleep 0.1; do\n[ ! -e fails ] || exit 1\n\
+                  [ ! -e works ] || exec python3 \"$1\" stand-in acp\ndone\n";
+    let harness = dir.join("harness.sh");
+    std::fs::write(&harness, script).unwrap();
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stand_in_acp.py");
+    let begun = if ends == Ends::HarnessFails {
+        let command = format!("[\"sh\", {harness:?}, {stand_in:?}]");
+        let acp = format!("[acp]\nname = \"stand-in\"\ncommand = {command}\ncwd = {work:?}\n");
+        settings(dir, &url, &person, &acp);
+        work.join("starts")
+    } else {
+        Endpoint::in_home(&home).socket
+    };
+
+    // The first start: a message arrives, and it ends. MDK can take some seconds to fetch one, so
+    // the program is started again until it has, as its service would.
+    let mut pause = Duration::from_secs(5);
+    let mut said = false;
+    while !stored(dir, &group_hex).iter().any(|text| text == "new") {
+        assert!(pause < Duration::from_secs(60), "the message never arrived");
+        // An earlier run can have left it.
+        let _ = std::fs::remove_file(&begun);
+        let core = start_core(dir);
+        within(60, || begun.exists().then_some(())).await;
+        if !std::mem::replace(&mut said, true) {
+            // What arrives in the very second of the first start is history.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            say("new").await;
+        }
+        tokio::time::sleep(pause).await;
+        pause *= 2;
+        if ends == Ends::HarnessFails {
+            std::fs::write(work.join("fails"), "").unwrap();
+            let ended = core.wait_with_output().await.unwrap();
+            assert!(!ended.status.success(), "the start fails");
+            std::fs::remove_file(work.join("fails")).unwrap();
+        } else {
+            stop_core(core).await;
+        }
+    }
+
+    // From now on its harness comes up. It is handed what came in, and after one more start only
+    // what came since.
+    std::fs::write(work.join("works"), "").unwrap();
+    let handed = || -> Vec<String> {
+        match std::fs::read_to_string(work.join(".stand-in-prompts")) {
+            Ok(lines) => (lines.lines())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            Err(_) => prompts.lock().unwrap().clone(),
+        }
+    };
+    let run_until_handed = async |text: &str| {
+        let core = start_core(dir);
+        let connector = match ends {
+            Ends::HarnessFails => None,
+            Ends::NoConnector => Some(connect(&home, prompts.clone()).await),
+        };
+        within(60, || handed().iter().any(|t| t == text).then_some(())).await;
+        stop_core(core).await;
+        if let Some(connector) = connector {
+            connector.await.unwrap();
+        }
+    };
+    run_until_handed("new").await;
+    say("later").await;
+    run_until_handed("later").await;
+    assert_eq!(handed(), ["new", "later"]);
+    person_runtime.shutdown().await;
+}
+
+// #543. The next start took what had arrived for history, and nobody was told (D-231).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_arrived_before_the_harness_failed_is_handed_over_once_it_works() {
+    moved_over_and_first_start(Ends::HarnessFails).await;
+}
+
+// As above, for an agent on a connector, stopped while none had come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_arrived_before_any_connector_came_is_handed_to_the_first() {
+    moved_over_and_first_start(Ends::NoConnector).await;
 }

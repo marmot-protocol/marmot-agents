@@ -623,3 +623,21 @@ fn an_item_in_the_main_chat_whose_task_item_went_out_fails_s14() {
     sent(&mut w, 0, &of_subagent());
     assert_eq!(property(oracle::safety(&w)), Some("S14".into()));
 }
+
+// S15: what an agent moved over finds from before its first start fails when the harness is handed
+// it, or when something the agent sends answers it; what came after that start does not (D-231).
+#[test]
+fn history_handed_over_or_answered_fails_s15() {
+    let mut taken = world(1, &[prompt(0)]);
+    handed(&mut taken, 0, "chat-1");
+    let mut answered = world(1, &[set(0)]);
+    let settles = vec![event(0, &answered)];
+    let refusal = item("core-1", 1, State::Failed, notice("failed"), settles);
+    sent(&mut answered, 0, &refusal);
+    for mut w in [taken, answered] {
+        w.history_until = Some(World::secs_at(0) - 1);
+        assert_eq!(property(oracle::safety(&w)), None);
+        w.history_until = Some(w.secs());
+        assert_eq!(property(oracle::safety(&w)).as_deref(), Some("S15"));
+    }
+}
