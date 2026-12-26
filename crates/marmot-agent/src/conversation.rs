@@ -2707,6 +2707,11 @@ impl Conversation {
         MessageId(id)
     }
 
+    /// Whether the core's id for a person is the owner's.
+    pub fn is_owner(&self, person: &PersonId) -> bool {
+        self.saved.people.get(&self.rights.owner) == Some(&person.0)
+    }
+
     /// The group behind the core's id for a chat.
     pub fn group_of(&self, chat: &str) -> Option<GroupKey> {
         self.saved

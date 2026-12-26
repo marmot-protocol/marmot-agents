@@ -333,6 +333,38 @@ The commands for a new session and for settings were recorded on 2026-11-18. See
 `/status` reported the queue mode as `steer`. The recording shows the message waiting and then running
 separately, not being folded into the running turn.
 
+**Why it waits, also when another person sends it.** By default OpenClaw lets a message join the turn that is running,
+and the turn keeps the rights of whoever started it (`docs/concepts/queue.md`, `docs/concepts/queue-steering.md`). It
+does so only for a message that the channel hands over with `replyOptions.turnAdoptionLifecycle`, or through its
+low-level dispatch. Without them the message waits for the session first (both read in the bundled code,
+`src/auto-reply/reply/dispatch-from-config.ts`). The recorder gives neither, and nor does the plugin.
+
+Tried on 2026-12-26 in release 2026.11.5, with a second person who joined the owner's own chat during a long turn of the
+owner's. Each of these messages of theirs waited, and then ran as a turn of its own with `senderIsOwner: false`:
+
+- A plain message, and `/steer <text>`, during the owner's turn.
+- A message during a scheduled job's run in the chat's own session, and one while a helper's result was being brought
+  in.
+
+With `replyOptions.turnAdoptionLifecycle` given, and nothing else changed, the second person's words ran in the owner's
+turn instead, with `senderIsOwner: true`. So the plugin must not give it. The agent then tried `gateway`, `nodes`,
+`plugins` and `automations` in that turn. The plugin refused all four, since somebody else had written
+([below](#which-run-a-call-is-from)).
+
+The owner's own messages wait in the same way. Two sent at once, during a turn, just as one ended, and with none
+running, each had a turn of its own, and none was lost. A second person's turn could not reach into a helper of the
+owner's either: `sessions_send` with `mode: "steer"` was refused with
+`Active run has a different requester; use mode: followup`, and a message without it waited, and then ran there with
+`senderIsOwner: false`. Nor could a helper of theirs reach into the owner's turn that way: OpenClaw offers no helper
+`sessions_send`, neither a hidden one nor a visible one. A typed `/stop` and the app's Stop do not wait. They ended the
+owner's turn, from everybody who may write there.
+
+**A helper's result does not wait.** OpenClaw puts it into the turn that is running in the chat, whoever had the helper
+started (`docs/tools/subagents/slash-command.md`). Tried that day with a helper that a second person had started before
+they left the owner's own chat: its result came into a long turn of the owner's, marked as data and not instructions.
+What the agent did after that had the owner's rights, as after anything else that it reads. When the owner sent `/new`
+first, OpenClaw ended the helper, no result came, and the new session held none of the other person's words.
+
 ## The agent's message tool
 
 OpenClaw gives the agent one `message` tool and asks the plugin which actions the channel supports. The
@@ -437,8 +469,9 @@ What follows from it:
   restart, as it could not know that nothing had been sent. It does so only when the error is its own
   `PlatformMessageNotDispatchedError`, from `openclaw/plugin-sdk/error-runtime`, which promises that (read). The plugin
   does not use it.
-- **A prompt from a Marmot chat could not make a scheduled job.** The agent's `automations` tool refused, as OpenClaw's
-  owner had not started the turn.
+- **OpenClaw makes a scheduled job only for its owner.** When this was tried, no Marmot chat had one, and the agent's
+  `automations` tool refused. Since 2026-12-26 it makes one in the owner's own two-person chat
+  ([below](#the-owner-on-marmot)).
 - **Heartbeats are scheduled jobs** in this release (`docs/gateway/heartbeat.md`). OpenClaw set one up by itself,
   `Proactive check`, every 30 minutes in the agent's main session. It goes to the owner's direct chat, and the plugin
   calls every Marmot chat a group, so it reaches none. Pointed at a Marmot chat, it is refused, because of its session
@@ -456,7 +489,8 @@ holds. The keys come from the tries, or from the code or documentation of the re
 | Where the send comes from | `sessionKey` | The plugin lets it send to |
 | --- | --- | --- |
 | A Marmot chat | `agent:<agent>:marmot:group:<chat>` | That chat |
-| A scheduled job, also with `--session current` | `agent:<agent>:cron:<job>:run:<run>` | Any chat |
+| A scheduled job, also with `--session current` | `agent:<agent>:cron:<job>:run:<run>` | Any chat. If it was made in a Marmot chat, that chat |
+| A tool that a job's script calls | `agent:<agent>:cron:<job>:trigger` | The same |
 | A webhook, `POST /hooks/agent` | A scheduled job's, or `agent:<agent>:hook:<name>` when its session is `persistent` | Any chat |
 | A job that runs a command or a script, the notice of a failed job, the notice after a restart, an approval | None | Any chat |
 | The agent's main session: a job added with `--session main`, a heartbeat, `openclaw agent` in it, a system event (read, `docs/automation/cron-jobs/payloads.md`) | `agent:<agent>:main`, or `global` when `session.scope` is `global` | None |
@@ -470,6 +504,16 @@ holds. The keys come from the tries, or from the code or documentation of the re
 | `openclaw agent --session-id <id>` | `agent:<agent>:explicit:<id>` | None |
 | The run of `BOOT.md` at start (the `boot-md` hook, off by default) | `agent:<agent>:boot:<run>` | None |
 
+- **A job's key does not say where the job was made.** OpenClaw's scheduler keeps that, as `owner.sessionKey` of the
+  job. A plugin's service is handed a way to the scheduler (`getCron`,
+  `docs/plugins/sdk-runtime/gateway-and-nodes.md`), whose `list` gives it. The plugin asks there since 2026-12-26
+  ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
+  Tried with a job, and with a script, that were made in the owner's own chat: what they sent there arrived, and a send
+  to another Marmot chat failed with the plugin's words. A run may remove its own job, so the plugin remembers what it
+  has read. A job that the scheduler does not know may send to no Marmot chat.
+- **What names no session cannot be judged when it is sent.** The notice of a failed job, and what a script reports
+  (`notify`), came without a `sessionKey`. The plugin judges the call that makes such a job instead
+  ([below](#what-the-agents-tools-reach)).
 - **A refusal is told to OpenClaw.** The record of a job in a session with a name of its own said `delivered: false` with
   the plugin's words. The command line printed them for `openclaw agent --session-id`. A visible helper's result still
   came to the chat that had started it, from that chat's session.
@@ -497,10 +541,12 @@ holds. The keys come from the tries, or from the code or documentation of the re
 
 Seen on 2026-12-25 and 2026-12-26 in release 2026.11.5, in Docker on a scripted model, with the plugin as
 [D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)
-has it. The move-over test looks from a group and from the owner's own two-person chat with `sessions_list`,
+and [D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)
+have it. The move-over test looks from a group and from the owner's own two-person chat with `sessions_list`,
 `sessions_search` and `sessions_history`, itself and through a helper (`an_openclaw_install_moves_over` in
-`crates/marmot-agent/tests/import_gateways.rs`). Since 2026-12-26 it does so with `session.groupScope: main`. The rest
-was tried by hand. "Read" marks what comes from the release's code or documentation and was not tried.
+`crates/marmot-agent/tests/import_gateways.rs`). Since 2026-12-26 it does so with `session.groupScope: main`, and also
+asks for scheduled jobs and for a setting of the gateway from both. The rest was tried by hand. "Read" marks what comes
+from the release's code or documentation and was not tried.
 
 By default OpenClaw's session tools reach every session (`tools.sessions.visibility` is `all`,
 `docs/concepts/session-tool.md`). With the plugin as it was before, an agent asked in a group for its list of sessions
@@ -517,36 +563,50 @@ reach. "The chat's own" means the chat's session and those of its helpers.
 | `message` | Every messenger, to write there and to read what it holds | As it is. A send to a Marmot chat is judged [where it goes out](#which-session-a-send-names) | Only `send`, and only to Marmot |
 | `sessions_spawn` with `visible: true` | A helper that OpenClaw lists as a session of its own | As it is | As it is, but refused where chats share a session (below) |
 | `sessions_create` | A new session that belongs to no chat | As it is | Refused |
-| `automations`, `intent` | One list of scheduled jobs and one of standing intents for all chats. For OpenClaw's owner only | As it is | Refused |
+| `automations`, `intent` | One list of scheduled jobs and one of standing intents for all chats. For OpenClaw's owner only | For that chat alone ([below](#scheduled-jobs-and-standing-intents)) | Refused |
 | `transcripts` | One list of meeting notes for all chats | As it is | Refused |
 | `openclaw` | OpenClaw's system agent, which has one conversation for the whole install. For OpenClaw's owner only | As it is | Refused |
-| `sessions`, `sessions_send` | Any session, to change it or to prompt it | The chat's own | The chat's own |
+| `gateway`, `plugins`, `nodes`, `terminal`, `screen`, `portal`, `computer`, `mobile_ui` | OpenClaw itself, its machine and the person's devices. For OpenClaw's owner only | As it is | Refused |
+| `sessions` | Any session, to change it, and OpenClaw's groups of sessions and profiles. For OpenClaw's owner only, but for one action | The chat's own, and what names no session | Refused |
+| `sessions_send` | Any session, to prompt it | The chat's own | The chat's own |
 | `conversations_send`, `conversations_turn` | Any chat, to write to it or to prompt its session (read) | Refused (read) | Refused (read) |
 
+In the owner's own chat, the third column holds for the turn that answers the owner and for a scheduled job, and only
+until somebody else writes there. For everything else in that chat the last one holds
+([below](#which-run-a-call-is-from)).
+
 All 60 tools of the release were read for this. The others stay in the session, or reach the machine and not another
-chat's words, but for the memory and the disk (below).
+chat's words, but for the memory and the disk (below). OpenClaw keeps fifteen tools to its owner, and each has a row
+here. A list in its code names them, which the plugin SDK does not offer (`GATEWAY_OWNER_ONLY_CORE_TOOLS`). OpenClaw
+2026.12.21 has the same fifteen (read).
 
 - **The hook.** `before_tool_call` comes with the tool's plain name and its parameters, and with a context:
   `sessionKey`, `sessionId`, `agentId`, `runId`, `toolCallId`, `channelId` (the core's id of the chat), `trigger`, and
-  `requester` with `channel`, `accountId`, `senderId` and `senderIsOwner`. A handler can refuse the call, or give
-  parameters that are laid over the call's own (read). The model is told
+  `requester` with `channel`, `accountId`, `senderId` and `senderIsOwner` ([below](#which-run-a-call-is-from)). A call by a
+  tool's older name, such as `cron`, comes with the new one, `automations` (read). A handler can refuse the call, or
+  give parameters that are laid over the call's own (read). The model is told
   `Tool "openclaw:core:sessions_list" was blocked before execution: <reason>`. A handler that throws, or takes over
   15 seconds, blocks the call (read, `docs/plugins/hooks/reference.md`).
 - **By default the agent is offered 14 tools**, and reaches the others through `tool_search` and `dispatch_action`. The
   hook gets the tool inside. The answers were the same with all tools offered (`tools.toolSearch: false`) and in Code
   Mode (`tools.codeMode.enabled`).
-- **OpenClaw asks for its owner after the hook.** So in the owner's own chat it still refused `conversations_list`,
-  `automations`, `intent` and `openclaw`, because [no turn there is its owner's](#openclaw-has-its-own-owner), and
-  `sessions_create`, for want of the right to write sessions.
+- **OpenClaw asks for its owner after the hook.** Until a turn in the owner's own chat was
+  [its owner's](#the-owner-on-marmot), it refused `conversations_list`, `automations`, `intent` and `openclaw` there.
+  Since then all four work there, as do `gateway`, `nodes`, `plugins` and the other actions of `sessions`, such as
+  `group_list`. `sessions_create` is still refused, for want of the right to write sessions. From a group OpenClaw
+  refused `gateway`, `nodes` and `plugins` by itself before the plugin did: `gateway needs the owner's authority, and
+  this turn was not started by the owner`. The other owner's tools were not tried.
+- **How the model is told** that the plugin refused one of the tools that OpenClaw keeps to its owner: the reason alone,
+  as the tool's result, without `blocked before execution`.
 - **A helper's session does not name the chat.** A hidden one (`sessions_spawn`, also with `context: "fork"`) has the
   key `agent:<agent>:subagent:<id>`. A visible one has `agent:<agent>:dashboard:<id>`, and its `requester.channel` is
   `webchat`. OpenClaw's stored entry of the session names the one that started it, in `spawnedBy` and
   `parentSessionKey`. The plugin follows that back to the chat. An agent over ACP has the same two fields (read).
-- **The turn that brings a helper's result** has the chat's own key, and a `requester` without a `senderId`.
+- **The turn that brings a helper's result** has the chat's own key.
 - **From the group,** the agent itself, a hidden and a visible helper, and the turn that brought the helper's result
   were all refused the list and the other chat's messages, and a search found the group's own words only. **From the
-  owner's own chat** the agent itself, a hidden helper and the turn that brought its result got the list, found the
-  group's words and read its messages. A visible helper from there was not tried.
+  owner's own chat** the agent itself got the list, found the group's words and read its messages. Since D-224 a helper
+  from there is refused the same, and so is the turn that brings its result ([below](#which-run-a-call-is-from)).
 - **Other messengers**, tried with a `telegram` that was not set up. From the group, the plugin refused the message
   tool's `send`, `read` and `broadcast`. From the owner's own chat they reached OpenClaw, which said that it cannot do
   that there. A `send` that names no messenger arrived in the chat it came from, in both. OpenClaw also offers `react`
@@ -560,9 +620,11 @@ chat's words, but for the memory and the disk (below).
 - **A session key can be given in more than one way**: `sessionKey` or `session_key`, and as its value a whole key,
   `current`, `main`, `global` or a session's id (read). When a call has both, OpenClaw takes `sessionKey` (read), and the
   plugin checks both. Outside the owner's own chat it takes only a key that it can follow back to the chat, or `current`.
-- **What the plugin leaves to OpenClaw's own checks** (read). `sessions` has actions that name no session, such as
-  `group_list`. OpenClaw keeps them for its owner, and gives everybody else `assign_owner` alone, which the plugin holds
-  to the chat's own session. In `sessions_history`, a `sessionId` must belong to the `sessionKey` beside it.
+- **What OpenClaw gives those who are not its owner** of these tools (read): of `sessions` the action `assign_owner`,
+  which says whose a session is, and `portal` for a session on a cloud worker. In other Marmot chats the plugin refuses
+  both.
+- **What the plugin leaves to OpenClaw's own checks** (read). In `sessions_history`, a `sessionId` must belong to the
+  `sessionKey` beside it.
 - **Each chat has a session of its own**, also with `session.groupScope: main`
   ([above](#which-session-a-send-names)). Tried with that setting: from the group the agent found the group's words and
   helpers only, and from the owner's own chat it found the group's words too. While the plugin still followed the
@@ -597,9 +659,10 @@ What the rule does not reach, read and not tried:
 - Files on the disk, with a terminal or a file tool. OpenClaw saves its sessions there.
 - The memory, which all chats share. The hook `session-memory`, which OpenClaw's onboarding turns on, writes a
   session's last 15 messages into the agent's memory files when `/new`, `/reset` or an automatic reset ends it
-  (`docs/automation/hooks/bundled-hooks.md`). Dreaming, on by default, may take things from sessions into `MEMORY.md`
-  (`docs/concepts/dreaming.md`). The setting `memoryPolicy.excludeSessions.channels` of `memory-core` keeps a channel
-  out of that (`docs/reference/memory-config.md`).
+  (`docs/automation/hooks/bundled-hooks.md`). What the agent writes there itself is found from every chat: tried with a
+  line that it wrote into `MEMORY.md` in the owner's own chat, which `memory_search` and `memory_get` gave it in a
+  group. In the group's prompt it did not stand. The installer keeps Marmot out of what OpenClaw takes from sessions
+  into the memory each night ([below](#the-owner-on-marmot)).
 - Skills that the agent wrote, and its one browser, are shared by all chats.
 - The tools of the person's other plugins.
 - The two bridges that give tools to an agent over ACP, both off by default (`docs/tools/acp-agents-setup.md`):
@@ -613,6 +676,129 @@ What the rule does not reach, read and not tried:
 
 The typed commands were read one by one. None shows another chat's session to somebody who is not OpenClaw's owner,
 unless chats share a session.
+
+### Which run a call is from
+
+Much runs in the owner's own chat that is no answer to the owner, also what somebody started who has left since. So the
+plugin asks there which run a call is from. OpenClaw names a run in two places: to the channel that handed a message
+over, when it starts to answer it (`replyOptions.onPreparedAgentRunStart`,
+`docs/plugins/sdk-migration/compatibility-policy.md`), and in the hook's context, as `runId`. Tried on 2026-12-26 in
+release 2026.11.5, with each start and each call written down:
+
+| What runs in the chat | Its run | The owner's reach |
+| --- | --- | --- |
+| The answer to a message of the owner's, also to one that had to wait, and also after an approval in it | The first one that is named for that message | Yes |
+| The same while the chat has an active goal (`/goal`), whoever set it, so also the first turn of `/goal <text>` or `/goal resume` | The same | No |
+| The answer to somebody else's message | The first one that is named for theirs | No |
+| Each further turn towards a goal (`/goal`), whoever set it | A new one, named for a message that is answered already: one of the person who set the goal, or of the owner | No |
+| The turn after a command in the background has ended | Named for no message | No |
+| A helper, hidden or not, and one that a helper starts | Named for no message | No |
+| The turn that brings a helper's result, also where the owner's turn waited for it with `sessions_yield` | Named for no message (`announce:…`) | No |
+| A turn that the person starts in the chat's session on OpenClaw's own page, or with `openclaw agent --session-key <key>` | Named for no message | No |
+| A scheduled job in the chat's own session (`sessionTarget: "session:<key>"`) | Named for no message | No |
+| A scheduled job that was made in the chat, in a session of its own | Named for no message | Yes, but for OpenClaw's own tools for its owner |
+
+"The owner's reach" is the third column of the table [above](#what-the-agents-tools-reach). "Yes" holds while the last
+message that the agent got in the chat was the owner's, alone with it.
+
+- **The start comes before the first tool call.** In 22 tries OpenClaw named 123 runs for 97 messages, and 100 of them
+  called a tool: the first time 33 to 133 ms after the start, and never before it. In OpenClaw's own runtime the start
+  comes with the run's first event. With another one, such as Codex or a command-line program, OpenClaw first waits
+  until it is ready (read, `src/auto-reply/reply/agent-runner-event-handler.ts`, `agent-runner-embedded-candidate.ts`).
+- **A message has one answer.** OpenClaw gives a run started later with the same message's callbacks an id of its own,
+  and keeps the id when it goes on with another model (read). It puts messages that wait into one run only when one
+  person sent them, also when more than 20 wait and it sums up the oldest (read, `src/auto-reply/reply/queue/drain.ts`,
+  `delivery-context.ts`). Some messages start no run: `/status`, `/think`, `/compact`, `/btw`, a typed `/approve`, and
+  `/goal` alone, with `pause` or with `clear`. `/new <text>`, `/loop`, `/goal <text>` and `/goal resume` start one.
+- **`inbound.run` returns when that run is over,** also for a message that had to wait. The plugin then forgets it.
+- **Why not by who started it.** The hook's `requester` holds a `senderId` and `senderIsOwner`, derived by the host
+  (`docs/plugins/hooks/tool-policy.md`). They say yes to too much. Tried with a second person whom
+  `commands.ownerAllowFrom` listed too, and who was taken out of the chat while a turn and a hidden helper of theirs
+  still ran. After the owner had written again, both could use `plugins`, `nodes` and `sessions_list`, and the turn
+  `gateway` and `automations` too. What the owner had started before somebody joined keeps `senderIsOwner: true` as
+  well. That is as OpenClaw documents it for a command (`docs/gateway/background-process.md`), and it says that another
+  person's words can then influence such a turn (`docs/gateway/security/hardened-baseline.md`).
+- **A goal goes on by the rights of the turn before it.** OpenClaw keeps one goal for a session, and not who set it.
+  When a turn of the session has ended well, and nothing waits and no helper still runs, it starts the next one as a
+  copy of that turn: the same sender and callbacks, and a new run (read, `src/auto-reply/reply/goal-continuation.ts`;
+  `docs/tools/goal.md`, "Automatic continuation"). Tried with a goal of somebody who was then taken out of the chat.
+  After a turn of the owner's it went on again and again as the owner's, and the plugin refused those turns all that
+  reaches further.
+- **An active goal also stands in the answers to the owner.** OpenClaw adds `Active goal: <its words> — advance; keep
+  active until fully achieved; …` to every message that it answers in the session, and no such line for a goal in
+  another state (`docs/tools/goal.md`, and seen). It keeps whether a person or the agent set the goal, and not which
+  person (read). So the plugin reads `goal.status` from the stored session when an answer's run starts. OpenClaw makes
+  the line anew just before (read, `src/auto-reply/reply/reply-agent-turn-preparation.ts`). Tried with a goal of
+  somebody who was then taken out of the chat, and with one of the owner's. While it was active, an answer to the owner
+  was refused `gateway`, `plugins`, `nodes`, `automations` and `sessions_list`, also one that first marked the goal as
+  done, and so were the first turns of `/goal <text>` and `/goal resume`. After `/goal pause`, after `/goal clear` and
+  once the goal was done, the next answer could use all five. The earlier messages keep their line (seen). `/goal clear`
+  ends a goal once the turn that is running has ended, and so does `/new`.
+- **A scheduled job has no such line in its prompt,** and looked into the other chats as before while the chat had one
+  (tried). But it is given the chat's last words, and the goal's can be among them (seen).
+- **With Codex as OpenClaw's runtime** a goal is in OpenClaw's session too. OpenClaw switches Codex's own goals off,
+  gives the agent its own tools for them, and puts the line into the prompt (read in the code of `@openclaw/codex`
+  2026.11.5, not tried). `docs/tools/goal.md` says the same of Codex on a cloud worker. But
+  `docs/plugins/codex-harness/runtime-behavior.md` says that goals stay with Codex. `/codex goal` changes one of Codex's
+  own, and only OpenClaw's owner may do that (read).
+- **OpenClaw also names the tasks of the helpers that run in the chat** (`## Active Subagents`), marked as data (seen).
+  The plugin leaves that as it is.
+- **OpenClaw's own tools for its owner go by the same.** `gateway` and `automations` are not among a helper's tools. In
+  the turn that brings a helper's result, OpenClaw refused `gateway` and `plugins` by itself.
+- **On OpenClaw's own page** the person counts as its owner when they are signed in as an administrator (read). In a
+  Marmot chat's session such a turn was refused all the same, and so was one of `openclaw agent`. In the agent's main
+  session that was refused nothing.
+- **When a command's approval came late,** OpenClaw starts a turn of its own with the result, which is no answer either
+  (read, `src/agents/bash-tools.exec-approval-followup.ts`).
+- **After a restart** OpenClaw takes up a turn that it broke off, with a message of its own (`The Gateway restarted`).
+  At `/restart` it let the running turn end first. After a hard restart the plugin knows no run from before, so a turn
+  that is taken up reaches its own chat alone.
+
+### Scheduled jobs and standing intents
+
+Tried on 2026-12-26 in release 2026.11.5, but for what is marked as read. From a group the plugin refuses `automations`
+and `intent`. From the owner's own two-person chat a job arrives there: one that ran every few seconds came 19 times,
+and one for a single time (`schedule.kind: "at"`) came once and was then gone from the list.
+
+**What the plugin judges, and when.** What a job's run sends itself is judged when it goes out, by the session that made
+the job ([above](#which-session-a-send-names)). But a notice that a job failed, and what a job's script reports, name no
+session. So the plugin judges the call that makes or changes a job too. The tool takes a job's fields nested, side by
+side, with dotted names, or all in one text (read). So the plugin looks at the values, in whichever field they stand. It
+refuses a call
+
+- that names another Marmot chat, or a session other than the chat's own. Tried in `delivery.to`, `failureAlert.to`,
+  `delivery.failureDestination.to`, `sessionTarget: "session:<key>"`, and `wake` with a `sessionKey`. Without the rule,
+  each of these reached the other chat.
+- that has something said to the agent's main session (`payload.kind: "systemEvent"`). Its answer may not go to the chat
+  ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)), and did not
+  arrive.
+
+**A standing intent** waits for words in a chat, and by default for its maker's words on the whole messenger
+(`scope: "channel"`). The owner has the same id in every chat that is their own, and there can be more than one: each
+chat without a name in which they are alone with the agent. Tried with two: an intent that was made in one came up in
+the other. So the plugin has every intent wait in its own chat alone (`scope: "conversation"`). It then came up there
+only.
+
+**What a job may do when it runs:**
+
+- **It is not OpenClaw's owner.** `senderIsOwner` is false. `gateway`, `nodes` and `plugins` were refused. Of
+  `automations` it has only `status`, `list`, `get`, `remove`, `runs` and a scratch pad, for its own job, so a job makes
+  no other job.
+- **It looks into the other chats,** as the answer to the owner can, unless it runs in the chat's own session
+  ([above](#which-run-a-call-is-from)). By default OpenClaw shows each run the last words of that chat, without saying whose
+  they are (`current`, `docs/automation/cron-jobs/delivery.md`). So once somebody else has written there, a run can look
+  no further than that chat, until the owner writes again, alone with the agent. `automations` still worked in it.
+- **It writes and prompts nowhere else on Marmot:** a message to another chat and `sessions_send` to its session were
+  refused.
+- **A script** is held to the same: its message to another chat threw an error, and the one to its own chat arrived.
+- **The agent cannot make a job that runs a command.** `automation command payloads cannot be created or edited through
+  the agent automations tool; use the CLI or Gateway API.`
+
+The owner's own chat can list, run, change and remove every job of that OpenClaw, whoever made it (read,
+`docs/automation/cron-jobs/managing-jobs.md`). One setting would keep the agent to its own jobs, for the whole OpenClaw
+and with a list of every tool that it may use: `tools.gatewayPolicy`, with `automations.scope: "caller"` (read,
+`docs/gateway/config-tools/tool-policy.md`). A job of the old connector's names a chat by another kind of id, and stays
+its operator's.
 
 ## Media a channel is handed
 
@@ -1093,6 +1279,92 @@ could then write the configuration from the chat, as the table above records, an
 accepted. So for an owner, a typed command can change the command mode of the whole gateway. Nothing the
 plugin is handed marks that but the text of the reply.
 
+### The owner on Marmot
+
+Since 2026-12-26 the agent's owner is OpenClaw's owner in their own two-person chat with it, and nowhere else
+([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
+Tried that day in release 2026.11.5, in Docker on a scripted model, with the plugin and the installer. "Read" marks what
+comes from the release's code or documentation and was not tried.
+
+**How OpenClaw knows its owner** (read). A sender is its owner when `commands.ownerAllowFrom` lists their id, as
+`<messenger>:<id>`. The name that somebody gives themselves does not count. An owner that a channel names with a message
+(`OwnerAllowFrom`) does not make `senderIsOwner` true. A change of the list needs no restart (seen).
+
+**What the plugin and the installer do.** For a prompt that the core marks `owners_chat` and `from_owner`, the plugin
+gives the sender the id `owner-in-own-chat`. For everything else it gives the core's id. The installer lists
+`marmot:owner-in-own-chat`. With a core that marks `owners_chat` alone, nobody was OpenClaw's owner.
+
+| Who writes, and where | Id | `senderIsOwner` |
+| --- | --- | --- |
+| The owner, in their own two-person chat | `owner-in-own-chat` | true |
+| The owner in a group, and in that chat once somebody has joined it | The core's, such as `u-4` | false |
+| Somebody else | The core's | false |
+
+**Typed commands.** Once `commands.ownerAllowFrom` lists somebody for a messenger, OpenClaw takes typed commands there
+from its owner alone. From everybody else it takes only a new session (`/new`, `/reset`). A list in `commands.allowFrom`
+changes that: it is then the only thing that says who may type commands on the messenger it names (read,
+`docs/gateway/config-channels/commands.md`). Tried without one: a second person's `/whoami` got no answer, and their
+Stop, which reaches OpenClaw as `/stop`, did not end the owner's turn. So the installer sets
+`commands.allowFrom.marmot: ["*"]`. With it:
+
+| Command | The owner, in their own chat | Somebody who joined that chat |
+| --- | --- | --- |
+| `/status`, `/new`, `/stop`, and the app's Stop | Works | Works |
+| `/whoami` | Shows `owner-in-own-chat` | Shows the core's id |
+| `/acp sessions` | Works | Works |
+| `/loop` | Becomes a prompt that has the agent make a job | Refused |
+| `/config show` | Off until the person switches it on (`commands.config`) | Refused |
+| `/restart` | The gateway restarted in place, was ready again after about 8 seconds, and the plugin connected again | Nothing happened, and no answer was seen |
+
+The owner is refused the same there once somebody has joined. The answer advises to run
+`openclaw config set commands.ownerAllowFrom` with the sender's id added. Following it makes that person OpenClaw's
+owner in every Marmot chat they write in, and in a new home the same id can be somebody else's.
+
+**Approvals** are as before. With `approve = "everyone"`, a press and a typed `/approve` counted from the owner, alone
+in their chat and after somebody had joined, and from that somebody.
+
+**How the installer reads OpenClaw's lists.** `openclaw config get <path> --json` fails both for a setting that is not
+set and for one that it cannot read. Only the JSON that it prints tells them apart: `Config path is valid but unset: …`
+for the first, and for the second, for example, `OpenClaw config is invalid: …`. The installer takes a list for missing
+only when it sees that `unset:` with the path it asked for. The bare word is not enough: for some wrong settings
+OpenClaw advises to run `openclaw config unset` (read). OpenClaw 2026.12.21 has the same words (read).
+
+**What else changes** when an owner is listed:
+
+- **Pairing on another messenger.** OpenClaw makes the first person whose pairing is approved its owner, but only while
+  it has none (`docs/cli/pairing.md`, `docs/channels/pairing.md`). Tried with OpenClaw's own Telegram channel and a
+  stand-in for Telegram's server: with no entry the first person who paired was listed, and with the installer's they
+  were not, and were refused `/config show` as no owner. This made them one:
+  `openclaw config set commands.ownerAllowFrom '["marmot:owner-in-own-chat", "telegram:123456789"]' --strict-json`.
+  OpenClaw's setup, too, offers to name an owner only while there is none (read).
+- **The prompt.** In every Marmot chat, the owner's own or not, the system prompt has a part `## Authorized Senders`:
+  `Allowlisted senders: owner-in-own-chat. Allowlisted != owner.` So the id is made of words that say what it is.
+- **Other settings that name people by id** know the owner in their own chat by the new one (read). Such are
+  `tools.elevated.allowFrom.marmot` (`docs/tools/elevated.md`) and `tools.toolsBySender`
+  (`docs/gateway/config-tools/tool-policy.md`), for OpenClaw as a whole and for one agent.
+- **People on another messenger** keep what they had. Tried in the same way: somebody who is no owner there got the same
+  answers with the installer's entries as with none, to `/whoami`, `/status`, `/config show`, `/new` and a plain
+  message.
+- **While the plugin is not loaded,** OpenClaw does not know that `marmot` is a messenger, and counts the entry for
+  every one. Tried in the same way, with the plugin switched off: `/whoami`, `/status` and `/config show` on Telegram
+  got no answer. `/new` and a plain message still worked.
+- **`commands.allowFrom`.** Once the setting is there, a messenger that it does not name goes on as before, but for one
+  whose own list of people cannot be read: that one now refuses typed commands (read).
+- **The memory.** Each night OpenClaw goes through its sessions for what to keep ("dreaming", on by default,
+  `docs/concepts/dreaming.md`). What its owner wrote, and the agent's answers to them, may go into `MEMORY.md`, and
+  nobody else's words (read). Tried with `openclaw memory session-backfill`, which picks from sessions by the same
+  rule: what the owner had written in their own chat was picked, with the answers. With the plugin as it was before,
+  which gave OpenClaw no owner on Marmot, nothing was. Nor was anything with `marmot` in
+  `plugins.entries.memory-core.config.memoryPolicy.excludeSessions.channels`, which the installer sets. The setting
+  does not reach what the agent writes into the memory itself (read, `docs/concepts/memory-provenance.md`).
+- **Where OpenClaw trusts its owner more** (read). When it reviews commands by itself, the owner's words count as its
+  operator's. And a chat that sets no permissions of its own counts as full access without a sandbox in the owner's
+  turns, for a native runtime that the person agreed to at setup (`nativeRuntimeConsent`,
+  `docs/gateway/config-agents/entries-and-multi-agent.md`).
+- **Approvals on other messengers** do not change (read, also in the plugins that OpenClaw publishes apart, at the same
+  release). Telegram, Discord and Slack take who may approve from this list when nobody else is named, but only ids of
+  their own form. Matrix, WhatsApp, Signal, Google Chat, Teams, Mattermost and Feishu do not read it.
+
 ### What OpenClaw hands over as data
 
 Nothing arrives unasked but the model and the thinking level, in `onModelSelected` before each run. The rest
@@ -1175,8 +1447,9 @@ Two points for the people deciding, not for the connector:
   check of how a message starts is not enough for OpenClaw.
 - **Anyone who may use commands could skip an approval**, with the set-up recorded here. What narrowed it was
   OpenClaw's `commands.allowFrom`. Whether that is acceptable is the owner's choice of OpenClaw configuration,
-  under [D-021](../decisions.md#d-021-approval-behaviour-belongs-to-the-harness). A connector's installer
-  would have to know it.
+  under [D-021](../decisions.md#d-021-approval-behaviour-belongs-to-the-harness). Since 2026-12-26 our installer sets
+  that list for Marmot to everybody the core lets write, unless the person has set it
+  ([above](#the-owner-on-marmot)).
 
 ## Found while building the plugin
 
@@ -1231,3 +1504,18 @@ and `parentSessionKey` of a stored session. The hook, the call that reads a stor
 `sessions_list`, `sessions_search`, `sessions_history`, what says where a helper comes from or what gives each chat a
 session of its own changes. No test notices when another tool in the table gets a new name, or when OpenClaw adds one
 that reaches other chats. So the table has to be read again with each new OpenClaw.
+
+Since 2026-12-26, for
+[D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else), also:
+
+| What | Read for | What fails when it changes |
+| --- | --- | --- |
+| `owner.sessionKey` of a job, in what the scheduler's `list` gives. `getCron` is published for a plugin's service, and this field is missing from its type | The chat a job was made in | The move-over test: a job's own answer no longer reaches its chat |
+| The session keys of a job's run (`agent:<agent>:cron:<job>:run:<run>`) and of its script (`…:trigger`) | Which job sends or calls a tool | The move-over test, for a run. Nothing for a script: if its key changes, its sends are refused, or, where the key still reads as a job's, fail as those of a job nobody knows |
+| The form of a job in a call of `automations` | Whether it names another chat | The move-over test, for `delivery.to`. Nothing for the others, such as a new way to name a session |
+| `scope: "conversation"` of an intent | That it waits in its own chat alone | Nothing |
+| `unset: <path>` in what `openclaw config get` prints for a setting that is not set | The installer | The move-over test: a first install stops |
+| That a message waits while a turn runs, when the plugin gives no `turnAdoptionLifecycle` | That nobody's words join a turn that has the owner's rights | The move-over test: somebody else's words during the owner's turn must get a turn without the rights |
+| That the first run which `onPreparedAgentRunStart` names for a message is its answer, and is named before the answer's first tool call. The callback and the hook's `runId` are published, and this is not | Which calls have the owner's reach | The move-over test: the owner's own look into another chat is refused |
+| `goal.status` of a stored session, and that OpenClaw names a goal to the agent only while it is `active`. The field is in the published type, and OpenClaw's page on goals says the rest | Whether an answer to the owner has the owner's reach | The move-over test: the answer to the owner is no longer refused while somebody else's goal is active |
+| The names of the fifteen tools that OpenClaw keeps to its owner | The plugin's table, which refuses them to all but the answers to the owner | The move-over test, for `gateway`, `automations` and `plugins`. Nothing for the others, or for one that OpenClaw adds |

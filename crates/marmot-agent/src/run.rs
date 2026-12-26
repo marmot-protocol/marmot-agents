@@ -2525,15 +2525,19 @@ impl<D: Driver, M: Side> Core<D, M> {
         Ok(())
     }
 
-    /// Hands a prompt to the driver, saying whether its chat is the owner's own two-person chat:
-    /// as it is now, since somebody may have joined while the prompt waited for its files, and no
-    /// while MDK cannot say who is in it (D-222).
+    /// Hands a prompt to the driver, saying whether the owner wrote it in their own two-person
+    /// chat: as the chat is now, since somebody may have joined it, or left it, while the prompt
+    /// waited for its files, and no while MDK cannot say who is in it (D-222, D-224).
     async fn hand_over(&mut self, prompt: &Prompt) -> Result<(), Refusal> {
         let two = (self.conversation.group_of(&prompt.chat.id.0))
             .and_then(|group| self.marmot.two_people(&group).ok())
             .flatten();
-        let owners_chat =
-            crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref());
+        let owners_chat = self.conversation.is_owner(&prompt.sender.id)
+            && crate::activity::owners_chat(
+                self.marmot.agent(),
+                &self.config.owner,
+                two.as_deref(),
+            );
         let prompt = Prompt {
             owners_chat,
             ..prompt.clone()
@@ -3743,6 +3747,11 @@ mod tests {
 
         /// The owner says `text` in the chat `group`.
         fn say_in(&self, group: &'static str, text: &str) {
+            self.say_as(&self.owner, group, text);
+        }
+
+        /// `author` says `text` in the chat `group`.
+        fn say_as(&self, author: &PubKey, group: &'static str, text: &str) {
             let mut stored = self.stored.lock().unwrap();
             let order = stored.len() as i64 + 1;
             let mut groups = self.groups.lock().unwrap();
@@ -3752,7 +3761,7 @@ mod tests {
             stored.push(Message {
                 group: GroupKey::from(group),
                 event: EventKey::from(format!("m{order}").as_str()),
-                sender: self.owner.clone(),
+                sender: author.clone(),
                 sender_name: None,
                 kind: 9,
                 content: text.into(),
@@ -4149,7 +4158,7 @@ mod tests {
             // The home is real, as the core copies each file it sends into it.
             let settings = format!(
                 "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
-                 files_from = [\"{}\"]\n[connector]\n",
+                 prompt = \"everyone\"\nfiles_from = [\"{}\"]\n[connector]\n",
                 state.path().join("home").display(),
                 folder.path().display()
             );
@@ -4302,22 +4311,29 @@ mod tests {
         panic!("not in time");
     }
 
-    // Only in the owner's own two-person chat may the agent look up its other chats, so each prompt
-    // says whether it comes from there: as MDK says who is in the chat now, whatever it said of the
-    // message, and no when MDK cannot say (D-222).
+    // Only for the owner, in their own two-person chat, may the agent look up its other chats and do
+    // what the harness does for its owner alone, so each prompt says whether it is such a one: as
+    // MDK says who is in the chat now, whatever it said of the message, and no when MDK cannot say
+    // (D-222). Somebody who left meanwhile leaves the owner alone with the agent, and what they
+    // wrote is still not the owner's (D-224).
     #[tokio::test]
-    async fn a_prompt_says_whether_its_chat_is_the_owners_own() {
+    async fn a_prompt_says_whether_the_owner_wrote_it_in_their_own_chat() {
         let mut desk = Desked::start();
         let (agent, owner) = (desk.side.agent.clone(), desk.side.owner.clone());
         let someone = PubKey::from("ef".repeat(32).as_str());
-        for (who, now, owners_chat) in [
-            ("the owner", Ok(Some(vec![agent.clone(), owner])), true),
-            ("a group", Ok(None), false),
-            ("somebody else", Ok(Some(vec![agent, someone])), false),
-            ("nobody knows", Err(NotNow), false),
+        let (own, theirs) = (
+            vec![agent.clone(), owner.clone()],
+            vec![agent, someone.clone()],
+        );
+        for (who, author, now, owners_chat) in [
+            ("the owner", &owner, Ok(Some(own.clone())), true),
+            ("a group", &owner, Ok(None), false),
+            ("somebody else", &someone, Ok(Some(theirs)), false),
+            ("nobody knows", &owner, Err(NotNow), false),
+            ("somebody who left", &someone, Ok(Some(own)), false),
         ] {
             *desk.side.two.lock().unwrap() = now;
-            desk.side.say(who);
+            desk.side.say_as(author, "g", who);
             let prompt = desk.prompted().await;
             assert_eq!(
                 (prompt.text.as_str(), prompt.owners_chat),

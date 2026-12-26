@@ -1871,7 +1871,9 @@ Decided 2026-11-22. The project owner decided.
   on for Marmot chats only. When it is already `true` or `"auto"`, it is left alone. `--uninstall` puts back what was
   there.
 - The installers change no other gateway setting: not OpenClaw's verbosity, reasoning, streaming or exec mode, and
-  not Hermes's approval mode or who may answer approvals.
+  not Hermes's approval mode or who may answer approvals. *(Replaced in part by
+  [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else): in OpenClaw the
+  installer also lists the owner's id, and says who may type commands on Marmot.)*
 - The installers print the command that restarts the gateway rather than restart it.
 
 **Why.** Without forwarding, an approval in a Marmot chat waits unseen. The other settings apply to the person's
@@ -5397,7 +5399,9 @@ each such text into a `message` item of the agent.
   open in the session, that is the chat whose turn it is. Otherwise it is the chat that the session's key names.
 - **What OpenClaw runs for its operator may send to any of the agent's chats.** That is a scheduled job, a hook, and a
   send that names no session, such as the notice of a failed job. An agent can make a scheduled job only in a turn that
-  OpenClaw's owner started.
+  OpenClaw's owner started. *(Replaced in part by
+  [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else): a job that was
+  made in a Marmot chat writes in no other Marmot chat.)*
 - **The agent's main session may not.** Other messengers' direct chats share it by default. In the tries, an agent in
   one chat prompted it with `sessions_send`, and it wrote in a third chat, which D-042 forbids. So a job added with
   `--session main`, or a heartbeat pointed at a Marmot chat, fails, and OpenClaw is told. A job in a session of its own,
@@ -5522,7 +5526,10 @@ there.
   ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). With each prompt the core says whether the chat is the
   owner's own now. It asks MDK who is in the chat as it hands the prompt over, and nothing the owner sets for a chat
   changes the answer. When the core says nothing, as an older one does, or the plugin has not heard of the chat since
-  it connected, the answer is no.
+  it connected, the answer is no. *(Replaced in part by
+  [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else): the core says yes only
+  when the owner also wrote the prompt. In OpenClaw only the answer to the owner and a scheduled job reach the other
+  chats, and only until somebody else writes.)*
 - **From no Marmot chat, the owner's own included, may the agent prompt another chat's session or write in another
   Marmot chat.** That stays as
   [D-042](#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account) has it. A scheduled job
@@ -5530,7 +5537,9 @@ there.
 - **On the person's other messengers** the agent can still write from the owner's own chat, as before. From every other
   Marmot chat it no longer can.
 - **A helper counts as the chat that started it**, whether the chat shows it or not, however deep it is, and also when
-  it is another program's agent over ACP.
+  it is another program's agent over ACP. *(Replaced in part by
+  [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else): in OpenClaw a helper
+  still counts as that chat, but reaches no other one, also when the owner had it started.)*
 - **Each Marmot chat has a session of its own in OpenClaw**, as
   [D-092](#d-092-the-choices-made-while-building-m3-are-accepted) has it. The plugin now asks for one also when the
   person has set OpenClaw to put every group into the agent's main session (`session.groupScope: main`). In one session,
@@ -5629,3 +5638,130 @@ Now the commit fails a second time, and `master` is frozen until the next hourly
 
 Decided 2026-12-25 by the project owner: the failed jobs run again in the same run, and the limits stay. The builder
 chose the rest, such as how the agent waits and what happens when `master` or `canary` has moved on.
+
+## D-224 In their own two-person chat the owner is OpenClaw's owner too, and nowhere else
+
+**Decision.** OpenClaw does some things for its owner alone, such as making a scheduled job. When the agent's owner
+writes in their own two-person chat with it
+([D-136](#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)),
+OpenClaw takes them for its owner, so they can ask for a reminder there. In every other Marmot chat OpenClaw knows no
+owner, as before.
+
+- **The core says when, and the plugin carries it out**
+  ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). What the core says with each prompt since
+  [D-222](#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat) now
+  means that the owner wrote it, in their own two-person chat, as the chat is when the prompt is handed over. A message
+  from somebody else never counts, also when they have left the chat since. A core built between D-222 and this
+  decision, such as a release candidate, cannot say who wrote it. So the core says that in a field of its own too
+  (`from_owner`), and with an older core or an older plugin nobody is OpenClaw's owner.
+- **The owner gets one fixed id there,** `owner-in-own-chat`, and the core's id everywhere else. OpenClaw's settings
+  list its owner by id. The core makes its ids up as it meets people
+  ([D-036](#d-036-the-ids-a-connector-sees-are-the-cores-own)), so an installer cannot know the owner's, and in a new
+  home the same id can be somebody else's.
+- **The installer lists that id** in OpenClaw's `commands.ownerAllowFrom`. OpenClaw then takes typed commands on Marmot
+  from nobody else, and the app's Stop reaches it as one. So the installer also has it take them from everybody whom the
+  core lets write (`commands.allowFrom`), unless the person has said themselves who may type commands there. It adds
+  only what is missing. What the person listed stays, in its order.
+- **The agent's memory takes nothing from Marmot by itself, as before.** Each night OpenClaw looks through its chats for
+  what to keep in that memory, which every chat can search. It keeps only what its owner wrote, and the answers to
+  them, and on Marmot that was nobody. So the installer also has it leave Marmot out of this
+  (`memoryPolicy.excludeSessions`).
+- **It does all this once,** with the first install, or with the next upgrade of one that is there. What the person
+  changes after that stays as they have it. `--uninstall` takes out only what the installer added. What keeps Marmot
+  out of the memory stays in, as OpenClaw still has the chats. When OpenClaw cannot read one of these lists, the script
+  stops, and does not take the list for an empty one.
+- **A job that is made in a Marmot chat works for that chat alone.** It writes in no other Marmot chat and prompts no
+  other chat's session, whichever way the job names it. It may write on the person's other messengers, as the agent may
+  from the owner's own chat (D-222). A standing intent, too, waits for words in that chat alone, and in no other chat
+  that is the owner's own. From every other Marmot chat both are still refused.
+- **The agent has these rights only while it answers a message of the owner's,** in the turn that this message started,
+  and in a scheduled job that was made in that chat. So it is with its other chats and the person's other messengers
+  (D-222). Whatever else runs there reaches that chat alone: a helper, whether the chat shows it or not, the turn that
+  brings its result, the turn after a command in the background has ended, every further turn towards a goal (`/goal`),
+  whoever set it, a job that runs in the chat's own session, and what the person starts in that session on OpenClaw's
+  own page or command line.
+- **While the chat has an active goal, an answer to the owner has none of these rights either,** whoever set the goal.
+  OpenClaw then tells the agent with every message to go on with it, and does not keep which person set it. The plugin
+  looks once, when the answer starts, so one that marks the goal as done has none either. The next answer has them again
+  once the goal is done, paused (`/goal pause`) or cleared (`/goal clear`), and a refused call tells the agent so. A
+  scheduled job keeps its rights: a goal belongs to the chat's session, and a job has its own.
+- **The plugin goes by the run,** which OpenClaw names when it starts to answer a message, and again with each tool
+  call. What OpenClaw says of who started something counts for nothing. It takes for its owner everybody whom its
+  settings list, also once they have left the chat. And it goes on with a goal by the rights of the turn before,
+  whoever set it.
+- **The last message there must be the owner's as well.** Once somebody else has written to the agent there, or the
+  owner has with somebody else in the chat, nothing there has these rights, not even an answer to the owner that still
+  runs. The owner's next message brings them back once the owner is alone there with the agent again, for the answer to
+  it and for the jobs. A job may always write in its chat and look after itself, for example take itself off the list.
+- **A message from somebody else waits** until the owner's turn has ended, and is then answered without these rights.
+  Who may prompt, answer, approve and stop stays the core's to say.
+
+**What comes with it.** OpenClaw has one kind of owner, for everything it keeps to them. So in that chat the agent also
+gets OpenClaw's admin tools: its settings, its plugins, a terminal, the person's paired devices, and every scheduled job
+of that OpenClaw. The owner can type the commands there that OpenClaw keeps to its owner, such as `/loop` and
+`/restart`. OpenClaw can narrow the tools only for the whole of itself (`tools.gatewayPolicy`). Taking the id out of
+`commands.ownerAllowFrom` switches all of it off, and an upgrade does not put it back. The agent can then still look
+into its other chats when it answers the owner.
+
+**Why.** OpenClaw makes a job only for its owner, and on Marmot it knew none. So nobody could ask it for a reminder
+there ([#537](https://github.com/marmot-protocol/marmot-agents/issues/537)). In their own two-person chat only the owner
+writes, and the core knows that it is them. The list in OpenClaw's settings is the only way: an owner that a channel
+names with a message is not one for these tools.
+
+**Limits**, found while building it:
+
+- With the admin tools the agent can also change what keeps it to its chats, such as this plugin's settings. The rules
+  above protect the owner from others, and not from their own agent.
+- After somebody has joined the chat, a job that was made there still posts there. Until somebody writes to the agent
+  there again, it can also still look into the other chats, and so can an answer to the owner that still runs (D-222).
+- What somebody wrote in the chat before they left it stays in the conversation. The agent reads it again when it next
+  answers the owner, and a job is shown the chat's last words, and both have these rights. What a helper finds, or a
+  command prints, that they had started, comes into the conversation as well, and OpenClaw may bring it into an answer
+  to the owner that is running. A goal that is no longer active still stands in the earlier messages, too. A new session
+  (`/new`) starts without all of this, and ends such helpers.
+- The agent has one memory and one set of files for all its chats. So what people in a group had it write there, it can
+  read again in the owner's own chat, where it has these rights.
+- The plugin knows what OpenClaw keeps to its owner by the names of its tools in release 2026.11.5. It does not know one
+  that a later release adds, or that another plugin brings. And some of it is no tool, such as full access for a runtime
+  that the person agreed to at setup (`nativeRuntimeConsent`). There OpenClaw's own word counts, also for what the owner
+  started before somebody else wrote.
+- From the owner's own chat the agent can run or change every job, also one that was made elsewhere and posts in another
+  Marmot chat. And a job that it makes with OpenClaw's command line, in a terminal, counts as one of the person's own.
+- While OpenClaw runs without our plugin, it does not know that the id is Marmot's, and counts it for every messenger.
+  Whoever is not listed can then only start a new session with a typed command. That is so after a first install until
+  the gateway has loaded the plugin, and when the plugin is off, fails to load, or was taken out without our
+  `--uninstall`.
+- In Hermes the plugin still goes by the chat and by who wrote there last (D-222), not by the run. So something that
+  somebody had started in the owner's chat, such as a helper, and that still runs when they have left, can look into the
+  agent's other chats once the owner has written there again.
+
+**The cost.** OpenClaw makes the first person who pairs on a messenger its owner, but only while it has none. It has one
+now, so whoever pairs later lists themselves. The installer says so when it lists nobody else, and gives the command.
+
+OpenClaw has other settings that name people by id, such as who may run commands outside its sandbox
+(`tools.elevated.allowFrom`) and which tools somebody has (`tools.toolsBySender`). If the person has named themselves
+there by the core's id, that no longer counts in their own chat until they add the new one. The installer leaves those
+settings alone.
+
+In OpenClaw a helper no longer looks into the agent's other chats, also when the owner had it started. Nor does the turn
+that brings its result, or a later turn towards a goal. The agent looks things up itself while it answers the owner, and
+what the plugin says when it refuses a call tells it so.
+
+The owner's own goals cost them the same. From `/goal <text>` or `/goal resume` on, no answer there has these rights
+until the goal is done, paused or cleared. So the owner pauses it before they ask for a reminder there.
+
+After a restart of the gateway or of the core, the plugin does not know who wrote last. So a job looks into the other
+chats again only once the owner has written in the chat it was made in.
+
+In every other Marmot chat the plugin now refuses every tool that OpenClaw keeps to its owner, also to somebody whom the
+person lists as an owner there themselves. The same goes for what the person starts in any Marmot chat's session on
+OpenClaw's own page or command line. In every other session it works as before.
+
+The plugin also relies on more of OpenClaw that its plugin interface does not promise: that it names the run of an
+answer before the answer's first tool call, how a job's session is named, and where the scheduler keeps the session that
+made a job.
+
+Decided 2026-12-25. The project owner decided that the owner counts as OpenClaw's owner in their own chat, and nowhere
+else. The builder chose the rest, such as who may type commands, that the installer lists the id only once, that the
+memory leaves Marmot out, what a job from a Marmot chat may do, that only the answer to the owner and a job have these
+rights, and that an active goal takes them from the answer. That is provisional.

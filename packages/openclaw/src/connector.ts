@@ -25,6 +25,7 @@ import { homedir } from "node:os";
 import { isAbsolute, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { OPERATOR_SESSION, origin, OWNER } from "./scope.ts";
 import type { AgentEvent, Line } from "./translate.ts";
 import { chatOf, Translator } from "./translate.ts";
 import { Refusal, type Capabilities } from "./socket.ts";
@@ -72,6 +73,8 @@ export interface Port {
   resolveQuestion(params: Json): Promise<unknown>;
   /** The stored entry of a session. */
   sessionEntry(params: { agentId: unknown; sessionKey: unknown }): Promise<unknown>;
+  /** The session a scheduled job was made in, or nothing if it was made in none. Throws for a job it does not know. */
+  jobMaker(job: string): Promise<string>;
   /** Whether a message is a command OpenClaw answers itself. */
   hasControlCommand(text: string): boolean;
   /** OpenClaw's typed commands, with the choices each one offers. */
@@ -251,13 +254,6 @@ function sourcesOf(payload: unknown, media: string[]): string[] {
   return [...new Set(named)];
 }
 
-/**
- * The session of a scheduled job or of a hook, which OpenClaw runs for its operator, in the shapes that release
- * 2026.11.5 makes. The agent's main session is not among them, although a job or a heartbeat can run in it: other
- * messengers' direct chats share it by default, so what it sends may come from any of them (D-219).
- */
-export const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
-
 function push(map: Map<string, string[]>, key: string, value: string): void {
   map.set(key, [...(map.get(key) ?? []), value]);
 }
@@ -291,8 +287,12 @@ class Chat {
   readonly id: string;
   /** The chat's name, as the last prompt gave it. */
   name = "";
-  /** Whether it is the owner's own two-person chat, as the last prompt said (D-222). */
-  owners = false;
+  /**
+   * OpenClaw's runs that answer the owner's messages here, in their own two-person chat (D-222, D-224), each with whether
+   * it answers them alone, with no goal to go on with. Null if the last prompt was not theirs. A new map starts once
+   * somebody else has written.
+   */
+  owners: Map<string, Promise<boolean>> | null = null;
   /** OpenClaw's route for it, once asked. */
   route: Json | null = null;
   /** The command and model lists have been asked for. */
@@ -370,11 +370,12 @@ export class Connector {
   }
 
   /**
-   * Whether the core called this chat the owner's own two-person chat with its last prompt on this connection. An
-   * older core never does, and nothing is known of a chat with no prompt yet.
+   * OpenClaw's runs that answer the owner's messages in this chat, each with whether it answers them alone, while the last
+   * prompt there on this connection was theirs, in what the core calls their own two-person chat. Null if it was not. An
+   * older core never calls a chat that, and nothing is known of one with no prompt yet.
    */
-  owners(chat: string): boolean {
-    return this.chats.get(chat)?.owners ?? false;
+  owners(chat: string): ReadonlyMap<string, Promise<boolean>> | null {
+    return this.chats.get(chat)?.owners ?? null;
   }
 
   /** A call OpenClaw made to have an approval shown, outside any run. It is fed to the chat it names. */
@@ -439,8 +440,11 @@ export class Connector {
     if (message === "" || chatId === "" || (said === "" && attachments.length === 0)) throw new Refusal("invalid");
     const chat = this.chat(chatId);
     chat.name = text(c["name"]) || chat.name;
-    chat.owners = params["owners_chat"] === true;
+    // A core built between D-222 and D-224 sends the first alone, also for what somebody wrote who has left since.
+    const owners = params["owners_chat"] === true && params["from_owner"] === true;
+    chat.owners = owners ? (chat.owners ?? new Map()) : null;
     const sender = object(params["sender"]);
+    const id = owners ? OWNER : text(sender["id"]);
     // The core sends a typed approval only from someone with the right to approve (D-032), and OpenClaw
     // will ask whether the sender may approve while the message runs.
     const approves = /^\s*\/approve(\s|$)/.test(said);
@@ -449,11 +453,12 @@ export class Connector {
       await this.inbound(chat, {
         messageId: message,
         text: said,
-        sender: { id: text(sender["id"]), name: text(sender["name"]) },
+        sender: { id, name: text(sender["name"]) },
         replyTo: params["reply_to"] === undefined || params["reply_to"] === null ? null : object(params["reply_to"]),
         attachments,
         prompt: true,
-        vouch: approves ? text(sender["id"]) : null,
+        vouch: approves ? id : null,
+        owners: chat.owners,
       });
     } catch (e) {
       // The run never started, so no turn will respond to the message.
@@ -477,6 +482,8 @@ export class Connector {
       /** A person's message, which a turn responds to; not a control typed by the plugin. */
       prompt: boolean;
       vouch: string | null;
+      /** Where to note the run that answers the message, if it is the owner's in their own two-person chat. */
+      owners?: Chat["owners"];
       after?: () => void;
       /** Where the run's notices are kept, instead of being sent, until `after` sends them. */
       hold?: AgentEvent[];
@@ -596,6 +603,19 @@ export class Connector {
       };
     const replyOptions: Json = { sourceReplyDeliveryMode: "automatic", disableBlockStreaming: false, abortSignal: this.abort.signal };
     for (const name of REPLY_CALLBACKS) replyOptions[name] = tap(name);
+    // Only the first run that a message starts answers it. OpenClaw gives its callbacks to later ones too, such as the
+    // next turn towards a goal, whoever set that.
+    let answer: string | undefined;
+    replyOptions["onPreparedAgentRunStart"] = tap("onPreparedAgentRunStart", (start) => {
+      if (answer !== undefined) return;
+      answer = text(object(start)["runId"]);
+      if (answer === "" || !m.owners) return;
+      // While the chat has an active goal, OpenClaw has the agent go on with it in its answers too, whoever set it. This
+      // answer's prompt holds it by now, so it counts also when the agent then marks it as done. One that cannot be read
+      // counts as active.
+      const entry = port.sessionEntry({ agentId: route["agentId"], sessionKey: route["sessionKey"] });
+      m.owners.set(answer, entry.then((of) => object(object(of)["goal"])["status"] !== "active", () => false));
+    });
     replyOptions["onTypingController"] = (typing: unknown) =>
       this.feed(chat, { dir: "in", via: "hook", msg: { method: "onTypingController", params: { methods: Object.keys(object(typing)) } } }, from);
     const dispatcherOptions: Json = {
@@ -635,7 +655,12 @@ export class Connector {
       log: tap("inbound.log"),
     });
     this.runs.add(running);
-    void running.finally(() => this.runs.delete(running)).catch(() => undefined);
+    const over = () => {
+      this.runs.delete(running);
+      // Nor is what starts after this an answer.
+      m.owners?.delete((answer ??= ""));
+    };
+    void running.finally(over).catch(() => undefined);
     void running.then(
       (result) => {
         const r = object(result);
@@ -1007,13 +1032,19 @@ export class Connector {
     const to = chatOf(p["to"]);
     if (to === "") throw new Error("marmot: a send to no chat");
     // An agent acts only in the chat its session belongs to (D-042). That is the one whose turn is open in the
-    // session, as several chats may share it, or else the one that the session's key names. A scheduled job, a hook and
-    // a send that names no session may reach any chat. Every other session is refused, such as the agent's main one, or
-    // one of a kind this plugin does not know (D-219).
+    // session, as several chats may share it, or else the one that the session's key names. A scheduled job that was
+    // made in a Marmot chat writes in that one (D-224). Every other job, a hook and a send that names no session may
+    // reach any chat. Every other session is refused, such as the agent's main one, or one of a kind this plugin does
+    // not know (D-219).
     const key = text(p["sessionKey"]);
     const speaking = [...this.chats.values()].filter((c) => c.translator.speaks(key)).map((c) => c.id);
     const own = key.replace(/^agent:[^:]+:/, "") === `${this.options.channel}:group:${to}`.toLowerCase();
-    const allowed = speaking.length > 0 ? speaking.includes(to) : own || key === "" || OPERATOR_SESSION.test(key);
+    const { port } = this.options;
+    const operators = async () => {
+      const from = await origin(key, { entry: (session) => port.sessionEntry(session), maker: (job) => port.jobMaker(job) });
+      return from.chat === undefined || from.chat === to;
+    };
+    const allowed = speaking.length > 0 ? speaking.includes(to) : own || key === "" || (OPERATOR_SESSION.test(key) && (await operators()));
     if (!allowed) throw new Error("marmot: an agent may send only to the chat its session belongs to");
     const chat = this.chat(to);
     if (!this.feed(chat, { dir: "in", via: "hook", msg: { method, params: jsonable(params) } })) {

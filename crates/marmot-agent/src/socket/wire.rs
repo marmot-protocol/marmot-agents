@@ -90,11 +90,17 @@ pub struct PromptParams {
     /// The session to resume, only when the core resumes one (D-065).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// Whether the chat is the owner's own two-person chat with the agent now, the one Marmot chat
-    /// from which the agent may look up its other chats (D-222). Sent only when it is: an older
-    /// core never says it, and that means no.
+    /// Whether the owner wrote it in their own two-person chat with the agent, as the chat is now:
+    /// the one Marmot chat from which the agent may look up its other chats (D-222), and where the
+    /// owner may count as the harness's own owner (D-224). Sent only when so: an older core never
+    /// says it, and that means no.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owners_chat: bool,
+    /// Sent whenever `owners_chat` is. A core built between D-222 and D-224, such as a release
+    /// candidate, sends that one alone, and also for what somebody else wrote in the chat before
+    /// they left it: without this one, a connector makes nobody the harness's own owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_owner: bool,
 }
 
 /// A chat (D-036).
@@ -783,6 +789,7 @@ impl From<&driver::Prompt> for PromptParams {
             ),
             session: session.as_ref().map(|s| s.as_str().to_string()),
             owners_chat: *owners_chat,
+            from_owner: *owners_chat,
         }
     }
 }

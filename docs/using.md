@@ -65,10 +65,48 @@ its approvals and questions reach every chat.
 
 On Hermes and OpenClaw, the agent looks things up in its other chats only in your own two-person chat with it. In
 every other chat it sees that chat alone, and cannot write on your other messengers. There it cannot set a reminder or
-another scheduled job either, because a job is tied to no chat: ask a Hermes agent for one in your own chat. That job
-can post in your chat or on another messenger, but in no other Marmot chat. OpenClaw takes none from Marmot. This is
-not a wall: what the agent wrote into its memory it knows in every chat, and one that can run commands can read what
-the gateway saves on its machine.
+another scheduled job either, because a job is tied to no chat: ask for one in your own chat. That job can post in your
+chat or on another messenger, but in no other Marmot chat.
+
+This is not a wall. What the agent wrote into its memory it knows in every chat, and one that can run commands can read
+what the gateway saves on its machine. If somebody was in your own chat and has left it, send `/new` before you go on:
+the agent still has their words in the conversation, and a helper that they had started may still report back. The agent
+could follow either with your rights. And if you have OpenClaw put Marmot chats into its main session with a binding,
+they are one conversation: the agent knows in each what was said in the others.
+
+## OpenClaw: you are its owner in your own chat
+
+OpenClaw does some things only for its owner. In your own two-person chat with the agent it takes you for that, which is
+how you can ask for a reminder there. More comes with it:
+
+- In that chat the agent can also change OpenClaw's settings and plugins, use a terminal and the devices you paired
+  with OpenClaw, and see and change every scheduled job it has. The commands that OpenClaw keeps for its owner work
+  there too, such as `/restart`.
+- In a group you are a member like everybody else, and so you are in your own chat once somebody has joined it. With the
+  next message to the agent there, theirs or yours, it loses these rights, also in what it is still doing for you.
+  Until then a job that you had made there can still look into your other chats, and they can read what it says. After
+  that the job goes on, but looks into the others only once you have written there alone again.
+- After a restart of OpenClaw or of the agent, too, such a job needs a message from you in that chat before it can look
+  into the others.
+- The agent has these rights only while it answers a message of yours, and in a scheduled job. A helper that it sends
+  has none of them. Nor has the agent when it goes on by itself, such as when a helper reports back. If it then says
+  that it cannot look into another chat or set a reminder, ask it again.
+- While your chat has an active goal (`/goal`), whoever set it, the agent has none of these rights when it answers you
+  either. Pause the goal first, with `/goal pause`. `/goal resume` goes on with it later.
+- The agent has one memory and one set of files for all its chats. So what people in a group had it write there, it can
+  read again in your own chat, where it has these rights. Let only those people prompt it whom you trust with that.
+- To do without all this, take `marmot:owner-in-own-chat` out of `commands.ownerAllowFrom` in OpenClaw's settings. An
+  update leaves it out.
+- If you pair another messenger with OpenClaw later, OpenClaw does not make you its owner there by itself any more. Add
+  the id that it shows for you there, and keep who is on the list already:
+  `openclaw config set commands.ownerAllowFrom '["marmot:owner-in-own-chat", "telegram:123456789"]' --strict-json`.
+- If another of OpenClaw's settings names you on Marmot by an id such as `u-1`, for example
+  `tools.elevated.allowFrom`, add `owner-in-own-chat` to it. That is your id in your own chat now.
+- When OpenClaw refuses somebody one of these commands in a Marmot chat, it names a command that would put them on this
+  list. Do not run it: they would be OpenClaw's owner in every Marmot chat they share with the agent.
+- Each night OpenClaw looks through its chats for what to keep in the agent's memory, which it can search from every
+  chat. The installer has it leave your Marmot chats out. To let it take in what you write in your own chat, take
+  `marmot` out of `plugins.entries.memory-core.config.memoryPolicy.excludeSessions.channels`.
 
 ## Files and folders
 

@@ -120,7 +120,8 @@
             "name": "Alice"
           },
           "attachments": [],
-          "owners_chat": true
+          "owners_chat": true,
+          "from_owner": true
         }
       }
     },

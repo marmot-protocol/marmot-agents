@@ -58,6 +58,7 @@ MA_STOP_WAIT=30
 #   harness_settings   prints its section of the settings
 #   harness_connector  (socket only) prints the body of the script that starts its connector
 #   harness_connect    (plugin only) adds the plugin to the gateway, once the agent is set up
+#   harness_done       (optional) records what it did, once the install is done and is not put back any more
 #   harness_env        (optional) prints KEY=value lines for the service's environment
 #   harness_summary    (optional) prints what the person does next, after the summary
 #   harness_uninstall  (optional) removes what the install added outside the agent's folder
@@ -3033,6 +3034,7 @@ main() {
     # and started unless --no-start or --no-service said not to.
     if [ "$MA_UPGRADING" -eq 1 ]; then upgrade_end; fi
     if [ "$MA_CHANGING" -eq 1 ]; then change_end; fi
+    if declare -F harness_done >/dev/null; then harness_done; fi
     moved_done
     # Kept once the install is done, so an install that is put back leaves the channel as it was.
     # Stable, the default, needs no record until a machine has been on staging.

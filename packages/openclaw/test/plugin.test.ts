@@ -9,6 +9,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { OWNER } from "../src/scope.ts";
 import { eventMessageProblems, problems } from "./protocol.ts";
 
 registerHooks({
@@ -149,59 +150,111 @@ test("what OpenClaw sends through the channel goes to the core, a caption before
   }
 });
 
-test("the agent looks its other chats up only from the chat the core last called the owner's own", async () => {
-  delete process.env["MARMOT_AGENT_HOME"];
-  // OpenClaw calls a hook only for the tools its matcher names.
+/** The plugin as OpenClaw loads it: whether a tool call from a session runs, and the service that is given the scheduler. */
+function loaded() {
   type Hook = (event: Json, context: Json) => Promise<Json | undefined>;
-  let looks = async (_from: string): Promise<boolean> => assert.fail("the plugin registered no hook");
+  let runs = async (_from: string, _tool?: string, _params?: Json, _run?: string): Promise<boolean> => assert.fail("the plugin registered no hook");
+  let serve = (_context: Json): void => assert.fail("the plugin registered no service");
   const register = entry["registerFull"] as (api: unknown) => void;
   register({
     on: (name: string, hook: Hook, { matcher }: { matcher: string[] }) => {
       assert.equal(name, "before_tool_call");
-      assert.ok(matcher.includes("sessions_list"));
-      looks = async (from) => (await hook({ toolName: "sessions_list", params: {} }, { sessionKey: from, requester: { channel: "marmot" } })) === undefined;
+      runs = async (from, toolName = "sessions_list", params = {}, runId = "r-1") => {
+        assert.ok(matcher.includes(toolName), "OpenClaw calls a hook only for the tools its matcher names");
+        // OpenClaw takes every call here for its owner's.
+        const requester = { channel: "marmot", senderId: OWNER, senderIsOwner: true };
+        return (await hook({ toolName, params }, { sessionKey: from, runId, requester })) === undefined;
+      };
+    },
+    registerService: ({ start }: { start: (context: Json) => void }) => {
+      serve = start;
     },
   });
-  const chat = (id: string) => `agent:main:marmot:group:${id}`;
-  const helper = "agent:main:subagent:h-1"; // test/sdk-stub.ts says that c-1 started it
+  return { runs, serve };
+}
+
+const chat = (id: string) => `agent:main:marmot:group:${id}`;
+
+test("the agent looks its other chats up only while it answers the owner, in the chat the core last called their own", async () => {
+  delete process.env["MARMOT_AGENT_HOME"];
+  const { runs } = loaded();
+  const looks = (id: string, run: string) => runs(chat(id), "sessions_list", {}, run);
+  // OpenClaw starts a run for each message, here with the message's id, and it goes on until the core has gone.
+  const channelRuntime = {
+    routing: { resolveAgentRoute: ({ peer }: Json) => ({ agentId: "main", accountId: "default", sessionKey: chat(String(object(peer)["id"])) }) },
+    session: { resolveStorePath: () => "/state", recordInboundSession: async () => undefined },
+    inbound: {
+      ingress: { resolveStable: () => ({ ingress: { admission: "dispatch" } }) },
+      buildContext: ({ messageId }: Json) => ({ messageId }),
+      run: ({ adapter }: { adapter: { resolveTurn(): { runDispatch(): unknown } } }) => adapter.resolveTurn().runDispatch(),
+    },
+    reply: {
+      dispatchReplyWithBufferedBlockDispatcher: ({ ctx, replyOptions }: { ctx: Json; replyOptions: { onPreparedAgentRunStart(start: Json): void; abortSignal: AbortSignal } }) => {
+        replyOptions.onPreparedAgentRunStart({ runId: ctx["messageId"] });
+        return new Promise((ends) => replyOptions.abortSignal.addEventListener("abort", ends, { once: true }));
+      },
+    },
+  };
 
   const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
   const core = await fakeCore(dir);
   const abort = new AbortController();
-  const hears = (id: string, owners?: true) =>
+  const hears = (message: string, id: string, owners?: true) =>
     core.ask("prompt", {
-      message: `m-${core.lines.length}`,
+      message,
       chat: { id, group: owners === undefined },
       sender: { id: "u-1", name: "Alice" },
       text: "Hello",
       attachments: [],
-      ...(owners && { owners_chat: owners }),
+      ...(owners && { owners_chat: owners, from_owner: owners }),
     });
   try {
-    assert.equal(await looks(chat("c-1")), false, "no core is connected");
-    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime: {}, abortSignal: abort.signal });
+    assert.equal(await looks("c-1", "m-1"), false, "no core is connected");
+    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime, abortSignal: abort.signal });
     await until(() => core.state.welcomed);
-    assert.equal(await looks(chat("c-1")), false, "the core has said nothing of the chat yet");
+    assert.equal(await looks("c-1", "m-1"), false, "the core has said nothing of the chat yet");
 
-    await hears("c-1", true);
-    await hears("c-2");
-    assert.deepEqual([await looks(chat("c-1")), await looks(helper), await looks(chat("c-2"))], [true, true, false]);
+    await hears("m-1", "c-1", true);
+    await hears("m-2", "c-2");
+    assert.deepEqual([await looks("c-1", "m-1"), await looks("c-1", "m-2"), await looks("c-2", "m-2")], [true, false, false]);
+    const helper = "agent:main:subagent:h-1"; // test/sdk-stub.ts says that c-1 started it
+    assert.deepEqual([await runs(helper), await runs(helper, "sessions_history", { sessionKey: chat("c-1") })], [false, true]);
 
     // Somebody joined the owner's chat. An older core says nothing either.
-    await hears("c-1");
-    assert.deepEqual([await looks(chat("c-1")), await looks(helper)], [false, false]);
+    await hears("m-3", "c-1");
+    assert.deepEqual([await looks("c-1", "m-1"), await looks("c-1", "m-3")], [false, false]);
 
-    await hears("c-1", true);
-    assert.equal(await looks(chat("c-1")), true);
+    // They have left it again.
+    await hears("m-4", "c-1", true);
+    assert.deepEqual([await looks("c-1", "m-1"), await looks("c-1", "m-4")], [false, true]);
     abort.abort();
     await running;
-    assert.equal(await looks(chat("c-1")), false, "the core has gone");
+    assert.equal(await looks("c-1", "m-4"), false, "the core has gone");
     assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
   } finally {
     abort.abort();
     core.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("OpenClaw's scheduler says in which chat a job was made, also after the job has gone", async () => {
+  const { runs, serve } = loaded();
+  const run = "agent:main:cron:0b7f:run:r-1";
+  const writes = (from: string, to: string) => runs(from, "sessions_send", { sessionKey: chat(to), message: "Hello" });
+  await assert.rejects(writes(run, "c-1"), /does not know this job/, "the plugin has no scheduler yet");
+
+  let jobs: Json[] = [{ id: "0B7F", owner: { agentId: "main", sessionKey: chat("c-1") } }, { id: "by-hand" }];
+  const list = async (options: Json) => (options["includeDisabled"] === true ? jobs : []);
+  serve({ getCron: () => ({ list }) });
+  assert.deepEqual([await writes(run, "c-1"), await writes(run, "c-2")], [true, false]);
+  assert.equal(await runs(run), false, "no core has said who wrote last in the job's chat");
+  assert.equal(await writes("agent:main:cron:by-hand:run:r-1", "c-2"), true, "one that was made in no chat is its operator's");
+  await assert.rejects(writes("agent:main:cron:other:run:r-1", "c-2"), /does not know this job/);
+
+  // A job that runs once is taken away while its run may still go on.
+  jobs = [];
+  assert.deepEqual([await writes(run, "c-1"), await writes(run, "c-2")], [true, false]);
 });
 
 test("each chat has a session of its own, also when OpenClaw is set to put every group into one", async () => {

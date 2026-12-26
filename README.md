@@ -167,13 +167,19 @@ which holds its keys, unless you allow it in its settings.
 
 For Hermes and OpenClaw, the script adds our channel plugin to your own Hermes or OpenClaw with their own
 commands, and points it at the agent; you restart your gateway (`hermes gateway restart`, `openclaw gateway
-restart`) for it to load the plugin. It changes only what the plugin needs (the `marmot` platform or channel,
-and for Hermes `MARMOT_ALLOW_ALL_USERS`, so that Hermes takes whatever the agent lets through; for OpenClaw, if
-it forwards no approvals, those of Marmot chats), keeps a copy of your settings in the agent's folder first,
-puts them back if it fails or is stopped part way, and takes out what it added on `--uninstall`. One Hermes or
-OpenClaw serves one agent. If it has the Marmot plugin of the old connectors, the script stops: move that
-install over first, with its settings in the agent's folder ([`docs/move.md`](docs/move.md)), then run it with
-`--replace-plugin`. It then uses those settings and the identity in the old home, and makes no new one.
+restart`) for it to load the plugin. It changes only what the plugin needs: the `marmot` platform or channel, for
+Hermes `MARMOT_ALLOW_ALL_USERS`, so that Hermes takes whatever the agent lets through, and for OpenClaw the settings
+below. It keeps a copy of your settings in the agent's folder first, puts them back if it fails or is stopped part way,
+and takes out what it added on `--uninstall`. One Hermes or OpenClaw serves one agent. If it has the Marmot plugin of
+the old connectors, the script stops: move that install over first, with its settings in the agent's folder
+([`docs/move.md`](docs/move.md)), then run it with `--replace-plugin`. It then uses those settings and the identity in
+the old home, and makes no new one.
+
+In OpenClaw the script lists you as its owner in your own chat with the agent, and nowhere else on Marmot
+([what comes with that](docs/using.md#openclaw-you-are-its-owner-in-your-own-chat)). It lets everybody whom the agent
+listens to type commands on Marmot, and has OpenClaw forward the approvals of Marmot chats, if it forwards none. It
+also has OpenClaw's nightly memory leave those chats out. That one setting stays when you uninstall, because OpenClaw
+still has the chats.
 
 ### Moving an install of the old connectors
 

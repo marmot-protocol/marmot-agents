@@ -153,6 +153,8 @@ function port(gw: Gateway): Port {
             ctxPayload: t.ctx,
             recordInboundSession: fn("session.recordInboundSession"),
             record: { groupResolution: { key: `${ID}:group:${t.chat}`, channel: ID, id: t.chat, chatType: "group" } },
+            // Without an adoption lifecycle, and through this dispatcher, OpenClaw lets a message wait until the turn
+            // that runs has ended. So nobody's words join a turn that has the owner's rights (D-224).
             runDispatchLifecycle: { turnAdoptionLifecycle: undefined, onDispatchSkipped: async () => undefined },
             runDispatch: () =>
               fn("reply.dispatchReplyWithBufferedBlockDispatcher")({
@@ -168,6 +170,7 @@ function port(gw: Gateway): Port {
     resolveApproval: (params) => resolveApprovalOverGateway({ ...params, cfg }),
     resolveQuestion: (params) => questionGatewayRuntime.resolveOption({ ...params, cfg }),
     sessionEntry: (params) => getSessionEntryAsync(params),
+    jobMaker,
     hasControlCommand: (text) => hasControlCommand(text, cfg),
     // As the recorder's `sdk` step asks: a command whose choices depend on the model gets them for the
     // configured one.
@@ -285,15 +288,34 @@ function drawn(method: string): (params: unknown) => null {
   };
 }
 
-/** The part of the plugin's API that takes hooks. */
-interface HookHost {
+/** The parts of the plugin's API that take hooks and services. */
+interface Host {
   on(hook: "before_tool_call", handler: (event: unknown, context: unknown) => Promise<unknown>, options: { matcher: string[] }): void;
+  registerService(service: { id: string; start(context: { getCron?: () => unknown }): void }): void;
+}
+
+/** OpenClaw's scheduler, which the gateway gives to a plugin's service. */
+let scheduler: (() => unknown) | undefined;
+
+/** The session each job was made in, as last read. A job may be gone while its run still goes on. */
+const makers = new Map<string, string>();
+
+/** The session a scheduled job was made in: the scheduler's `owner` of it, which OpenClaw's types leave out. */
+async function jobMaker(job: string): Promise<string> {
+  const { list } = object(scheduler?.()) as { list?(options: Json): Promise<unknown[]> };
+  for (const stored of ((await list?.({ includeDisabled: true })) ?? []).map(object)) {
+    makers.set(String(stored["id"]).toLowerCase(), String(object(stored["owner"])["sessionKey"] ?? ""));
+  }
+  const made = makers.get(job.toLowerCase());
+  if (made === undefined) throw new Error("marmot: OpenClaw's scheduler does not know this job");
+  return made;
 }
 
 /** With no core connected, no chat is known to be the owner's own. */
 const chats: Chats = {
-  owners: (chat) => current?.owners(chat) ?? false,
+  owners: (chat) => current?.owners(chat) ?? null,
   entry: (session) => getSessionEntryAsync(session),
+  maker: jobMaker,
 };
 
 let outCount = 0;
@@ -409,6 +431,8 @@ export default defineChannelPluginEntry({
     const version = object(object(api)["runtime"])["version"];
     if (typeof version === "string" && version !== "") openclawVersion = version;
     // Without the hook every chat would reach every other, so a plugin that cannot have it does not load.
-    (api as HookHost).on("before_tool_call", (event, context) => scoped(event, context, chats), { matcher: SCOPED_TOOLS });
+    const host = api as Host;
+    host.on("before_tool_call", (event, context) => scoped(event, context, chats), { matcher: SCOPED_TOOLS });
+    host.registerService({ id: "marmot-jobs", start: ({ getCron }) => void (scheduler = getCron) });
   },
 });

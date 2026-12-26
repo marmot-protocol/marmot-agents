@@ -261,6 +261,8 @@ def fail():
     """A command made to fail, as FAKE_OPENCLAW_FAIL names it by its first words."""
     want = os.environ.get("FAKE_OPENCLAW_FAIL", "").split()
     if want and args[:len(want)] == want:
+        # OpenClaw says why on its output, and for some settings it finds wrong it advises this.
+        print("Run: openclaw config unset gateway.tailscale.preserveFunnel")
         sys.exit(f"the openclaw stand-in fails {' '.join(want)}, as asked")
 
 
@@ -270,6 +272,7 @@ elif args[:2] == ["config", "file"]:
     print(config)
 elif args[:2] == ["config", "get"]:
     valid()
+    fail()
     c, last = walk(load(), args[2])
     if c is None or last not in c:
         print(json.dumps({"ok": False, "error": {"message": f"Config path is valid but unset: {args[2]}"}}, indent=2))
@@ -282,6 +285,10 @@ elif args[:2] == ["config", "set"]:
     fail()
     c = load()
     parent, last = walk(c, args[2], make=True)
+    # It writes nothing over a value that is not the one the caller says it read.
+    expected = args[args.index("--expect-current-json") + 1] if "--expect-current-json" in args else None
+    if "--expect-current-absent" in args and last in parent or expected and parent.get(last) != json.loads(expected):
+        sys.exit(f"{args[2]} is not as expected")
     parent[last] = json.loads(args[3]) if "--strict-json" in args else args[3]
     save(c)
     if os.environ.get("FAKE_OPENCLAW_KILL_AFTER") == f"config set {args[2]}":
@@ -798,6 +805,10 @@ class DryRun(unittest.TestCase):
                           f'{{"enabled":true,"home":"{agent}/home"}} --strict-json', out)
             self.assertIn(f"would run: {m.bin}/openclaw config set approvals.exec "
                           '{"enabled":true,"mode":"session","sessionFilter":[":marmot:"]} --strict-json', out)
+            self.assertIn(f"would run: {m.bin}/openclaw config set commands.ownerAllowFrom "
+                          '["marmot:owner-in-own-chat"] --strict-json --expect-current-absent', out)
+            self.assertIn(f"would run: {m.bin}/openclaw config set {Install.LEFT_OUT} "
+                          '["marmot"] --strict-json --expect-current-absent', out)
         self.assertIn("openclaw gateway restart", out)
         agent = m.data / "agents/hermes"
         out = m.run("hermes", *m.args("hermes", "--binary", str(m.core), "--dry-run")).stdout
@@ -1045,8 +1056,11 @@ class Install(unittest.TestCase):
     def test_an_openclaw_uninstall_that_failed_part_way_is_finished_by_a_run_again(self):
         """Each step of the uninstall made to fail in turn, a run again takes out the rest (#89, #92). The
         plugin's uninstall, which takes out the channel whose home marks the OpenClaw as this agent's, goes
-        last: once it went first, a failure after it left the approvals the install switched on."""
-        for step in ("config unset approvals.exec", "plugins uninstall"):
+        last: once it went first, a failure after it left the approvals the install switched on. The owner's id
+        may not stay without the plugin: it would then count for the person's other messengers (D-224)."""
+        for step in ("config get commands.ownerAllowFrom", "config get commands.allowFrom",
+                     "config unset commands.ownerAllowFrom", "config unset commands.allowFrom.marmot",
+                     "config unset commands.allowFrom", "config unset approvals.exec", "plugins uninstall"):
             with self.subTest(step=step):
                 m = Machine(self)
                 state = m.home / ".openclaw"
@@ -1056,9 +1070,11 @@ class Install(unittest.TestCase):
                 m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service"))
                 failed = m.run("openclaw", "--uninstall", env={"FAKE_OPENCLAW_FAIL": step}, check=False)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout)
+                self.assertTrue((state / "extensions/marmot").exists())
                 m.run("openclaw", "--uninstall")
                 config = json.loads((state / "openclaw.json").read_text())
                 self.assertEqual(config["channels"], mine["channels"])
+                self.assertEqual(config.get("commands", {}), {})
                 self.assertNotIn("exec", config.get("approvals", {}))
                 self.assertFalse((state / "extensions/marmot").exists())
                 self.assertFalse((m.data / "agents/openclaw/openclaw-approvals").exists())
@@ -1079,6 +1095,9 @@ class Install(unittest.TestCase):
         self.assertEqual(config["agents"], mine["agents"], "their agent's settings are theirs")
         self.assertEqual(config["approvals"]["exec"],
                          {"enabled": True, "mode": "session", "sessionFilter": [":marmot:"]})
+        self.assertEqual(config["commands"], self.OPENCLAW_COMMANDS)
+        self.assertEqual(self.left_out(config), ["marmot"])
+        self.assertIn("no longer makes the first person who pairs on another messenger its owner", out)
         self.assertEqual((state / "extensions/marmot/packed.tgz").read_text(), "a packed plugin\n")
         self.assertTrue(config["plugins"]["entries"]["marmot"]["enabled"])
         self.assertFalse([c for c in m.calls() if c.startswith("openclaw plugins enable")])
@@ -1089,12 +1108,112 @@ class Install(unittest.TestCase):
         self.assertEqual(json.loads(next((agent / "backups").glob("openclaw.json.*")).read_text()), mine)
         self.assertIn("openclaw gateway restart", out)
         self.assertEqual([u.name for u in m.units.iterdir()], ["marmot-agent-openclaw.service"])
-        # Uninstall: the plugin, its channel and the approvals the install switched on go.
-        m.run("openclaw", "--uninstall")
+        # Uninstall: the plugin, its channel, the owner's id and the approvals the install switched on go. What
+        # keeps the chats out of the memory stays, since OpenClaw still has them, and it says so.
+        out = m.run("openclaw", "--uninstall").stdout
         config = json.loads((state / "openclaw.json").read_text())
         self.assertEqual(config["channels"], mine["channels"])
+        self.assertEqual(config.get("commands", {}), {})
+        self.assertEqual(self.left_out(config), ["marmot"])
+        self.assertIn(self.LEFT_OUT, out)
         self.assertNotIn("exec", config.get("approvals", {}))
         self.assertFalse((state / "extensions/marmot").exists())
+
+    # What an install adds to an OpenClaw with no owner: the owner in their own chat, and everybody's commands (D-224).
+    OPENCLAW_COMMANDS = {"allowFrom": {"marmot": ["*"]}, "ownerAllowFrom": ["marmot:owner-in-own-chat"]}
+    # The messengers that OpenClaw's nightly sweep of the chats leaves out, to which it adds Marmot.
+    LEFT_OUT = "plugins.entries.memory-core.config.memoryPolicy.excludeSessions.channels"
+
+    @classmethod
+    def left_out(cls, config):
+        for key in cls.LEFT_OUT.split("."):
+            config = config.get(key, {})
+        return config or None
+
+    def test_the_openclaw_owner_id_is_our_plugins(self):
+        """OpenClaw takes for its owner whom the installer lists: the id the plugin gives, and no other."""
+        line = next(l for l in (ROOT / "install/openclaw.sh").read_text().splitlines() if l.startswith("OUR_OWNER="))
+        self.assertIn(f"export const OWNER = {line.split('=', 1)[1]};", (ROOT / "packages/openclaw/src/scope.ts").read_text())
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_keeps_whom_it_was_told_to_listen_to(self):
+        """Whom the person listed as an owner, and who may type commands, stay, in their order: an install
+        adds the owner's id once, and an uninstall takes only that out."""
+        for allow, then in (
+            ({"telegram": ["1"]}, {"telegram": ["1"], "marmot": ["*"]}),
+            ({"marmot": ["*"]}, {"marmot": ["*"]}),
+            # Listed one by one: the owner has another id in their own chat now.
+            ({"marmot": ["u-7", "u-4"]}, {"marmot": ["u-7", "u-4", "owner-in-own-chat"]}),
+            # A list for every messenger says it for Marmot too.
+            ({"*": ["1"]}, {"*": ["1"]}),
+            # Nobody may type one there, whoever else may.
+            ({"*": ["1"], "marmot": []}, {"*": ["1"], "marmot": []}),
+        ):
+            with self.subTest(allow=allow):
+                m = Machine(self)
+                config = m.home / ".openclaw/openclaw.json"
+                config.parent.mkdir()
+                mine = {"native": False, "ownerAllowFrom": ["telegram:1", 42], "allowFrom": allow}
+                memory = {"memoryPolicy": {"excludeSessions": {"channels": ["slack"], "chatTypes": ["direct"]}}}
+                config.write_text(json.dumps({"commands": mine, "plugins": {"entries": {"memory-core": {"config": memory}}}}))
+                args = m.args("openclaw", "--binary", str(m.core), "--no-service")
+                out = m.run("openclaw", *args).stdout
+                listed = {**mine, "ownerAllowFrom": ["telegram:1", 42, "marmot:owner-in-own-chat"], "allowFrom": then}
+                self.assertEqual(json.loads(config.read_text())["commands"], listed)
+                self.assertNotIn("who pairs on another messenger", out, "OpenClaw had an owner already")
+                m.run("openclaw", *args)
+                self.assertEqual(json.loads(config.read_text())["commands"], listed)
+                m.run("openclaw", "--uninstall")
+                self.assertEqual(json.loads(config.read_text())["commands"], mine)
+                memory["memoryPolicy"]["excludeSessions"]["channels"].append("marmot")
+                self.assertEqual(json.loads(config.read_text())["plugins"]["entries"]["memory-core"], {"config": memory})
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_lists_the_owner_once(self):
+        """An install from before D-224 lists the owner with its next run, also when a run that did so was put
+        back. After that the lists are the person's: an owner they took out stays out."""
+        m = Machine(self)
+        config = m.home / ".openclaw/openclaw.json"
+        args = m.args("openclaw", "--binary", str(m.core))
+        m.run("openclaw", *args)
+        before = json.loads(config.read_text())
+        del before["commands"], before["plugins"]["entries"]["memory-core"]
+        config.write_text(json.dumps(before))
+        (m.data / "agents/openclaw/openclaw-commands").unlink()
+        failed = m.run("openclaw", *args, env={"FAKE_FAIL": "systemctl --user restart"}, check=False)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertNotIn("commands", json.loads(config.read_text()))
+        self.assertIsNone(self.left_out(json.loads(config.read_text())))
+        m.run("openclaw", *args)
+        self.assertEqual(json.loads(config.read_text())["commands"], self.OPENCLAW_COMMANDS)
+        self.assertEqual(self.left_out(json.loads(config.read_text())), ["marmot"])
+        theirs = {"allowFrom": {"marmot": ["owner-in-own-chat"]}, "ownerAllowFrom": ["telegram:1"]}
+        config.write_text(json.dumps({**before, "commands": theirs}))
+        m.run("openclaw", *args)
+        self.assertEqual(json.loads(config.read_text())["commands"], theirs)
+        self.assertIsNone(self.left_out(json.loads(config.read_text())))
+        # They let nobody else type commands, and an uninstall does not let everybody.
+        m.run("openclaw", "--uninstall")
+        self.assertEqual(json.loads(config.read_text())["commands"], {**theirs, "allowFrom": {"marmot": []}})
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_a_list_openclaw_does_not_hand_over_is_not_taken_for_none(self):
+        """OpenClaw's command replaces a list whole, so one that could not be read would be lost. And where no
+        list says who may type commands, the install lets everybody."""
+        for path in ("commands.ownerAllowFrom", "commands.allowFrom", self.LEFT_OUT):
+            with self.subTest(path=path):
+                m = Machine(self)
+                config = m.home / ".openclaw/openclaw.json"
+                config.parent.mkdir()
+                mine = {"ownerAllowFrom": ["telegram:1"], "allowFrom": {"*": ["1"]}}
+                memory = {"config": {"memoryPolicy": {"excludeSessions": {"channels": ["slack"]}}}}
+                config.write_text(json.dumps({"commands": mine, "plugins": {"entries": {"memory-core": memory}}}))
+                failed = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service"),
+                               env={"FAKE_OPENCLAW_FAIL": f"config get {path}"}, check=False)
+                self.assertIn(f"could not read its setting {path}", failed.stderr)
+                after = json.loads(config.read_text())
+                self.assertEqual(after["commands"], mine)
+                self.assertEqual(self.left_out(after), ["slack"])
 
     @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
     def test_openclaw_keeps_the_approvals_it_was_given(self):
@@ -2333,9 +2452,14 @@ class Interrupted(unittest.TestCase):
                 return f"our plugin, with its channel {channel}"
             return "neither plugin"
 
+        def done(m: Machine, made):
+            config = json.loads((m.home / ".openclaw/openclaw.json").read_text())
+            lists = config.get("commands"), Install.left_out(config)
+            return [] if lists == (Install.OPENCLAW_COMMANDS, ["marmot"]) else [f"OpenClaw's lists are {lists}"]
+
         # OpenClaw refuses settings in the channel that the plugin installed does not take, so the old
         # plugin's channel comes out before ours goes in, and ours is set only once ours is in.
-        self.every_step("openclaw", make, state, lambda m, made: [], fail={"FAKE_OPENCLAW_FAIL": "plugins install"},
+        self.every_step("openclaw", make, state, done, fail={"FAKE_OPENCLAW_FAIL": "plugins install"},
                         windows=("the old plugin, with its channel None", "our plugin, with its channel None"))
 
 
