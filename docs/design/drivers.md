@@ -29,7 +29,7 @@ are provisional. That Hermes and OpenClaw are channel plugins, with a narrower c
 ([D-113](../decisions.md#d-113-hermes-and-openclaw-are-channel-plugins-with-a-narrower-contract-than-a-driver)),
 and so is the contract itself, in [channel plugins](#channel-plugins), as written
 ([D-118](../decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)), except the socket's chat
-section, which is not designed. What becomes of a text that OpenClaw sends and that is not a reply is provisional
+section, which is not designed. What becomes of a text that OpenClaw sends and that is not a reply is decided
 ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)). That an
 agent on Hermes or OpenClaw looks up its other chats only in the owner's own two-person chat is decided
 ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).

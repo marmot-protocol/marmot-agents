@@ -5381,9 +5381,9 @@ their turn, and what a Stop does, are the builder's choices.
 
 ## D-219 What OpenClaw sends without being asked reaches the chat, outside any turn
 
-Provisional, 2026-12-25, recommended by the builder for the project owner's review. Replaces one sentence of
-[D-118](#d-118-the-channel-plugin-contract-is-accepted-as-written), that OpenClaw's message tool is offered no
-actions.
+Decided 2026-12-25. The builder recommended it, and the project owner accepted it on 2026-12-26, as built. Replaces one
+sentence of [D-118](#d-118-the-channel-plugin-contract-is-accepted-as-written), that OpenClaw's message tool is offered
+no actions.
 
 **Decision.** OpenClaw also sends a chat what is not a reply, through the channel's own send calls. The plugin turns
 each such text into a `message` item of the agent.
@@ -5604,7 +5604,7 @@ one session finds that each Marmot chat starts a new session with the update.
 
 Decided 2026-12-25. The project owner decided the rule. The builder chose which tools and commands it covers, and how
 the plugins learn whose chat it is. What it says of other messengers is how the builder read D-042, and what it says of
-OpenClaw's setting for groups is how the builder read D-092. Both are provisional.
+OpenClaw's setting for groups is how the builder read D-092. The project owner accepted both on 2026-12-26.
 
 ## D-223 A canary failure that may be random is run again in the same run
 
@@ -5764,4 +5764,4 @@ made a job.
 Decided 2026-12-25. The project owner decided that the owner counts as OpenClaw's owner in their own chat, and nowhere
 else. The builder chose the rest, such as who may type commands, that the installer lists the id only once, that the
 memory leaves Marmot out, what a job from a Marmot chat may do, that only the answer to the owner and a job have these
-rights, and that an active goal takes them from the answer. That is provisional.
+rights, and that an active goal takes them from the answer. The project owner accepted that on 2026-12-26.
