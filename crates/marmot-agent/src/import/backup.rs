@@ -8,8 +8,8 @@
 //! Nothing half done is ever under a final name: the copy is made in a private folder beside the
 //! home, put on disk, checked, and only then renamed into place, never over anything already
 //! there; where the file system cannot rename without the risk of replacing, a file is put in
-//! place by a link that is made only where nothing is, and a folder is not put in place at all.
-//! The settings file is published the same way.
+//! place by a link that is made only where nothing is, and a folder by a plain rename, which
+//! replaces nothing but an empty folder. The settings file is published the same way.
 //!
 //! What can be known to stand in the way of either is asked first, with the old agent still
 //! running ([`can_take`], [`can_make`]).
@@ -241,11 +241,12 @@ fn rename_new(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
     ))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
         match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
             Ok(()) => Ok(()),
-            // A file system, or a system, that cannot refuse to replace.
-            Err(e) if e == rustix::io::Errno::INVAL || e == rustix::io::Errno::NOSYS => {
-                put_in_place_without_rename(from, to, folder)
+            // A file system, or a system, that cannot refuse to replace. A Mac says NOTSUP.
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP].contains(&e) => {
+                rename_new_fallback(from, to, folder)
             }
             Err(e) => Err(e.into()),
         }
@@ -257,19 +258,16 @@ fn rename_new(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
         target_os = "redox"
     )))]
     {
-        put_in_place_without_rename(from, to, folder)
+        rename_new_fallback(from, to, folder)
     }
 }
 
 /// Where renaming cannot refuse to replace: looking first and then renaming would replace what
-/// appeared in between, so a file is put in place by a link, which is made only where nothing
-/// is, and a folder is not put in place at all.
-fn put_in_place_without_rename(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
+/// appeared in between. For a folder that can only be an empty folder, so it is renamed all the
+/// same. A file is put in place by a link, which is made only where nothing is.
+fn rename_new_fallback(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
     if folder {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this file system cannot rename a folder without the risk of replacing another",
-        ));
+        return fs::rename(from, to);
     }
     fs::hard_link(from, to)?;
     // In place already; a partial name left behind is only untidy.
@@ -584,27 +582,37 @@ mod tests {
         assert_eq!(left.len(), 1, "no partial file is left");
     }
 
-    /// Where renaming cannot refuse to replace, nothing already there is replaced: a file goes
-    /// in by a link, which fails on anything there, and a folder does not go in at all.
+    /// Where renaming cannot refuse to replace, nothing already there is lost: a file goes in by a
+    /// link, which fails on anything there, and a folder by a rename, which fails on anything but
+    /// an empty folder.
     #[test]
     fn without_a_safe_rename_nothing_is_replaced() {
         let root = tempfile::tempdir().unwrap();
         let (from, to) = (root.path().join("partial"), root.path().join("final"));
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"there first").unwrap();
-        let err = put_in_place_without_rename(&from, &to, false).unwrap_err();
+        let err = rename_new_fallback(&from, &to, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&to).unwrap(), b"there first");
         fs::remove_file(&to).unwrap();
-        put_in_place_without_rename(&from, &to, false).unwrap();
+        rename_new_fallback(&from, &to, false).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
 
         let (from, to) = (root.path().join("dir.partial"), root.path().join("dir"));
         fs::create_dir(&from).unwrap();
-        let err = put_in_place_without_rename(&from, &to, true).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        assert!(!to.exists());
+        fs::write(from.join("file"), b"new").unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(to.join("file"), b"there first").unwrap();
+        let err = rename_new_fallback(&from, &to, true).unwrap_err();
+        // File systems differ in which of the two they say.
+        use io::ErrorKind::{AlreadyExists, DirectoryNotEmpty};
+        assert!(matches!(err.kind(), AlreadyExists | DirectoryNotEmpty));
+        assert_eq!(fs::read(to.join("file")).unwrap(), b"there first");
+        fs::remove_dir_all(&to).unwrap();
+        rename_new_fallback(&from, &to, true).unwrap();
+        assert_eq!(fs::read(to.join("file")).unwrap(), b"new");
+        assert!(!from.exists());
     }
 
     /// A bare file name is in the working folder, which is what is put on disk after it.
