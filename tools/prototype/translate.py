@@ -2509,6 +2509,8 @@ class OpenClaw(Translator):
         "elevatedLevel": ("elevated", "Elevated", True), "permissionMode": ("permission_mode", "Permission mode", True),
         "execHost": ("exec_host", "Exec host", True), "execNode": ("exec_node", "Exec node", True),
     }
+    # Why OpenClaw calls its hook session_end when the conversation goes on.
+    GOES_ON = ("compaction", "shutdown", "restart")
     HOOKS_NOT_SENT = {
         "session_start": "a session started, which the next run also says",
         "before_reset": "the conversation that is about to be dropped",
@@ -2545,7 +2547,6 @@ class OpenClaw(Translator):
         self.command_list: list[dict] = []  # OpenClaw's command list, if the plugin asked
         self.asked_key = None  # the session key the plugin last asked about
         self.last_run = None  # the text of the message last handed to inbound.run, until that call returns
-        self.reset_by_hook = False
 
     def feed(self, rec):
         m, via, out = rec["msg"], rec.get("via"), rec["dir"] == "out"
@@ -2740,10 +2741,10 @@ class OpenClaw(Translator):
         """Typed hooks a plugin may register beside its channel. None is called unless it does."""
         hook, event = m.get("hook"), m.get("event") or {}
         if hook == "session_end":
-            if event.get("reason") in ("new", "reset"):
-                self.reset_by_hook = True
-                return self.session_replaced(event.get("sessionKey"), f"{hook} [{event.get('reason')}]", m)
-            return self.skip(f"plugin hook session_end [{event.get('reason')}]: the gateway stopped, and the session is kept")
+            reason, key, after = event.get("reason"), event.get("sessionKey"), event.get("nextSessionKey")
+            if reason in self.GOES_ON or (after and after != key):
+                return self.skip(f"plugin hook session_end [{reason}]: the session goes on")
+            return self.session_replaced(key, f"{hook} [{reason}]", m)
         if hook in self.HOOKS_NOT_SENT:
             return self.skip(f"plugin hook {hook}: {self.HOOKS_NOT_SENT[hook]}")
         self.unknown(f"plugin hook {hook}")
@@ -3061,15 +3062,10 @@ class OpenClaw(Translator):
         answers, so it is taken as the answer to the oldest one still waiting."""
         command = self.commands.pop(0).split()[0]
         if command != "/stop":
-            body, title = {"kind": "command_output"}, "Command output"
-            if command in ("/new", "/reset") and (p[0] or {}).get("isStatusNotice"):
-                # The session was started afresh. Without the plugin hook this reply is the only sign.
-                title = "New session"
-                if not self.reset_by_hook:
-                    self.session_replaced(self.route_key, f"{method} [final, isStatusNotice, reply to {command}]", p)
-                self.reset_by_hook = False
-            self.emit(f"notice:{self.seq + 1}", "notice", "done", title, text,
-                      body, f"{method} [final, reply to {command}]", p)
+            # The session's end is no part of the reply: the hook session_end says so, if there was one to end.
+            new = command in ("/new", "/reset") and (p[0] or {}).get("isStatusNotice")
+            self.emit(f"notice:{self.seq + 1}", "notice", "done", "New session" if new else "Command output", text,
+                      {"kind": "command_output"}, f"{method} [final, reply to {command}]", p)
             return
         self.emit(f"notice:{self.seq + 1}", "notice", "done", "Stopped", text, {"kind": "command_output"},
                   f"{method} [final, reply to {command}]", p)

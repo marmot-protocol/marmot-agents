@@ -91,7 +91,9 @@ Registered and never called: `onAgentRunStart`, `onFollowupQueueDisposition`, `o
 `onError` and `onSkip`, the three typing callbacks, `message.send.text`, `message.send.media`, the heartbeat
 typing calls, the pairing notice and the security lookups. OpenClaw does call `message.send.text` and
 `message.send.media`, only in no recorded scenario: see
-[What OpenClaw sends that is not a reply](#what-openclaw-sends-that-is-not-a-reply).
+[What OpenClaw sends that is not a reply](#what-openclaw-sends-that-is-not-a-reply). The same goes for
+`onQueuedFollowupAdmitted` and `onQueuedFollowupSettled`: see
+[a turn that no message started](#a-turn-that-no-message-started).
 
 ## Replies arrive through one callback, in three kinds
 
@@ -112,7 +114,7 @@ The payload is an object, not a string. Fields seen:
 | Field | Seen on |
 | --- | --- |
 | `text` | Every delivery |
-| `isError` | The two model errors |
+| `isError` | The two model errors. In a later trial also a [thinking level that the model does not have](#other-settings) |
 | `presentation` | The two questions and the `/status` output: blocks of text, buttons and a table |
 | `presentationTextMode` | With `presentation`; the value was `fallback`, meaning `text` holds the same content as plain text |
 | `channelData` | The two questions: the question id and the option values |
@@ -326,6 +328,19 @@ succeeded. The rejection arrived like any failed tool.
 
 There is no separate control interface. A control is a message whose text starts with a slash, from a sender
 OpenClaw has judged may use commands.
+
+**A turn can also be stopped from outside the chat**: with `chat.abort`, `sessions.reset` or `sessions.delete` of the
+gateway's own protocol, which OpenClaw's own app and `openclaw gateway call` use. Tried on 2026-12-26 in release
+2026.11.5, with an agent that was at work. The plugin is told nothing but that it is over: `inbound.run` returns with
+`dispatched: true` and every count at 0, with no notice and no `onAgentRunTerminalOutcome` before it. In
+[a turn that no message started](#a-turn-that-no-message-started) `onQueuedFollowupSettled` comes instead. After a reset
+`session_end` followed 0.1 to 0.3 seconds later, and after a deletion 1.3 to 1.7 seconds later. After `chat.abort` it did
+not come, since the conversation goes on. So the plugin closes a turn that is still open when its run is over, as
+interrupted. Only when a `/stop` waits for its answer does it leave that to the answer, which came 0.03 to 0.04 seconds
+after the stopped run was over.
+
+A plain `stop` does the same as `/stop`, with the same answer in the same order. The plugin takes that answer for one to a
+message, so the chat shows it after the interrupted turn, in a turn of its own.
 
 The commands for a new session and for settings were recorded on 2026-11-18. See
 [Controls and sessions](#controls-and-sessions).
@@ -757,6 +772,31 @@ message that the agent got in the chat was the owner's, alone with it.
   At `/restart` it let the running turn end first. After a hard restart the plugin knows no run from before, so a turn
   that is taken up reaches its own chat alone.
 
+### A turn that no message started
+
+Tried on 2026-12-26 in release 2026.11.5 with goals (`/goal`). OpenClaw starts each further turn towards a goal by itself,
+with the callbacks of a message that is answered already. The plugin is handed, in this order:
+
+```text
+onQueuedFollowupAdmitted    OpenClaw has taken the turn up
+onModelSelected
+onPreparedAgentRunStart     the run, and what it does, as in any turn
+onAgentRunTerminalOutcome   completed or failed
+message.send.text           the agent's words, 0.01 to 0.09 s later. The call names the session, and no run
+onQueuedFollowupSettled     OpenClaw is through with the turn
+```
+
+- **The words come after the outcome**, so the outcome is not yet the end of the turn. In an answer to a message they
+  come before it, through `deliver`.
+- **`onQueuedFollowupSettled` came for each of 74 turns** that OpenClaw had taken up. The published type says the same,
+  "including failed attempts". A turn that said nothing has no text. A failed one has `failed`, and then the error as
+  plain text. One that was cancelled has no outcome. After `/goal clear` OpenClaw took one more up, and settled it at
+  once.
+- **A person's message that waits starts its run only after that call.**
+
+So the plugin ends such a turn at `onQueuedFollowupSettled`, with the outcome that came before it, and what the agent says
+in between is shown in the turn.
+
 ### Scheduled jobs and standing intents
 
 Tried on 2026-12-26 in release 2026.11.5, but for what is marked as read. From a group the plugin refuses `automations`
@@ -1163,7 +1203,8 @@ just started`. `/status` showed the session's duration starting again.
 
 So a channel plugin that does nothing extra is told of a new session by one reply, and a plugin that wants
 more has to register hooks or read the stored entry. **A connector cannot use the session id to tell one
-session from the next.** It has to count resets itself.
+session from the next.** It has to count resets itself. The plugin registers `session_end`
+([what ends a session](#what-ends-a-session)).
 
 `before_reset` handed over the old conversation although the plugin had not been granted access to
 conversations: in the same recording `session_end` reported the ended transcript as `available: false,
@@ -1173,6 +1214,33 @@ reason: conversation-access-required`. That is outside this section's subject an
 marked `isStatusNotice`. The hooks fired with `reason: "reset"`. The key and the id stayed, and the agent no
 longer knew the code word. OpenClaw's documentation describes `/new` as archiving the session and `/reset` as
 resetting it in place. In a group chat these two recordings show no difference a plugin can see.
+
+### What ends a session
+
+Tried on 2026-12-26 in release 2026.11.5, on a real gateway with a scripted model and the plugin's hook `session_end`.
+OpenClaw documents the hook and its reasons for plugins (`docs/plugins/hooks/reference.md`, "Sessions and compaction").
+It needs no permission.
+
+| What happened | `reason` | The conversation |
+| --- | --- | --- |
+| `/new`, `/new <text>`, `/new <model>`, the app's New session, for which the plugin types `/new`, and a word that `session.resetTriggers` names, alone or with text | `new` | A new one |
+| `/reset`, `/reset <text>`, and `sessions.reset` of the gateway's protocol | `reset` | A new one |
+| `sessions.delete` of the gateway's protocol | `deleted`, with no next id | A new one, with a new session id |
+| A message after a longer pause than `session.reset` allows, also when it is `/status` | `idle` | A new one |
+| `sessions.create` with the chat's session as its parent, and with `emitCommandHooks` | `new`, with a `nextSessionKey` that names another session | It goes on |
+| `/compact`, `/reset soft`, a restart of the gateway, a restart of the core | The hook was not called | It goes on |
+| `/new` as the first message of a chat | The hook was not called. The reply came as always | There was none before |
+
+- **It comes before anything of the new session.** For a command the hook was called within 0.15 seconds of
+  `inbound.run`, before the reply or the run.
+- **It names the session by its key.** The key and the id stay the same but for a deletion, so `nextSessionId` was the
+  same id again.
+- **The other reasons were read, not seen.** `daily` is a new session as after a pause. After both, OpenClaw hands up to
+  six of the last messages on to the new session. After `compaction`, `shutdown` and `restart` the conversation goes on.
+  `unknown` and no reason at all come from places in the code that do replace the session.
+
+So the plugin takes every call for the end of a session, but for those three reasons and for a `nextSessionKey` that
+names another session ([D-235](../decisions.md#d-235-the-chat-shows-a-new-openclaw-session-whoever-started-it)).
 
 ### What a new session drops
 
@@ -1221,11 +1289,10 @@ agreed in 570, on whether a text starts a new session and on whether it is a Sto
   in front, such as `[note] stop`, is held back like any other message.
 
 **OpenClaw announces a new session only when nothing follows the command.** `/NEW`, `/new:` and `@Pip /new`, where `pip`
-is set as the agent's name, are each answered with `✅ New session started.` The plugin tells its translator that the
-message starts a new session, so the chat shows one after each of them. With more text, as in `/New: <text>`, OpenClaw
-answers the text in the new session and does not say that there is one. The chat then still shows the old session. All
-this was tried on the same day. In the code the same goes for every word but `/new` and `/reset` that the settings name
-(`maybeHandleResetCommand` in `src/auto-reply/reply/commands-reset.ts`, read and not tried).
+is set as the agent's name, are each answered with `✅ New session started.` With more text, as in `/New: <text>`,
+OpenClaw answers the text in the new session and does not say that there is one. The same goes for every word but `/new`
+and `/reset` that the settings name, also alone (`maybeHandleResetCommand` in `src/auto-reply/reply/commands-reset.ts`).
+All this was tried on the same day. So the plugin goes by [the hook](#what-ends-a-session), and not by this reply.
 
 ### Changing the model
 
@@ -1250,6 +1317,16 @@ In `settings` Alice sent `/think high`, `/verbose off` and `/reasoning off`, and
 Each was answered in text. The stored entry then held `thinkingLevel: "high"`, `verboseLevel: "off"` and
 `reasoningLevel: "off"`, and the next run's `onModelSelected` said `thinkLevel: "high"`. `/think nonsense` was
 refused in text, with the accepted values.
+
+Tried on 2026-12-26 in the same release, with two models:
+
+- **Each model has thinking levels of its own.** One that the configuration marks with `reasoning: true` took `off`,
+  `minimal`, `low`, `medium` and `high`, and one marked with `false` only `off`. Both took `ultra` as well: OpenClaw adds
+  it where the agent runs in OpenClaw itself or in Claude's command-line program (read).
+- **A level that the model does not have is refused as an error**, a `final` delivery with `isError: true`: `Thinking
+  level "high" is not supported for <model>. Use one of: off, ultra.` The refusal of `/think nonsense` has no such mark.
+- **After a switch to a model without the level that is set** the stored entry keeps the level. The next run goes on with
+  one that the model has, and `onModelSelected` names it.
 
 Before any of these are set, the stored entry has no such fields: a setting that is at its default is absent,
 not listed with its default value. `onModelSelected` does give the thinking level in force. For verbose
@@ -1429,7 +1506,7 @@ is there for a plugin that asks, through the plugin SDK. `control_catalog` recor
 | Wanted | Call | What came back |
 | --- | --- | --- |
 | The commands | `listChatCommands()`, from `openclaw/plugin-sdk/native-command-registry` | 51 commands. Each has a key, its typed names, a description, a category, a tier, and its arguments |
-| The values a setting accepts | The same call. An argument lists its `choices`. Where they depend on the model, `resolveCommandArgChoices` gives them | `think`: default, off, minimal, low, medium, high. `verbose`: on, off, full. `reasoning`: on, off, stream. `elevated`: on, off, ask, full. `exec`: the values of `host`, `security` and `ask` |
+| The values a setting accepts | The same call. An argument lists its `choices`. Where they depend on the model, `resolveCommandArgChoices` gives them for the model that it is handed | `think`: default, off, minimal, low, medium, high. `verbose`: on, off, full. `reasoning`: on, off, stream. `elevated`: on, off, ask, full. `exec`: the values of `host`, `security` and `ask` |
 | The models | `buildModelsProviderData(cfg, agentId)`, from `openclaw/plugin-sdk/models-provider-runtime` | The models by provider, and the default |
 | A session's settings | `getSessionEntryAsync({agentId, sessionKey})`, from `openclaw/plugin-sdk/session-store-runtime` | The stored entry: the session id, and each setting someone has changed |
 | That a session was replaced | The hooks `session_end`, `session_start` and `before_reset`, registered with `api.on(…)` | See [A new session](#a-new-session) |
@@ -1439,8 +1516,12 @@ Three limits on this:
 - **The command list does not say what a command may do.** Nothing in an entry marks `/exec` or `/elevated`
   as changing permissions, or `/config` as owner-only. The tier (`essential`, `standard`, `power`) is about
   what to show first.
-- **The accepted values and the text disagreed once.** For the thinking level the call returned six values.
-  The reply to `/think` named seven, with `ultra`.
+- **The accepted values are only as right as the question.** The recorder asked for the thinking levels of the model in
+  the configuration, and got six values. The reply to `/think` named seven, with `ultra`. OpenClaw's own menu for
+  Telegram also says which session it is for, what runs the agent there (`resolveEffectiveAgentRuntime`) and which models
+  there are (`loadPreparedModelCatalog`), and takes the model that the session uses (`resolveSessionModelRef`). All of
+  them are in the plugin SDK. Since 2026-12-26 the plugin asks the same way, and got the values that `/think` names, for
+  both models and after each switch.
 - **The stored entry holds changes, not the state.** See [Other settings](#other-settings).
 
 `/status` is the one reply that carries structure beside its text: a `presentation` with a table of rows such
@@ -1475,7 +1556,7 @@ What changed in the rules:
   the commands, from the command list. The models, from the model list.
 - **A replaced session ends one item and starts another.** The prototype names an OpenClaw session by its
   session key, as before, and adds a count: the second session under a key is `…:family#2`. It does so on
-  `session_end` when the hook is registered, and otherwise on the reply marked `isStatusNotice`.
+  `session_end`, and since 2026-12-26 on nothing else ([what ends a session](#what-ends-a-session)).
 - **A directive in front of a message is a notice** of kind `directive`. The prototype still matches none of
   OpenClaw's wording.
 - **A typed command is counted as the control it asks for, whether or not OpenClaw accepted it.** Only the
@@ -1585,3 +1666,12 @@ Since 2026-12-26, for
 | How OpenClaw reads a message that starts a new session. The setting that names the words is documented | From when on the plugin holds back what is sent | The move-over test, for `/new`. Nothing for the rest: OpenClaw then drops what follows such a message, and the chat is told |
 | That OpenClaw has dropped what waits by the time the run of that message ends | When the plugin hands on what it held | The move-over test: what was sent after `/new` is not answered |
 | That a run was dropped when it ends without `deliver`, `onPreparedAgentRunStart`, `onAgentRunTerminalOutcome` and `deferredToActiveRun`. All four are published, and that this means so is not | Telling the chat of a lost message | The move-over test: the chat is not told of a message that a Stop dropped |
+
+Since 2026-12-26, for [D-235](../decisions.md#d-235-the-chat-shows-a-new-openclaw-session-whoever-started-it) and what
+came with it, also:
+
+| What | Read for | What fails when it changes |
+| --- | --- | --- |
+| That `session_end` comes before anything of the new session, and while the run of the command that starts one goes on. The hook and its reasons are documented | When the chat shows the new session, and that the app's New session is done | The move-over test, for `/new` alone and with a message. Nothing for the other ways to end a session |
+| That `inbound.run` returns with no `onAgentRunTerminalOutcome` before it when a run was cancelled | Closing a turn that somebody stopped from outside the chat | Nothing: the turn stays open, and the next answer shows in it |
+| That the agent's words in [a turn that no message started](#a-turn-that-no-message-started) come between its outcome and `onQueuedFollowupSettled`. The two calls around the turn are in the published type | Showing the words in their turn | The move-over test: the words are outside the turn |

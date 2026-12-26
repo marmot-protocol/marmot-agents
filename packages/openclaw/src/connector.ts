@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 
 import { OPERATOR_SESSION, origin, OWNER } from "./scope.ts";
 import type { AgentEvent, Line } from "./translate.ts";
-import { chatOf, Translator } from "./translate.ts";
+import { chatOf, endsSession, Translator } from "./translate.ts";
 import { Refusal, type Capabilities } from "./socket.ts";
 
 type Json = Record<string, unknown>;
@@ -81,8 +81,8 @@ export interface Port {
   startsSession(text: string, agentId: string): boolean;
   /** Whether OpenClaw takes a message to an agent as a Stop. */
   stops(text: string, agentId: string): boolean;
-  /** OpenClaw's typed commands, with the choices each one offers. */
-  commands(): Promise<unknown>;
+  /** OpenClaw's typed commands, with the choices each one offers in a session. */
+  commands(session: { agentId: unknown; sessionKey: unknown }): Promise<unknown>;
   /** The models an agent may use, and its default. */
   models(agentId: string): Promise<unknown>;
 }
@@ -295,7 +295,7 @@ interface Inbound {
   /** Where to note the run that answers the message, if it is the owner's in their own two-person chat. */
   owners?: Chat["owners"];
   after?: () => void;
-  /** Where the run's notices are kept, instead of being sent, until `after` sends them. */
+  /** Where the run's notices and errors are kept, instead of being sent, until `after` sends them. */
   hold?: AgentEvent[];
 }
 
@@ -324,10 +324,12 @@ class Chat {
   route: Json | null = null;
   /** The command and model lists have been asked for. */
   catalogued = false;
+  /** The model of the last run, as OpenClaw named it, until a command may have changed it. */
+  model = "";
   /** Runs of `inbound.run` still going, but for a command whose time was up (`holdFor`). */
   readonly runs = new Set<Promise<unknown>>();
-  /** The run of the command that starts a new session here. What is typed meanwhile is held back. */
-  starting: Promise<unknown> | null = null;
+  /** The command that starts a new session here, and its run. What is typed meanwhile is held back. */
+  starting: { message: string; run: Promise<unknown> } | null = null;
   /** What is held back, oldest first: each hands one message on. */
   readonly held: (() => Promise<void>)[] = [];
   /** What was held back is being handed on. */
@@ -422,6 +424,27 @@ export class Connector {
   }
 
   /**
+   * OpenClaw calls its hook `session_end`, for any session it keeps. Each chat in that session goes on in a new one. If no
+   * chat in it has been heard from on this connection, it only counts: the core has closed the old session's item.
+   */
+  sessionEnded(event: unknown, context: unknown): void {
+    const key = text(object(event)["sessionKey"]);
+    const msg = { hook: "session_end", event: jsonable(event), ctx: jsonable(context) };
+    const chats = [...this.chats.values()].filter((chat) => chat.route?.["sessionKey"] === key);
+    for (const chat of chats) {
+      // A command that is starting a new session in the chat is what ended this one.
+      this.feed(chat, { dir: "in", via: "plugin_hook", msg, ...(chat.starting !== null && { run: chat.starting.message }) });
+    }
+    const count = this.generations.get(key);
+    if (chats.length === 0 && count !== undefined && endsSession(event)) this.counted(key, count + 1);
+  }
+
+  private counted(key: string, count: number): void {
+    this.generations.set(key, count);
+    this.options.saveGenerations?.([...this.generations]);
+  }
+
+  /**
    * The connection to the core has closed, and the core has ended every turn on it. Cancels the runs
    * this connection started, lets no request still being served start one, and resolves once every
    * request and run is over: a run of a later connection must not share OpenClaw's session with one of
@@ -509,11 +532,14 @@ export class Connector {
     const peer = { kind, id: chat.id } as const;
     const route = await this.call(chat, "routing.resolveAgentRoute", { channel, accountId, peer }, () => port.route(peer));
     chat.route = route;
+    // From now on the end of this session counts, also before the chat is heard from on a later connection.
+    const key = text(route["sessionKey"]);
+    if (!this.generations.has(key)) this.counted(key, 1);
     if (!chat.catalogued) {
       // The session item lists the commands and the models (D-029), as the recorder asks for them.
       chat.catalogued = true;
       const agentId = text(route["agentId"]) || "main";
-      await this.call(chat, "native-command-registry.listChatCommands", {}, () => port.commands()).catch(() => undefined);
+      await this.commands(chat);
       await this.call(chat, "models-provider-runtime.buildModelsProviderData", { agentId }, () => port.models(agentId)).catch(() => undefined);
     }
     const controlCommand = port.hasControlCommand(m.text);
@@ -642,6 +668,13 @@ export class Connector {
       const entry = port.sessionEntry({ agentId: route["agentId"], sessionKey: route["sessionKey"] });
       m.owners.set(answer, entry.then((of) => object(object(of)["goal"])["status"] !== "active", () => false));
     });
+    // The levels to think at are the model's, and a message may switch it, as may somebody in OpenClaw's own app.
+    replyOptions["onModelSelected"] = tap("onModelSelected", (selected) => {
+      const { provider, model } = object(selected);
+      if (chat.model === `${provider}/${model}`) return;
+      chat.model = `${provider}/${model}`;
+      void this.commands(chat);
+    });
     replyOptions["onTypingController"] = (typing: unknown) =>
       this.feed(chat, { dir: "in", via: "hook", msg: { method: "onTypingController", params: { methods: Object.keys(object(typing)) } } }, from);
     const dispatcherOptions: Json = {
@@ -695,22 +728,20 @@ export class Connector {
         const msg = { method: "inbound.run", result: jsonable({ admission: r["admission"], dispatched: r["dispatched"], dispatchResult: r["dispatchResult"] }) };
         // OpenClaw takes a typed approval without a word. Nor is a message lost that it put into the turn that runs.
         const taken = answered || m.vouch !== null || object(r["dispatchResult"])["deferredToActiveRun"] !== undefined;
-        this.ran(m, () => {
+        this.ran(chat, m, () => {
           this.feed(chat, { dir: "in", via: "call", msg, run }, from, hold);
           if (!taken) this.lost(chat, m);
         });
       },
       () => {
         this.warn("OpenClaw's run of a message failed");
-        this.ran(m, () => {
+        this.ran(chat, m, () => {
           this.feed(chat, { dir: "in", via: "call", msg: { method: "inbound.run", error: { _error: "Error" } }, run }, from, hold);
           if (!answered) this.lost(chat, m);
-          // Nothing more will come for a turn this run held, unless another run in the chat holds it.
-          if (chat.runs.size === 0 && chat.translator.currentTurn !== null) this.dispatch(chat, chat.translator.stopped("the run failed"));
         });
       },
     );
-    if (starts) this.holdFor(chat, running);
+    if (starts) this.holdFor(chat, m.messageId, running);
   }
 
   /**
@@ -718,12 +749,12 @@ export class Connector {
    * waits when it starts one, and does not say so (D-229). The command itself waits for the turns before it, however
    * long they take. So its time counts only while nothing else runs in the chat.
    */
-  private holdFor(chat: Chat, running: Promise<unknown>): void {
+  private holdFor(chat: Chat, message: string, running: Promise<unknown>): void {
     const over = () => {
       clearInterval(timer);
       // One whose time is up may never end, and holds up no later one.
       chat.runs.delete(running);
-      if (chat.starting !== running) return;
+      if (chat.starting?.run !== running) return;
       chat.starting = null;
       void this.release(chat);
     };
@@ -733,7 +764,7 @@ export class Connector {
       if (seconds === PATIENCE) over();
     }, 1000);
     timer.unref();
-    chat.starting = running;
+    chat.starting = { message, run: running };
     void running.then(over, over);
   }
 
@@ -750,10 +781,12 @@ export class Connector {
     if (m.prompt) this.dispatch(chat, chat.translator.lost(m.messageId));
   }
 
-  private ran(m: { vouch: string | null; after?: () => void }, then: () => void): void {
+  private ran(chat: Chat, m: Inbound, then: () => void): void {
     if (m.vouch) this.vouch(m.vouch, -1);
     then();
-    m.after?.();
+    if (m.after !== undefined) m.after();
+    // A command may have switched the model, or set something else that the session item shows.
+    else if (this.options.port.hasControlCommand(m.text)) void this.reread(chat);
   }
 
   /** Calls OpenClaw, writing down the call and what it returned. */
@@ -955,8 +988,10 @@ export class Connector {
         return now === value || (setting === "model" && now.endsWith(`/${value}`));
       },
     };
-    await this.readEntry(chat, settle);
-    settle.test = (e) => e.type === "notice";
+    // What OpenClaw refused changed nothing, though the entry may hold that value from before.
+    const refused = held.some((e) => e.type === "error");
+    await this.reread(chat, refused ? null : settle);
+    settle.test = (e) => e.type === "notice" || e.type === "error";
     this.dispatch(chat, held, null, null, settle);
     if (!settle.done) {
       const body = { kind: "command_output" };
@@ -964,10 +999,20 @@ export class Connector {
     }
   }
 
-  /** Reads a chat's stored session entry, as the recorder's `sdk` step does. */
-  private async readEntry(chat: Chat, settle: Settle | null = null): Promise<void> {
+  /** Asks OpenClaw for its commands, with the choices that each one offers in the chat's session (D-029). */
+  private async commands(chat: Chat): Promise<void> {
+    const { agentId, sessionKey } = chat.route!;
+    const list = () => this.options.port.commands({ agentId, sessionKey });
+    await this.call(chat, "native-command-registry.listChatCommands", {}, list).catch(() => undefined);
+  }
+
+  /** Reads what a command may have changed: the choices, and the session's stored entry, as the recorder's `sdk` step does. */
+  private async reread(chat: Chat, settle: Settle | null = null): Promise<void> {
     const route = chat.route;
     if (route === null) return;
+    // The next run asks again, whatever its model: somebody may switch back before it, in OpenClaw's own app.
+    chat.model = "";
+    await this.commands(chat);
     const params = { agentId: route["agentId"], sessionKey: route["sessionKey"] };
     const method = "session-store-runtime.getSessionEntryAsync";
     this.feed(chat, { dir: "out", via: "call", msg: { method, params } });
@@ -1004,7 +1049,7 @@ export class Connector {
 
   /**
    * Feeds one line to a chat's translator. `from` is the person's message whose run made it; `hold`
-   * keeps the notices it makes, and `settle` names a request the first fitting event settles. Gives back
+   * keeps the notices and errors it makes, and `settle` names a request the first fitting event settles. Gives back
    * whether the core could be sent every event the line made.
    */
   private feed(chat: Chat, line: Line, from: string | null = null, hold: AgentEvent[] | null = null, settle: Settle | null = null): boolean {
@@ -1031,7 +1076,8 @@ export class Connector {
     if (this.closed) return false;
     let sent = true;
     for (const event of events) {
-      if (hold !== null && event.type === "notice") {
+      const answer = event.type === "notice" || event.type === "error";
+      if (hold !== null && answer) {
         hold.push(event);
         continue;
       }
@@ -1052,7 +1098,7 @@ export class Connector {
       const open = event.state === "running" || event.state === "waiting";
       if (event.type === "turn" && !open) take(chat.byTurn, event.turn);
       const own = run !== null && chat.nextSession.includes(run);
-      const answersNew = event.type === "notice" && ["/new", "/reset"].includes(chat.translator.commandAnswered(event.item) ?? "");
+      const answersNew = answer && ["/new", "/reset"].includes(chat.translator.commandAnswered(event.item) ?? "");
       // The run of a /new starts the session, or answers the command and starts none: either is all
       // there is of its effect.
       if (own && (event.type === "session" || answersNew)) {

@@ -955,11 +955,18 @@ the translator reads in use what it was tested on:
   is `/new`, and `set` is `/model <provider/model>` or `/think <level>`. A `set` is settled when its own
   command is over: by the session's edit if the stored entry now shows the value, otherwise by OpenClaw's
   answer, such as a refusal or a value already in use, or by a notice the plugin makes when OpenClaw dropped
-  the command with no answer. Other settings are refused.
+  the command with no answer. OpenClaw's answer to a command belongs to no turn, but for the one to `/stop`, which ends
+  the turn. Other settings are refused.
 - **A new session keeps OpenClaw's session key and id**, so the plugin counts sessions under each key (the
   second is `key#2`) and keeps the count in OpenClaw's state folder, so a restart does not bring back a
-  session that ended. An id the translator makes up from a count carries a mark of the plugin's start, so it
-  is never used for another item.
+  session that ended. It keeps one from a chat's first message on, so a session that ends right after a restart counts
+  too, before anybody has written in its chat again. An id the translator makes up from a count carries a mark of the
+  plugin's start, so it is never used for another item.
+- **OpenClaw says when a session ends**, through its hook `session_end`, and the plugin goes by nothing else
+  ([D-235](../decisions.md#d-235-the-chat-shows-a-new-openclaw-session-whoever-started-it)). So the chat also shows a new
+  session that OpenClaw does not mention there, such as after `/new <text>`, after a long pause, or when somebody starts
+  one in OpenClaw's own app. After [some calls of the hook](../reference/openclaw-messages.md#what-ends-a-session) the
+  conversation goes on, and those the plugin skips. While no core is connected it hears of none.
 - **What is sent while a new session starts waits in the plugin**
   ([D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)).
   OpenClaw drops [everything that waits](../reference/openclaw-messages.md#what-a-new-session-drops) when it starts
@@ -969,17 +976,24 @@ the translator reads in use what it was tested on:
 - **The chat is told of a message that OpenClaw drops**, with an `error` item outside any turn. OpenClaw does not say so
   itself. The plugin takes a message for dropped when its run ends with no turn, no answer, and no sign that OpenClaw put
   it into the turn that was running.
+- **No turn stays open once its run is over.** OpenClaw reports no outcome when somebody stops the agent in OpenClaw's
+  own app. The plugin then closes the turn as interrupted.
 - **When the socket closes**, the core has already ended the turns on it. The plugin cancels the runs it
   started through that connection, starts none for a message still on its way, and waits for every run to
   end before it connects again, however long that takes, so an old run never shares a session with a new
   one. Until then the core cannot reach the agent.
 - **The session item lists OpenClaw's commands and the models** the agent may use, asked for through the
-  plugin SDK when a chat first reaches OpenClaw, as the recorder asks for them.
+  plugin SDK when a chat first reaches OpenClaw, as the recorder asks for them. Each model has thinking levels of its
+  own, so the plugin asks for the commands again, with their values for the model in use: after each command, with the
+  first run after one, and with a run that names another model than the one before.
 - **What OpenClaw sends that is not a reply** comes through the channel's send calls, for a text, a file or a
   payload ([seen in the real OpenClaw](../reference/openclaw-messages.md#what-openclaw-sends-that-is-not-a-reply)).
   A scheduled job's result comes this way, and so does that of a helper that ended after its turn. The text becomes
   the agent's `message`, outside any turn. The send fails when it names no chat or when no core is connected
   ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
+- **What the agent says in a further turn towards a goal** (`/goal`) comes the same way, just after the turn's outcome.
+  OpenClaw also says when it is through with such a turn, and the plugin ends the turn only then
+  ([the calls](../reference/openclaw-messages.md#a-turn-that-no-message-started)). So the words are shown in it.
 - **The agent's message tool sends through the same calls**, which name the session they come from. A session does one
   run at a time, so a text from the chat's own session belongs to the turn that is open. When OpenClaw's tool activity
   is on, it reports the tool call too, and the text takes the place of that call. The plugin offers the tool no other

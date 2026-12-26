@@ -6074,3 +6074,34 @@ Decided 2026-12-26. The project owner gave the go-ahead that day to build
 [#550](https://github.com/marmot-protocol/marmot-agents/issues/550) as it proposes. The builder chose to take the random
 characters from the salt, that there are eight, which two state files share about once in four billion times, and that
 messages and requests keep their numbers.
+
+## D-235 The chat shows a new OpenClaw session, whoever started it
+
+**Decision.** For the end of a session the OpenClaw plugin goes by OpenClaw's own report, its hook `session_end`, and no
+longer by the reply to `/new`. So the chat shows each new session, whatever started it: `/new` or `/reset`, alone or with
+a message behind it, another word that OpenClaw's settings name, the app's New session button, a reset or a deletion in
+OpenClaw's own app, and a long pause where OpenClaw is set to start afresh after one (`session.reset`).
+
+- **It looks as after `/new` until now.** The old `session` item closes as "Session ended", and a new one opens. What
+  comes next belongs to the new one. The chat gets no further notice.
+- **Some reports are no new session.** OpenClaw also makes one when it shortens a long conversation, when it stops or
+  restarts, and when somebody starts another session next to this one. The conversation then goes on, and the chat shows
+  nothing. A reason that the plugin does not know counts as an end.
+- **Every chat in the session shows it,** where a binding has put several chats into one.
+- **A turn that somebody stops in OpenClaw's own app closes as interrupted,** as after a Stop. So does one that a reset
+  or a deletion there cuts off. OpenClaw says only that its run is over, and not how it went.
+
+**Why.** OpenClaw says in the chat that a new session has started only after `/new` or `/reset` with nothing behind it.
+After any other the chat went on showing the old session, and in a group nobody could tell why the agent had forgotten
+everything ([#563](https://github.com/marmot-protocol/marmot-agents/issues/563)). OpenClaw documents the hook for
+plugins, and it needs no permission. The session's stored entry changes too, but in fields that OpenClaw does not
+document, and the plugin would see it only with the next message. A turn that was stopped in OpenClaw's own app stayed
+open in the chat, and the next answer was shown inside it. That was found on the way.
+
+**The limit.** While no core is connected, the plugin hears of no new session. When somebody starts one in OpenClaw's own
+app in that time, the chat goes on showing the old one.
+
+Decided 2026-12-26. The project owner gave the go-ahead that day to fix
+[#563](https://github.com/marmot-protocol/marmot-agents/issues/563) and three smaller faults of the plugin, which change
+no decision. The builder chose to go by the hook alone, which of its reports count, and how a turn that was stopped
+elsewhere closes.

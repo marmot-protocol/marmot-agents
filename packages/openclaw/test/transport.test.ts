@@ -108,7 +108,7 @@ class FakeOpenClaw implements Port {
     return { status: "answered", questionId: params["questionId"], optionValue: params["optionValue"] };
   }
   /** The stored session entry, as the last command left it. */
-  entry: Json = { sessionId: "s-1", modelOverride: "m2", providerOverride: "p" };
+  entry: Json = { sessionId: "s-1" };
   async sessionEntry(): Promise<unknown> {
     return this.entry;
   }
@@ -127,9 +127,11 @@ class FakeOpenClaw implements Port {
   stops(text: string): boolean {
     return text === "/stop";
   }
+  /** The levels to think at depend on the session's model. */
   async commands(): Promise<unknown> {
+    const choices = this.entry["modelOverride"] === "m2" ? ["off", "ultra"] : ["off", "low", "high"];
     return [
-      { key: "think", description: "Set the thinking level.", textAliases: ["/think"], args: [{ name: "level", choices: ["off", "low", "high"] }] },
+      { key: "think", description: "Set the thinking level.", textAliases: ["/think"], args: [{ name: "level", choices }] },
       { key: "new", description: "Start a new session.", textAliases: ["/new"] },
     ];
   }
@@ -138,6 +140,10 @@ class FakeOpenClaw implements Port {
   }
   last(): FakeRun {
     return this.runs.at(-1)!;
+  }
+  /** Tells the plugin that a session is over, as OpenClaw does before it answers the command that ended it. */
+  ends(reason: string | undefined, sessionKey = KEY, more: Json = {}): void {
+    this.connector.sessionEnded({ sessionId: "s-1", sessionKey, messageCount: 0, reason, nextSessionId: "s-1", ...more }, { sessionId: "s-1", sessionKey, agentId: "main" });
   }
 }
 
@@ -181,6 +187,7 @@ class BusyOpenClaw extends FakeOpenClaw {
       if (this.startsSession(text)) {
         const dropped = line.splice(1);
         await tick();
+        this.ends("new", String(run.input.route["sessionKey"]));
         this.reply(run, "New session started.", { isStatusNotice: true });
         for (const other of dropped) other.end(result(false));
       } else if (text.startsWith("/")) {
@@ -535,8 +542,12 @@ test("an interrupt is /stop from the person who sent it, settled by the end of t
   const stop = openclaw.last();
   assert.equal(stop.input.text, "/stop");
   assert.deepEqual(openclaw.contexts.at(-1)!["sender"], alice);
+  // OpenClaw is through with the stopped run first, and then answers the /stop.
+  run.end(result(false));
+  await settle();
   stop.deliver({ text: "Agent was aborted." }, { kind: "final" });
-  const end = events.at(-1)!;
+  const [notice, end] = events.slice(-2) as [CoreEvent, CoreEvent];
+  assert.deepEqual([notice.title, notice.turn], ["Stopped", turn]);
   assert.deepEqual([end.type, end.state, end.settles], ["turn", "cancelled", ["r-5"]]);
   // It shows OpenClaw's reply to /stop, which it carries: an end the plugin made up would show no
   // effect, and could settle nothing (D-059).
@@ -552,15 +563,16 @@ test("a new session is /new, settled by the session's end, and its count outlive
   run.on("onAgentRunTerminalOutcome", "completed");
   run.end();
   await tick();
-  // OpenClaw may answer it without its mark for a new session: then there is none.
+  // Where OpenClaw has nothing to end, it only answers.
   await connector.serve("control", { request: "r-6", by: alice, action: { type: "new_session", chat } });
-  openclaw.last().deliver({ text: "Not here." }, { kind: "final" });
+  openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
   openclaw.last().end();
   await settle();
   assert.deepEqual(settled(events), [["r-6", "notice"]]);
   await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
   const typed = openclaw.last();
   assert.equal(typed.input.text, "/new");
+  openclaw.ends("new");
   typed.deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
   const ended = events.find((e) => e.type === "session" && e.state === "done")!;
   assert.equal(ended.session, KEY);
@@ -581,11 +593,9 @@ test("a chat's session count never goes down when another chat is active, so a r
   await connector.serve("prompt", { ...prompt("m-1", "hello"), chat: other });
   await connector.serve("prompt", prompt("m-2", "hello"));
   await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
-  openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
-  assert.deepEqual(saved.at(-1), [[KEY, 3]]);
-
+  openclaw.ends("new");
   await connector.serve("prompt", { ...prompt("m-3", "hello again"), chat: other });
-  assert.deepEqual(saved.at(-1), [[KEY, 3]]);
+  assert.deepEqual(saved.at(-1), [[KEY, 3], ["agent:main:marmot:group:c-2", 1]]);
 
   const again = setUp(saved.at(-1));
   await again.connector.serve("prompt", prompt("m-4", "hello again"));
@@ -602,25 +612,117 @@ test("a new session's number is saved before the core hears of the session", asy
   });
   await connector.serve("prompt", prompt("m-1", "hello"));
   await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
-  openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
+  openclaw.ends("new");
   assert.equal(heard, false);
   assert.ok(events.some((e) => e.session === `${KEY}#2`));
 });
 
-test("two chats that OpenClaw keeps in one session count its sessions together", async () => {
-  const { openclaw, events, connector } = setUp();
+/** Each session's start and end, as the chats see them. */
+function sessions(events: CoreEvent[]): string[] {
+  return [...new Set(events.filter((e) => e.type === "session").map((e) => `${e.chat} ${e.session} ${e.state}`))];
+}
+
+for (const [reason, more, over] of [
+  ["new", {}, true],
+  ["reset", {}, true],
+  ["idle", {}, true],
+  ["daily", {}, true],
+  ["deleted", { nextSessionId: undefined }, true],
+  ["unknown", {}, true],
+  [undefined, {}, true],
+  ["compaction", {}, false],
+  ["shutdown", {}, false],
+  ["restart", {}, false],
+  // Somebody starts another conversation from this one in OpenClaw's own app. This one goes on.
+  ["new", { nextSessionKey: "agent:main:dashboard:0b7f" }, false],
+] as const) {
+  test(`a session that OpenClaw ends (${reason}${"nextSessionKey" in more ? ", for another" : ""}) ${over ? "shows, once" : "goes on"}`, async () => {
+    const { openclaw, events, connector, saved } = await idle();
+    openclaw.ends(reason, KEY, more);
+    await connector.serve("prompt", prompt("m-2", "hello again"));
+    openclaw.last().start("r-2");
+    assert.deepEqual(sessions(events), over ? [`c-1 ${KEY} running`, `c-1 ${KEY} done`, `c-1 ${KEY}#2 running`] : [`c-1 ${KEY} running`]);
+    assert.equal(events.findLast((e) => e.type === "turn")!.session, over ? `${KEY}#2` : KEY);
+    assert.deepEqual(saved, [[[KEY, 1]], ...(over ? [[[KEY, 2]]] : [])]);
+  });
+}
+
+test("the end of a session counts before its chat is heard from again, and one of no Marmot chat changes nothing", async () => {
+  const before = setUp();
+  await before.connector.serve("prompt", prompt("m-1", "hello"));
+  // A binding puts another chat into the agent's main session.
+  const main = "agent:main:main";
+  before.openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: main });
+  await before.connector.serve("prompt", { ...prompt("m-2", "hello"), chat: { id: "c-2", group: true, name: "Work" } });
+
+  // The gateway starts again, and somebody resets both sessions in OpenClaw's own app.
+  const { openclaw, events, connector, saved } = setUp(before.saved.at(-1));
+  openclaw.ends("reset");
+  openclaw.ends("deleted", main);
+  assert.deepEqual(saved.at(-1), [[KEY, 2], [main, 2]]);
+  openclaw.ends("shutdown");
+  openclaw.ends("new", "agent:main:telegram:group:1");
+  assert.deepEqual([saved.length, events], [2, []]);
+  await connector.serve("prompt", prompt("m-3", "hello"));
+  openclaw.last().start("r-1");
+  assert.deepEqual([sessions(events), saved.length], [[`c-1 ${KEY}#2 running`], 2]);
+});
+
+test("a session that two chats share ends in both, and counts once", async () => {
+  const { openclaw, events, connector, saved } = setUp();
   // What OpenClaw answers for a chat that a binding puts into the agent's main session.
   openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: "agent:main:main" });
   const chats = [chat, { id: "c-2", group: true, name: "Work" }];
   for (const c of chats) await connector.serve("prompt", { ...prompt(`m-${c.id}`, "hello"), chat: c });
-  for (const c of chats) {
-    await connector.serve("control", { request: `r-${c.id}`, by: alice, action: { type: "new_session", chat: c } });
-    openclaw.last().deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
-  }
-  assert.deepEqual(
-    events.filter((e) => e.type === "session" && e.state === "running").map((e) => [e.chat, e.session]),
-    [["c-1", "agent:main:main#2"], ["c-2", "agent:main:main#3"]],
-  );
+  await connector.serve("control", { request: "r-1", by: alice, action: { type: "new_session", chat } });
+  openclaw.ends("new", "agent:main:main");
+  openclaw.ends("reset", "agent:main:main");
+  assert.deepEqual(sessions(events), [
+    "c-1 agent:main:main#2 running",
+    "c-2 agent:main:main#2 running",
+    "c-1 agent:main:main#2 done",
+    "c-1 agent:main:main#3 running",
+    "c-2 agent:main:main#2 done",
+    "c-2 agent:main:main#3 running",
+  ]);
+  assert.deepEqual([saved.at(-1), settled(events)], [[["agent:main:main", 3]], [["r-1", "session"]]]);
+});
+
+test("a run that OpenClaw cancels without a word ends its turn, and the next answer has one of its own", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  // Another message's run ends meanwhile, and that is not this turn's end.
+  await connector.serve("prompt", prompt("m-2", "/status"));
+  openclaw.last().deliver({ text: "All is well." }, { kind: "final" });
+  openclaw.last().end(result(true));
+  await settle();
+  const turns = () => events.filter((e) => e.type === "turn").map((e) => [e.turn, e.state]);
+  assert.deepEqual(turns(), [["r-1", "running"]]);
+  // Somebody stops the agent in OpenClaw's own app, or resets the session there while it works.
+  run.end(result(false));
+  await settle();
+  openclaw.ends("reset");
+  await connector.serve("prompt", prompt("m-3", "hello again"));
+  openclaw.last().start("r-3");
+  assert.deepEqual(turns(), [["r-1", "running"], ["r-1", "cancelled"], ["r-3", "running"]]);
+  assert.deepEqual(events.filter((e) => e.type === "turn").map((e) => e.session), [KEY, KEY, `${KEY}#2`]);
+});
+
+test("a turn that a Stop has ended closes with the Stop's own run, if OpenClaw never answers that", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  await connector.serve("control", { request: "r-5", by: alice, action: { type: "interrupt", turn: "r-1" } });
+  run.end(result(false));
+  await settle();
+  const turns = () => events.filter((e) => e.type === "turn").map((e) => e.state);
+  assert.deepEqual(turns(), ["running"]);
+  openclaw.last().crash();
+  await settle();
+  assert.deepEqual([turns(), settled(events)], [["running", "cancelled"], [["r-5", "turn"]]]);
 });
 
 test("a run that fails ends its turn as cancelled, and no other run's", async () => {
@@ -674,12 +776,61 @@ test("a model is set by /model, and settled once the stored entry shows it", asy
   await connector.serve("control", { request: "r-8", by: alice, action: { type: "set", session: KEY, setting: "model", value: "p/m2" } });
   const typed = openclaw.last();
   assert.equal(typed.input.text, "/model p/m2");
+  openclaw.entry = { sessionId: "s-1", modelOverride: "m2", providerOverride: "p" };
   typed.deliver({ text: "Model set." }, { kind: "final" });
   typed.end();
   await tick();
   await tick();
   const shown = events.filter((e) => e.type === "session").at(-1)!;
   assert.deepEqual(shown.settles, ["r-8"]);
+});
+
+test("the app is offered the levels of the model that the session uses, from the start and after every switch", async () => {
+  const { openclaw, events, connector } = setUp();
+  /** The model that the session item names, and the levels it offers. */
+  const offers = () => {
+    const [model, think] = ["model", "think"].map((id) => (events.findLast((e) => e.type === "session")!.body["settings"] as Json[]).find((s) => s["id"] === id));
+    return [model!["value"], think?.["options"]];
+  };
+  const uses = (modelOverride: string) => (openclaw.entry = { sessionId: "s-1", providerOverride: "p", modelOverride, thinkingLevel: "off" });
+  const turn = async (message: string, text: string, model: string) => {
+    await connector.serve("prompt", prompt(message, text));
+    const run = openclaw.last();
+    uses(model);
+    run.on("onModelSelected", { provider: "p", model, thinkLevel: "off" });
+    await settle();
+    run.on("onPreparedAgentRunStart", { runId: message, transcriptStart: { sessionKey: KEY } });
+    run.on("onAgentRunTerminalOutcome", "completed");
+    run.end(result(true));
+    await settle();
+  };
+  uses("m2");
+  await turn("m-1", "hello", "m2");
+  assert.deepEqual(offers(), ["p/m2", ["off", "ultra"]]);
+
+  // Typed on its own, no turn follows.
+  await connector.serve("prompt", prompt("m-2", "/model p/m"));
+  uses("m");
+  openclaw.last().deliver({ text: "Model set." }, { kind: "final" });
+  openclaw.last().end(result(true));
+  await settle();
+  assert.deepEqual(offers(), ["p/m", ["off", "low", "high"]]);
+
+  // Somebody switches back in OpenClaw's own app, to the model that the last turn ran on.
+  await turn("m-3", "hello again", "m2");
+  assert.deepEqual(offers(), ["p/m2", ["off", "ultra"]]);
+
+  // Picked in the app: what settles the request holds both.
+  await connector.serve("control", { request: "r-4", by: alice, action: { type: "set", session: KEY, setting: "model", value: "p/m" } });
+  uses("m");
+  openclaw.last().deliver({ text: "Model set." }, { kind: "final" });
+  openclaw.last().end(result(true));
+  await settle();
+  assert.deepEqual([events.findLast((e) => e.type === "session")!.settles, offers()], [["r-4"], ["p/m", ["off", "low", "high"]]]);
+
+  // Inside a message.
+  await turn("m-5", "go on, /model p/m2", "m2");
+  assert.deepEqual(offers(), ["p/m2", ["off", "ultra"]]);
 });
 
 /** A chat with one finished turn, on model p/m at thinking level low. */
@@ -715,24 +866,44 @@ test("a set that picks the value already in use is settled by OpenClaw's answer,
   assert.equal(events.at(-1)!.text, "Model already p/m.");
 });
 
-test("a refused set is settled by OpenClaw's answer, and a later change never settles it", async () => {
+test("a refused set is settled by OpenClaw's answer alone, and a later change never settles it", async () => {
   const { openclaw, events, connector } = await idle();
-  openclaw.entry = { sessionId: "s-1", thinkingLevel: "low" };
-  await connector.serve("control", { request: "r-8", by: alice, action: { type: "set", session: KEY, setting: "think", value: "lots" } });
-  const refusedRun = openclaw.last();
-  refusedRun.deliver({ text: "Unrecognized thinking level." }, { kind: "final" });
-  refusedRun.end();
-  await settle();
-  assert.deepEqual(settled(events), [["r-8", "notice"]]);
+  const set = async (request: string, value: string, stored: string, answer: Json): Promise<void> => {
+    openclaw.entry = { sessionId: "s-1", thinkingLevel: stored };
+    await connector.serve("control", { request, by: alice, action: { type: "set", session: KEY, setting: "think", value } });
+    openclaw.last().deliver(answer, { kind: "final" });
+    openclaw.last().end();
+    await settle();
+  };
+  await set("r-7", "lots", "low", { text: "Unrecognized thinking level." });
+  // It marks this one as an error. The level is still stored from before the model changed, so the entry shows it all the same.
+  await set("r-8", "high", "high", { text: "This model has no such level.", isError: true });
+  assert.deepEqual(settled(events), [["r-7", "notice"], ["r-8", "error"]]);
 
-  openclaw.entry = { sessionId: "s-1", thinkingLevel: "high" };
-  await connector.serve("control", { request: "r-9", by: alice, action: { type: "set", session: KEY, setting: "think", value: "high" } });
-  const changed = openclaw.last();
-  changed.deliver({ text: "Thinking level set to high." }, { kind: "final" });
-  changed.end();
-  await settle();
+  await set("r-9", "off", "off", { text: "Thinking level set to off." });
   // Each request is settled once, by its own command: the change by the session's edit.
-  assert.deepEqual(settled(events), [["r-8", "notice"], ["r-9", "session"]]);
+  assert.deepEqual(settled(events), [["r-7", "notice"], ["r-8", "error"], ["r-9", "session"]]);
+  assert.deepEqual(
+    events.filter((e) => ["notice", "error"].includes(e.type)).map((e) => e.text),
+    ["Unrecognized thinking level.", "This model has no such level.", "Thinking level set to off."],
+    "nothing says that OpenClaw did not answer",
+  );
+});
+
+test("the refusal of a command belongs to no turn, and the error of a run that a command started to that run's", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  openclaw.last().start("r-1");
+  await connector.serve("prompt", prompt("m-2", "/think high"));
+  openclaw.last().deliver({ text: "No such level.", isError: true }, { kind: "final" });
+  openclaw.runs[0]!.on("onAgentRunTerminalOutcome", "completed");
+  // No model answers what stands behind this command, and OpenClaw does not say that the run started.
+  await connector.serve("prompt", prompt("m-3", "/think low and go on"));
+  openclaw.last().on("onAgentRunTerminalOutcome", "failed");
+  openclaw.last().deliver({ text: "No model answers.", isError: true }, { kind: "final" });
+  const failed = events.findLast((e) => e.type === "turn")!;
+  assert.deepEqual([failed.state, failed.prompts], ["failed", ["m-3"]]);
+  assert.deepEqual(events.filter((e) => e.type === "error").map((e) => [e.text, e.turn]), [["No such level.", undefined], ["No model answers.", failed.turn]]);
 });
 
 test("a set OpenClaw drops with no answer is settled by a notice the plugin makes", async () => {
@@ -1000,6 +1171,7 @@ test("overlapping commands are each answered and settled by their own run, whate
   await connector.serve("control", { request: "r-7", by: alice, action: { type: "new_session", chat } });
   const fresh = openclaw.last();
   // The later command is answered first.
+  openclaw.ends("new");
   fresh.deliver({ text: "New session started.", isStatusNotice: true }, { kind: "final" });
   fresh.end();
   await settle();
@@ -1078,7 +1250,7 @@ test("the chat is told once of each message OpenClaw drops", async () => {
   openclaw.finish();
   await settle();
   assert.deepEqual(seen(events), ["m-1 in 1", lost("m-3")]);
-  assert.equal(events.at(-1)!.chat, "c-2");
+  assert.equal(events.find((e) => e.type === "error")!.chat, "c-2");
 
   // So does a Stop, with what waits behind the turn it stops.
   await connector.serve("prompt", prompt("m-4", "a long turn"));
@@ -1157,10 +1329,12 @@ test("a message is held no longer than a minute once nothing runs in the chat bu
   // The command waits for what runs, however long that takes: a message handed on meanwhile would be dropped.
   assert.deepEqual(await after(3600), []);
   // So it does for a goal's later turns, which come with the callbacks of a message whose own run is over.
-  goal!.start("r-1");
   goal!.end();
-  assert.deepEqual(await after(3600), []);
+  goal!.on("onQueuedFollowupAdmitted");
+  goal!.start("r-1");
   goal!.on("onAgentRunTerminalOutcome", "completed");
+  assert.deepEqual(await after(3600), []);
+  goal!.on("onQueuedFollowupSettled");
   assert.deepEqual(await after(59), []);
   assert.deepEqual(await after(1), ["one", "/reset"]);
   // A command whose minute is over may never end. The next one still gets no more than its own.
@@ -1224,8 +1398,9 @@ test("a setting changed while a new session starts is set there, and its request
   openclaw.finish();
   await settle();
   assert.deepEqual(given(openclaw), ["a long turn", "/new", "/model p/m2"]);
-  assert.deepEqual(settled(events), [["r-2", "session"], ["r-3", "session"]]);
+  assert.deepEqual(settled(events).map(([request]) => request), ["r-2", "r-3"]);
   assert.equal(events.find((e) => e.settles?.includes("r-3"))!.session, `${KEY}#2`);
+  assert.equal(events.findLast((e) => e.type === "session")!.text, "Model: p/m2");
 });
 
 test("nothing that is held goes on once the connection to the core has closed", async () => {
@@ -1374,6 +1549,54 @@ test("text nobody prompted shows once, outside any turn, in a chat the plugin kn
   await say(connector, "c-3", "agent:main:marmot:group:c-3", "Back again");
   assert.deepEqual(shown(events, "c-2"), [["message", undefined, "Good morning"]]);
   assert.deepEqual(shown(events, "c-3"), [["message", undefined, "Back again"]]);
+});
+
+test("what the agent says in a later turn towards a goal belongs to that turn, which ends once OpenClaw has settled it", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "/goal find it"));
+  const goal = openclaw.last();
+  goal.start("r-1");
+  goal.deliver({ text: "I begin" }, { kind: "block", assistantMessageIndex: 0 });
+  goal.on("onAgentRunTerminalOutcome", "completed");
+  goal.end();
+  await settle();
+  const seenSince = (n: number): unknown[] => events.slice(n).filter((e) => e.type !== "session").map((e) => [e.type, e.turn, e.state, e.text]);
+  assert.deepEqual(seenSince(0).at(-1), ["turn", "r-1", "done", ""], "an answer ends as it always did");
+
+  // OpenClaw makes the calls of a later turn in this order, with the callbacks of the message that set the goal. All come,
+  // also when the agent says nothing. One that is cancelled reports no outcome, and one that never runs has no turn.
+  const later = async (turn: string | null, outcome: string | null, text: string | null): Promise<unknown[]> => {
+    const before = events.length;
+    goal.on("onQueuedFollowupAdmitted");
+    if (turn !== null) goal.start(turn);
+    if (outcome !== null) goal.on("onAgentRunTerminalOutcome", outcome);
+    if (text !== null) await say(connector, "c-1", KEY, text);
+    goal.on("onQueuedFollowupSettled");
+    return seenSince(before);
+  };
+  const starts = (turn: string): unknown[] => ["turn", turn, "running", ""];
+  assert.deepEqual(await later("r-2", "completed", "I went on"), [starts("r-2"), ["message", "r-2", "done", "I went on"], ["turn", "r-2", "done", ""]]);
+  assert.deepEqual(await later("r-3", "completed", null), [starts("r-3"), ["turn", "r-3", "done", ""]]);
+  assert.deepEqual(await later("r-4", "failed", "No model answers"), [starts("r-4"), ["message", "r-4", "done", "No model answers"], ["turn", "r-4", "failed", ""]]);
+  assert.deepEqual(await later("r-5", null, null), [starts("r-5"), ["turn", "r-5", "cancelled", ""]]);
+  assert.deepEqual(await later(null, null, null), []);
+
+  // Somebody stops one.
+  const before = events.length;
+  goal.on("onQueuedFollowupAdmitted");
+  goal.start("r-6");
+  await connector.serve("control", { request: "r-7", by: alice, action: { type: "interrupt", turn: "r-6" } });
+  openclaw.last().deliver({ text: "Agent was aborted." }, { kind: "final" });
+  goal.on("onQueuedFollowupSettled");
+  assert.deepEqual(seenSince(before).filter((e) => (e as unknown[])[0] === "turn"), [starts("r-6"), ["turn", "r-6", "cancelled", ""]]);
+  assert.deepEqual(settled(events), [["r-7", "turn"]]);
+
+  // A person's next turn ends with its outcome again, and what comes after it belongs to none.
+  await connector.serve("prompt", prompt("m-8", "hello"));
+  openclaw.last().start("r-8");
+  openclaw.last().on("onAgentRunTerminalOutcome", "completed");
+  await say(connector, "c-1", KEY, "The helper is done");
+  assert.deepEqual(seenSince(events.length - 2), [["turn", "r-8", "done", ""], ["message", undefined, "done", "The helper is done"]]);
 });
 
 test("what the agent says with its message tool shows once, as a message of its turn", async () => {

@@ -14,10 +14,18 @@ export const hasControlCommand = (text: string): boolean => text.startsWith("/")
 export const isAbortRequestText = (text: string): boolean => /^\/?stop$/i.test(text);
 export const resolveApprovalOverGateway = absent;
 export const questionGatewayRuntime = { resolveOption: absent };
-/** Every session asked for here is a helper that one chat started. */
-export const getSessionEntryAsync = async (): Promise<Json> => ({ spawnedBy: "agent:main:marmot:group:c-1" });
-export const listChatCommands = (): Json[] => [];
-export const resolveCommandArgChoices = absent;
+/** Every session asked for here is a helper that one chat started. The chat c-2 has switched to another model. */
+export const getSessionEntryAsync = async ({ sessionKey }: Json): Promise<Json> => ({
+  spawnedBy: "agent:main:marmot:group:c-1",
+  ...(String(sessionKey).endsWith(":c-2") && { modelOverride: "m2" }),
+});
+/** One command, whose choices say for what they were asked. */
+export const listChatCommands = (): Json[] => [{ key: "think", textAliases: ["/think"], args: [{ name: "level", choices: () => [] }] }];
+export const resolveCommandArgChoices = (p: Json): unknown[] => [p["provider"], p["model"], p["agentRuntime"], p["catalog"]];
+export const resolveSessionModelRef = (_cfg: unknown, entry: Json, agentId: string): Json => ({ provider: "p", model: entry["modelOverride"] ?? `the model of ${agentId}` });
+export const resolveEffectiveAgentRuntime = (p: Json): string => `what runs ${p["modelId"]} in ${p["sessionKey"]}`;
+export const loadPreparedModelCatalog = async (p: Json): Promise<unknown> => `the models in ${p["agentDir"]}`;
+export const resolveAgentDir = (_cfg: unknown, agentId: string): string => `/agents/${agentId}`;
 export const buildModelsProviderData = absent;
 export const resolveAgentWorkspaceDir = (_cfg: unknown, agentId: string): string => `/workspaces/${agentId}`;
 export const resolveDefaultAgentId = (): string => "main";
