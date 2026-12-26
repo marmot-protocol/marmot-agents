@@ -240,20 +240,84 @@ pub(crate) fn request(id: i64, method: &str, params: Value) -> String {
     json!({"id": id, "method": method, "params": params}).to_string()
 }
 
-/// A prompt as Codex's input: its text, and each image as a file Codex reads (D-062).
+/// A prompt as Codex's input: its text (with non-image attachments noted by their staged inbox
+/// paths), followed by each raster image as a `localImage` input (D-062, D-197, D-234).
 pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
-    let mut input = vec![json!({"type": "text", "text": text(prompt), "text_elements": []})];
+    let mut body = text(prompt);
+    let mut images = Vec::new();
     for attachment in &prompt.attachments {
-        // Codex takes images and nothing else (`files_in: images`).
-        if !attachment.media_type.starts_with("image/") {
-            return Err(Refusal::new(Reason::NotSupported));
+        if !attachment.path.is_absolute() {
+            return Err(Refusal::new(Reason::Invalid));
         }
         let Some(path) = attachment.path.to_str() else {
             return Err(Refusal::new(Reason::Invalid));
         };
-        input.push(json!({"type": "localImage", "path": path}));
+        if path.is_empty() || path.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            return Err(Refusal::new(Reason::Invalid));
+        }
+        let media_type = normalize_media_type(&attachment.media_type);
+        if is_local_image(&media_type) {
+            images.push(json!({"type": "localImage", "path": path}));
+        } else {
+            let name = sanitize_attachment_name(&attachment.name, &attachment.path);
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&format!("[attached file: {name} ({media_type}) at {path}]"));
+        }
     }
+    let mut input = Vec::with_capacity(1 + images.len());
+    input.push(json!({"type": "text", "text": body, "text_elements": []}));
+    input.extend(images);
     Ok(input.into())
+}
+
+fn is_local_image(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    )
+}
+
+fn collapse_newlines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_break = false;
+    for ch in raw.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if matches!(ch, '\r' | '\n') {
+            if !in_break {
+                out.push(' ');
+                in_break = true;
+            }
+        } else {
+            out.push(ch);
+            in_break = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn normalize_media_type(raw: &str) -> String {
+    let base = raw.split(';').next().unwrap_or("");
+    let normalized = collapse_newlines(base).to_ascii_lowercase();
+    if normalized.is_empty() {
+        "application/octet-stream".into()
+    } else {
+        normalized
+    }
+}
+
+fn sanitize_attachment_name(raw: &str, path: &std::path::Path) -> String {
+    let clean = collapse_newlines(raw);
+    if !clean.is_empty() {
+        return clean;
+    }
+    path.file_name()
+        .map(|n| collapse_newlines(&n.to_string_lossy()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "file".into())
 }
 
 /// What Codex reads for a message. Codex has one user per thread, so in a group the text names

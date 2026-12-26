@@ -498,9 +498,81 @@ fn a_message_names_its_sender_in_a_group_and_quotes_what_it_replies_to() {
         built["params"]["input"][1],
         json!({"type": "localImage", "path": "/tmp/a.png"})
     );
-    image.attachments[0].media_type = "application/pdf".into();
-    let refused = translator.prompt(2, &image).unwrap_err();
-    assert_eq!(refused.reason, Reason::NotSupported);
+}
+
+// Contract (D-197, #575): Codex sends raster images as `localImage` inputs and appends non-image
+// files (and non-raster images like SVG) as `[attached file: <name> (<media_type>) at <path>]`
+// notes on the text input. Invalid paths (relative or containing control chars) are refused.
+#[test]
+fn codex_passes_non_image_attachments_as_path_notes_and_refuses_invalid_paths() {
+    let mut translator = Translator::new();
+    started(&mut translator);
+
+    let mut mixed = prompt("check these", false);
+    mixed.attachments.push(Attachment {
+        path: "/run/user/1000/marmot-agent-inbox-aa/000001-shot.png".into(),
+        name: "shot.png".into(),
+        media_type: "IMAGE/PNG; charset=binary".into(),
+    });
+    mixed.attachments.push(Attachment {
+        path: "/run/user/1000/marmot-agent-inbox-aa/000002-spec.pdf".into(),
+        name: "spec\nreport.pdf".into(),
+        media_type: "Application/PDF; version=1.4".into(),
+    });
+    mixed.attachments.push(Attachment {
+        path: "/run/user/1000/marmot-agent-inbox-aa/000003-diagram.svg".into(),
+        name: "diagram.svg".into(),
+        media_type: "image/svg+xml".into(),
+    });
+    let built = json(&translator.prompt(2, &mixed).unwrap());
+    let input = built["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(
+        input[0]["text"],
+        "check these\n\
+         [attached file: spec report.pdf (application/pdf) at /run/user/1000/marmot-agent-inbox-aa/000002-spec.pdf]\n\
+         [attached file: diagram.svg (image/svg+xml) at /run/user/1000/marmot-agent-inbox-aa/000003-diagram.svg]"
+    );
+    assert_eq!(
+        input[1],
+        json!({"type": "localImage", "path": "/run/user/1000/marmot-agent-inbox-aa/000001-shot.png"})
+    );
+
+    // Captionless non-image attachment produces no leading blank line.
+    let mut file_only = prompt("", false);
+    file_only.attachments.push(Attachment {
+        path: "/tmp/000001-notes.txt".into(),
+        name: "".into(),
+        media_type: "".into(),
+    });
+    let built = json(&translator.prompt(3, &file_only).unwrap());
+    assert_eq!(
+        built["params"]["input"][0]["text"],
+        "[attached file: 000001-notes.txt (application/octet-stream) at /tmp/000001-notes.txt]"
+    );
+
+    // Relative path or path with newline is refused as Invalid.
+    let mut relative = prompt("read this", false);
+    relative.attachments.push(Attachment {
+        path: "relative/spec.pdf".into(),
+        name: "spec.pdf".into(),
+        media_type: "application/pdf".into(),
+    });
+    assert_eq!(
+        translator.prompt(4, &relative).unwrap_err().reason,
+        Reason::Invalid
+    );
+
+    let mut newline_path = prompt("read this", false);
+    newline_path.attachments.push(Attachment {
+        path: "/tmp/bad\npath.pdf".into(),
+        name: "bad.pdf".into(),
+        media_type: "application/pdf".into(),
+    });
+    assert_eq!(
+        translator.prompt(5, &newline_path).unwrap_err().reason,
+        Reason::Invalid
+    );
 }
 
 #[test]

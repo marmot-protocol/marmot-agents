@@ -6074,3 +6074,32 @@ Decided 2026-12-26. The project owner gave the go-ahead that day to build
 [#550](https://github.com/marmot-protocol/marmot-agents/issues/550) as it proposes. The builder chose to take the random
 characters from the salt, that there are eight, which two state files share about once in four billion times, and that
 messages and requests keep their numbers.
+
+## D-234 Addressed replies forward active quoted attachments, and Codex accepts any inbound file
+
+**Decision.** Extending [D-188](#d-188-a-quote-names-the-files-of-the-message-it-quotes) and
+[D-197](#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted):
+
+- **Quoted attachments on addressed replies.** When an incoming chat message replies to an earlier message (`e` tag)
+  that the chat still shows (neither deleted nor invalidated, [D-185](#d-185-a-replys-quote-is-what-the-chat-shows-now-and-a-message-no-longer-shown-is-quoted-without-its-text)),
+  the core appends the quoted message's `imeta` attachment descriptors after any direct attachments on the replying
+  message, using the quoted message's own `source_epoch`. They pass through the exact same addressing, `files_in`,
+  16-file per-message cap, authorization, download, and staging path as direct attachments: unaddressed or
+  unauthorized replies download nothing, and deleted or invalidated quoted messages forward no attachments and leak
+  no metadata.
+- **Codex advertises `files_in = "any"`.** Raster images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`) still
+  go to `codex app-server` as `localImage` inputs; all other staged attachments (PDFs, text files, logs, SVGs, and
+  other documents) are appended to the prompt text as `[attached file: <name> (<media_type>) at <path>]` lines,
+  matching Claude Code. Relative paths and paths with control characters are refused as `invalid`.
+- **Sequential burst delivery.** Rapid multi-message attachment sends from the same author in a group stay serialized
+  by per-group `busy_groups` and `Downloads` ordering rather than introducing a coalescing timer, preserving 1:1
+  event/prompt/read-mark/notice attribution and per-message size and file budgets.
+
+**Why.** In groups, people often send a document first and then reply to it with `@agent` to ask the agent to inspect
+it, and Codex users frequently attach PDFs, logs, and text files alongside screenshots
+([#575](https://github.com/marmot-protocol/marmot-agents/issues/575)). Passing non-image staged inbox paths in the
+prompt text matches Claude Code without changing the socket protocol or Codex's `UserInput` schema, and Codex's
+`read-only`, `workspace-write`, and `danger-full-access` sandboxes all allow reading files owned by the same user in
+the per-account inbox.
+
+Provisional, 2026-12-26, recommended by the builder for the project owner's review (#575).

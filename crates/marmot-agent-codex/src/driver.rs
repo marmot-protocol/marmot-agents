@@ -1996,7 +1996,7 @@ impl Driver for Codex {
             sessions: Sessions::Core,
             resume: true,
             approvals: true,
-            files_in: FilesIn::Images,
+            files_in: FilesIn::Any,
             subagents: true,
             stop_subagent: true,
             approval_commands: Vec::new(),

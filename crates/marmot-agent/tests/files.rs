@@ -317,6 +317,7 @@ struct ReceivedFile {
 #[derive(Clone)]
 struct ReceivedPrompt {
     text: String,
+    reply_to: Option<String>,
     files: Vec<ReceivedFile>,
 }
 
@@ -361,6 +362,7 @@ impl Driver for Receiver {
         }
         self.received.lock().unwrap().push(ReceivedPrompt {
             text: prompt.text,
+            reply_to: prompt.reply_to.map(|q| q.text),
             files,
         });
         Ok(())
@@ -803,5 +805,393 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
     .await;
 
     core3.stop().await;
+    world.runtime.shutdown().await;
+}
+
+// Contract (D-185, D-188, D-197, #575): replying to an active message carrying attachments while
+// addressing the agent forwards the quoted attachments through the normal download/staging path
+// (direct attachments on the reply come first). Unaddressed replies trigger no downloads, and a
+// reply to a deleted attachment message never downloads or leaks the deleted file's metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quoted_attachments_are_forwarded_only_for_active_addressed_replies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let world = World::new("[connector]\n").await;
+    world.runtime.start().await.unwrap();
+
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let blossom = {
+        let gets = gets.clone();
+        let blobs = blobs.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve_base = base.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let gets = gets.clone();
+                let blobs = blobs.clone();
+                let serve_base = serve_base.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..end]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req.len() < end + len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let body = req[end..end + len].to_vec();
+                    let line = head.lines().next().unwrap_or("");
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, ctype, reply) = match (method, path) {
+                        ("PUT", "/upload") => {
+                            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+                            blobs.lock().unwrap().insert(hash.clone(), body.clone());
+                            let url = format!("{serve_base}/{hash}");
+                            let json = format!(
+                                r#"{{"url":"{url}","sha256":"{hash}","size":{},"type":"application/octet-stream","uploaded":1}}"#,
+                                body.len()
+                            );
+                            (200, "application/json", json.into_bytes())
+                        }
+                        ("GET", p) => {
+                            gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let hash = p.trim_start_matches('/');
+                            match blobs.lock().unwrap().get(hash) {
+                                Some(b) => (200, "application/octet-stream", b.clone()),
+                                None => (404, "text/plain", b"not found".to_vec()),
+                            }
+                        }
+                        _ => (404, "text/plain", b"not found".to_vec()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&reply).await;
+                });
+            }
+        });
+        base
+    };
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let core = world.start(Receiver {
+        received: received.clone(),
+    });
+    let group = world
+        .runtime
+        .create_group(
+            &world.person,
+            "Docs",
+            std::slice::from_ref(&world.agent),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = world.joined(&group).await;
+    let agent_npub = marmot_app::npub_for_account_id(&world.agent).unwrap();
+
+    // 1. Unaddressed file message in the group: must NOT trigger a download.
+    let original = world
+        .runtime
+        .upload_media(
+            &world.person,
+            &group,
+            marmot_app::MediaUploadRequest {
+                attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+                    file_name: "notes.txt".into(),
+                    media_type: "text/plain".into(),
+                    plaintext: b"quoted-secret".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some("draft notes".into()),
+                send: true,
+                blossom_server: Some(blossom.clone()),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .sent
+        .expect("original uploaded");
+    let orig_id = original.message_ids[0].clone();
+
+    // 2. Unaddressed reply to that file message: must NOT trigger a download either.
+    world
+        .runtime
+        .reply_to_message(&world.person, &group, &orig_id, "fyi everyone")
+        .await
+        .unwrap();
+    // Sentinel addressed message so we know the core processed both unaddressed messages above.
+    world
+        .runtime
+        .submit_tagged_text(
+            &world.person,
+            &group,
+            format!("@{agent_npub} ping-before"),
+            vec![vec!["p".into(), world.agent.clone()]],
+            "ping-before".into(),
+        )
+        .await
+        .unwrap();
+    eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.text == "ping-before")
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        gets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "unaddressed attachment and unaddressed reply must not download"
+    );
+
+    // 3. Addressed reply to the active file message: downloads and delivers the quoted file.
+    world
+        .runtime
+        .submit_tagged_text(
+            &world.person,
+            &group,
+            format!("@{agent_npub} summarize this"),
+            vec![
+                vec!["e".into(), orig_id.clone()],
+                vec!["p".into(), world.agent.clone()],
+            ],
+            "reply-addressed".into(),
+        )
+        .await
+        .unwrap();
+    let reply_prompt = eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.text == "summarize this")
+            .cloned()
+    })
+    .await;
+    assert_eq!(reply_prompt.files.len(), 1);
+    assert_eq!(reply_prompt.files[0].name, "notes.txt");
+    assert_eq!(reply_prompt.files[0].media_type, "text/plain");
+    assert_eq!(reply_prompt.files[0].bytes, b"quoted-secret");
+    assert_eq!(
+        reply_prompt.reply_to.as_deref(),
+        Some("draft notes\n[file: notes.txt (text/plain)]")
+    );
+
+    // 4. Addressed reply carrying its own attachment AND quoting the original file message:
+    //    both files arrive, direct attachment first, quoted attachment second.
+    world
+        .runtime
+        .upload_media(
+            &world.person,
+            &group,
+            marmot_app::MediaUploadRequest {
+                attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+                    file_name: "diff.txt".into(),
+                    media_type: "text/plain".into(),
+                    plaintext: b"direct-diff".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some(format!("@{agent_npub} compare these")),
+                send: true,
+                blossom_server: Some(blossom.clone()),
+                message_tags: vec![
+                    vec!["e".into(), orig_id.clone()],
+                    vec!["p".into(), world.agent.clone()],
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let both_prompt = eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.text == "compare these")
+            .cloned()
+    })
+    .await;
+    assert_eq!(both_prompt.files.len(), 2);
+    assert_eq!(both_prompt.files[0].name, "diff.txt");
+    assert_eq!(both_prompt.files[0].bytes, b"direct-diff");
+    assert_eq!(both_prompt.files[1].name, "notes.txt");
+    assert_eq!(both_prompt.files[1].bytes, b"quoted-secret");
+
+    // 5. Deleting the original message prevents any future reply from downloading or leaking it.
+    let gets_before_delete = gets.load(std::sync::atomic::Ordering::SeqCst);
+    world
+        .runtime
+        .delete_message(&world.person, &group, &orig_id)
+        .await
+        .unwrap();
+    eventually(|| {
+        world
+            .runtime
+            .message_target(&world.marmot.label, &group_hex, &orig_id)
+            .unwrap()
+            .filter(|m| m.deleted)
+    })
+    .await;
+    world
+        .runtime
+        .submit_tagged_text(
+            &world.person,
+            &group,
+            format!("@{agent_npub} after delete"),
+            vec![
+                vec!["e".into(), orig_id.clone()],
+                vec!["p".into(), world.agent.clone()],
+            ],
+            "reply-deleted".into(),
+        )
+        .await
+        .unwrap();
+    let deleted_prompt = eventually(|| {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.text == "after delete")
+            .cloned()
+    })
+    .await;
+    assert!(deleted_prompt.files.is_empty());
+    assert_eq!(
+        deleted_prompt.reply_to.as_deref(),
+        Some("[this message was deleted]")
+    );
+    assert!(
+        !deleted_prompt.text.contains("notes.txt"),
+        "deleted filename must never leak into prompt text"
+    );
+    assert_eq!(
+        gets.load(std::sync::atomic::Ordering::SeqCst),
+        gets_before_delete,
+        "deleted quoted message must not trigger a download"
+    );
+
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
+// Contract (D-197, #575): a burst of consecutive addressed attachment messages from the same
+// sender in a group is serialized by `busy_groups` and delivers every file in storage order with
+// zero drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_message_attachment_burst_delivers_all_files_in_order() {
+    let world = World::new("[connector]\n").await;
+    world.runtime.start().await.unwrap();
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let core = world.start(Receiver {
+        received: received.clone(),
+    });
+    let group = world
+        .runtime
+        .create_group(
+            &world.person,
+            "Burst",
+            std::slice::from_ref(&world.agent),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    world.joined(&group).await;
+    let agent_npub = marmot_app::npub_for_account_id(&world.agent).unwrap();
+
+    for (i, (name, body)) in [
+        ("doc1.txt", b"first-doc".as_slice()),
+        ("doc2.txt", b"second-doc".as_slice()),
+        ("doc3.txt", b"third-doc".as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        world
+            .runtime
+            .upload_media(
+                &world.person,
+                &group,
+                marmot_app::MediaUploadRequest {
+                    attachments: vec![marmot_app::MediaUploadAttachmentRequest {
+                        file_name: name.into(),
+                        media_type: "text/plain".into(),
+                        plaintext: body.to_vec(),
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: Some(format!("@{agent_npub} batch item {}", i + 1)),
+                    send: true,
+                    blossom_server: None,
+                    message_tags: vec![vec!["p".into(), world.agent.clone()]],
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let got = eventually(|| {
+        let got = received.lock().unwrap();
+        (got.len() == 3).then(|| got.clone())
+    })
+    .await;
+    let summary: Vec<(&str, &str, &[u8])> = got
+        .iter()
+        .map(|p| {
+            assert_eq!(p.files.len(), 1);
+            (
+                p.text.as_str(),
+                p.files[0].name.as_str(),
+                p.files[0].bytes.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("batch item 1", "doc1.txt", b"first-doc".as_slice()),
+            ("batch item 2", "doc2.txt", b"second-doc".as_slice()),
+            ("batch item 3", "doc3.txt", b"third-doc".as_slice()),
+        ]
+    );
+
+    core.stop().await;
     world.runtime.shutdown().await;
 }

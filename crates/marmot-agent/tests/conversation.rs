@@ -6966,6 +6966,54 @@ fn chat_rights_settings_hide_in_owners_direct_chat_and_reject_invalid_values() {
     );
 }
 
+// Contract (D-200, D-204): a named group of two (`owner` + `agent`, where MDK marks `direct =
+// false` via `members_now(group, None)`) is a group and MUST advertise `prompt`, `approve`, and
+// `answers` on its session item; only the owner's unnamed two-person direct chat omits them.
+// Regression (#575): `is_owners_direct` checked `self.members` before `self.direct`, hiding
+// `Who may prompt` and `Who may approve` in 2-person named groups while `answers` still showed.
+#[test]
+fn chat_rights_settings_show_in_two_person_named_group_with_owner() {
+    let mut talk = conversation(Saved::default());
+    let named = Where {
+        group: GroupKey::from("g-named-owner-pair"),
+        name: Some("Project".into()),
+        direct: false,
+        members: 2,
+    };
+    talk.members_now(&named.group, None);
+    let (_, k, item) = the_item(&mut talk, |t| {
+        t.chat_members(&named.group, keys(&[AGENT, OWNER]))
+    });
+    talk.sent(&k, EventKey::from("es-named"));
+    assert!(chat_right_setting_shown(&item, "prompt").is_some());
+    assert!(chat_right_setting_shown(&item, "approve").is_some());
+    assert!(chat_right_setting_shown(&item, "answers").is_some());
+
+    // Shrinking a 3-person named group back to [agent, owner] keeps prompt and approve visible.
+    let (_, _, grown) = the_item(&mut talk, |t| {
+        t.chat_members(&named.group, keys(&[AGENT, OWNER, FRIEND]))
+    });
+    assert!(chat_right_setting_shown(&grown, "prompt").is_some());
+    assert!(chat_right_setting_shown(&grown, "approve").is_some());
+
+    talk.members_now(&named.group, None);
+    let (_, _, shrunk) = the_item(&mut talk, |t| {
+        t.chat_members(&named.group, keys(&[AGENT, OWNER]))
+    });
+    assert!(chat_right_setting_shown(&shrunk, "prompt").is_some());
+    assert!(chat_right_setting_shown(&shrunk, "approve").is_some());
+
+    // The owner's unnamed two-person direct chat still omits all three.
+    let dm = direct();
+    talk.members_now(&dm.group, Some(&keys(&[AGENT, OWNER])));
+    let (_, _, dm_item) = the_item(&mut talk, |t| {
+        t.chat_members(&dm.group, keys(&[AGENT, OWNER]))
+    });
+    assert!(chat_right_setting_shown(&dm_item, "prompt").is_none());
+    assert!(chat_right_setting_shown(&dm_item, "approve").is_none());
+    assert!(chat_right_setting_shown(&dm_item, "answers").is_none());
+}
+
 // ------------------------------------------------------------------------------- answers (D-204)
 
 /// The `answers` setting a session item shows, if it shows one.
