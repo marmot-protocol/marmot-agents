@@ -273,12 +273,14 @@ fn ids() -> (String, String) {
     (id("-u"), id("-g"))
 }
 
-/// A gateway's container, removed when dropped.
+/// A gateway's container, removed when dropped, with the volume its image makes for its data (`-v`).
 struct Container(String, #[allow(dead_code)] Child);
 
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Std::new("docker").args(["rm", "-f", &self.0]).output();
+        let _ = Std::new("docker")
+            .args(["rm", "-f", "-v", &self.0])
+            .output();
     }
 }
 

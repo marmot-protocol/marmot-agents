@@ -242,6 +242,16 @@ def post(url, path, body):
         return r.read().decode()
 
 
+def refused(url, path, body):
+    """The status the double refuses a request with; none if it answers."""
+    try:
+        post(url, path, body)
+    except urllib.error.HTTPError as answer:
+        # Left open, newer Pythons warn about it on stderr, which a test reads.
+        answer.close()
+        return answer.code
+
+
 class Serving:
     """A double on the loopback address, stopped on leaving."""
 
@@ -281,9 +291,7 @@ class Served(unittest.TestCase):
         script = double.Scripted({"prompts": [{"when": "`ls`", "replies": [[{"text": "hi"}]]}]})
         with Serving(script) as served:
             self.assertIn("data: [DONE]", post(served.url, "/v1/chat/completions", chat_request("Run `ls`")))
-            with self.assertRaises(urllib.error.HTTPError) as refused:
-                post(served.url, "/v1/chat/completions", chat_request("something else"))
-            self.assertEqual(refused.exception.code, 400)
+            self.assertEqual(refused(served.url, "/v1/chat/completions", chat_request("something else")), 400)
             log = served.log()
         self.assertEqual([e.get("unmatched") is None for e in log], [True, False])
         self.assertNotIn("body", log[0])
@@ -310,8 +318,7 @@ class Served(unittest.TestCase):
             answered = chat_request(PRIVATE[0])
             answered["messages"].append({"role": "assistant", "content": "hi"})
             for asked in [answered, chat_request("Run ls on somehost.example")]:
-                with self.assertRaises(urllib.error.HTTPError):
-                    post(served.url, "/v1/chat/completions", asked)
+                self.assertEqual(refused(served.url, "/v1/chat/completions", asked), 400)
             log = served.log()
         lines = printed.getvalue().splitlines()
         self.assertEqual(len(lines), 3, lines)
@@ -325,9 +332,7 @@ class Served(unittest.TestCase):
     def test_every_post_is_logged(self):
         with Serving(double.Scripted({}), keep_bodies=True) as served:
             post(served.url, "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "one"}]})
-            with self.assertRaises(urllib.error.HTTPError) as refused:
-                post(served.url, "/v1/somewhere/else", {"input": "two"})
-            self.assertEqual(refused.exception.code, 404)
+            self.assertEqual(refused(served.url, "/v1/somewhere/else", {"input": "two"}), 404)
             log = served.log()
         self.assertEqual([e["format"] for e in log], ["count_tokens", "other"])
         self.assertIn("one", log[0]["body"])
