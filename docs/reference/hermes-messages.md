@@ -651,7 +651,8 @@ recordings:
 Hermes's list of hooks is longer (read in `hermes_cli/plugins.py`). It includes `pre_tool_call` and
 `post_tool_call`. Those were not registered and not recorded. They bear on the first conclusion of this page,
 that the Hermes connector cannot report tool calls as items: that conclusion holds for the platform adapter,
-and has not been tested against the hooks.
+and has not been tested against the hooks. Since 2026-12-25 the plugin registers `pre_tool_call`, to refuse calls and
+not to report them ([what reaches the agent's other chats](#what-reaches-the-agents-other-chats)).
 
 Hermes also has a second interface, used by its own desktop and terminal clients, which offers a command
 catalogue and settings as data (read in passing in `hermes_cli/commands.py`, which builds it). It is not what
@@ -730,6 +731,74 @@ Two points for the people deciding, not for the connector:
   harness, so this is Hermes behaving as designed. It does mean that a group sees no approval for some
   commands that Hermes itself flags as dangerous.
 
+## What reaches the agent's other chats
+
+Seen on 2026-12-25 and 2026-12-26 in Hermes at commit `40d1e95f` (v0.23.2), in Docker on a scripted model, with the
+plugin as
+[D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)
+has it. The move-over test looks from a group and from the owner's own two-person chat with `session_search`: the agent
+itself, through a helper, and through `/bg` (`a_hermes_install_moves_over` in
+`crates/marmot-agent/tests/import_gateways.rs`). The rest was tried by hand. "Read" marks what comes from Hermes's code
+or documentation at that commit and was not tried.
+
+With the plugin as it was before, an agent asked in a group for its past conversations got the owner's chat too. None
+of the following can be kept to one chat, so outside the owner's own two-person chat the plugin refuses it:
+
+| What | What it reaches |
+| --- | --- |
+| The tool `session_search` | Every conversation on every platform: as a list, by words, or one by its id |
+| The tool `cronjob_manage`, once `cronjob` | Every chat's scheduled jobs. A job may post to any chat and read what other jobs answered. Its run belongs to no chat and has every tool (read) |
+| The tools `kanban_…`, not offered by default | One board for all chats. A card's worker belongs to no chat and has every tool (read) |
+| `/agents`, `/tasks` | What runs in every chat (read) |
+| `/blueprint`, `/bp`, `/suggestions`, `/suggest` | They make scheduled jobs (read) |
+| `/kanban` | The board (read) |
+
+The other typed commands were read one by one, and none shows another chat's words. `/resume` and `/sessions` keep to
+the sender's sessions in that chat, unless the person made the sender an admin in Hermes's settings. `/insights` counts
+every chat's messages, without their words. Hermes offers an agent no `send_message` tool: a comment in
+`gateway/outbound/send.py` says that this is on purpose.
+
+- **The hook.** `pre_tool_call` gets the tool's name, its arguments and the ids of the session, the turn and the call. It
+  can refuse the call with `{"action": "block", "message": …}`, and the model is given `{"error": <message>}`. A hook
+  that raises, or takes over 30 seconds, blocks the call (read).
+- **`session_search` and `cronjob_manage` are not offered directly.** The agent finds them with `tool_search` and calls
+  them through `tool_call`. The hook gets the tool inside.
+- **The hook is not told the chat.** Hermes binds it in context variables, `HERMES_SESSION_PLATFORM` and
+  `HERMES_SESSION_CHAT_ID`, which the published `gateway.session_context.get_session_env` reads. It did so for a turn,
+  for a helper (`delegate_task`), and for the turn that brings the helper's result.
+- **For what `/bg` and `/review` start it binds none.** Both run in a copy of the context in which their message came in.
+  So the plugin notes the chat of each message in a variable of its own there.
+- **Hermes can load its plugins anew while it runs**, such as after `hermes plugins install` or `enable` (read). The new
+  copy's hook then judges, while the adapter of the old copy goes on. So the hook asks Hermes for the adapter that runs
+  (`ctx.platform_actions`). After such a reload the answers were the same.
+- **From the group,** each of these was refused: the agent itself, a helper, the turn that brought its result, `/bg`,
+  and what `/review` led to. **From the owner's own chat** each of them found the group's words. `/btw` gives no tools
+  at all.
+- **Scheduled jobs.** One asked for in the owner's own chat was made and ran, and Hermes's record of it says that its
+  result was delivered there. The same request from the group was refused, and no job was made. With the plugin as it
+  was before, the group's job was made too, and its result went to the group.
+- **Where a job posts.** `deliver`, and `failure_deliver` for a failed run, take one target or several, as a list or in
+  one text with commas: `origin` (the default, the chat in which the job was made), `local`, `all`, a platform,
+  `<platform>:<chat>`, and a few of Hermes's own (read). From the owner's own chat, the plugin refused a job for the
+  group, alone, beside `origin` and as `failure_deliver`, and one for a bare `marmot`. A job without `deliver`, one that
+  named the chat itself and one for `telegram` were made.
+- **Hermes does not know Marmot as a target of jobs**, because the plugin registers no `cron_deliver_env_var`. So `all`
+  leaves Marmot out (read). When a job for `marmot:<chat>` was due, Hermes blocked its run (`blocked_config`), and sent
+  a notice with the job's name to that chat. It does not check a job that only runs a script. Before the plugin refused
+  such jobs, one from the owner's own chat posted in the group. The setting `cron.preflight: false` turns the check off
+  (read).
+- **`execute_code` cannot search.** Its scripts can call seven tools, and `session_search` is not one of them (read).
+
+What the rule does not reach, read and not tried:
+
+- Files on the disk, with a terminal or a file tool. Hermes saves its conversations there.
+- The memory and the skills, which all chats share. Hermes adds to them by itself when it reviews a session.
+- A chat that the person routes to another Hermes profile (`profile_routes`), unless the plugin is enabled there too.
+- A quick command that the person made and that stands for one of the commands above (`quick_commands`).
+- A scheduled job that posts in a group already, such as one that was made there. From the owner's own chat the agent
+  can still run it or change it.
+- The tools of the person's other plugins and MCP servers.
+
 ## What the plugin relies on outside the published plugin interface
 
 Listed on 2026-11-23 by reading the plugin's code at that day's `master` (`python/marmot_hermes`) and its tests,
@@ -748,6 +817,8 @@ interface (`BasePlatformAdapter`, `MessageEvent`, `SendResult`) and `ctx.registe
 | `clear_if_stale`, `get_pending` (and the `confirm_id` and `created_at` of what it gives), `resolve` and `DEFAULT_TIMEOUT_SECONDS`, from `tools.slash_confirm` | Answering a request to confirm a command by its id, while Hermes would still run it ([D-146](../decisions.md#d-146-the-hermes-plugin-answers-a-request-to-confirm-a-command-by-its-id)); and reading, as Hermes replies to a typed answer, whether Hermes still holds the confirmation it answers ([D-155](../decisions.md#d-155-the-hermes-plugin-keeps-each-request-to-confirm-a-command-as-hermes-keeps-it)). The 300 seconds of Hermes's limit, after which the plugin shows a confirmation as cancelled, are the plugin's own copy (`EXPIRY_SECONDS` in `python/marmot_hermes/connector.py`), not read from Hermes | No (read on 2026-11-24 and again on 2026-11-25, below) | The move-over test, `a_hermes_install_moves_over`, which runs real Hermes on the scripted model double, asks for a new session from the chat, answers Hermes's request to confirm it, and checks that Hermes's reply comes back outside any turn, which a typed `/approve` would not. `python/tests` stand in for the module as the pinned commit has it |
 | `slash_confirm_refusal`, `approval_refusal`, `clarify_refusal` and `refusal_text`, from `gateway.approval_actor` | Asking Hermes whether the person who answered a request to confirm a command, an approval card or a question may answer it, with the chat's settings, and Hermes's words when not ([D-146](../decisions.md#d-146-the-hermes-plugin-answers-a-request-to-confirm-a-command-by-its-id), [D-151](../decisions.md#d-151-the-hermes-plugin-asks-hermess-own-check-of-who-may-answer-an-approval-card-or-a-question)) | Yes (read on 2026-11-24, below) | The confirmation and question steps of the move-over test, whose Hermes names no admins, so each check lets the answer through; a change that breaks one fails its step. The approval check has only the end-to-end scenario's approval step, which needs a model key. `python/tests` stand in for the checks |
 | `t`, from `agent.i18n` | Telling from a reply to `/model` or `/new` whether Hermes took it ([above](#how-the-plugin-tells-what-became-of-a-command)) | Not known | For `/model`: the move-over test, `a_hermes_install_moves_over` in `crates/marmot-agent/tests/import_gateways.rs`, which runs real Hermes on the scripted model double, switches the model and resets it, and fails when a reply is not known as taken (`gateway.model.switched`, `gateway.model.reset_done`); the end-to-end scenario's last step does the same on a real model. For `/new`: the scenario's new session, step 4. `python/tests` read the pinned English texts from `python/tests/hermes_phrases.json`. The plugin refuses both controls as `not_supported` when `t` knows none of the keys |
+| `_resolve_adapter` of `ctx.platform_actions` (`hermes_cli/platform_actions.py`), added 2026-12-25 | Finding the adapter that runs now, which knows the owner's own two-person chat ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)) | `platform_actions` is, this method is not | The last step of the move-over test, `a_hermes_install_moves_over`: the agent could then not look into its other chats from the owner's own chat either. `python/tests` stand in for it |
+| That what `/bg` and `/review` start runs in a copy of the context in which their message came in, added 2026-12-25 | Knowing which chat they came from, as Hermes binds none for them ([above](#what-reaches-the-agents-other-chats)) | Not known | The same step, for `/bg`: from the group it must be refused, and from the owner's own chat it must find the group's words. Nothing tests `/review` |
 | `_mark_connected` and `_mark_disconnected`, helpers of `BasePlatformAdapter` | Telling Hermes the platform is up or down | Not known; the leading underscore suggests not (inferred) | The scenario's first step, if a change makes the call fail: the platform then does not start (inferred, not tried) |
 
 Each row now has a test that fails when it changes, as [D-118](../decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)
@@ -755,6 +826,11 @@ asks; the last two were added on 2026-11-24. The move-over test runs in CI's ful
 on a pull request only when it comes from a fork or is labelled `ci:full`
 ([D-163](../decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches),
 [D-169](../decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
+
+The names of the tools and commands that [reach the agent's other chats](#what-reaches-the-agents-other-chats) are
+Hermes's own too, and so are `deliver` and `failure_deliver`, which the plugin reads in a scheduled job. The move-over
+test fails when `session_search` gets another name. No test notices when one of the others does, or when Hermes adds one
+that reaches other chats. So that list has to be read again with each new Hermes.
 
 Read on 2026-11-24 in Hermes's source at commit `40d1e95f`, in the image `tools/record/hermes` builds: Hermes's
 list of what a plugin may import, `hermes_cli/data/plugin_api.json`, names `resolve_gateway_approval_card` and

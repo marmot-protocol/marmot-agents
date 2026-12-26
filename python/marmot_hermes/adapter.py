@@ -16,6 +16,9 @@ Who may prompt and who may approve is the core's to decide (D-010). The core let
 only when its sender may send it, so Hermes is set up to take whatever reaches it: every user is
 allowed, and anyone in a chat may answer its approvals (provisional, Q-22).
 
+Hermes's session search, its scheduled jobs and its board reach every chat of the agent, on every platform.
+From a Marmot chat they work only in the owner's own two-person chat, which the core names (D-222).
+
 Environment:
     MARMOT_AGENT_HOME   where the core's socket and the plugin's token are: `socket/marmot-agent.sock`
                         and `connector.token` (the agent's home, or a folder holding just those two).
@@ -38,7 +41,9 @@ import functools
 import inspect
 import logging
 import os
+import re
 import time
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -59,6 +64,21 @@ RECONNECT_SECONDS = 2.0
 # Hermes's (`MarmotAdapter.resolve_confirm`).
 CONFIRM_MARGIN_SECONDS = 5.0
 NOT_CONNECTED = "The agent is not connected to its core."
+# What reaches beyond the chat it is used in, as read in Hermes's source at the pinned commit
+# (`docs/reference/hermes-messages.md`): tools, by how their names begin, and typed commands, by every name
+# Hermes gives them. A search reads every conversation. A scheduled job or a card on the board belongs to no
+# chat: its run may search them all and answers where it was made, and everyone's are listed. So does `/agents`
+# with what runs. None of them can be kept to one chat (D-222).
+FAR_TOOLS = ("session_search", "cronjob", "kanban_")
+FAR_COMMANDS = {"agents", "tasks", "blueprint", "bp", "suggestions", "suggest", "kanban"}
+# A command in a message, also one that another is given to run later, as in `/loop 10m /kanban list`.
+TYPED = re.compile(r"(?<![\w/])/([\w-]+)")
+ONLY_THERE = ("This works only in the owner's own two-person chat with the agent, because it reaches the agent's "
+              "other chats.")
+ONLY_HERE = "From a Marmot chat, a scheduled job can post in no other Marmot chat. Leave `deliver` out to post in this one."
+# The chat whose message led to whatever runs now. Hermes names the chat of a turn to a tool's hook, but not that of
+# a `/bg` or a `/review`: they keep the context their message came in.
+LED_BY: ContextVar[str] = ContextVar("marmot_led_by")
 log = logging.getLogger("marmot_hermes")
 
 # Methods of the base adapter through which Hermes hands a platform something. Each is wrapped so that
@@ -285,6 +305,14 @@ class MarmotAdapter(BasePlatformAdapter):
                 self.connector.core_gone()
             await asyncio.sleep(RECONNECT_SECONDS)
 
+    async def handle_message(self, event) -> None:
+        """Hermes's own, which every message takes, a loop's too, and which starts what the message asks for."""
+        led_by = LED_BY.set(str(event.source.chat_id))
+        try:
+            await super().handle_message(event)
+        finally:
+            LED_BY.reset(led_by)
+
     # -- what a platform must implement
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -455,6 +483,9 @@ class MarmotAdapter(BasePlatformAdapter):
             event.reply_to_text = reply_to.get("text")
             event.reply_to_author_id = author.get("id")
             event.reply_to_author_name = author.get("name")
+        if source.chat_id not in self.connector.owners and event.is_command() \
+                and FAR_COMMANDS.intersection(name.lower() for name in TYPED.findall(text)):
+            raise Refusal("not_supported", ONLY_THERE)
         await self.handle_message(event)
 
     def resolve_card(self, session_key: str, choice: str, request_id: str, actor: str) -> int:
@@ -596,8 +627,42 @@ for _name in dir(BasePlatformAdapter):
         setattr(MarmotAdapter, _name, recorded(_name, _attr))
 
 
+def posts_elsewhere(args: dict, chat: str) -> bool:
+    """Whether a scheduled job is to post in a Marmot chat other than `chat`. Hermes takes its targets as a list, or
+    in one text with commas between them. A bare `marmot` is the chat that the person made Marmot's home."""
+    targets = []
+    for given in (args.get("deliver"), args.get("failure_deliver")):
+        targets += given if isinstance(given, (list, tuple)) else [given]
+    names = (name.strip() for name in ",".join(map(str, targets)).split(","))
+    return any(name.lower().startswith(PLATFORM) and name != f"{PLATFORM}:{chat}" for name in names)
+
+
+def keep_to_chat(platforms, tool_name="", args=None, **_) -> dict | None:
+    """Hermes's `pre_tool_call`: refuses a tool that reaches the agent's other chats, unless the call comes from
+    the owner's own two-person chat, as the core last said, or from no Marmot chat at all. From the owner's own it
+    still refuses a scheduled job that is to post in another Marmot chat (D-042)."""
+    if not tool_name.startswith(FAR_TOOLS):
+        return None
+    from gateway.session_context import get_session_env
+
+    # What Hermes binds for a turn comes first: what one message starts, such as Hermes's one poller for every
+    # heartbeat, keeps that message's context and may start turns in other chats.
+    platform, chat = get_session_env("HERMES_SESSION_PLATFORM"), get_session_env("HERMES_SESSION_CHAT_ID")
+    if not platform:
+        # By its name: when Hermes loads the plugin anew, this copy's variable is not the one the adapter sets.
+        chat = next((led_by for var, led_by in copy_context().items() if var.name == LED_BY.name), "")
+    if platform != PLATFORM and (platform or not chat):
+        return None
+    # The adapter that runs now for the profile the call belongs to: each has a core, and so an owner, of its own.
+    adapter, _ = platforms._resolve_adapter(PLATFORM, chat)
+    if adapter is None or chat not in adapter.connector.owners:
+        return {"action": "block", "message": ONLY_THERE}
+    return {"action": "block", "message": ONLY_HERE} if posts_elsewhere(args or {}, chat) else None
+
+
 def register(ctx):
-    """Registers the platform with Hermes."""
+    """Registers the platform with Hermes, and what keeps its tools to the chat they are used in."""
+    ctx.register_hook("pre_tool_call", functools.partial(keep_to_chat, ctx.platform_actions))
     ctx.register_platform(
         name=PLATFORM,
         label="Marmot",

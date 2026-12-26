@@ -152,6 +152,7 @@ fn s8_requests_print_nothing_they_carry() -> Result<(), TestCaseError> {
             media_type: mark(9),
         }],
         session: Some(SessionId::from(mark(10))),
+        owners_chat: true,
     };
     assert_quiet("Prompt", format!("{prompt:?}"))?;
     for given in [

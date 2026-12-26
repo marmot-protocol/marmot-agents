@@ -158,6 +158,10 @@
             "null"
           ],
           "description": "The session to resume, only when the core resumes one (D-065)."
+        },
+        "owners_chat": {
+          "type": "boolean",
+          "description": "Whether the chat is the owner's own two-person chat with the agent now, the one Marmot chat\nfrom which the agent may look up its other chats (D-222). Sent only when it is: an older\ncore never says it, and that means no."
         }
       },
       "required": [

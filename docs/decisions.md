@@ -708,6 +708,11 @@ reaction. No new item type is needed for them. The tool call itself still shows 
 Decided 2026-11-18. How an agent sends a file is still open
 (Q-23, since settled as [D-090](#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)).
 
+Replaced in part by
+[D-222](#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat):
+with Hermes's and OpenClaw's own tools, an agent may also look up its other chats, in the owner's own two-person chat
+only.
+
 ## D-043 A setting says which right it needs
 
 **Decision.** Each setting in a `session` item carries a mark when changing it needs the right to approve. A
@@ -2202,6 +2207,10 @@ publish for controls. A test of the plugin's own package runs against a fake gat
 real one can see an internal change.
 
 Decided 2026-11-23. The project owner decided.
+
+Extended by
+[D-222](#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat):
+a channel plugin also keeps the gateway's own tools to the chat they are used in, except in the owner's own.
 
 ## D-119 How a gateway install moves over: its work folder, a half-done OpenClaw move, a fresh conversation
 
@@ -5416,8 +5425,13 @@ turn or outside it. It never loses one or shows it twice, unless chats share a s
   or that went to a chat the core does not know.
 - Where the operator lets Marmot chats share the main session (`session.groupScope: main`), what comes after a turn is
   refused as well, such as the result of a helper that ended late. Nothing says which chat the session works for then.
+  *(Replaced in part by
+  [D-222](#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat):
+  only a binding still lets Marmot chats share it.)*
 - With OpenClaw's own session tools, an agent can by default prompt any other session, such as another chat's or a
-  scheduled job's. What that session then sends counts as its own, and the plugin cannot tell.
+  scheduled job's. What that session then sends counts as its own, and the plugin cannot tell. *(Replaced in part by
+  [D-222](#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat):
+  from a Marmot chat it can prompt only that chat's own session and those of its helpers.)*
 - More of what the operator starts is refused: `openclaw agent` in the main session or with `--session-id`, a job in a
   session with a name of its own, a new chat in OpenClaw's own interface, and the run of `BOOT.md`.
 - `openclaw message send` runs in a process of its own, where the plugin has no core. It now fails and says so.
@@ -5495,6 +5509,93 @@ Code, so it says nothing about a newer release until the driver moves to it.
 
 Decided 2026-12-25. The project owner accepted this in
 [#493](https://github.com/marmot-protocol/marmot-agents/issues/493).
+
+## D-222 An agent on OpenClaw or Hermes looks up its other chats only in the owner's own two-person chat
+
+**Decision.** An agent on OpenClaw or Hermes may list, search and read the sessions of its other chats only in the
+owner's own two-person chat with it, as
+[D-136](#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)
+defines that chat. In every other Marmot chat it sees that chat alone. A tool that cannot be kept to one chat is off
+there.
+
+- **The core decides, and the plugin carries it out**
+  ([D-004](#d-004-four-layers-with-drivers-behind-one-trait)). With each prompt the core says whether the chat is the
+  owner's own now. It asks MDK who is in the chat as it hands the prompt over, and nothing the owner sets for a chat
+  changes the answer. When the core says nothing, as an older one does, or the plugin has not heard of the chat since
+  it connected, the answer is no.
+- **From no Marmot chat, the owner's own included, may the agent prompt another chat's session or write in another
+  Marmot chat.** That stays as
+  [D-042](#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account) has it. A scheduled job
+  that is made in the owner's own chat may post in no other Marmot chat either.
+- **On the person's other messengers** the agent can still write from the owner's own chat, as before. From every other
+  Marmot chat it no longer can.
+- **A helper counts as the chat that started it**, whether the chat shows it or not, however deep it is, and also when
+  it is another program's agent over ACP.
+- **Each Marmot chat has a session of its own in OpenClaw**, as
+  [D-092](#d-092-the-choices-made-while-building-m3-are-accepted) has it. The plugin now asks for one also when the
+  person has set OpenClaw to put every group into the agent's main session (`session.groupScope: main`). In one session,
+  the agent knows in a group what was said in the owner's own chat. Only a binding of OpenClaw can still put a Marmot
+  chat there. That is left to the person, because a binding always names its messenger.
+- **In OpenClaw,** outside the owner's own chat, the agent can still search and read the chat's own session and those
+  of its helpers. These are off there: the lists of sessions and of chats, reading and writing on other messengers,
+  saved sessions in a memory search, making a session that belongs to no chat, scheduled jobs, standing intents (what
+  the agent is to do once something comes up), notes of meetings, and OpenClaw's system agent, which has one
+  conversation for all chats.
+- **In Hermes,** outside the owner's own chat, the search of past conversations, scheduled jobs and the Kanban board
+  are off. So are the typed commands `/agents`, `/blueprint`, `/suggestions` and `/kanban`, which list or start such
+  things.
+- **Nothing changes outside Marmot chats:** the person's other messengers, their command line, and what they start
+  themselves, such as a scheduled job
+  ([D-105](#d-105-which-gateway-settings-the-installers-change),
+  [D-113](#d-113-hermes-and-openclaw-are-channel-plugins-with-a-narrower-contract-than-a-driver)). There is no setting
+  for any of this.
+
+**Why.** Both gateways let an agent read all its sessions, from any chat. So people in a group could get at what the
+owner had told the agent in private. In the owner's own chat only the owner reads the answer.
+
+Keeping tools to one chat helps only where each chat has a session of its own. In a shared one, the agent has the other
+chats' words without any tool, and OpenClaw's typed commands answer for the whole session.
+
+Each plugin judges a call before it runs, through the hook that its gateway has for that. OpenClaw also lets a channel
+turn tools off for a chat. But it then treats the chat as a restricted one and limits its helpers and its ACP agents
+too, and that would hit the owner's own chat as well.
+
+**Limits**, found while preparing and building this:
+
+- An agent with a terminal or a file tool can read the gateway's saved conversations on disk.
+- What the agent wrote into its memory is known in every chat.
+- From a chat on another messenger the agent can still look into its Marmot chats.
+- Somebody who joins the owner's chat sees what the agent looks up there from then on, also in the turn that is
+  running. The plugin hears of them with the next prompt.
+- They can also ask what was said or looked up there before, since the chat's session goes on.
+- OpenClaw also writes into the agent's memory by itself. Its hook `session-memory`, which its setup turns on, keeps
+  the last messages of a chat there when that chat starts a new session. `openclaw hooks disable session-memory` turns
+  that off.
+- What was made earlier goes on, such as a scheduled job from a group before this change, or one from the owner's own
+  chat before somebody joined it.
+- In Hermes, the agent can still run or change a scheduled job from the owner's own chat when that job posts in another
+  one already, such as a job that was made in a group before this change.
+- Where a binding of OpenClaw puts Marmot chats into the agent's main session (`session.groupScope: main` in the
+  binding), those chats are one conversation. The agent knows in each of them what was said in the others, and what the
+  helpers started there did. OpenClaw does not say which chat a call comes from, so there the agent may list, search
+  and read no session, for the owner either.
+- With `session.groupScope: main`, OpenClaw still notes in the agent's main session what it sends to a Marmot chat
+  outside an answer. When a scheduled job posts there, the agent does not find that text in the chat's own session.
+- What the person sets up themselves can reach further, such as another plugin's tools, or an admin they name in
+  Hermes for Marmot. The reference pages list what is known
+  ([OpenClaw](reference/openclaw-messages.md#what-the-agents-tools-reach),
+  [Hermes](reference/hermes-messages.md#what-reaches-the-agents-other-chats)).
+
+**The cost.** In Hermes, a reminder or another scheduled job can no longer be made in a group or in somebody else's
+chat. That worked before. The agent also cannot search that chat's own past there, not even the part that Hermes left
+out when it shortened a long conversation, because the search cannot be kept to one chat. In OpenClaw, jobs were
+refused in every Marmot chat already, and searching the chat's own session goes on working. The agent can now take
+notes of a meeting only when the owner asks for them in their own chat. Whoever has set OpenClaw to put every group into
+one session finds that each Marmot chat starts a new session with the update.
+
+Decided 2026-12-25. The project owner decided the rule. The builder chose which tools and commands it covers, and how
+the plugins learn whose chat it is. What it says of other messengers is how the builder read D-042, and what it says of
+OpenClaw's setting for groups is how the builder read D-092. Both are provisional.
 
 ## D-223 A canary failure that may be random is run again in the same run
 

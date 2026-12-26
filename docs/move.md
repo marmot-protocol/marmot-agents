@@ -303,6 +303,8 @@ move. Then it runs the import, `install/hermes.sh` or `install/openclaw.sh` with
 real gateway in the repository's image (`python/hermes`, `packages/openclaw/container`), starts the core with
 the launcher the installer writes, and starts the gateway with the new plugin. The person's next message is sent
 once and answered, and no request the gateway makes to its model after the move holds anything said before it.
+Last, the agent tries to look into its other chats: from the owner's own two-person chat it can, and from a group it
+cannot, nor can a helper it sends from there.
 The model is a scripted one the test serves on the loopback address, and no systemd is touched: the import's
 service manager notes what it stops, and the installer runs with `--no-service`.
 

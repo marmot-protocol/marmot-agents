@@ -13,7 +13,8 @@ export const defineChannelMessageAdapter = (adapter: Json): Json => adapter;
 export const hasControlCommand = (text: string): boolean => text.startsWith("/");
 export const resolveApprovalOverGateway = absent;
 export const questionGatewayRuntime = { resolveOption: absent };
-export const getSessionEntryAsync = absent;
+/** Every session asked for here is a helper that one chat started. */
+export const getSessionEntryAsync = async (): Promise<Json> => ({ spawnedBy: "agent:main:marmot:group:c-1" });
 export const listChatCommands = (): Json[] => [];
 export const resolveCommandArgChoices = absent;
 export const buildModelsProviderData = absent;

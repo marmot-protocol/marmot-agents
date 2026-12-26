@@ -37,6 +37,7 @@ import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.ts";
 import { fitEvent } from "./fit.ts";
 import { redactor, secretsFrom } from "./redact.ts";
+import { type Chats, SCOPED_TOOLS, scoped } from "./scope.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, type Hello } from "./socket.ts";
 import { chatOf } from "./translate.ts";
 
@@ -122,7 +123,10 @@ function port(gw: Gateway): Port {
     return (at as (...args: unknown[]) => unknown).bind(owner);
   };
   return {
-    route: async (peer) => object(await fn("routing.resolveAgentRoute")({ cfg, channel: ID, accountId, peer })),
+    // Each chat has a session of its own (D-092, D-222), also when `session.groupScope` puts every group into the agent's
+    // main one. Only a binding that says so for a Marmot chat still puts it there.
+    route: async (peer) =>
+      object(await fn("routing.resolveAgentRoute")({ cfg, channel: ID, accountId, peer, groupScope: "per-group" })),
     ingress: async (params) =>
       object(await fn("inbound.ingress.resolveStable")({ ...params, cfg, accessGroups: cfg["accessGroups"] })),
     context: async (params, ingress) =>
@@ -281,6 +285,17 @@ function drawn(method: string): (params: unknown) => null {
   };
 }
 
+/** The part of the plugin's API that takes hooks. */
+interface HookHost {
+  on(hook: "before_tool_call", handler: (event: unknown, context: unknown) => Promise<unknown>, options: { matcher: string[] }): void;
+}
+
+/** With no core connected, no chat is known to be the owner's own. */
+const chats: Chats = {
+  owners: (chat) => current?.owners(chat) ?? false,
+  entry: (session) => getSessionEntryAsync(session),
+};
+
 let outCount = 0;
 function receipt(kind: string): Json {
   outCount += 1;
@@ -393,5 +408,7 @@ export default defineChannelPluginEntry({
   registerFull(api: unknown) {
     const version = object(object(api)["runtime"])["version"];
     if (typeof version === "string" && version !== "") openclawVersion = version;
+    // Without the hook every chat would reach every other, so a plugin that cannot have it does not load.
+    (api as HookHost).on("before_tool_call", (event, context) => scoped(event, context, chats), { matcher: SCOPED_TOOLS });
   },
 });

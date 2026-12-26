@@ -74,7 +74,14 @@ async function fakeCore(dir: string) {
   mkdirSync(join(dir, "socket"));
   writeFileSync(join(dir, "connector.token"), "a-token\n");
   await new Promise<void>((r) => server.listen(join(dir, "socket", "marmot-agent.sock"), r));
-  return { lines, invalid, state, close: () => (sockets.forEach((s) => s.destroy()), server.close()) };
+  /** Asks the plugin something, and waits for its answer. */
+  const ask = async (method: string, params: Json) => {
+    const request = { jsonrpc: "2.0", id: lines.length, method, params };
+    for (const p of problems("FromCore", request)) invalid.push(`from the core: ${p}`);
+    sockets.at(-1)!.write(JSON.stringify(request) + "\n");
+    await until(() => lines.some((m) => m["id"] === request.id && m["method"] === undefined));
+  };
+  return { lines, invalid, state, ask, close: () => (sockets.forEach((s) => s.destroy()), server.close()) };
 }
 
 async function until(done: () => boolean): Promise<void> {
@@ -135,6 +142,100 @@ test("what OpenClaw sends through the channel goes to the core, a caption before
     abort.abort();
     await running;
     assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
+  } finally {
+    abort.abort();
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the agent looks its other chats up only from the chat the core last called the owner's own", async () => {
+  delete process.env["MARMOT_AGENT_HOME"];
+  // OpenClaw calls a hook only for the tools its matcher names.
+  type Hook = (event: Json, context: Json) => Promise<Json | undefined>;
+  let looks = async (_from: string): Promise<boolean> => assert.fail("the plugin registered no hook");
+  const register = entry["registerFull"] as (api: unknown) => void;
+  register({
+    on: (name: string, hook: Hook, { matcher }: { matcher: string[] }) => {
+      assert.equal(name, "before_tool_call");
+      assert.ok(matcher.includes("sessions_list"));
+      looks = async (from) => (await hook({ toolName: "sessions_list", params: {} }, { sessionKey: from, requester: { channel: "marmot" } })) === undefined;
+    },
+  });
+  const chat = (id: string) => `agent:main:marmot:group:${id}`;
+  const helper = "agent:main:subagent:h-1"; // test/sdk-stub.ts says that c-1 started it
+
+  const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
+  const core = await fakeCore(dir);
+  const abort = new AbortController();
+  const hears = (id: string, owners?: true) =>
+    core.ask("prompt", {
+      message: `m-${core.lines.length}`,
+      chat: { id, group: owners === undefined },
+      sender: { id: "u-1", name: "Alice" },
+      text: "Hello",
+      attachments: [],
+      ...(owners && { owners_chat: owners }),
+    });
+  try {
+    assert.equal(await looks(chat("c-1")), false, "no core is connected");
+    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime: {}, abortSignal: abort.signal });
+    await until(() => core.state.welcomed);
+    assert.equal(await looks(chat("c-1")), false, "the core has said nothing of the chat yet");
+
+    await hears("c-1", true);
+    await hears("c-2");
+    assert.deepEqual([await looks(chat("c-1")), await looks(helper), await looks(chat("c-2"))], [true, true, false]);
+
+    // Somebody joined the owner's chat. An older core says nothing either.
+    await hears("c-1");
+    assert.deepEqual([await looks(chat("c-1")), await looks(helper)], [false, false]);
+
+    await hears("c-1", true);
+    assert.equal(await looks(chat("c-1")), true);
+    abort.abort();
+    await running;
+    assert.equal(await looks(chat("c-1")), false, "the core has gone");
+    assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
+  } finally {
+    abort.abort();
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("each chat has a session of its own, also when OpenClaw is set to put every group into one", async () => {
+  delete process.env["MARMOT_AGENT_HOME"];
+  const sessions: unknown[] = [];
+  const channelRuntime = {
+    routing: {
+      // OpenClaw's own takes what the call asks for before its setting.
+      resolveAgentRoute: ({ cfg, peer, groupScope }: Json) => {
+        const scope = groupScope ?? object(object(cfg)["session"])["groupScope"];
+        return { agentId: "main", accountId: "default", sessionKey: `agent:main:${scope === "main" ? "main" : `marmot:group:${object(peer)["id"]}`}` };
+      },
+    },
+    inbound: {
+      ingress: { resolveStable: () => ({ ingress: { admission: "dispatch" } }) },
+      buildContext: ({ route }: Json) => {
+        sessions.push(object(route)["routeSessionKey"]);
+        throw new Error("the test needs no more than the session");
+      },
+    },
+  };
+  const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
+  const core = await fakeCore(dir);
+  const abort = new AbortController();
+  try {
+    const cfg = { channels: { marmot: { home: dir } }, session: { groupScope: "main" } };
+    const running = startAccount({ cfg, accountId: "default", channelRuntime, abortSignal: abort.signal });
+    await until(() => core.state.welcomed);
+    for (const id of ["c-1", "c-2"]) {
+      await core.ask("prompt", { message: `m-${id}`, chat: { id, group: true }, sender: { id: "u-1", name: "Alice" }, text: "Hello", attachments: [] });
+    }
+    assert.deepEqual(sessions, ["agent:main:marmot:group:c-1", "agent:main:marmot:group:c-2"]);
+    abort.abort();
+    await running;
   } finally {
     abort.abort();
     core.close();

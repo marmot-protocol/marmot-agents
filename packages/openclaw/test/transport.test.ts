@@ -410,7 +410,7 @@ test("a new session's number is saved before the core hears of the session", asy
 
 test("two chats that OpenClaw keeps in one session count its sessions together", async () => {
   const { openclaw, events, connector } = setUp();
-  // What OpenClaw answers for every group when `session.groupScope` is `main`.
+  // What OpenClaw answers for a chat that a binding puts into the agent's main session.
   openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: "agent:main:main" });
   const chats = [chat, { id: "c-2", group: true, name: "Work" }];
   for (const c of chats) await connector.serve("prompt", { ...prompt(`m-${c.id}`, "hello"), chat: c });
@@ -1067,7 +1067,7 @@ test("a chat is the same one however OpenClaw writes its name", async () => {
 
 test("a session that chats share sends only during a turn, and only to the chat whose turn it is", async () => {
   const { openclaw, events, connector } = setUp();
-  // What OpenClaw answers for every group when `session.groupScope` is `main`.
+  // What OpenClaw answers for a chat that a binding puts into the agent's main session.
   const shared = "agent:main:main";
   openclaw.route = async () => ({ agentId: "main", accountId: "default", sessionKey: shared });
   await connector.serve("prompt", { ...prompt("m-2", "hello"), chat: { ...chat, id: "c-2" } });

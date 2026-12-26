@@ -65,6 +65,9 @@ def stand_in_for_gateway():
         message_id: str | None = None
         timestamp: object = None
 
+        def is_command(self):
+            return self.text.startswith("/")
+
     @dataclasses.dataclass
     class SendResult:
         success: bool

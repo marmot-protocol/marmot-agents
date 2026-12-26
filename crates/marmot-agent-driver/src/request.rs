@@ -103,6 +103,10 @@ pub struct Prompt {
     /// started, until the driver has taken a prompt or a new session for the chat (D-065).
     /// Otherwise none, and the prompt goes to the chat's current session, or a new one.
     pub session: Option<SessionId>,
+    /// Whether the chat is the owner's own two-person chat with the agent now, the one Marmot
+    /// chat from which the agent may look up its other chats (D-222). It holds for this prompt
+    /// only: somebody may join the chat before the next.
+    pub owners_chat: bool,
 }
 
 /// The message a prompt replies to. The text is quoted because some harnesses cannot look a

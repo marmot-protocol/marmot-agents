@@ -100,6 +100,7 @@ fn prompt(text: &str) -> Prompt {
         reply_to: None,
         attachments: Vec::new(),
         session: None,
+        owners_chat: false,
     }
 }
 
