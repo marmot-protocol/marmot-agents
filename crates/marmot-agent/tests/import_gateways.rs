@@ -1237,7 +1237,7 @@ async fn a_hermes_install_moves_over() {
     std::fs::write(&settings, everyone).unwrap();
     let mut core = install.start_core("hermes", &settings).await;
     let moved = model.requests().await;
-    let _new_gateway = gateway.start(&["hermes", "gateway", "run"], &root.join("plugin.log"));
+    let new_gateway = gateway.start(&["hermes", "gateway", "run"], &root.join("plugin.log"));
     install.marked(&group_hex).await;
 
     install
@@ -1335,6 +1335,8 @@ async fn a_hermes_install_moves_over() {
     somebody.shutdown().await;
 
     let _ = core.kill().await;
+    // While it runs it writes in the folder that goes away next, and part of that would stay.
+    drop(new_gateway);
     install.end().await;
 }
 
@@ -1693,7 +1695,7 @@ async fn an_openclaw_install_moves_over() {
     std::fs::write(&settings, everyone).unwrap();
     let mut core = install.start_core("openclaw", &settings).await;
     let moved = model.requests().await;
-    let _new_gateway = gateway.start(&["openclaw", "gateway", "run"], &root.join("plugin.log"));
+    let new_gateway = gateway.start(&["openclaw", "gateway", "run"], &root.join("plugin.log"));
     install.marked(&group_hex).await;
 
     install
@@ -1994,6 +1996,8 @@ async fn an_openclaw_install_moves_over() {
         .await;
 
     let _ = core.kill().await;
+    // While it runs it writes in the folder that goes away next, and part of that would stay.
+    drop(new_gateway);
     install.end().await;
 }
 
