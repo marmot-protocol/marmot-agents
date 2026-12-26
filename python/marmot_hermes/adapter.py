@@ -17,7 +17,8 @@ only when its sender may send it, so Hermes is set up to take whatever reaches i
 allowed, and anyone in a chat may answer its approvals (provisional, Q-22).
 
 Hermes's session search, its scheduled jobs and its board reach every chat of the agent, on every platform.
-From a Marmot chat they work only in the owner's own two-person chat, which the core names (D-222).
+From a Marmot chat they work only in the owner's own two-person chat, which the core names (D-222), and there only
+for what the owner started, as Hermes says (D-230).
 
 Environment:
     MARMOT_AGENT_HOME   where the core's socket and the plugin's token are: `socket/marmot-agent.sock`
@@ -73,12 +74,12 @@ FAR_TOOLS = ("session_search", "cronjob", "kanban_")
 FAR_COMMANDS = {"agents", "tasks", "blueprint", "bp", "suggestions", "suggest", "kanban"}
 # A command in a message, also one that another is given to run later, as in `/loop 10m /kanban list`.
 TYPED = re.compile(r"(?<![\w/])/([\w-]+)")
-ONLY_THERE = ("This works only in the owner's own two-person chat with the agent, because it reaches the agent's "
-              "other chats.")
+ONLY_THERE = ("This works only in the owner's own two-person chat with the agent, and only when the owner alone asked for "
+              "it there, because it reaches the agent's other chats.")
 ONLY_HERE = "From a Marmot chat, a scheduled job can post in no other Marmot chat. Leave `deliver` out to post in this one."
-# The chat whose message led to whatever runs now. Hermes names the chat of a turn to a tool's hook, but not that of
-# a `/bg` or a `/review`: they keep the context their message came in.
-LED_BY: ContextVar[str] = ContextVar("marmot_led_by")
+# The chat and the sender of the message that led to whatever runs now. Hermes names both of a turn to a tool's hook,
+# and neither of a `/bg` or a `/review`: they keep the context their message came in.
+LED_BY: ContextVar[tuple[str, str]] = ContextVar("marmot_led_by")
 log = logging.getLogger("marmot_hermes")
 
 # Methods of the base adapter through which Hermes hands a platform something. Each is wrapped so that
@@ -307,7 +308,7 @@ class MarmotAdapter(BasePlatformAdapter):
 
     async def handle_message(self, event) -> None:
         """Hermes's own, which every message takes, a loop's too, and which starts what the message asks for."""
-        led_by = LED_BY.set(str(event.source.chat_id))
+        led_by = LED_BY.set((str(event.source.chat_id), str(event.source.user_id or "")))
         try:
             await super().handle_message(event)
         finally:
@@ -483,7 +484,7 @@ class MarmotAdapter(BasePlatformAdapter):
             event.reply_to_text = reply_to.get("text")
             event.reply_to_author_id = author.get("id")
             event.reply_to_author_name = author.get("name")
-        if source.chat_id not in self.connector.owners and event.is_command() \
+        if not self.connector.is_owner(source.chat_id, source.user_id) and event.is_command() \
                 and FAR_COMMANDS.intersection(name.lower() for name in TYPED.findall(text)):
             raise Refusal("not_supported", ONLY_THERE)
         await self.handle_message(event)
@@ -638,9 +639,10 @@ def posts_elsewhere(args: dict, chat: str) -> bool:
 
 
 def keep_to_chat(platforms, tool_name="", args=None, **_) -> dict | None:
-    """Hermes's `pre_tool_call`: refuses a tool that reaches the agent's other chats, unless the call comes from
-    the owner's own two-person chat, as the core last said, or from no Marmot chat at all. From the owner's own it
-    still refuses a scheduled job that is to post in another Marmot chat (D-042)."""
+    """Hermes's `pre_tool_call`: refuses a tool that reaches the agent's other chats, unless the owner started what
+    calls it, in what is their own two-person chat now, as the core last said (D-222, D-230), or it comes from no
+    Marmot chat at all. From the owner's own it still refuses a scheduled job that is to post in another Marmot chat
+    (D-042)."""
     if not tool_name.startswith(FAR_TOOLS):
         return None
     from gateway.session_context import get_session_env
@@ -648,14 +650,16 @@ def keep_to_chat(platforms, tool_name="", args=None, **_) -> dict | None:
     # What Hermes binds for a turn comes first: what one message starts, such as Hermes's one poller for every
     # heartbeat, keeps that message's context and may start turns in other chats.
     platform, chat = get_session_env("HERMES_SESSION_PLATFORM"), get_session_env("HERMES_SESSION_CHAT_ID")
+    # Who asked for the turn: nobody in particular once somebody else's message has joined it, and before v0.23.1.
+    sender = get_session_env("HERMES_SESSION_ACTOR_ID")
     if not platform:
         # By its name: when Hermes loads the plugin anew, this copy's variable is not the one the adapter sets.
-        chat = next((led_by for var, led_by in copy_context().items() if var.name == LED_BY.name), "")
+        chat, sender = next((led_by for var, led_by in copy_context().items() if var.name == LED_BY.name), ("", ""))
     if platform != PLATFORM and (platform or not chat):
         return None
     # The adapter that runs now for the profile the call belongs to: each has a core, and so an owner, of its own.
     adapter, _ = platforms._resolve_adapter(PLATFORM, chat)
-    if adapter is None or chat not in adapter.connector.owners:
+    if adapter is None or not adapter.connector.is_owner(chat, sender):
         return {"action": "block", "message": ONLY_THERE}
     return {"action": "block", "message": ONLY_HERE} if posts_elsewhere(args or {}, chat) else None
 

@@ -20,15 +20,24 @@ from pathlib import Path
 from unittest import mock
 
 
-# What Hermes binds for whatever runs, by the names it has for a plugin (`gateway.session_context`).
+# What Hermes binds for whatever runs, by the names it has for a plugin (`gateway.session_context`), and with it the
+# message of the turn.
 BOUND = contextvars.ContextVar("bound", default={})
+TURN = contextvars.ContextVar("turn", default=None)
+
+
+def get_session_env(name, default=""):
+    """Hermes's own: once somebody else's message has joined a turn, the turn has no sender any more."""
+    if name == "HERMES_SESSION_ACTOR_ID" and getattr(TURN.get(), "user_id", None) == "":
+        return ""
+    return BOUND.get().get(name, default)
 
 
 def stand_in_for_gateway():
     config = types.ModuleType("gateway.config")
     base = types.ModuleType("gateway.platforms.base")
     session_context = types.ModuleType("gateway.session_context")
-    session_context.get_session_env = lambda name, default="": BOUND.get().get(name, default)
+    session_context.get_session_env = get_session_env
 
     class Platform:
         def __init__(self, value):
@@ -61,6 +70,12 @@ def stand_in_for_gateway():
         raw_message: object = None
         message_id: str | None = None
         timestamp: object = None
+        user_id: str | None = None  # the sender, where it is not the source's
+
+        def absorb_turn_input(self, other):
+            # Hermes's own: the turn takes in another message too, and from somebody else it loses its sender.
+            if other.source.user_id != self.source.user_id:
+                self.user_id = ""
 
         def is_command(self):
             # Hermes's own passes over what a desktop app puts before the words.
@@ -763,8 +778,9 @@ class Hello(unittest.IsolatedAsyncioTestCase):
 
 
 class Reach(unittest.IsolatedAsyncioTestCase):
-    """From which chats Hermes's own tools and commands reach the agent's other chats (D-222). Each prompt comes
-    as the core sends it, and its run asks the hook the plugin registered, from a worker thread, as Hermes does."""
+    """From where Hermes's own tools and commands reach the agent's other chats (D-222, D-230). Each prompt comes as
+    the core sends it, and its run asks the hook the plugin registered, from a worker thread, as Hermes does. The
+    owner is `u-1`."""
 
     TOOLS = ("session_search", "cronjob_manage", "cronjob", "kanban_list")
 
@@ -803,19 +819,27 @@ class Reach(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(no is None or (no["action"] == "block" and no["message"]) for no in said.values()), said)
         return [tool for tool, no in said.items() if no is not None]
 
+    def bind(self, platform, chat, sender):
+        """Hermes binds the chat and the sender for a turn. One before v0.23.1 names no sender."""
+        bound = {"HERMES_SESSION_PLATFORM": platform, "HERMES_SESSION_CHAT_ID": chat, "HERMES_SESSION_ACTOR_ID": sender}
+        BOUND.set({name: value for name, value in bound.items() if value is not None})
+
     async def run_message(self, event):
-        """Hermes binds the chat for a turn, and nothing for a `/bg`."""
+        """Hermes binds nothing for what a `/bg` or a `/review` starts. All that a message starts, also a turn's
+        helpers, keeps the context that `running` holds, and may run on when the message has long been answered."""
         self.ran.append(event.text)
-        if not event.text.startswith("/bg"):
-            BOUND.set({"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": event.source.chat_id})
+        if not event.text.startswith(("/bg", "/review")):
+            self.bind("marmot", event.source.chat_id, event.source.user_id)
+            TURN.set(event)
+        self.event, self.running = event, contextvars.copy_context()
         return await asyncio.to_thread(self.refused, *self.TOOLS, "terminal")
 
-    async def prompt(self, chat, text="What did we plan?", owners=False):
-        """What is refused in the run of one prompt from the core."""
+    async def prompt(self, chat, text="What did we plan?", by="u-1", owners=False):
+        """What is refused in the run of one prompt from the core. `owners` is whether the core says that the owner
+        wrote it in their own two-person chat, or the fields in which it says so."""
         params = {"message": f"m-{next(self.numbers)}", "chat": {"id": chat, "group": not owners},
-                  "sender": {"id": "u-1", "name": "Alice"}, "text": text, "attachments": []}
-        if owners:
-            params["owners_chat"] = True
+                  "sender": {"id": by, "name": "Alice"}, "text": text, "attachments": []}
+        params |= dict.fromkeys(("owners_chat", "from_owner") if owners is True else owners or (), True)
         self.assertEqual(problems("FromCore", {"jsonrpc": "2.0", "id": 1, "method": "prompt", "params": params}), [])
         await self.adapter.connector.serve("prompt", params)
         return await self.adapter.task
@@ -826,11 +850,13 @@ class Reach(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.prompt("c-2", text), list(self.TOOLS), "a group, or a chat with somebody else")
             # Somebody joined the owner's chat. An older core says nothing either.
             self.assertEqual(await self.prompt("c-1", text), list(self.TOOLS))
+            # A core built between D-222 and D-224 says this of what somebody else wrote there, too.
+            self.assertEqual(await self.prompt("c-1", text, by="u-2", owners=["owners_chat"]), list(self.TOOLS))
 
     async def test_from_the_owners_own_chat_a_job_posts_in_no_other_marmot_chat(self):
         """Hermes takes a job's targets as a list, or in one text with commas between them."""
         await self.prompt("c-1", owners=True)
-        BOUND.set({"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": "c-1"})
+        self.bind("marmot", "c-1", "u-1")
         for given in ("deliver", "failure_deliver"):
             for to in (None, "", "origin", "local", "marmot:c-1", "all", "origin, telegram:7", ["marmot:c-1", "telegram"]):
                 self.assertEqual(self.refused("cronjob_manage", **{given: to}), [], f"{given} {to}")
@@ -838,30 +864,50 @@ class Reach(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.refused("cronjob_manage", **{given: to}), ["cronjob_manage"], f"{given} {to}")
 
     async def test_a_run_goes_by_what_the_core_said_last(self):
-        await self.prompt("c-1", owners=True)
-        for bound in ({}, {"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": "c-1"}):
-            running = contextvars.copy_context()
-            running.run(adapter_module.LED_BY.set, "c-1")
-            running.run(BOUND.set, bound)
+        for text in ("What did we plan?", "/bg Find what we planned"):
+            await self.prompt("c-1", text, owners=True)
+            running = self.running
             self.assertEqual(running.run(self.refused, "session_search"), [])
             await self.prompt("c-1")
             self.assertEqual(running.run(self.refused, "session_search"), ["session_search"], "somebody joined")
             await self.prompt("c-1", owners=True)
+            self.assertEqual(running.run(self.refused, "session_search"), [], "they left")
             self.adapter.connector.core_gone()
             self.assertEqual(running.run(self.refused, "session_search"), ["session_search"], "the core has gone")
-            await self.prompt("c-1", owners=True)
 
-    async def test_a_turn_goes_by_its_own_chat_whatever_started_it(self):
-        """Hermes starts a turn itself to bring a helper's result: no message led to it. And its one poller for
-        heartbeats keeps the context of the message that started it."""
+    async def test_what_somebody_else_started_there_reaches_none_once_they_have_left(self):
+        """The owner has written there again, alone with the agent. What each of the two started runs on: a turn and
+        its helper, what a `/bg` started, and the reviewer of a `/review`."""
+        for text in ("What did we plan?", "/bg Find what we planned", "/review what we planned"):
+            await self.prompt("c-1", text, by="u-2")
+            theirs = self.running
+            await self.prompt("c-1", text, owners=True)
+            self.assertEqual(theirs.run(self.refused, *self.TOOLS), list(self.TOOLS), text)
+            self.assertEqual(self.running.run(self.refused, *self.TOOLS), [], text)
+
+    async def test_a_turn_that_took_in_somebody_elses_message_reaches_none(self):
         await self.prompt("c-1", owners=True)
-        await self.prompt("c-2")
-        for led_by in (None, "c-1", "c-2"):
-            if led_by:
-                adapter_module.LED_BY.set(led_by)
-            for platform, chat, refused in (("marmot", "c-1", []), ("marmot", "c-2", ["session_search"]), ("telegram", "7", [])):
-                BOUND.set({"HERMES_SESSION_PLATFORM": platform, "HERMES_SESSION_CHAT_ID": chat})
-                self.assertEqual(self.refused("session_search"), refused, f"{platform} {chat}, started from {led_by}")
+        turn, running = self.event, self.running
+        await self.prompt("c-1", "And when?", by="u-2")
+        turn.absorb_turn_input(self.event)
+        await self.prompt("c-1", owners=True)
+        self.assertEqual(running.run(self.refused, *self.TOOLS), list(self.TOOLS))
+
+    async def test_a_turn_goes_by_its_own_chat_and_sender_whatever_started_it(self):
+        """Hermes starts a turn by itself to bring a helper's result, and for a goal, a heartbeat or a loop, and says
+        whose it is. No message led to it, or any one: its poller keeps the context of the message that started it."""
+        started = {"no message": contextvars.copy_context()}
+        for chat, by, owners in (("c-2", "u-1", False), ("c-1", "u-2", False), ("c-1", "u-1", True)):
+            await self.prompt(chat, "/bg Find what we planned", by=by, owners=owners)
+            started[f"{by} in {chat}"] = self.running
+        for led_by, running in started.items():
+            for platform, chat, sender, refused in (
+                    ("marmot", "c-1", "u-1", []), ("marmot", "c-1", "u-2", ["session_search"]),
+                    ("marmot", "c-1", "", ["session_search"]), ("marmot", "c-1", None, ["session_search"]),
+                    ("marmot", "c-2", "u-1", ["session_search"]), ("telegram", "7", "u-2", [])):
+                running.run(self.bind, platform, chat, sender)
+                self.assertEqual(running.run(self.refused, "session_search"), refused,
+                                 f"{platform} {chat} {sender}, started from {led_by}")
 
     async def test_the_adapter_that_runs_says_whose_chat_it_is(self):
         """Hermes keeps one for each of its profiles, and may make a new one. Each has a core of its own, and two
@@ -871,7 +917,7 @@ class Reach(unittest.IsolatedAsyncioTestCase):
         for text in ("What did we plan?", "/bg Find what we planned"):
             self.assertEqual(await self.prompt("c-1", text), list(self.TOOLS))
         self.adapter = first
-        BOUND.set({"HERMES_SESSION_PLATFORM": "marmot", "HERMES_SESSION_CHAT_ID": "c-1"})
+        self.bind("marmot", "c-1", "u-1")
         self.assertEqual(self.refused(*self.TOOLS), [])
         self.adapter = None
         self.assertEqual(self.refused(*self.TOOLS), list(self.TOOLS), "none runs, so nobody says")
@@ -889,7 +935,7 @@ class Reach(unittest.IsolatedAsyncioTestCase):
     async def test_what_does_not_come_from_marmot_is_left_as_it_is(self):
         await self.prompt("c-2")
         self.assertEqual(self.refused(*self.TOOLS), [], "a scheduled job, or the command line")
-        BOUND.set({"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "7"})
+        self.bind("telegram", "7", "u-2")
         self.assertEqual(self.refused(*self.TOOLS), [])
 
     async def test_a_typed_command_that_reaches_them_is_refused(self):

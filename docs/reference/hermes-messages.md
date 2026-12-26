@@ -736,13 +736,16 @@ Two points for the people deciding, not for the connector:
 Seen on 2026-12-25 and 2026-12-26 in Hermes at commit `40d1e95f` (v0.23.2), in Docker on a scripted model, with the
 plugin as
 [D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)
-has it. The move-over test looks from a group and from the owner's own two-person chat with `session_search`: the agent
-itself, through a helper, and through `/bg` (`a_hermes_install_moves_over` in
-`crates/marmot-agent/tests/import_gateways.rs`). The rest was tried by hand. "Read" marks what comes from Hermes's code
-or documentation at that commit and was not tried.
+and
+[D-230](../decisions.md#d-230-on-hermes-only-what-the-owner-started-looks-into-the-agents-other-chats) have
+it. The move-over test looks from a group and from the owner's own two-person chat with `session_search`: the agent
+itself, through a helper, and through `/bg`. In the owner's chat it also has somebody else start these, leave, and the
+owner write there again (`a_hermes_install_moves_over` in `crates/marmot-agent/tests/import_gateways.rs`). The rest was
+tried by hand. "Read" marks what comes from Hermes's code or documentation at that commit and was not tried.
 
-With the plugin as it was before, an agent asked in a group for its past conversations got the owner's chat too. None
-of the following can be kept to one chat, so outside the owner's own two-person chat the plugin refuses it:
+With the plugin as it was before D-222, an agent asked in a group for its past conversations got the owner's chat too.
+None of the following can be kept to one chat. So the plugin refuses it, except in what the owner started in their own
+two-person chat:
 
 | What | What it reaches |
 | --- | --- |
@@ -763,17 +766,32 @@ every chat's messages, without their words. Hermes offers an agent no `send_mess
   that raises, or takes over 30 seconds, blocks the call (read).
 - **`session_search` and `cronjob_manage` are not offered directly.** The agent finds them with `tool_search` and calls
   them through `tool_call`. The hook gets the tool inside.
-- **The hook is not told the chat.** Hermes binds it in context variables, `HERMES_SESSION_PLATFORM` and
-  `HERMES_SESSION_CHAT_ID`, which the published `gateway.session_context.get_session_env` reads. It did so for a turn,
-  for a helper (`delegate_task`), and for the turn that brings the helper's result.
-- **For what `/bg` and `/review` start it binds none.** Both run in a copy of the context in which their message came in.
-  So the plugin notes the chat of each message in a variable of its own there.
+- **The hook is not told the chat, or who asked.** Hermes binds them in context variables, `HERMES_SESSION_PLATFORM`,
+  `HERMES_SESSION_CHAT_ID` and `HERMES_SESSION_ACTOR_ID`, which the published `gateway.session_context.get_session_env`
+  reads. It did so for a turn, for a helper (`delegate_task`), and for the turn that brings the helper's result.
+- **`HERMES_SESSION_ACTOR_ID` is the person who asked for this turn.** Hermes's guide for plugins names it for that, and
+  says to take an empty one for nobody in particular (read). It is empty once somebody else's message has joined the
+  turn, and then in the turn's helpers too (read for the helpers). Hermes has it since v0.23.1, released on 2026-11-10
+  (read). `HERMES_SESSION_USER_ID` is another matter: it is the person whose session it is (read).
+- **For what `/bg` and `/review` start it binds none of them.** Both run in a copy of the context in which their message
+  came in. So the plugin notes the chat and the sender of each message in a variable of its own there.
 - **Hermes can load its plugins anew while it runs**, such as after `hermes plugins install` or `enable` (read). The new
   copy's hook then judges, while the adapter of the old copy goes on. So the hook asks Hermes for the adapter that runs
   (`ctx.platform_actions`). After such a reload the answers were the same.
 - **From the group,** each of these was refused: the agent itself, a helper, the turn that brought its result, `/bg`,
-  and what `/review` led to. **From the owner's own chat** each of them found the group's words. `/btw` gives no tools
-  at all.
+  and what `/review` led to. **From the owner's own chat** each of them found the group's words, and so did a loop, a
+  heartbeat and a goal. `/btw` gives no tools at all.
+- **What somebody else had started in the owner's own chat** was refused after they had left and the owner had written
+  there again: a turn, a helper and the turn that brought its result, `/bg`, `/review` and the turn that brought its
+  result, a loop, a heartbeat and a goal. So was the owner's own turn once a message of the other person's had joined
+  it (tried with one session for the whole group and `busy_input_mode: steer`). With the plugin as it was before D-230,
+  each of them found the group's words.
+- **Whom Hermes names for a turn that it starts by itself.** For a helper's result: the person who had the helper
+  started. For a loop or a heartbeat: whoever wrote in its session last. The same goes for a review's result, and for a
+  goal it is the person of the turn before (both read). So somebody else's loop and heartbeat found the group's words
+  after all, once the owner had written in the same session. That was so in a chat that had been the other person's own
+  two-person chat with the agent, and for a heartbeat with one session for a whole group
+  (`group_sessions_per_user: false`). D-230 names it as its limit.
 - **Scheduled jobs.** One asked for in the owner's own chat was made and ran, and Hermes's record of it says that its
   result was delivered there. The same request from the group was refused, and no job was made. With the plugin as it
   was before, the group's job was made too, and its result went to the group.
@@ -818,7 +836,7 @@ interface (`BasePlatformAdapter`, `MessageEvent`, `SendResult`) and `ctx.registe
 | `slash_confirm_refusal`, `approval_refusal`, `clarify_refusal` and `refusal_text`, from `gateway.approval_actor` | Asking Hermes whether the person who answered a request to confirm a command, an approval card or a question may answer it, with the chat's settings, and Hermes's words when not ([D-146](../decisions.md#d-146-the-hermes-plugin-answers-a-request-to-confirm-a-command-by-its-id), [D-151](../decisions.md#d-151-the-hermes-plugin-asks-hermess-own-check-of-who-may-answer-an-approval-card-or-a-question)) | Yes (read on 2026-11-24, below) | The confirmation and question steps of the move-over test, whose Hermes names no admins, so each check lets the answer through; a change that breaks one fails its step. The approval check has only the end-to-end scenario's approval step, which needs a model key. `python/tests` stand in for the checks |
 | `t`, from `agent.i18n` | Telling from a reply to `/model` or `/new` whether Hermes took it ([above](#how-the-plugin-tells-what-became-of-a-command)) | Not known | For `/model`: the move-over test, `a_hermes_install_moves_over` in `crates/marmot-agent/tests/import_gateways.rs`, which runs real Hermes on the scripted model double, switches the model and resets it, and fails when a reply is not known as taken (`gateway.model.switched`, `gateway.model.reset_done`); the end-to-end scenario's last step does the same on a real model. For `/new`: the scenario's new session, step 4. `python/tests` read the pinned English texts from `python/tests/hermes_phrases.json`. The plugin refuses both controls as `not_supported` when `t` knows none of the keys |
 | `_resolve_adapter` of `ctx.platform_actions` (`hermes_cli/platform_actions.py`), added 2026-12-25 | Finding the adapter that runs now, which knows the owner's own two-person chat ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)) | `platform_actions` is, this method is not | The last step of the move-over test, `a_hermes_install_moves_over`: the agent could then not look into its other chats from the owner's own chat either. `python/tests` stand in for it |
-| That what `/bg` and `/review` start runs in a copy of the context in which their message came in, added 2026-12-25 | Knowing which chat they came from, as Hermes binds none for them ([above](#what-reaches-the-agents-other-chats)) | Not known | The same step, for `/bg`: from the group it must be refused, and from the owner's own chat it must find the group's words. Nothing tests `/review` |
+| That what `/bg` and `/review` start runs in a copy of the context in which their message came in, added 2026-12-25 | Knowing which chat they came from and, since 2026-12-26, who asked for them, as Hermes binds neither for them ([above](#what-reaches-the-agents-other-chats)) | Not known | The same step, for `/bg`: from the group it must be refused, and from the owner's own chat it must find the group's words, but not when somebody else asked for it there. Nothing tests `/review` |
 | `_mark_connected` and `_mark_disconnected`, helpers of `BasePlatformAdapter` | Telling Hermes the platform is up or down | Not known; the leading underscore suggests not (inferred) | The scenario's first step, if a change makes the call fail: the platform then does not start (inferred, not tried) |
 
 Each row now has a test that fails when it changes, as [D-118](../decisions.md#d-118-the-channel-plugin-contract-is-accepted-as-written)

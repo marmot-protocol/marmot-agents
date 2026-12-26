@@ -8,10 +8,11 @@
 //! message, sent once, is answered in the same chat, by the same agent key, in the turn that
 //! message started, and no request the gateway makes to its model after the move holds anything
 //! said before it. Then the agent tries to look into its other chats: from the owner's own chat it
-//! can, and from a group it cannot, nor can a helper it sends from there (D-222). In OpenClaw the
-//! owner then asks for a reminder, which arrives, and nobody else gets the rights they have for it
-//! (D-224). What they send right after `/new` is answered in the new session, and the chat is told of
-//! a message that OpenClaw drops (D-229).
+//! can, and from a group it cannot, nor can a helper it sends from there (D-222). In Hermes, what
+//! somebody else started in the owner's chat before they left it cannot either (D-230). In OpenClaw
+//! the owner then asks for a reminder, which arrives, and nobody else gets the rights they have for
+//! it (D-224). What they send right after `/new` is answered in the new session, and the chat is told
+//! of a message that OpenClaw drops (D-229).
 //!
 //! What stands in: the gateway's model is the model double (`tools/model_double`), scripted, on the
 //! loopback address, which answers each request by what the person's words in it say, so no model
@@ -1126,13 +1127,33 @@ fn hermes_helper(task: &str) -> Value {
     call("delegate_task", json!({"tasks": [{"goal": task}]}))
 }
 
+/// What makes Hermes's agent wait for a file and then look into its other chats, and what makes it
+/// first send a helper to do the same.
+const WAIT: &str = "wait for the tide";
+const BOTH_WAIT: &str = "watch the pier together";
+
+/// What Hermes's agent does when it is asked for these. `go` is the file.
+fn hermes_asks(go: &Path) -> Vec<Value> {
+    let wait = format!("until [ -e {} ]; do sleep 0.2; done", go.display());
+    let wait = json!([call(
+        "terminal",
+        json!({"command": wait, "timeout": ANSWER})
+    )]);
+    let (look, looked) = (hermes_looks(""), json!([{"text": LOOKED}]));
+    vec![
+        json!({"when": WAIT, "replies": [&wait, &look, &looked]}),
+        json!({"when": BOTH_WAIT, "replies": [[hermes_helper(WAIT)], &wait, &look, &looked]}),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker, and the network to build the image the first time"]
 async fn a_hermes_install_moves_over() {
     let image = hermes_image();
-    let model = Model::serve(hermes_looks, hermes_helper, Vec::new()).await;
     let install = Install::new("hermes").await;
     let root = install.root().to_path_buf();
+    let go = root.join("go");
+    let model = Model::serve(hermes_looks, hermes_helper, hermes_asks(&go)).await;
     let hermes_home = root.join(".hermes");
     std::fs::create_dir_all(&hermes_home).unwrap();
     let env = [
@@ -1209,6 +1230,11 @@ async fn a_hermes_install_moves_over() {
     );
     assert_eq!(pointed.trim(), install.home.display().to_string());
 
+    // The owner lets everybody in a chat prompt the agent.
+    let imported = std::fs::read_to_string(&settings).unwrap();
+    let everyone = imported.replacen("\nprompt = \"owner\"\n", "\nprompt = \"everyone\"\n", 1);
+    assert_ne!(imported, everyone, "{imported}");
+    std::fs::write(&settings, everyone).unwrap();
     let mut core = install.start_core("hermes", &settings).await;
     let moved = model.requests().await;
     let _new_gateway = gateway.start(&["hermes", "gateway", "run"], &root.join("plugin.log"));
@@ -1251,12 +1277,62 @@ async fn a_hermes_install_moves_over() {
         assert!(result.contains(ONLY_THERE), "from the group: {result}");
     }
     let looks = install.looks(&model, &group, &team, &["/bg"]).await;
-    for result in looks.iter().flat_map(|look| &look[..2]) {
-        assert!(
-            result.contains("we meet at the"),
-            "from the owner's own chat: {result}"
-        );
+    let found = |looks: &[Vec<String>]| {
+        for result in looks.iter().flat_map(|look| &look[..2]) {
+            assert!(
+                result.contains("we meet at the"),
+                "from the owner's own chat: {result}"
+            );
+        }
+    };
+    found(&looks);
+
+    // Somebody joins that chat, asks for things there that last, and leaves. Once the owner has
+    // written there again, their own turn looks into the other chat. What the other person asked for
+    // does not: a turn, a helper, the turn that brings its result, and what `/bg` started (D-230).
+    // Hermes says who asked for each but the last, and this is what fails when it comes to name
+    // somebody else.
+    let somebody = old_connector::local_app(&root.join("somebody"), &install.url);
+    let somebody = MarmotAppRuntime::new(somebody);
+    let setup = old_connector::setup(&install.url);
+    let made = somebody.create_identity(setup).await.unwrap();
+    let id = made.account.account_id_hex;
+    somebody.start().await.unwrap();
+    (install.person_runtime)
+        .invite_members(&install.person, &group, std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    for _ in 0..ANSWER * 2 {
+        if somebody.accept_group_invite(&id, &group).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    let named = vec![vec!["p".to_string(), install.agent.clone()]];
+    for text in [format!("/bg {WAIT}"), BOTH_WAIT.to_string()] {
+        somebody
+            .send_tagged_text(&id, &group, text, named.clone())
+            .await
+            .unwrap();
+    }
+    model.asked(BOTH_WAIT, 2).await;
+    model.asked(WAIT, 2).await;
+    (install.person_runtime)
+        .remove_members(&install.person, &group, std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    let look = look_into(&install.chat_id(&team));
+    install
+        .exchange_after(&group, &group_hex, &look, LOOKED)
+        .await;
+    found(&model.tried(&look, looks.len() + 1).await[looks.len()..]);
+    std::fs::write(&go, "").unwrap();
+    let mut theirs = model.tried(BOTH_WAIT, 1).await;
+    theirs.extend(model.tried(WAIT, 3).await);
+    for result in theirs.iter().flatten() {
+        assert!(result.contains(ONLY_THERE), "for somebody else: {result}");
+    }
+    somebody.shutdown().await;
 
     let _ = core.kill().await;
     install.end().await;

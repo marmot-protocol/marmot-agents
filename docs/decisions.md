@@ -5533,7 +5533,9 @@ there.
   it connected, the answer is no. *(Replaced in part by
   [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else): the core says yes only
   when the owner also wrote the prompt. In OpenClaw only the answer to the owner and a scheduled job reach the other
-  chats, and only until somebody else writes.)*
+  chats, and only until somebody else writes. And by
+  [D-230](#d-230-on-hermes-only-what-the-owner-started-looks-into-the-agents-other-chats): in Hermes
+  only what the owner started there reaches them.)*
 - **From no Marmot chat, the owner's own included, may the agent prompt another chat's session or write in another
   Marmot chat.** That stays as
   [D-042](#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account) has it. A scheduled job
@@ -5543,7 +5545,9 @@ there.
 - **A helper counts as the chat that started it**, whether the chat shows it or not, however deep it is, and also when
   it is another program's agent over ACP. *(Replaced in part by
   [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else): in OpenClaw a helper
-  still counts as that chat, but reaches no other one, also when the owner had it started.)*
+  still counts as that chat, but reaches no other one, also when the owner had it started. And by
+  [D-230](#d-230-on-hermes-only-what-the-owner-started-looks-into-the-agents-other-chats): in Hermes
+  it counts as that chat and as the person who had it started.)*
 - **Each Marmot chat has a session of its own in OpenClaw**, as
   [D-092](#d-092-the-choices-made-while-building-m3-are-accepted) has it. The plugin now asks for one also when the
   person has set OpenClaw to put every group into the agent's main session (`session.groupScope: main`). In one session,
@@ -5737,7 +5741,9 @@ names with a message is not one for these tools.
   `--uninstall`.
 - In Hermes the plugin still goes by the chat and by who wrote there last (D-222), not by the run. So something that
   somebody had started in the owner's chat, such as a helper, and that still runs when they have left, can look into the
-  agent's other chats once the owner has written there again.
+  agent's other chats once the owner has written there again. *(Replaced by
+  [D-230](#d-230-on-hermes-only-what-the-owner-started-looks-into-the-agents-other-chats): in Hermes
+  the owner must have started it, too.)*
 
 **The cost.** OpenClaw makes the first person who pairs on a messenger its owner, but only while it has none. It has one
 now, so whoever pairs later lists themselves. The installer says so when it lists nobody else, and gives the command.
@@ -5849,6 +5855,48 @@ Decided 2026-12-26. The project owner gave the go-ahead that day to build
 [#553](https://github.com/marmot-protocol/marmot-agents/issues/553) as it proposes. The builder's choices are the minute
 and when it starts, that other commands and settings wait too, what a Stop does, and that the chat is told of every
 message that OpenClaw drops, not only when a new session drops it.
+
+## D-230 On Hermes only what the owner started looks into the agent's other chats
+
+**Decision.** On Hermes the agent may look up its other chats only in the owner's own two-person chat with it
+([D-222](#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)), and
+now only in what the owner started there. What somebody else started in that chat reaches that chat alone, also when
+they have left it and the owner has written there again.
+
+- **Hermes says who started it.** It names the person who asked for the turn that a tool call belongs to, in a value
+  that it publishes for plugins (`HERMES_SESSION_ACTOR_ID`). The core says with each prompt whether the owner wrote it in
+  their own chat, and so the plugin knows who the owner is there. It lets the call through only when Hermes names that
+  person.
+- **When nobody is named, the answer is no.** Hermes names nobody from the moment a message from somebody else has
+  joined the turn. Before its release 0.23.1 it never does, so with an older one no turn in a Marmot chat can look up
+  the other chats, not even the owner's. And a core built between D-222 and
+  [D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else), such as a release
+  candidate, does not say who wrote a prompt, so there nobody counts as the owner.
+- **A helper counts as the person who had it started**, and so does the turn that brings its result. So the owner's own
+  helpers look into the other chats as before. D-224 is stricter for OpenClaw, because OpenClaw does not say who had a
+  helper started.
+- **For what `/bg` and `/review` start** Hermes names neither the chat nor the person. There the plugin goes by the
+  message that asked for it, as before, and now also by who wrote that message.
+- **A turn that Hermes starts by itself,** such as for a goal, a heartbeat or a loop, counts as the person whom Hermes
+  names for it.
+- **A refused call tells the agent why:** this works only in the owner's own two-person chat, and only when the owner
+  alone asked for it there.
+
+**Why.** The plugin went by the chat and by who had written there last. So what somebody had started in the owner's chat,
+and what still ran after they had left, counted as the owner's once the owner had written there again
+([#557](https://github.com/marmot-protocol/marmot-agents/issues/557)). Hermes knows who asked for each turn, so the
+plugin does not have to keep a record of its own.
+
+**The limit.** Hermes goes on with a goal, a heartbeat or a loop as whoever wrote in its session last, and not as the
+person who set it. The turn that brings a review's result counts the same way. So where somebody else and the owner have
+both written in one session of Hermes, such a thing of the other person's can count as the owner's. As a rule that does
+not happen: in a group, Hermes gives each person a session of their own. It can happen when the chat was the other
+person's own two-person chat with the agent before it was the owner's, when the agent got a message of theirs only after
+they had left, and when Hermes is set to keep one session for a whole group (`group_sessions_per_user: false`).
+
+Decided 2026-12-26. The project owner gave the go-ahead that day to close this gap by going by who started it. The
+builder chose that nobody counts as the owner where Hermes or the core does not say who it was, that the limit stays, and
+what a refused call says.
 
 ## D-231 The first start counts for what is history, also when it ended early
 
