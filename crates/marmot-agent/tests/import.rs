@@ -15,12 +15,13 @@ use marmot_agent::import::{self, Connector, Options};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::rights::Who;
 use marmot_agent::run::{Core, Store};
-use old_connector::{Invited, Noted, chat_messages, invited, places};
+use old_connector::{Invited, Noted, chat_messages, invited, places, write_allowlist};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// What the Codex installer writes around the home besides what `wn-agent` keeps in it: the
@@ -253,7 +254,7 @@ fn an_option_given_as_a_value_is_refused() {
     AccountHome::open(&home)
         .create_account("codex-harness-agent")
         .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
         .args(["import", &home.to_string_lossy(), "--owner", &owner])
         .args(["--settings", "--dry-run"])
         .env("HOME", root.path())
@@ -271,4 +272,246 @@ fn an_option_given_as_a_value_is_refused() {
     let mut left = left;
     left.sort();
     assert_eq!(left, ["codex", "person"], "no backup and no settings");
+}
+
+/// A person's own folder with a Codex install of the old connector in it, which never ran, for
+/// running the program on as that person does. What it calls to stop services are stand-ins
+/// ([`stand_in`](Self::stand_in)) that come first on its `PATH`.
+struct OldInstall {
+    root: tempfile::TempDir,
+    home: PathBuf,
+    agent: String,
+    person: String,
+}
+
+impl OldInstall {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let account = |home: &Path, label: &str| {
+            std::fs::create_dir_all(home).unwrap();
+            let made = AccountHome::open(home).create_account(label).unwrap();
+            made.account_id_hex
+        };
+        let home = root.path().join(".marmot-agents/codex");
+        let agent = account(&home, "codex-harness-agent");
+        let person = account(&root.path().join("person"), "person");
+        write_allowlist(&home, &agent, &person);
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        Self {
+            root,
+            home,
+            agent,
+            person,
+        }
+    }
+
+    /// An install with the two systemd services the installer sets up. There is no systemd to ask
+    /// how they ran; `systemctl` finds each stopped, and notes in `$HOME/calls` how it is called.
+    fn with_systemd() -> Self {
+        let old = Self::new();
+        installed_codex(
+            old.root.path(),
+            &old.home,
+            &old.agent,
+            &old.person,
+            "wss://a",
+        );
+        old.stand_in("busctl", "exit 1");
+        old.stand_in("systemctl", "echo \"$*\" >>\"$HOME/calls\"; echo inactive");
+        old
+    }
+
+    /// An install on a Mac, whose `wn-agent` LaunchAgent launchd still has loaded while the shell
+    /// command `loaded` succeeds. When it was asked to unload it is in `$HOME/unloading`, in
+    /// seconds.
+    fn on_a_mac(loaded: &str) -> Self {
+        let old = Self::new();
+        installed_codex(
+            old.root.path(),
+            &old.home,
+            &old.agent,
+            &old.person,
+            "wss://a",
+        );
+        std::fs::remove_dir_all(old.root.path().join(".config")).unwrap();
+        let agents = old.root.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let home = old.home.display();
+        std::fs::write(
+            agents.join("org.marmot.wn-agent.codex.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+                 <key>Label</key>\n<string>org.marmot.wn-agent.codex</string>\n\
+                 <key>ProgramArguments</key>\n<array>\n<string>/x/bin/wn-agent</string>\n\
+                 <string>--home</string>\n<string>{home}</string>\n\
+                 <string>--relay</string>\n<string>wss://a</string>\n</array>\n\
+                 <key>KeepAlive</key>\n<true/>\n</dict>\n</plist>\n"
+            ),
+        )
+        .unwrap();
+        old.stand_in(
+            "launchctl",
+            &format!(
+                "case \"$1\" in\n\
+                 bootout) date +%s >\"$HOME/unloading\" ;;\n\
+                 print) {loaded} ;;\n\
+                 esac"
+            ),
+        );
+        old
+    }
+
+    /// Puts a shell script in the place of `program`.
+    fn stand_in(&self, program: &str, body: &str) {
+        let file = self.root.path().join("bin").join(program);
+        std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// What `systemctl` was called with, a line for each call.
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.root.path().join("calls")).unwrap_or_default()
+    }
+
+    /// Runs `marmot-agent import` on `home`, as the person.
+    fn import(&self, home: &Path, args: &[&str]) -> Output {
+        let path = std::env::var("PATH").unwrap();
+        Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+            .arg("import")
+            .arg(home)
+            .args(args)
+            .env("HOME", self.root.path())
+            .env("PATH", format!("{}/bin:{path}", self.root.path().display()))
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap()
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// `launchctl bootout` returns before launchd is done with the service, so the import gives it
+/// time: once, it looked a single time and stopped there, with the old agent off (#486).
+#[test]
+fn a_service_launchd_takes_seconds_to_unload_is_waited_for() {
+    let old = OldInstall::on_a_mac("[ $(($(date +%s) - $(cat \"$HOME/unloading\"))) -lt 3 ]");
+    let out = old.import(&old.home, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(old.home.join("marmot-agent.toml").is_file());
+}
+
+/// One launchd never lets go of stops the import within the limit, before anything is copied, and
+/// it says how to start the service again.
+#[test]
+fn a_service_launchd_never_unloads_stops_the_import_in_time() {
+    let old = OldInstall::on_a_mac("true");
+    let began = Instant::now();
+    let out = old.import(&old.home, &[]);
+    let took = began.elapsed().as_secs();
+    assert!(!out.status.success());
+    let said = stderr(&out);
+    assert!(said.contains("launchd still has it loaded"), "{said}");
+    assert!(
+        said.contains("`launchctl enable gui/$(id -u)/org.marmot.wn-agent.codex`"),
+        "{said}"
+    );
+    assert!((10..30).contains(&took), "it gave up after {took} seconds");
+    assert!(!old.home.join("marmot-agent.toml").exists());
+    let beside = std::fs::read_dir(old.home.parent().unwrap()).unwrap();
+    assert_eq!(beside.count(), 1, "no backup");
+}
+
+/// Every file, folder and link under `folder` but the calls noted there, with its permissions and
+/// what it holds.
+fn tree(folder: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let there = std::fs::symlink_metadata(&path).unwrap();
+            let holds = if there.is_dir() {
+                folders.push(path.clone());
+                Vec::new()
+            } else if there.is_symlink() {
+                let to = std::fs::read_link(&path).unwrap();
+                to.into_os_string().into_encoded_bytes()
+            } else {
+                std::fs::read(&path).unwrap()
+            };
+            if path.file_name() != Some("calls".as_ref()) {
+                found.push((path, there.permissions().mode(), holds));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// What can be known to stop the import part way stops it before it touches anything, in a dry run
+/// and in a real one alike (#485). Once, the dry run passed, and the real one found out with the
+/// old agent already off.
+#[test]
+fn an_import_that_could_not_finish_does_not_begin() {
+    // Each sets its stage, and gives the home to name, the other arguments, and what must be said.
+    type Stage = fn(&OldInstall) -> (PathBuf, Vec<String>, String);
+    let stages: [(&str, Stage); 5] = [
+        ("settings in a folder that is not there", |old| {
+            let folder = old.root.path().join("not/there");
+            let settings = folder.join("settings.toml").display().to_string();
+            let args = vec!["--settings".into(), settings];
+            (old.home.clone(), args, folder.display().to_string())
+        }),
+        ("the home through a link", |old| {
+            let link = old.root.path().join("my-agent");
+            std::os::unix::fs::symlink(&old.home, &link).unwrap();
+            (link, Vec::new(), old.home.display().to_string())
+        }),
+        ("the home by a path with `..` in it", |old| {
+            let name = old.home.file_name().unwrap();
+            let around = old.home.join("..").join(name);
+            (around, Vec::new(), format!("{}, not", old.home.display()))
+        }),
+        ("systemd out of reach, as through `su`", |old| {
+            old.stand_in("systemctl", "echo \"$*\" >>\"$HOME/calls\"; exit 1");
+            let said = "systemd services cannot be reached".into();
+            (old.home.clone(), Vec::new(), said)
+        }),
+        ("a service's file that is a link", |old| {
+            let units = old.root.path().join(".config/systemd/user");
+            let (unit, kept) = (units.join("wn-codex.service"), units.join("kept"));
+            std::fs::rename(&unit, &kept).unwrap();
+            std::os::unix::fs::symlink(&kept, &unit).unwrap();
+            let said = format!("{} is a link", unit.display());
+            (old.home.clone(), Vec::new(), said)
+        }),
+    ];
+    for (name, stage) in stages {
+        for dry_run in [true, false] {
+            let old = OldInstall::with_systemd();
+            let (home, mut args, expected) = stage(&old);
+            if dry_run {
+                args.push("--dry-run".into());
+            }
+            let before = tree(old.root.path());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = old.import(&home, &args);
+            let (said, calls) = (stderr(&out), old.calls());
+            let name = format!("{name}, dry run {dry_run}: {said}");
+            assert!(!out.status.success(), "{name}");
+            assert!(said.contains(&expected), "{name}");
+            assert!(said.contains("Nothing was changed"), "{name}");
+            assert!(!calls.contains("disable"), "{name}{calls}");
+            assert!(tree(old.root.path()) == before, "{name}");
+        }
+    }
+
+    // With nothing in its way it goes ahead, on the same stand-ins.
+    let old = OldInstall::with_systemd();
+    let out = old.import(&old.home, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(old.calls().matches("disable --now").count(), 2);
+    assert!(old.home.join("marmot-agent.toml").is_file());
 }

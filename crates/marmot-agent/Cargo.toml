@@ -37,6 +37,8 @@ signal-hook = { version = "0.4", default-features = false }
 marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
 marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
+# How MDK goes to an account home's folder: what `import` asks before it stops the old agent.
+fs-private = { git = "https://github.com/marmot-protocol/mdk.git", rev = "4523478ce966a84ee85cd45c3da2d3b56c093d1c" }
 # The update check asks GitHub for the releases (D-210): MDK's HTTP client, at its version, with
 # TLS checked against the usual roots.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

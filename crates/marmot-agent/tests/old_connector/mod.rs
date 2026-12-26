@@ -129,7 +129,12 @@ pub async fn invited(folder: &str) -> Invited {
     marmot_agent::marmot::start_sqlite();
     let relay = crate::common::relay().await;
     let url = relay.url().await.to_string();
-    let root = tempfile::tempdir().unwrap();
+    // For its owner only, whatever the umask: OpenClaw keeps no temporary files below a folder that
+    // others can write in.
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let old = root.path().join(folder);
     std::fs::create_dir_all(&old).unwrap();
     std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
