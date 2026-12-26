@@ -27,6 +27,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// How a service is run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +501,9 @@ pub struct System {
 
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 
+/// How long launchd may take to unload a service.
+const UNLOAD_WAIT: Duration = Duration::from_secs(10);
+
 impl Services for System {
     fn stop_and_disable(&mut self, service: &Service) -> Result<(), String> {
         match service.manager {
@@ -526,11 +530,19 @@ impl Services for System {
                 let target = format!("gui/{uid}/{}", service.name);
                 // Disabled first, so nothing starts it again between the two steps.
                 run("launchctl", &["disable", &target])?;
-                // `bootout` fails when the job is not loaded, which is what is wanted; so the
-                // job's absence, not the exit status, is what counts.
+                // `bootout` fails when the job is not loaded, which is what is wanted, and returns
+                // before launchd is done with one that is; so the job's absence, not the exit
+                // status, is what counts, and launchd is given time for it.
                 let _ = run("launchctl", &["bootout", &target]);
-                if run("launchctl", &["print", &target]).is_ok() {
-                    return Err("launchd still has it loaded".into());
+                let asked = Instant::now();
+                while run("launchctl", &["print", &target]).is_ok() {
+                    if asked.elapsed() >= UNLOAD_WAIT {
+                        return Err(format!(
+                            "launchd still has it loaded after {} seconds",
+                            UNLOAD_WAIT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
                 Ok(())
             }
