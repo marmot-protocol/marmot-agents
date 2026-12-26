@@ -17,10 +17,12 @@ use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::socket::{Endpoint, PROTOCOL};
 use marmot_agent::stop::{LIMIT, Stop, leave};
 use marmot_agent_events::State;
+use marmot_agent_events::body::Body;
 use marmot_app::{
     AccountSetupRequest, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -738,9 +740,10 @@ async fn moved_over_and_first_start(ends: Ends) {
         }
     }
 
-    // From now on its harness comes up. It is handed what came in, and after one more start only
+    // From now on its harness comes up. It is handed what came in, and after each more start only
     // what came since.
     std::fs::write(work.join("works"), "").unwrap();
+    let holds = work.join(".stand-in-holds");
     let handed = || -> Vec<String> {
         match std::fs::read_to_string(work.join(".stand-in-prompts")) {
             Ok(lines) => (lines.lines())
@@ -749,22 +752,57 @@ async fn moved_over_and_first_start(ends: Ends) {
             Err(_) => prompts.lock().unwrap().clone(),
         }
     };
+    // How many turns the person has seen the agent finish. One that a stop cuts short is not.
+    let finished = || {
+        let query = AppMessageQuery {
+            group_id_hex: Some(group_hex.clone()),
+            kinds: Some(vec![ITEM_KIND, EDIT_KIND]),
+            limit: Some(500),
+        };
+        let said = person_runtime.messages_with_query(&person, query).unwrap();
+        let done: HashSet<_> = (said.iter())
+            .filter(|m| m.sender == agent)
+            .filter_map(|m| read_item(m.kind, &m.plaintext, &m.tags))
+            .filter(|read| matches!(read.item.event.body(), Body::Turn(_)))
+            .filter(|read| read.item.event.header().state == State::Done)
+            .map(|read| read.item.event.header().item.clone())
+            .collect();
+        done.len()
+    };
     let run_until_handed = async |text: &str| {
+        let before = finished();
         let core = start_core(dir);
         let connector = match ends {
             Ends::HarnessFails => None,
             Ends::NoConnector => Some(connect(&home, prompts.clone()).await),
         };
         within(60, || handed().iter().any(|t| t == text).then_some(())).await;
+        // The scripted connector finishes no turn.
+        if ends == Ends::HarnessFails && !holds.exists() {
+            within(60, || (finished() > before).then_some(())).await;
+        }
         stop_core(core).await;
         if let Some(connector) = connector {
             connector.await.unwrap();
         }
     };
+    // The first stop comes in the middle of a turn, the second after the end of one. The chat goes
+    // on after both, by the second one in a session that the harness takes up again.
+    std::fs::write(&holds, "").unwrap();
     run_until_handed("new").await;
+    std::fs::remove_file(&holds).unwrap();
     say("later").await;
     run_until_handed("later").await;
-    assert_eq!(handed(), ["new", "later"]);
+    say("last").await;
+    run_until_handed("last").await;
+    assert_eq!(handed(), ["new", "later", "last"]);
+    if ends == Ends::HarnessFails {
+        assert_eq!(
+            finished(),
+            2,
+            "all but the turn on \"new\", which was cut short"
+        );
+    }
     person_runtime.shutdown().await;
 }
 
