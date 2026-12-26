@@ -9,6 +9,10 @@
 //! only and the core has not opened it yet; and writes the settings (D-073). Nothing here opens
 //! the store.
 //!
+//! A step that fails there leaves the person without an agent. So the plan first checks of each
+//! step what can be known without taking it, and a dry run, which ends with the plan, fails where
+//! the import would.
+//!
 //! The rule throughout: the new settings never let anyone do more than the old install let them.
 //! Where the old lists disagree, only what they all allow is kept; where what the old install
 //! allowed cannot be read for certain, it counts as allowing nobody, and the old settings that
@@ -25,6 +29,7 @@ use crate::config::Config;
 use crate::keys::PubKey;
 use crate::rights::Who;
 use marmot_account::AccountHome;
+use marmot_app::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
 use serde::Deserialize;
 use services::{Role, Service, Services};
 use std::collections::BTreeSet;
@@ -255,6 +260,10 @@ pub struct Plan {
     pub next: Vec<String>,
     /// Old settings to check by hand, where only the owner may prompt now.
     pub review: Vec<String>,
+    /// The backups of this home that earlier imports left, for the person to remove.
+    pub earlier_backups: Vec<PathBuf>,
+    /// Those that an earlier import did not finish.
+    pub unfinished_backups: Vec<PathBuf>,
 }
 
 /// Keys, relay addresses, paths and the settings stay out of logs (D-071): only the shape is shown.
@@ -334,9 +343,89 @@ struct Senders {
     review: Vec<String>,
 }
 
-/// Reads the old install, changing nothing, and works out what the import will do. `services`
-/// is asked how the old services ran.
+/// Reads the old install, changing nothing, works out what the import will do, and checks that
+/// it can finish: what would stop it part way, with the old agent already off, stops it here, and
+/// a dry run too. `services` is asked how the old services ran.
 pub fn plan(options: &Options, services: &mut dyn Services) -> Result<Plan, String> {
+    let unchanged = |why| format!("{why}. Nothing was changed");
+    within_reach(&options.home).map_err(unchanged)?;
+    let plan = read(options, services)?;
+    check(&plan, services).map_err(unchanged)?;
+    Ok(plan)
+}
+
+/// Checks each step of [`carry_out`], in its order, as far as that can be done without changing
+/// anything.
+fn check(plan: &Plan, services: &mut dyn Services) -> Result<(), String> {
+    for service in &plan.services {
+        services.can_stop(service)?;
+    }
+    // Until it is stopped, the old connector uses the home itself. With none to stop, whatever
+    // uses the home now would still use it then.
+    if !plan.services.iter().any(|s| s.role == Role::Connector) {
+        not_in_use(plan)?;
+    }
+    backup::can_take(&plan.home, &plan.backup).map_err(|why| {
+        let backup = plan.backup.display();
+        format!("the home cannot be backed up to {backup}, as {why}")
+    })?;
+    backup::can_make(&plan.settings).map_err(|why| {
+        let settings = plan.settings.display();
+        format!("the settings cannot be written to {settings}, as {why}")
+    })
+}
+
+/// Checks that nothing serves the old connector's socket or holds the home's runtime lease. It goes
+/// about the lease as MDK does, but leaves out what changes something: making the lock file, and
+/// setting its permissions.
+fn not_in_use(plan: &Plan) -> Result<(), String> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::io::ErrorKind;
+    let lock = plan.home.join(MARMOT_ROOT_RUNTIME_LOCK_FILE);
+    let locked = fs_private::open_existing_regular_nofollow(
+        &lock,
+        std::fs::File::options().read(true).write(true),
+    )
+    .and_then(|file| Ok(flock(file, FlockOperation::NonBlockingLockExclusive)?));
+    let sign = match locked {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            "another program holds the home's runtime lease"
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(format!(
+                "the home's runtime lease could not be taken: {}: {e}",
+                lock.display()
+            ));
+        }
+        _ if std::os::unix::net::UnixStream::connect(&plan.old_socket).is_ok() => {
+            "something serves the old connector's socket"
+        }
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "{sign}, so the home is in use, perhaps by a `wn-agent` started by hand; stop it and run \
+         the import again"
+    ))
+}
+
+/// Refuses a home that MDK would not take the lease of later. It goes to a home only by its own
+/// path, with no `..` in it and no link but those the system made, through folders it can read.
+fn within_reach(home: &Path) -> Result<(), String> {
+    let Err(why) = fs_private::inspect_directory_path(home) else {
+        return Ok(());
+    };
+    match std::fs::canonicalize(home) {
+        Ok(own) if own != home => Err(format!(
+            "give the old home by its own path, with no link and no `..` in it: {}, not {}",
+            own.display(),
+            home.display()
+        )),
+        _ => Err(format!("the old home cannot be used: {why}")),
+    }
+}
+
+/// Reads the old install, changing nothing, and works out what the import will do.
+fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> {
     let home = &options.home;
     if !home.is_dir() {
         return Err("the old home is not a folder".into());
@@ -614,6 +703,13 @@ pub fn plan(options: &Options, services: &mut dyn Services) -> Result<Plan, Stri
         .settings
         .clone()
         .unwrap_or_else(|| home.join("marmot-agent.toml"));
+    if settings.is_dir() || settings.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err(format!(
+            "`--settings` names a folder, {}; name the file to write, such as {}",
+            settings.display(),
+            settings.join("settings.toml").display()
+        ));
+    }
     if std::fs::symlink_metadata(&settings).is_ok() {
         return Err(format!(
             "the settings file {} is already there; move it away or give another with \
@@ -648,16 +744,12 @@ pub fn plan(options: &Options, services: &mut dyn Services) -> Result<Plan, Stri
         not_mapped,
         next: Vec::new(),
         review: senders.review,
+        earlier_backups: backup::backups_of(home),
+        unfinished_backups: backup::partials_of(home),
     };
     plan.settings_text = settings_text(&plan, options.now);
     Config::parse(&plan.settings_text).map_err(|e| format!("the settings made are wrong: {e}"))?;
     plan.next = next_steps(&plan, &cwd);
-    for partial in backup::partials_of(home) {
-        plan.next.push(format!(
-            "remove {}, a backup an earlier import did not finish",
-            partial.display()
-        ));
-    }
     Ok(plan)
 }
 
@@ -1671,6 +1763,19 @@ impl Plan {
             self.backup.display()
         )?;
         writeln!(out, "  - write the settings to {}", self.settings.display())?;
+        if !self.earlier_backups.is_empty() || !self.unfinished_backups.is_empty() {
+            writeln!(
+                out,
+                "\nEarlier imports left these backups. Each is a copy of the whole home, with the \
+                 agent's keys. The import never deletes one, so remove those you no longer need:"
+            )?;
+            for backup in &self.earlier_backups {
+                writeln!(out, "  - {}", backup.display())?;
+            }
+            for backup in &self.unfinished_backups {
+                writeln!(out, "  - {}, which was not finished", backup.display())?;
+            }
+        }
         Ok(())
     }
 }
@@ -1714,32 +1819,20 @@ pub fn carry_out(
     }
     // Held until the settings are written: nothing that takes the lease, wn-agent or the core,
     // can open the home meanwhile.
-    let _lease = match marmot_app::MarmotRootRuntimeLease::try_acquire(&plan.home) {
-        Ok(lease) => lease,
-        Err(marmot_app::AppError::RuntimeBusy) => {
-            return Err(format!(
-                "another program still holds the home's runtime lease, so it is in use. {}Stop \
-                 it and run the import again; nothing was copied or written",
+    let _lease = not_in_use(plan)
+        .and_then(|()| {
+            MarmotRootRuntimeLease::try_acquire(&plan.home)
+                .map_err(|why| format!("the home's runtime lease could not be taken: {why}"))
+        })
+        .map_err(|why| {
+            format!(
+                "{why}. {}Nothing was copied or written",
                 stopped_so_far(&stopped)
-            ));
-        }
-        Err(_) => {
-            return Err(format!(
-                "the home's runtime lease could not be taken. {}Nothing was copied or written",
-                stopped_so_far(&stopped)
-            ));
-        }
-    };
-    if std::os::unix::net::UnixStream::connect(&plan.old_socket).is_ok() {
-        return Err(format!(
-            "something still serves the old connector's socket, so the home is in use. {}Stop \
-             it and run the import again; nothing was copied or written",
-            stopped_so_far(&stopped)
-        ));
-    }
+            )
+        })?;
     // The old programs could change what they allow as they stop, such as the welcomers wn-agent
     // keeps in the home; read with them stopped and the home held, it must make the same plan.
-    let again = self::plan(options, services).map_err(|why| {
+    let again = read(options, services).map_err(|why| {
         format!(
             "read again with the old services stopped, the install does not make a plan: {why}. \
              {}Nothing was copied or written",
@@ -1756,7 +1849,7 @@ pub fn carry_out(
     }
     let copied = backup::take(&plan.home, &plan.backup).map_err(|failed| match failed {
         backup::Failed::NotMade(e) => format!(
-            "the backup failed ({e}), and what was copied is removed. {}Nothing was written",
+            "the backup failed, and what was copied is removed: {e}. {}Nothing was written",
             stopped_so_far(&stopped)
         ),
         backup::Failed::Unconfirmed(e) => format!(
@@ -1779,8 +1872,8 @@ pub fn carry_out(
     backup::publish_file(&plan.settings, plan.settings_text.as_bytes()).map_err(|failed| {
         match failed {
             backup::Failed::NotMade(e) => format!(
-                "the settings could not be written ({}); the backup is kept in {}. {}",
-                e.kind(),
+                "the settings could not be written to {}: {e}. The backup is kept in {}. {}",
+                plan.settings.display(),
                 plan.backup.display(),
                 stopped_so_far(&stopped)
             ),
@@ -2886,6 +2979,226 @@ mod tests {
             why.contains("Already stopped and disabled: wn-codex.service"),
             "{why}"
         );
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// What would keep the home from being copied, once the old agent is off, stops the plan and
+    /// is named (#485).
+    #[test]
+    fn a_home_that_cannot_be_copied_stops_the_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _, _) = installed(root.path());
+        let asked = options(root.path(), &home);
+        plan(&asked).unwrap();
+
+        // A file with a hole in it, longer than the disk has room for.
+        let disk = rustix::fs::statvfs(&home).unwrap();
+        let file = home.join("big");
+        let big = std::fs::File::create(&file).unwrap();
+        big.set_len(disk.f_bavail * disk.f_frsize + (1 << 40))
+            .unwrap();
+        let why = plan_err(&asked);
+        assert!(why.contains("MB free"), "{why}");
+        std::fs::remove_file(&file).unwrap();
+
+        // What another user's file in it, or a folder of another user's around it, comes to.
+        let file = home.join("dev/theirs");
+        std::fs::write(&file, b"").unwrap();
+        mode(&file, 0o000);
+        if std::fs::File::open(&file).is_ok() {
+            return; // Run with powers that read anything, neither can be made.
+        }
+        let why = plan_err(&asked);
+        let named = format!("{}: Permission denied", file.display());
+        assert!(why.contains(&named), "{why}");
+        std::fs::remove_file(&file).unwrap();
+
+        mode(root.path(), 0o500);
+        let why = plan_err(&asked);
+        mode(root.path(), 0o700);
+        let named = format!("the folder {} cannot be", root.path().display());
+        assert!(why.contains(&named), "{why}");
+        plan(&asked).unwrap();
+    }
+
+    /// So does a folder above the home that MDK, which takes the home's lease, cannot read, though
+    /// the import could reach the home through it.
+    #[test]
+    fn a_home_that_mdk_cannot_reach_stops_the_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let above = root.path().join("above");
+        let inside = above.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let (home, _, _) = installed(&inside);
+        let asked = options(&inside, &home);
+        plan(&asked).unwrap();
+        mode(&above, 0o300);
+        if std::fs::read_dir(&above).is_ok() {
+            return; // Run with powers that read anything, it cannot be made.
+        }
+        let why = plan_err(&asked);
+        mode(&above, 0o700);
+        let named = format!("{}: Permission denied", above.display());
+        assert!(why.contains(&named), "{why}");
+        assert!(why.contains("Nothing was changed"), "{why}");
+    }
+
+    /// So does what would keep the settings from being written: here a folder in the place of the
+    /// file, and a file in the place of its folder.
+    #[test]
+    fn settings_that_cannot_be_written_stop_the_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _, _) = installed(root.path());
+        std::fs::write(root.path().join("file"), b"").unwrap();
+        for (settings, expected) in [
+            ("agents/codex", "names a folder"),
+            ("not/there/", "names a folder"),
+            ("file/settings.toml", "file is not a folder"),
+        ] {
+            std::fs::create_dir_all(root.path().join("agents/codex")).unwrap();
+            let mut asked = options(root.path(), &home);
+            asked.settings = Some(root.path().join(settings));
+            let why = plan_err(&asked);
+            assert!(why.contains(expected), "{settings}: {why}");
+        }
+    }
+
+    /// A step that fails all the same, with the old services stopped, says where and why (#485).
+    #[test]
+    fn a_step_that_fails_names_the_place_and_the_error() {
+        // What happens as the services stop, given the root, and what must be said of it.
+        type Change = fn(&Path);
+        let cases: [(&str, Change, &str); 3] = [
+            (
+                "a home that is a link by then",
+                |root| {
+                    std::fs::rename(root.join("codex"), root.join("moved")).unwrap();
+                    std::os::unix::fs::symlink("moved", root.join("codex")).unwrap();
+                },
+                "/codex: Not a directory",
+            ),
+            (
+                "a file that cannot be read by then",
+                |root| {
+                    std::fs::write(root.join("codex/late"), b"").unwrap();
+                    mode(&root.join("codex/late"), 0o000);
+                },
+                "/codex/late: Permission denied",
+            ),
+            (
+                "a settings folder that is gone by then",
+                |root| std::fs::remove_dir(root.join("agent")).unwrap(),
+                "/agent: No such file or directory",
+            ),
+        ];
+        for (name, change, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let (home, _, _) = installed(root.path());
+            std::fs::create_dir(root.path().join("agent")).unwrap();
+            let mut asked = options(root.path(), &home);
+            asked.settings = Some(root.path().join("agent/settings.toml"));
+            let plan = plan(&asked).unwrap();
+            let folder = root.path().to_path_buf();
+            let mut services = Changing {
+                stopped: Vec::new(),
+                fail: None,
+                on_stop: Some(Box::new(move || change(&folder))),
+            };
+            let done = carry_out(&asked, &plan, &mut services, &mut Vec::new());
+            if std::fs::File::open(home.join("late")).is_ok() {
+                continue; // Run with powers that read anything, that one cannot be made.
+            }
+            let why = done.unwrap_err();
+            assert!(why.contains(expected), "{name}: {why}");
+        }
+    }
+
+    /// With no `wn-agent` service to stop, whatever holds the home would still hold it once the
+    /// harness's service is stopped, so the plan stops there (#485). While there is one, that is
+    /// what holds the home, as it does whenever the old agent runs.
+    #[test]
+    fn a_home_in_use_stops_the_plan_unless_the_import_stops_its_user() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _, _) = installed(root.path());
+        let asked = options(root.path(), &home);
+        let held = MarmotRootRuntimeLease::try_acquire(&home).unwrap();
+        let socket = home.join("dev/wn-agent.sock");
+        let served = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        assert_eq!(plan(&asked).unwrap().services.len(), 2);
+
+        // Taking the lease would set its lock file's permissions; the plan only looks.
+        let lock = home.join(MARMOT_ROOT_RUNTIME_LOCK_FILE);
+        mode(&lock, 0o644);
+        let before = std::fs::metadata(&lock).unwrap().permissions();
+        std::fs::remove_file(root.path().join("units/wn-agent-codex.service")).unwrap();
+        let why = plan_err(&asked);
+        assert!(why.contains("holds the home's runtime lease"), "{why}");
+        drop(held);
+        let why = plan_err(&asked);
+        assert!(why.contains("serves the old connector's socket"), "{why}");
+        drop(served);
+        assert_eq!(plan(&asked).unwrap().services.len(), 1);
+        assert_eq!(std::fs::metadata(&lock).unwrap().permissions(), before);
+
+        // MDK opens the lock file for writing, so one that cannot be written stops the plan too.
+        mode(&lock, 0o400);
+        if std::fs::File::options().write(true).open(&lock).is_err() {
+            let why = plan_err(&asked);
+            let named = format!("{}: Permission denied", lock.display());
+            assert!(why.contains(&named), "{why}");
+        }
+
+        // Without a lock file nothing holds the home, and the plan makes none.
+        std::fs::remove_file(&lock).unwrap();
+        plan(&asked).unwrap();
+        assert!(!lock.exists());
+    }
+
+    /// The backups that earlier imports of this home left are listed, as each holds the agent's
+    /// keys, and nothing else beside the home is. The import removes none of them (#485).
+    #[test]
+    fn backups_of_earlier_imports_are_listed_and_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _, _) = installed(root.path());
+        let asked = options(root.path(), &home);
+        let printed = |plan: &Plan| {
+            let mut out = Vec::new();
+            plan.print(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(!printed(&plan(&asked).unwrap()).contains("Earlier imports"));
+
+        let left = [
+            "codex.backup-20261120T080000Z",
+            "codex.backup-20261121T093000Z",
+            ".codex.backup-20261119T070000Z.partial-7-1",
+        ];
+        let others = ["codex2.backup-20261120T080000Z", "codex.backup-of-mine"];
+        for name in left.iter().chain(&others) {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let plan = plan(&asked).unwrap();
+        let said = printed(&plan);
+        let (_, listed) = said.split_once("Earlier imports left these").unwrap();
+        assert!(listed.contains("the agent's keys"), "{listed}");
+        let listed: Vec<&str> = listed.lines().filter(|l| l.starts_with("  - ")).collect();
+        let at = |name: &str| format!("  - {}/{name}", root.path().display());
+        assert_eq!(
+            listed,
+            [
+                at(left[0]),
+                at(left[1]),
+                at(left[2]) + ", which was not finished"
+            ]
+        );
+        carry_out(&asked, &plan, &mut Noted(Vec::new()), &mut Vec::new()).unwrap();
+        for name in left {
+            assert!(root.path().join(name).is_dir(), "{name}");
+        }
     }
 
     #[test]

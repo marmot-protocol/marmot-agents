@@ -10,6 +10,9 @@
 //! there; where the file system cannot rename without the risk of replacing, a file is put in
 //! place by a link that is made only where nothing is, and a folder is not put in place at all.
 //! The settings file is published the same way.
+//!
+//! What can be known to stand in the way of either is asked first, with the old agent still
+//! running ([`can_take`], [`can_make`]).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -77,7 +80,7 @@ pub fn take(home: &Path, to: &Path) -> Result<Copied, Failed> {
         if checked != copied {
             return Err(io::Error::other("the backup does not match the home"));
         }
-        rename_new(&partial, to, true)?;
+        rename_new(&partial, to, true).map_err(at(to))?;
         Ok(copied)
     })();
     let copied = made.map_err(|e| {
@@ -123,12 +126,93 @@ fn partial_beside(to: &Path) -> io::Result<PathBuf> {
     Ok(to.with_file_name(format!(".{name}.partial-{}-{nanos}", std::process::id())))
 }
 
+/// Checks, making nothing, that [`take`] can be expected to copy `home` to `to`: something can be
+/// made there, everything in the home can be read, and the disk has room for the copy.
+pub fn can_take(home: &Path, to: &Path) -> Result<(), String> {
+    can_make(to)?;
+    let folder = folder_path(to).map_err(|e| e.to_string())?;
+    let needed = room_for(home).map_err(|e| format!("not all of it can be read: {e}"))?;
+    let disk = rustix::fs::statvfs(folder).map_err(|e| at(folder)(e.into()).to_string())?;
+    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+    if needed > free {
+        return Err(format!(
+            "the copy takes {} MB, and {} has {} MB free",
+            needed.div_ceil(1_000_000),
+            folder.display(),
+            free / 1_000_000
+        ));
+    }
+    Ok(())
+}
+
+/// Checks, making nothing, that a file or folder can be made at `to`: its folder is there, and can
+/// be read and written.
+pub fn can_make(to: &Path) -> Result<(), String> {
+    use rustix::fs::{Access, access};
+    let folder = folder_path(to).map_err(|e| e.to_string())?;
+    let shown = folder.display();
+    match fs::metadata(folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(format!("the folder {shown} is not there; make it first"))
+        }
+        Err(e) => Err(format!("the folder {shown} cannot be used: {e}")),
+        Ok(there) if !there.is_dir() => Err(format!("{shown} is not a folder")),
+        Ok(_) => {
+            let all = Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK;
+            access(folder, all).map_err(|e| {
+                let e = io::Error::from(e);
+                format!("the folder {shown} cannot be read and written: {e}")
+            })
+        }
+    }
+}
+
+/// The bytes a copy of `folder` takes on a disk. Each file is opened, so that one that cannot be
+/// read is found now. The old agent still runs, so what is gone by then is passed over.
+fn room_for(folder: &Path) -> io::Result<u64> {
+    let mut room = 0;
+    for entry in sorted_entries(folder)? {
+        let path = entry.path();
+        let one = fs::symlink_metadata(&path).and_then(|there| {
+            if there.is_dir() {
+                room_for(&path)
+            } else if there.is_file() {
+                fs::File::open(&path)?;
+                // A file takes whole blocks, which are 4 KiB nearly everywhere.
+                Ok(there.len().next_multiple_of(4096))
+            } else {
+                Ok(0)
+            }
+        });
+        match one {
+            Ok(bytes) => room += bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(at(&path)(e)),
+        }
+    }
+    Ok(room)
+}
+
+/// Finished backups of `home` that earlier imports made, oldest first.
+pub fn backups_of(home: &Path) -> Vec<PathBuf> {
+    // The time, as `utc_stamp` writes it.
+    left_beside(home, "", |rest| {
+        rest.replace(|c: char| c.is_ascii_digit(), "0") == "00000000T000000Z"
+    })
+}
+
 /// Partial backups of `home` an earlier import left behind, for the person to remove.
 pub fn partials_of(home: &Path) -> Vec<PathBuf> {
+    left_beside(home, ".", |rest| rest.contains(".partial-"))
+}
+
+/// What is beside `home` and named as a backup of it: `before`, the home's name, `.backup-`, and
+/// something that `fits`.
+fn left_beside(home: &Path, before: &str, fits: fn(&str) -> bool) -> Vec<PathBuf> {
     let (Some(parent), Some(name)) = (home.parent(), home.file_name()) else {
         return Vec::new();
     };
-    let prefix = format!(".{}.backup-", name.to_string_lossy());
+    let prefix = format!("{before}{}.backup-", name.to_string_lossy());
     let Ok(entries) = fs::read_dir(parent) else {
         return Vec::new();
     };
@@ -136,7 +220,7 @@ pub fn partials_of(home: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with(&prefix) && name.contains(".partial-")
+            name.strip_prefix(&prefix).is_some_and(fits)
         })
         .map(|e| e.path())
         .collect();
@@ -193,12 +277,27 @@ fn put_in_place_without_rename(from: &Path, to: &Path, folder: bool) -> io::Resu
     Ok(())
 }
 
-/// The folder `path` is in, open; `.` for a bare name.
-fn folder_of(path: &Path) -> io::Result<fs::File> {
+/// The folder `path` is in; `.` for a bare name.
+fn folder_path(path: &Path) -> io::Result<&Path> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => fs::File::open(parent),
-        Some(_) => fs::File::open("."),
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+        Some(_) => Ok(Path::new(".")),
         None => Err(io::Error::other("the path has no folder")),
+    }
+}
+
+/// The folder `path` is in, open.
+fn folder_of(path: &Path) -> io::Result<fs::File> {
+    let folder = folder_path(path)?;
+    fs::File::open(folder).map_err(at(folder))
+}
+
+/// Says what an error of the system was about, as the system does not. One that already says so,
+/// from further in, stays as it is.
+fn at(path: &Path) -> impl Fn(io::Error) -> io::Error {
+    move |e| match e.raw_os_error() {
+        Some(_) => io::Error::new(e.kind(), format!("{}: {e}", path.display())),
+        None => e,
     }
 }
 
@@ -209,25 +308,31 @@ fn new_private_folder(path: &Path) -> io::Result<()> {
 }
 
 fn copy_folder(from: &Path, to: &Path, copied: &mut Copied) -> io::Result<()> {
-    new_private_folder(to)?;
+    new_private_folder(to).map_err(at(to))?;
     for entry in sorted_entries(from)? {
         let source = entry.path();
-        let target = to.join(entry.file_name());
-        let kind = fs::symlink_metadata(&source)?.file_type();
-        if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
-            copied.links += 1;
-        } else if kind.is_dir() {
-            copy_folder(&source, &target, copied)?;
-        } else if kind.is_file() {
-            copied.bytes += copy_file(&source, &target)?;
-            copied.files += 1;
-        } else {
-            copied.left_out += 1;
-        }
+        copy_entry(&source, &to.join(entry.file_name()), copied).map_err(at(&source))?;
     }
     // The folder's entries, on disk.
-    fs::File::open(to)?.sync_all()
+    fs::File::open(to)
+        .and_then(|folder| folder.sync_all())
+        .map_err(at(to))
+}
+
+fn copy_entry(source: &Path, target: &Path, copied: &mut Copied) -> io::Result<()> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+        copied.links += 1;
+    } else if kind.is_dir() {
+        copy_folder(source, target, copied)?;
+    } else if kind.is_file() {
+        copied.bytes += copy_file(source, target)?;
+        copied.files += 1;
+    } else {
+        copied.left_out += 1;
+    }
+    Ok(())
 }
 
 /// Copies one file, readable and writable by its owner alone, and makes sure it is on disk.
@@ -253,13 +358,16 @@ pub fn check(home: &Path, copy: &Path) -> io::Result<Copied> {
     Ok(seen)
 }
 
-fn differs(what: &str) -> io::Error {
-    io::Error::other(format!("the backup differs from the home: {what}"))
+fn differs(path: &Path, what: &str) -> io::Error {
+    let path = path.display();
+    io::Error::other(format!(
+        "the backup differs from the home at {path}: {what}"
+    ))
 }
 
 fn check_folder(home: &Path, copy: &Path, seen: &mut Copied) -> io::Result<()> {
     if fs::symlink_metadata(copy)?.permissions().mode() & 0o077 != 0 {
-        return Err(differs("a folder others can read"));
+        return Err(differs(copy, "a folder others can read"));
     }
     // What the copy should hold, everything but special files, against what it holds: both in
     // name order, so one pass finds an entry missing or added.
@@ -279,7 +387,10 @@ fn check_folder(home: &Path, copy: &Path, seen: &mut Copied) -> io::Result<()> {
             .zip(&copies)
             .any(|((a, _), b)| a.file_name() != b.file_name())
     {
-        return Err(differs("an entry missing, or one the home does not have"));
+        return Err(differs(
+            home,
+            "an entry missing, or one the home does not have",
+        ));
     }
     for (entry, kind) in kept {
         let source = entry.path();
@@ -287,22 +398,22 @@ fn check_folder(home: &Path, copy: &Path, seen: &mut Copied) -> io::Result<()> {
         let target_kind = fs::symlink_metadata(&target)?.file_type();
         if kind.is_symlink() {
             if !target_kind.is_symlink() || fs::read_link(&source)? != fs::read_link(&target)? {
-                return Err(differs("a link"));
+                return Err(differs(&source, "a link"));
             }
             seen.links += 1;
         } else if kind.is_dir() {
             if !target_kind.is_dir() {
-                return Err(differs("a folder"));
+                return Err(differs(&source, "a folder"));
             }
             check_folder(&source, &target, seen)?;
         } else {
             if !target_kind.is_file() {
-                return Err(differs("a file"));
+                return Err(differs(&source, "a file"));
             }
             if fs::metadata(&target)?.permissions().mode() & 0o077 != 0 {
-                return Err(differs("a file others can read"));
+                return Err(differs(&target, "a file others can read"));
             }
-            seen.bytes += same_bytes(&source, &target)?;
+            seen.bytes += same_bytes(&source, &target).map_err(at(&source))?;
             seen.files += 1;
         }
     }
@@ -310,9 +421,9 @@ fn check_folder(home: &Path, copy: &Path, seen: &mut Copied) -> io::Result<()> {
 }
 
 /// Compares two files byte for byte, and gives their length.
-fn same_bytes(a: &Path, b: &Path) -> io::Result<u64> {
-    let mut a = fs::File::open(a)?;
-    let mut b = fs::File::open(b)?;
+fn same_bytes(source: &Path, target: &Path) -> io::Result<u64> {
+    let mut a = fs::File::open(source)?;
+    let mut b = fs::File::open(target)?;
     let mut left = vec![0u8; 64 * 1024];
     let mut right = vec![0u8; 64 * 1024];
     let mut total = 0u64;
@@ -320,7 +431,7 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<u64> {
         let n = read_full(&mut a, &mut left)?;
         let m = read_full(&mut b, &mut right)?;
         if n != m || left[..n] != right[..m] {
-            return Err(differs("a file's contents"));
+            return Err(differs(source, "a file's contents"));
         }
         if n == 0 {
             return Ok(total);
@@ -341,7 +452,9 @@ fn read_full(file: &mut fs::File, buffer: &mut [u8]) -> io::Result<usize> {
 }
 
 fn sorted_entries(folder: &Path) -> io::Result<Vec<fs::DirEntry>> {
-    let mut entries = fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
+    let mut entries = fs::read_dir(folder)
+        .and_then(|all| all.collect::<io::Result<Vec<_>>>())
+        .map_err(at(folder))?;
     entries.sort_by_key(|e| e.file_name());
     Ok(entries)
 }

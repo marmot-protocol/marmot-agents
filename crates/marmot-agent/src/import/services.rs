@@ -483,6 +483,12 @@ impl std::fmt::Debug for Loaded {
 
 /// Reads and stops services: the seam the tests replace.
 pub trait Services {
+    /// Why `service` could not be stopped, or not be started again after, as far as that can be
+    /// known without touching it.
+    fn can_stop(&mut self, _service: &Service) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Stops `service` and keeps it from starting again, at login or otherwise, leaving its file
     /// where it is. Succeeds only once the service is known to be stopped.
     fn stop_and_disable(&mut self, service: &Service) -> Result<(), String>;
@@ -505,6 +511,30 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const UNLOAD_WAIT: Duration = Duration::from_secs(10);
 
 impl Services for System {
+    fn can_stop(&mut self, service: &Service) -> Result<(), String> {
+        // launchd is asked only about a service of its own, as it is stopped.
+        if service.manager == Manager::Launchd {
+            return Ok(());
+        }
+        if service.file.is_symlink() {
+            return Err(format!(
+                "{} is a link, which `systemctl --user disable` removes, so {} could not be \
+                 started again; put the unit file itself in its place, run `systemctl --user \
+                 daemon-reload`, and run the import again",
+                service.file.display(),
+                service.name
+            ));
+        }
+        run("systemctl", &["--user", "show", "-p", "Version"]).map_err(|why| {
+            format!(
+                "{} could not be stopped, as your systemd services cannot be reached from here \
+                 ({why}); log in as the user the agent runs as, not through `su` or `sudo`, and \
+                 run the import again",
+                service.name
+            )
+        })
+    }
+
     fn stop_and_disable(&mut self, service: &Service) -> Result<(), String> {
         match service.manager {
             Manager::Systemd => {

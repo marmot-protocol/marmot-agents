@@ -53,6 +53,15 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
 
    It says which connector the home belongs to, what it carries over, and, plainly, what it does not.
 
+   It also checks beforehand, as far as it can, that a real run would finish: that the old services can be
+   stopped, the home reached and copied, and the settings written. If something stands in the way, such as a
+   settings folder that is not there, a home given through a link, too little room on the disk, or, where no
+   service runs `wn-agent`, one started by hand, it names it and stops there. A real run checks the same before
+   it touches anything.
+
+   Last, it lists the backups that earlier imports of this home left beside it. Each is a copy of the whole
+   home, with the agent's keys. The import never deletes one, so remove those you no longer need.
+
 2. Run it:
 
    ```sh
@@ -77,7 +86,8 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    In this order, it:
 
    - stops and disables the old services (`wn-agent-codex.service` and `wn-codex.service`, or the
-     LaunchAgents on a Mac), keeping their files, and checks that systemd or launchd reports each one gone;
+     LaunchAgents on a Mac), keeping their files, and checks that systemd or launchd reports each one gone,
+     which launchd may take up to 10 seconds to do;
    - takes the home's runtime lease, the lock `wn-agent` and the core hold while they run, and stops if
      anything else holds it; it keeps the lease until the settings are written;
    - copies the whole home to a dated folder beside it, such as `codex.backup-20261121T093000Z`, that only
@@ -86,7 +96,8 @@ newest release candidate instead, with `download/TAG` in place of `latest/downlo
    - writes the settings to `marmot-agent.toml` in the home, readable only by you, never over a file already
      there.
 
-   If a step fails, it says which services it has already stopped and how to start them again.
+   If a step fails all the same, it names the place and the error, which services it has already stopped, and
+   how to start them again.
 
    It stops only services that run the old connector's own programs (`wn-agent` and the `wn-<harness>`
    programs), whatever the unit is called. Anything else that names the home, such as a backup job, is listed
@@ -297,6 +308,12 @@ first start is copied. A failure after that start puts the home back as the impo
 settings imported for another harness, and a work folder that holds the installer's data folder, are refused
 before anything changes.
 
+Other tests in `import.rs` run `marmot-agent import` itself, with stand-ins for `systemctl` and `launchctl`.
+What would stop it part way stops it before it touches anything, in a dry run and in a real one: a settings
+folder that is not there, a home given through a link or with `..`, a systemd it cannot reach, and a unit file
+that is a link, which disabling its service would remove. A LaunchAgent that takes seconds to unload is waited
+for, and one that never does stops the import after 10 seconds.
+
 A second test moves an install of each gateway plugin over: Hermes and OpenClaw
 (`crates/marmot-agent/tests/import_gateways.rs`). It needs Docker, so it runs only when asked, one scenario at a
 time (`cargo test -p marmot-agent --test import_gateways -- --ignored --test-threads=1`). Each scenario starts
@@ -321,7 +338,7 @@ again finishes it, taking no copies of its own, and a run made to fail instead p
 had before. Once the move is finished, the copies `backups/before-move` lists are what the gateway had. A
 move killed part way and given up with `--uninstall` is not put back by a later run that fails.
 
-Not proven yet: a move on a real machine, with systemd and the real harnesses.
+Not proven yet: a move on a real machine, with systemd or launchd and the real harnesses.
 
 ## Going back
 
