@@ -121,6 +121,14 @@ function idOrNull(value: unknown): string | null {
   return value === null || value === undefined ? null : String(value);
 }
 
+/**
+ * A value as a text field of an event's body carries it, or nothing. The core reads no event that holds anything but text
+ * in such a field (D-243).
+ */
+function asText(value: unknown): unknown {
+  return value === null || value === undefined || typeof value === "string" ? (value ?? null) : JSON.stringify(value);
+}
+
 function own(record: Json, key: unknown): unknown {
   return typeof key === "string" && Object.hasOwn(record, key) ? record[key] : undefined;
 }
@@ -160,7 +168,7 @@ function crateShape(value: unknown, key?: string): unknown {
 
 /** A slash command: always a name and a hint, the hint empty when it takes nothing (D-045). */
 function command(name: unknown, description: unknown = null, hint: unknown = null): Json {
-  return { name: name ?? null, description: description ?? null, hint: truthy(hint) ? hint : "" };
+  return { name: asText(name), description: asText(description), hint: truthy(hint) ? asText(hint) : "" };
 }
 
 /**
@@ -208,7 +216,7 @@ function fileChange(result: Json, path: unknown): Json {
     })
     .join("");
   const change = result["type"] === "create" ? "add" : result["type"] === "update" ? "update" : null;
-  return { path: or(result["filePath"], path) ?? null, diff, change };
+  return { path: asText(or(result["filePath"], path)) ?? "", diff, change };
 }
 
 const TOOL_KINDS = new Map<unknown, string>([
@@ -559,7 +567,7 @@ export class Translator {
             command(object(c)["name"], object(c)["description"], object(c)["argumentHint"]),
           );
         }
-        if (Array.isArray(r["models"])) this.models = r["models"].map((x) => object(x)["value"] ?? null);
+        if (Array.isArray(r["models"])) this.models = r["models"].map((x) => asText(object(x)["value"])).filter((x) => x !== null);
         if (truthy(r["current_permission_mode"])) this.settings["permission_mode"] = r["current_permission_mode"];
         return this.announce(`result of ${word(method)}()`, m);
       }
@@ -650,17 +658,17 @@ export class Translator {
     }
     if (this.sessionKey === null) this.sessionKey = this.session;
     const settings: Json[] = [
-      { id: "model", label: "Model", value: this.settings["model"] ?? null, options: this.models, approve: false },
+      { id: "model", label: "Model", value: asText(this.settings["model"]), options: this.models, approve: false },
       {
         id: "permission_mode",
         label: "Permission mode",
-        value: this.settings["permission_mode"] ?? null,
+        value: asText(this.settings["permission_mode"]),
         options: null,
         approve: true,
       },
     ];
     const item = `session:${this.sessionKey}`;
-    const body: Json = { harness_version: this.version, settings, actions: [], commands: [...this.commands] };
+    const body: Json = { harness_version: this.version, settings, actions: [], commands: this.commands.filter((c) => truthy(c["name"])) };
     if (this.title !== null) body["title"] = this.title;
     if (this.contextUsed !== null && this.contextSize !== null) {
       body["context"] = { used: this.contextUsed, size: this.contextSize };
@@ -715,7 +723,7 @@ export class Translator {
       this.title = null;
     }
     this.titleSession = this.session;
-    this.version = or(m["claude_code_version"], this.version) ?? null;
+    this.version = asText(or(m["claude_code_version"], this.version));
     const prevModel = this.settings["model"];
     const nextModel = m["model"] ?? null;
     if (nextModel !== prevModel) {
@@ -756,8 +764,8 @@ export class Translator {
     const started = this.open.get(`turn:${this.turn}`)?.body["started_by"] ?? "user";
     const body: Json = {
       started_by: started,
-      duration_ms: m["duration_ms"] ?? null,
-      usage: { input_tokens: usage["input_tokens"] ?? null, output_tokens: usage["output_tokens"] ?? null },
+      duration_ms: nonNegInt(m["duration_ms"]),
+      usage: { input_tokens: nonNegInt(usage["input_tokens"]), output_tokens: nonNegInt(usage["output_tokens"]) },
     };
     const errors = list(m["errors"]).map(word).join("; ");
     const text = ok ? "" : errors || word(or(m["result"], ""));
@@ -810,7 +818,7 @@ export class Translator {
       const bt = b["type"];
       if (bt === "text") {
         // A subagent's message names the item it belongs to.
-        const body: Json = truthy(parent) ? { parent } : {};
+        const body: Json = truthy(parent) ? { parent: word(parent) } : {};
         this.emit(`${word(m["uuid"])}:${n}`, "message", "done", "Message", b["text"], body, "assistant [text]", m);
       } else if (bt === "thinking") {
         if (plain(or(b["thinking"], "")).trim() === "") {
@@ -844,10 +852,10 @@ export class Translator {
           }
         }
         const kind = word(name).startsWith("mcp__") ? "mcp" : (TOOL_KINDS.get(name) ?? "other");
-        const body: Json = { kind, name: name ?? null };
-        if (kind === "command") body["command"] = inp["command"] ?? null;
-        else if (kind === "edit" || kind === "read") body["path"] = inp["file_path"] ?? null;
-        else if (kind === "search") body["query"] = or(inp["query"], inp["pattern"] ?? null);
+        const body: Json = { kind, name: asText(name) ?? "" };
+        if (kind === "command") body["command"] = asText(inp["command"]);
+        else if (kind === "edit" || kind === "read") body["path"] = asText(inp["file_path"]);
+        else if (kind === "search") body["query"] = asText(or(inp["query"], inp["pattern"]));
         else body["input"] = inp;
         const text = or(body["command"], body["path"], body["query"], inp["description"], name);
         this.tools.set(id, body);
@@ -931,20 +939,20 @@ export class Translator {
     // empty name (top level).
     const given = object(m["options"])["requestId"];
     const opts: Json = { ...object(m["options"]), requestId: given === undefined || given === null || given === "" ? m["requestId"] : given };
-    const subject = opts["toolUseID"] ?? null;
+    const subject = idOrNull(opts["toolUseID"]);
     if (tool === "AskUserQuestion") {
       const qs = list(inp["questions"]).map((asked, n) => {
         const q = object(asked);
         return {
           id: `q${n}`,
-          header: q["header"] ?? null,
-          text: q["question"] ?? null,
+          header: asText(q["header"]),
+          text: asText(q["question"]) ?? "",
           multiple: truthy(q["multiSelect"]),
           allow_text: true,
           options: list(q["options"]).map((o, k) => ({
             id: `o${k}`,
-            label: object(o)["label"] ?? null,
-            description: object(o)["description"] ?? null,
+            label: asText(object(o)["label"]) ?? "",
+            description: asText(object(o)["description"]),
           })),
         };
       });
@@ -963,7 +971,7 @@ export class Translator {
       );
     }
     if (tool === "ExitPlanMode" && truthy(inp["plan"])) {
-      this.emit(`plan:${word(subject)}`, "plan", "done", "Plan", inp["plan"], { text: inp["plan"] }, "canUseTool [ExitPlanMode]", m);
+      this.emit(`plan:${word(subject)}`, "plan", "done", "Plan", inp["plan"], { text: asText(inp["plan"]) }, "canUseTool [ExitPlanMode]", m);
     }
     // Choice ids follow the suggestion's place in the list, whether or not it is offered: the connector
     // maps "c<n>" back to suggestion n - 1, and the last id (the number of suggestions + 1) to deny.
@@ -1116,9 +1124,9 @@ export class Translator {
       const item = `task:${word(m["task_id"])}`;
       const body: Json = { ...this.open.get(item)?.body };
       const update: Json = {
-        kind: truthy(m["subagent_type"]) ? "subagent" : or(body["kind"], m["task_type"], "background"),
-        subject: or(m["tool_use_id"], body["subject"]),
-        description: or(m["description"], body["description"]),
+        kind: truthy(m["subagent_type"]) ? "subagent" : asText(or(body["kind"], m["task_type"], "background")),
+        subject: idOrNull(or(m["tool_use_id"], body["subject"])),
+        description: asText(or(m["description"], body["description"])),
       };
       for (const [k, v] of Object.entries(update)) {
         if (v !== null && v !== undefined) body[k] = v;

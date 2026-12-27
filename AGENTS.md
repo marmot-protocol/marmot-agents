@@ -88,7 +88,7 @@ the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over w
 | Run a real harness on a scripted or recorded model, or record a cassette | `tools/model_double/README.md`, after `docs/design/verification.md` ("A model double") |
 | Work on the simulator, or replay one of its failure capsules | `crates/marmot-agent-sim/README.md`, after `docs/design/verification.md` |
 | Work on the driver conformance suite or its fake harnesses, or add a driver to it | `crates/marmot-agent-conformance/README.md`, after `docs/design/verification.md` |
-| Add or change a property test, a fuzz target or a Kani proof | `docs/design/verification.md` (layers 5 to 7), then `crates/marmot-agent/tests/properties`, `crates/marmot-agent-fuzz/src/lib.rs` or the `proofs` modules |
+| Add or change a property test, a fuzz target or a Kani proof | `docs/design/verification.md` (layers 5 to 7), then `crates/marmot-agent/tests/properties`, `crates/marmot-agent-fuzz/src/lib.rs` or the `proofs` modules; for a connector, its `changed` test in `packages/*/test` or `python/tests` |
 | Change the link check | `lychee.toml` |
 
 ## The shape, in brief
@@ -379,6 +379,8 @@ npm run check   # tsc --noEmit
 npm test        # replays every recording of that harness against its expected events, runs the
                 # transport against fakes: a fake core and a fake SDK, or a fake OpenClaw, and checks
                 # every message both ways against fixtures/socket
+MARMOT_AGENT_CHANGED_RUNS=2000 node --test test/changed.test.ts   # for a change to the translator: every
+                # recording changed at random (D-243), more often than the 200 times of `npm test`
 ```
 
 For any change under `python/`, with Python 3.14 (CI uses the release named in `python/.python-version` and
@@ -390,7 +392,12 @@ cd python
 python3 -m unittest discover -s tests   # replays every Hermes recording against its expected events,
                                         # runs the transport against a fake core and a fake Hermes, and
                                         # checks every message both ways against fixtures/socket
+MARMOT_AGENT_CHANGED_RUNS=2000 python3 -m unittest discover -s tests -p test_changed.py   # for a change to the
+                                        # translator: every recording changed at random (D-243), more
+                                        # often than the 200 times of the line above
 ```
+
+A changed recording that fails is named by its recording and a number, which make the same case again.
 
 For any change under `install/` or `tools/release/`, or to `tools/tla/run.sh`, with
 [ShellCheck](https://github.com/koalaman/shellcheck) at the release CI names (it is a tool, like lychee):

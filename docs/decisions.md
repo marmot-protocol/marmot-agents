@@ -1710,6 +1710,9 @@ Known gaps are fixed first, each with a failing test.
 projects share one tool and one way of working. Each check is shown to catch its bug, and a bounded result is
 stated with its bounds.
 
+Replaced in part by [D-243](#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call):
+the connectors' property tests take no library, so fast-check and hypothesis are not used.
+
 Decided 2026-11-21. The project owner accepted the recommendations.
 
 ## D-094 CI on a pull request stays under 15 minutes, and the rest runs nightly
@@ -3094,6 +3097,10 @@ never from real use.
 (a request MDK refuses that the core acted on), so they belong where a change is made. Kani's proofs are bounded
 and change rarely, but its build is long. Fuzzing finds more the longer it runs, so it runs where time is cheap,
 and a corpus kept between nights lets each night start where the last stopped.
+
+Extended by [D-243](#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call):
+the translators of Claude Code, OpenClaw and Hermes are tested on changed recordings too, in the tests of their own
+packages.
 
 Decided 2026-11-24 by the builder, under the project owner's instruction to decide minor points.
 
@@ -6182,3 +6189,38 @@ it. People rely on the new core already, so a rehearsal would come too late to p
 out of date with every release.
 
 Decided 2026-12-27. The project owner decided.
+
+## D-243 The connectors' translators are tested on changed recordings too, and no line fails Hermes's call
+
+**Decision.** Extending
+[D-144](#d-144-property-tests-run-on-every-pull-request-kani-in-the-full-gate-and-fuzzing-nightly-on-a-pinned-nightly-compiler),
+the translators of Claude Code, OpenClaw and Hermes read their recordings changed at random as well, in the tests of
+their own packages: fields left out or with another kind of value in them, lines repeated, dropped or swapped, and nothing
+more after a line.
+
+- **What must hold.** Nothing fails. Every event is one the core reads: it drops any other, so the chat would lose it. An
+  event's native message is what the harness said. When lines were only repeated or cut off at the end, nothing opens
+  again once it ended, except a session and a turn of Hermes, and nothing is left open once Claude Code's session ends.
+- **How many cases.** 200 for each recording, which takes a few seconds for each connector, or as many as the environment
+  variable `MARMOT_AGENT_CHANGED_RUNS` says. The name of a recording and a number make a case, the same one every time. A
+  test that fails prints those two and what went wrong, never a value.
+- **No library.** A small generator, written once in TypeScript and once in Python, does what fast-check and hypothesis
+  were meant for ([D-093](#d-093-the-core-and-the-drivers-are-verified-in-layers-with-tla-models-at-the-top)). The
+  Hermes plugin uses nothing outside the standard library and Hermes.
+- **A field with another kind of value than expected** counts as left out, or is written as text where an event has to
+  hold text. The event's native message still holds what came
+  ([D-007](#d-007-one-shared-event-vocabulary)).
+- **What still goes wrong on Hermes is caught in one place**, where the plugin hands a line to the translator. The log
+  gets one line, with what Hermes called and the kind of the error
+  ([D-071](#d-071-what-may-be-logged)). What the translator made before it failed is sent. A request that only the lost
+  words would have settled is settled by the core, as one with no effect
+  ([D-087](#d-087-the-core-settles-a-request-whose-effect-never-shows)).
+
+**Why.** The Hermes plugin reads a line inside Hermes's own call, such as `send`. An error there failed the call, and the
+agent's message was lost. Nobody has seen that happen, but 2,700 of 5,400 changed recordings made the plugin fail, 763 of
+them in `send`. The other two connectors failed on none, but 1,170 of 13,800 made an event that the core drops. A harness
+can change what it sends with any release, and a recording holds only what one release sent on one day.
+
+Decided 2026-12-27. The project owner gave the go-ahead on 2026-12-26 to build
+[#512](https://github.com/marmot-protocol/marmot-agents/issues/512). The builder chose what must hold, the number of cases,
+and that what was made before an error is still sent.

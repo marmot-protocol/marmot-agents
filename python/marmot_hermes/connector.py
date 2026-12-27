@@ -30,7 +30,7 @@ import tempfile
 from pathlib import Path
 
 from .core import Refusal
-from .translate import CONFIRM_CHOICES, CONFIRM_LOOK, OPEN, VERSION, Translator, names_session
+from .translate import CONFIRM_CHOICES, CONFIRM_LOOK, OPEN, VERSION, Translator, names_session, obj, text_of
 
 log = logging.getLogger("marmot_hermes")
 
@@ -58,14 +58,6 @@ EXPIRY_SECONDS = 301.0
 # The session stays paused until someone sends `/discard`, which drops the lost turn without running it
 # again, or `/reset` (read in Hermes's source, `gateway/session_ingress.py`).
 LOST_TURN = "⏸️ This conversation is paused: a previous turn did not finish when Hermes restarted"
-
-
-def text_of(value) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def obj(value) -> dict:
-    return value if isinstance(value, dict) else {}
 
 
 def unsettle(waiting: dict[str, list[str]], key: str, request: str) -> None:
@@ -213,7 +205,7 @@ class Connector:
         m = line.get("msg") or {}
         settled_by_reply = []
         if line.get("via") == "hook":
-            p = m.get("params") or {}
+            p = obj(m.get("params"))
             if m.get("method") == "_send_exec_approval_prompt":
                 prompt = obj(p.get("prompt"))
                 self.cards[f"approval:{prompt.get('request_id')}"] = (prompt.get("session_key"), prompt.get("request_id"))
@@ -243,7 +235,14 @@ class Connector:
             if awaiting is not None and said and awaiting[2](said):
                 settled_by_reply.append(awaiting[1])
         before = dict(self.generations)
-        events = chat.translator.feed(line)
+        try:
+            events = chat.translator.feed(line)
+        except Exception as e:  # the line is read inside Hermes's own call on the platform, which must not fail for it
+            self.warn(f"a line could not be translated ({chat.translator.kind}, {type(e).__name__})")
+            # What it made until then goes out as usual: the translator holds it for shown, and it may settle a request.
+            # A request that only the lost words would have settled waits for nothing here, so it holds up no other
+            # control, and the core settles it as having no effect (D-087).
+            events = chat.translator.out
         model_read = chat.translator.model_read
         self.save_generations(before)
         settled_by_reply = [r for r in settled_by_reply if r]

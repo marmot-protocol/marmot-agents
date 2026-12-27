@@ -178,7 +178,7 @@ function crateShape(value: unknown, key?: string): unknown {
 
 /** A slash command: always a name and a hint, the hint empty when it takes nothing (D-045). */
 function command(name: unknown, description: unknown = null, hint: unknown = null): Json {
-  return { name: name ?? null, description: description ?? null, hint: truthy(hint) ? hint : "" };
+  return { name: asText(name), description: asText(description), hint: truthy(hint) ? asText(hint) : "" };
 }
 
 const VERBS = new Map<unknown, [string, string]>([
@@ -297,9 +297,16 @@ const HOOKS_NOT_SENT = new Map<unknown, string>([
 /** The release every OpenClaw recording was made with. OpenClaw names its version to no channel. */
 export const RECORDED_VERSION = "2026.11.5";
 
-/** A setting's value as an event carries it: text. OpenClaw stores some as true or false. */
+/**
+ * A value as a text field of an event's body carries it, or nothing. OpenClaw stores some settings as true or false, and
+ * the core reads no event that holds anything but text in such a field (D-243).
+ */
 function asText(value: unknown): unknown {
   return value === null || value === undefined || typeof value === "string" ? (value ?? null) : JSON.stringify(value);
+}
+
+function nonNegInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
 }
 
 interface ToolCall extends Json {
@@ -589,9 +596,9 @@ export class Translator {
     if (reason !== undefined) return this.skip(`${reason} (${name})`);
     switch (name) {
       case "onModelSelected":
-        return this.modelSelected(object(p));
+        return this.modelSelected(p);
       case "onPreparedAgentRunStart":
-        return this.runStart(name, object(p));
+        return this.runStart(name, p);
       case "onAgentRunTerminalOutcome":
         return this.runEnd(name, p);
       case "onQueuedFollowupAdmitted":
@@ -622,7 +629,7 @@ export class Translator {
       case "message.send.media":
         return this.sent(`${name} [caption]`, object(p), object(p)["text"]);
       case "approvalCapability.render.exec.buildPendingPayload":
-        return this.approvalCard(name, object(p));
+        return this.approvalCard(name, p);
       case "approvalCapability.render.exec.buildResolvedPayload":
         return this.approvalCardResolved(name, object(p));
       case "actions.handleAction":
@@ -688,12 +695,12 @@ export class Translator {
       if (dropped) return this.skip("result of inbound.run: OpenClaw dropped the message and sent nothing");
       if (this.driverTurn) {
         // With no run callbacks registered, the return of inbound.run is the only end there is.
-        return this.closeTurn("done", "result of inbound.run", result);
+        return this.closeTurn("done", "result of inbound.run", m["result"]);
       }
       if (this.turnRun !== null && this.turnRun === this.lineRun && !this.following) {
         // OpenClaw reports no outcome for a run that was cancelled, such as in its own app, or that failed as a whole.
         const stop = this.commands.find(({ text }) => words(text)[0] === "/stop");
-        if (stop === undefined) return this.closeTurn("cancelled", "result of inbound.run", or(m["error"], result));
+        if (stop === undefined) return this.closeTurn("cancelled", "result of inbound.run", or(m["error"], m["result"]));
         // To a `/stop` it replies next, and that ends the turn, or else the end of that command's own run.
         this.turnRun = stop.run;
       }
@@ -714,7 +721,7 @@ export class Translator {
           or(err["message"], ""),
           { request: method },
           `error result of ${method}`,
-          or(m["error"], {}),
+          m["error"],
         );
         return;
       }
@@ -829,7 +836,7 @@ export class Translator {
       this.commandList = result.map((c) => {
         const x = object(c);
         const aliases = list(x["textAliases"]);
-        const name = aliases.length > 0 ? aliases[0] : `/${word(x["key"])}`;
+        const name = asText(aliases[0]) ?? `/${word(x["key"])}`;
         const hint = list(x["args"])
           .map((a) => `<${word(object(a)["name"])}>`)
           .join(" ");
@@ -843,7 +850,7 @@ export class Translator {
         if (Array.isArray(choices) && args.length === 1) {
           this.options.set(
             x["key"] ?? null,
-            choices.map((v) => asText(isObject(v) ? (v["value"] ?? null) : v)),
+            choices.map((v) => asText(isObject(v) ? v["value"] : v)).filter((v) => v !== null),
           );
         }
       }
@@ -882,10 +889,11 @@ export class Translator {
 
   // -- turns
 
-  private modelSelected(p: Json): void {
+  private modelSelected(native: unknown): void {
+    const p = object(native);
     this.model = `${word(p["provider"])}/${word(p["model"])}`;
     this.think = or(p["thinkLevel"], this.think);
-    this.modelNative = p;
+    this.modelNative = native;
     this.skip("onModelSelected, kept for the turn and the session item");
   }
 
@@ -904,8 +912,9 @@ export class Translator {
     this.turnBody = { started_by: "user" };
   }
 
-  private runStart(method: string, p: Json): void {
+  private runStart(method: string, native: unknown): void {
     if (this.turn !== null) return this.noRule("onPreparedAgentRunStart while a turn is open");
+    const p = object(native);
     const key = object(p["transcriptStart"])["sessionKey"];
     if (truthy(key)) this.session = this.name(String(key));
     const ran = this.ran();
@@ -915,7 +924,7 @@ export class Translator {
       this.removeCommand(ran);
     }
     this.openTurn(p["runId"]);
-    this.emit(`turn:${this.turn}`, "turn", "running", "Working", "", this.turnBody, method, p);
+    this.emit(`turn:${this.turn}`, "turn", "running", "Working", "", this.turnBody, method, native);
   }
 
   /** The agent spoke and no run was reported: no run callbacks were registered. */
@@ -997,6 +1006,8 @@ export class Translator {
     const status = p["status"];
     if (this.isInner(tid)) return this.skip("inner copy of a call made through dispatch_action");
     if (phase === "start") {
+      // Starting it over would lose what `onToolStart` said of it, and its end would say neither its kind nor its name.
+      if (this.open.has(word(tid))) return this.skip("onItemEvent start of a tool call already shown");
       this.tools.set(tid, { name: p["name"] ?? null, title: p["title"] ?? null, command: truthy(p["commandBearing"]), mode: "tool" });
       return this.skip("onItemEvent start, kept until onToolStart gives the arguments");
     }
@@ -1048,11 +1059,11 @@ export class Translator {
       args = object(or(args["args"], {}));
     }
     const kind = t.command ? "command" : (TOOL_KINDS.get(name) ?? "other");
-    const body: Json = { kind, name };
+    const body: Json = { kind, name: asText(name) ?? "" };
     if (kind === "command") {
-      body["command"] = args["command"] ?? null;
+      body["command"] = asText(args["command"]);
     } else {
-      if (kind === "edit") body["path"] = args["path"] ?? null;
+      if (kind === "edit") body["path"] = asText(args["path"]);
       body["input"] = args;
     }
     t.name = name;
@@ -1088,9 +1099,9 @@ export class Translator {
     if (state === "failed" && this.denied.has(tid)) state = "declined";
     t["body"] = {
       ...object(t["body"]),
-      cwd: p["cwd"] ?? null,
-      exit_code: p["exitCode"] ?? null,
-      duration_ms: p["durationMs"] ?? null,
+      cwd: asText(p["cwd"]),
+      exit_code: Number.isInteger(p["exitCode"]) ? p["exitCode"] : null,
+      duration_ms: nonNegInt(p["durationMs"]),
       output: plain(p["output"]),
     };
     this.emit(word(tid), "tool", state, toolTitle("command", state), t["text"], object(t["body"]), `${method} [end]`, p);
@@ -1179,7 +1190,7 @@ export class Translator {
   // -- thinking
 
   private reasoningStream(p: Json): void {
-    this.thinking = plain(or(p["text"], ""));
+    this.thinking = typeof p["text"] === "string" ? p["text"] : "";
     this.skip("partial thinking (onReasoningStream)");
   }
 
@@ -1289,32 +1300,32 @@ export class Translator {
       const options = list(q["options"]).map((o) => (isObject(o) ? o : { label: o }));
       if (n === 0) values = options.map((o) => ("value" in o ? o["value"] : (o["label"] ?? null)));
       qs.push({
-        id: or(q["id"], `q${n}`),
-        header: q["header"] ?? null,
-        text: q["question"] ?? null,
+        id: asText(or(q["id"], `q${n}`)),
+        header: asText(q["header"]),
+        text: asText(q["question"]) ?? "",
         multiple: truthy(q["multiSelect"]),
         allow_text: allowText,
         options: options.map((o, k) => ({
           id: `o${k}`,
-          label: o["label"] ?? null,
-          description: o["description"] ?? null,
+          label: asText(o["label"]) ?? "",
+          description: asText(o["description"]),
         })),
       });
     });
     if (qs.length === 0) {
       qs.push({
         id: "q0",
-        text: payload["text"] ?? null,
+        text: asText(payload["text"]) ?? "",
         multiple: false,
         allow_text: allowText,
-        options: list(ask["optionValues"]).map((v, k) => ({ id: `o${k}`, label: v })),
+        options: list(ask["optionValues"]).map((v, k) => ({ id: `o${k}`, label: asText(v) ?? "" })),
       });
       values = list(ask["optionValues"]);
     }
     const item = `question:${word(ask["questionId"])}`;
     t["question"] = item;
     this.natives.set(item, new Map(values.map((v, k) => [`o${k}`, v])));
-    this.emit(item, "question", "waiting", "Question", qs[0]!["text"], { answer_via: "request", subject: this.asking, questions: qs }, "deliver [tool, channelData.askUser]", p);
+    this.emit(item, "question", "waiting", "Question", qs[0]!["text"], { answer_via: "request", subject: asText(this.asking), questions: qs }, "deliver [tool, channelData.askUser]", p);
   }
 
   private questionAnswered(method: string, result: Json): void {
@@ -1328,7 +1339,7 @@ export class Translator {
     const chosen = list(q["options"])
       .map((o) => object(o)["id"])
       .filter((id) => values?.has(word(id)) === true && values.get(word(id)) === result["optionValue"]);
-    const answer = [{ question: q["id"], options: chosen, text: chosen.length > 0 ? null : (result["optionValue"] ?? null) }];
+    const answer = [{ question: q["id"], options: chosen, text: chosen.length > 0 ? null : asText(result["optionValue"]) }];
     this.emit(prev.item, "question", "done", prev.title, "Answered", { ...prev.body, answer }, `result of ${method}`, result);
   }
 
@@ -1338,15 +1349,15 @@ export class Translator {
   private choices(item: string, allowed: unknown): Json[] {
     const decisions = list(allowed);
     this.natives.set(item, new Map(decisions.map((d, n) => [`c${n}`, d])));
-    return decisions.map((d, n) => ({ id: `c${n}`, label: DECISIONS.get(d) ?? d, effect: d === "deny" ? "deny" : "allow" }));
+    return decisions.map((d, n) => ({ id: `c${n}`, label: DECISIONS.get(d) ?? asText(d) ?? "", effect: d === "deny" ? "deny" : "allow" }));
   }
 
   /** The plugin claims the approval capability, so the request arrives with its fields. */
-  private approvalCard(method: string, p: Json): void {
-    const req = object(p["request"]);
+  private approvalCard(method: string, p: unknown): void {
+    const req = object(object(p)["request"]);
     const inner = object(req["request"]);
     const item = `approval:${word(req["id"])}`;
-    const body = { subject: inner["toolCallId"] ?? null, choices: this.choices(item, inner["allowedDecisions"]) };
+    const body = { subject: asText(inner["toolCallId"]), choices: this.choices(item, inner["allowedDecisions"]) };
     this.emit(item, "approval", "waiting", "Allow this command?", inner["command"], body, method, p);
   }
 

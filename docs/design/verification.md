@@ -20,7 +20,9 @@ master after 0.19.0 (`7f7dcc6ca`) and reads each chat from its mark in MDK's ins
 [model double](#11-a-model-double) is decided ([D-127](../decisions.md#d-127-real-harnesses-run-in-ci-on-the-model-double-with-no-model-key), 2026-11-23): real harnesses run in CI on it,
 with no model key in CI. What a save costs under a backlog was [measured](#what-a-save-costs) on 2026-11-24. Property tests, fuzz targets and Kani proofs are built (2026-11-24), and so is where CI
 runs each ([D-144](../decisions.md#d-144-property-tests-run-on-every-pull-request-kani-in-the-full-gate-and-fuzzing-nightly-on-a-pinned-nightly-compiler)); what each covers is under its layer, and the bug the
-property tests found is fixed. Their details are internal.
+property tests found is fixed. The connectors' translators have theirs since 2026-12-27
+([D-243](../decisions.md#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call)).
+Their details are internal.
 
 ## Why
 
@@ -438,7 +440,8 @@ the same tests own it.
 
 ### 6. Property tests
 
-proptest for Rust, fast-check for TypeScript, hypothesis for Python.
+proptest for Rust. For the connectors, in TypeScript and Python, a small generator of our own, with no library
+([D-243](../decisions.md#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call)).
 
 - The conversation against a small reference model, over random sequences of every input, including restarts.
 - Every translator over recordings changed at random: stream chunks split, notifications repeated or reordered,
@@ -471,12 +474,30 @@ that a translator does not survive a lost or reordered message (Codex's turn sta
 is lost and the next turn starts). A harness writes its messages in order on one stream, so a driver does not meet
 that case, and there only what holds under any input is checked.
 
+**Built for the connectors** (2026-12-27,
+[D-243](../decisions.md#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call)),
+in the tests of each package, so on every pull request. Each recording is changed 200 times, or as often as
+`MARMOT_AGENT_CHANGED_RUNS` says. In one case of four its lines are only repeated or cut off at the end. In the others
+they are dropped and swapped too, and fields are left out or get a value of any other kind:
+
+| Where | Property |
+| --- | --- |
+| `packages/claude-code/test/changed.ts`, and its copy in `packages/openclaw` | Whatever a line holds, the translator does not fail, every event fits the socket's schema, and D-007 holds: a native message is one that a line held, or the whole of one of its fields. The few kinds that OpenClaw's translator puts together itself hold only what came. When lines were only repeated or cut off at the end, nothing but a session opens again once it ended, and S2 holds for Claude Code: all is closed after the session ends |
+| `python/tests/test_changed.py`, with `changed.py` | The same for Hermes, through the plugin's `Connector.record`, as Hermes's calls go. A turn may open again too, because Hermes can report one complete and then [start it again](../reference/hermes-messages.md) |
+
+The core numbers a connector's events itself, and closes what is open when a gateway goes, so `seq`, and S2 for OpenClaw
+and Hermes, are the core's to hold.
+
+**What they found.** Hermes's plugin failed on 2,700 of 5,400 changed recordings, in 30 places, 763 of them in `send`,
+and Hermes's own call would have failed with it. The other two translators failed on none, but 795 of Claude Code's 6,000
+and 375 of OpenClaw's 7,800 made an event that the core cannot read, such as a tool whose name is a number. In 576 of
+OpenClaw's, an event held another native message than had come, nearly always an empty object. All are fixed.
+
 Not built: **the conversation against a reference model** (the simulator does this for the whole core, and the
 outbox property above for the conversation's sends); **differential translators** against the prototype on
 changed recordings (the replay tests compare the recordings as they are); **file confinement on generated
-trees**; **the read mark only moving forward**, which lives in the run loop that only the simulator drives (S10,
-with the `mark_from_live` bug switch); and fast-check and hypothesis: the TypeScript and Python translators are
-checked by replay only, and the Hermes plugin takes nothing outside the standard library and Hermes.
+trees**; and **the read mark only moving forward**, which lives in the run loop that only the simulator drives (S10,
+with the `mark_from_live` bug switch).
 
 ### 7. Fuzzing
 
@@ -789,8 +810,8 @@ By hand, rerun the failed jobs of the run too, and start no new run, or the trac
 
 1. TLA+ with TLC for the models, as MDK uses
    ([D-093](../decisions.md#d-093-the-core-and-the-drivers-are-verified-in-layers-with-tla-models-at-the-top)).
-2. The development tools: proptest, Kani, cargo-fuzz (on the nightly compiler, in its own job), cargo-mutants,
-   fast-check and hypothesis. None ships in the program.
+2. The development tools: proptest, Kani, cargo-fuzz (on the nightly compiler, in its own job) and cargo-mutants.
+   None ships in the program.
 3. The real-harness scenarios run in CI on the model double, with no model key in CI at all
    ([D-127](../decisions.md#d-127-real-harnesses-run-in-ci-on-the-model-double-with-no-model-key), which replaces
    the nightly runs with a key of

@@ -103,6 +103,7 @@ from gateway.platforms.base import MessageEvent, MessageType  # noqa: E402
 from marmot_hermes import adapter as adapter_module  # noqa: E402
 from marmot_hermes.adapter import MarmotAdapter  # noqa: E402
 from marmot_hermes.core import CoreConnection, Refusal  # noqa: E402
+from marmot_hermes.translate import Translator  # noqa: E402
 from protocol import event_problems, problems  # noqa: E402
 
 
@@ -954,10 +955,9 @@ class Reach(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ran, [*near, *far])
 
 
-class CoreAway(unittest.IsolatedAsyncioTestCase):
-    """What Hermes sends while no core is connected, as while one restarts, reaches no chat. Hermes is told that
-    it failed and may be sent again, and what it sends again once a core is back is shown, once. The adapter
-    keeps its own connection here (`run_core`), to a stand-in core on a real Unix socket that comes and goes."""
+class WithCore(unittest.IsolatedAsyncioTestCase):
+    """The adapter keeps its own connection here (`run_core`), to a stand-in core on a real Unix socket that comes
+    and goes."""
 
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -997,7 +997,8 @@ class CoreAway(unittest.IsolatedAsyncioTestCase):
                 writer.write(json.dumps({"jsonrpc": "2.0", "id": hello["id"], "result": {}}).encode() + b"\n")
             greeted.set()
             while line := await reader.readline():
-                m = json.loads(line)
+                # The core passes over a line with `NaN` or `Infinity` in it, which is not JSON. Python reads one.
+                m = json.loads(line, parse_constant=self.invalid.append)
                 self.invalid += problems("FromConnector", m)
                 self.heard.append(m["params"])
             writer.close()
@@ -1019,6 +1020,11 @@ class CoreAway(unittest.IsolatedAsyncioTestCase):
         await self.adapter.send(chat_id="c-1", content="The last message.")
         await self.until(lambda: any(e["text"] == "The last message." for e in self.heard))
         return [(e["type"], e["text"]) for e in self.heard if e["type"] != "session"][:-1]
+
+
+class CoreAway(WithCore):
+    """What Hermes sends while no core is connected, as while one restarts, reaches no chat. Hermes is told that
+    it failed and may be sent again, and what it sends again once a core is back is shown, once."""
 
     async def test_a_message_sent_while_the_core_is_away_fails_and_is_shown_once_when_sent_again(self):
         """Hermes sends a reply that failed once more, in the same words. The turn it answers is closed by then:
@@ -1072,6 +1078,43 @@ class CoreAway(unittest.IsolatedAsyncioTestCase):
         await self.core_starts()
         self.assertTrue((await self.adapter.send(**text)).success)
         self.assertEqual([words for _, words in await self.shown()], [text["content"]])
+
+
+class Unexpected(WithCore):
+    """Hermes's own call on the platform goes on whatever it hands over, and whatever becomes of it here (#512)."""
+
+    async def test_a_message_is_shown_whatever_kind_of_value_its_fields_hold(self):
+        class Odd(enum.Enum):
+            ONE = object()
+
+        message = {"chat_id": "c-1", "content": "Hello.", "reply_to": "m-1", "metadata": {"notify": True}}
+        # A line of the socket can hold neither half of a character nor a number that is none.
+        values = (None, True, 7, 0.5, *map(float, ("nan", "inf", "-inf")), "", "\ud800", b"x", [], ["x"], {},
+                  {"notify": {"x": object()}}, object(), Odd.ONE)
+        with self.assertNoLogs("marmot_hermes", "WARNING"):
+            for name in (*message, "of_a_later_hermes"):
+                for value in values:
+                    with self.subTest(field=name, value=type(value).__name__):
+                        self.assertTrue((await self.adapter.send(**{**message, name: value})).success)
+            await self.shown()
+        here = [e for e in self.heard if e["type"] == "message" and e["chat"] == "c-1"]
+        self.assertEqual(len(here), 4 * len(values) + 1, "all but those for another chat, and the last message")
+        self.assertEqual(self.logged, [])
+
+    async def test_a_message_that_cannot_be_translated_is_a_line_in_the_log_and_the_next_is_shown(self):
+        asked = MessageEvent(text="hello", message_type=MessageType.TEXT, source=Source("c-1", "u-1"),
+                             message_id="m-1")
+        await self.adapter.on_processing_start(asked)
+        with mock.patch.object(Translator, "send", side_effect=TypeError("The words of a message.")), \
+                self.assertLogs("marmot_hermes") as log:
+            lost = await self.adapter.send(chat_id="c-1", content="The words of a message.", reply_to="m-1")
+        self.assertTrue(lost.success)
+        # Its kind and the error's, and no value (D-071).
+        self.assertEqual(log.output, ["WARNING:marmot_hermes:marmot: a line could not be translated (send, TypeError)"])
+        await self.adapter.send(chat_id="c-1", content="The answer.", reply_to="m-1", metadata={"notify": True})
+        self.assertEqual(await self.shown(), [("turn", ""), ("message", "The answer.")])
+        answer = next(e for e in self.heard if e["type"] == "message")
+        self.assertEqual((answer["turn"], answer["body"]["phase"]), ("m-1", "final"))
 
 
 class InboundAttachments(unittest.IsolatedAsyncioTestCase):

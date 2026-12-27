@@ -12,6 +12,7 @@ from unittest import mock
 
 from marmot_hermes.connector import EFFECT_SECONDS, Connector
 from marmot_hermes.core import PROTOCOL, CoreConnection, Refusal, Refused
+from marmot_hermes.translate import Translator
 from protocol import Reads, core_requests, event_problems, problems, unknown_reads
 
 CHAT = {"id": "c-1", "group": False, "name": "Alice"}
@@ -1490,6 +1491,43 @@ class Connected(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Refusal) as refused:
                 await self.connector.serve("control", {"request": "r-2", "by": ALICE, "action": action})
             self.assertEqual(refused.exception.reason, "not_supported")
+
+    def failing(self):
+        """The translator fails on what Hermes says, with only the words left to show."""
+        return mock.patch.object(Translator, "owner_of", side_effect=TypeError)
+
+    async def test_what_a_failing_line_made_before_it_failed_is_sent_and_kept(self):
+        """Hermes's reply to a `/new` ends the old session and starts the new one, and then it fails."""
+        await self.connector.serve("prompt", prompt("m-1"))
+        self.feed(started("m-1"), said("Hi.", "m-1", notify=True), complete("m-1"))
+        self.resets()
+        with self.failing():
+            await self.connector.serve("control", {"request": "r-1", "by": ALICE, "action": {
+                "type": "new_session", "chat": CHAT, "session": "dm:c-1:u-1"}})
+        self.assertEqual([(e["session"], e["state"], e.get("settles")) for e in self.of("session")[-2:]],
+                         [("dm:c-1:u-1", "done", ["r-1"]), ("dm:c-1:u-1#2", "running", None)])
+        self.assertEqual(json.loads(self.sessions.read_text()), {"dm:c-1:u-1": 2})
+
+    async def test_a_refusal_that_could_not_be_shown_holds_up_no_later_control(self):
+        await self.connector.serve("prompt", prompt("m-1"))
+        self.feed(started("m-1"), said("Hi.", "m-1", notify=True), complete("m-1"))
+        reset = {"by": ALICE, "action": {"type": "new_session", "chat": CHAT, "session": "dm:c-1:u-1"}}
+        self.resets("⛔ /new is admin-only here.")
+        with self.failing():
+            await self.connector.serve("control", {"request": "r-1", **reset})
+        self.resets()
+        await self.connector.serve("control", {"request": "r-2", **reset})
+        self.assertEqual([e["settles"] for e in self.sent if "settles" in e], [["r-2"]])
+
+    async def test_an_edit_of_a_message_that_could_not_be_shown_changes_no_other(self):
+        def sent_as(message_id):
+            return {"dir": "out", "via": "result", "msg": {"method": "send", "result": {"message_id": message_id}}}
+
+        self.feed(started("m-1"), said("One.", "m-1"), sent_as("out-1"))
+        with self.failing():
+            self.feed(said("Two.", "m-1"), sent_as("out-2"))
+        self.feed(hook("edit_message", chat_id="c-1", message_id="out-2", content="Two, at last."))
+        self.assertEqual([m["text"] for m in self.of("message")], ["One."])
 
     async def test_what_is_not_offered_is_refused(self):
         with self.assertRaises(Refusal) as refused:

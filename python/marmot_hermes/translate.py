@@ -64,6 +64,24 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 OPEN = ("running", "waiting")
 
 
+def text_of(value) -> str:
+    """`value`, when it is text. What Hermes hands over can hold anything anywhere, so every field is read with one of
+    these: a line is read inside Hermes's own call on the platform, which would fail with it (D-243)."""
+    return value if isinstance(value, str) else ""
+
+
+def obj(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def list_of(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def texts(value) -> list[str]:
+    return [v for v in list_of(value) if isinstance(v, str)]
+
+
 def command(name, description=None, hint=None):
     """A slash command as a session item lists it: always a name and a hint (D-045)."""
     return {"name": name, "description": description, "hint": hint or ""}
@@ -256,7 +274,7 @@ class Translator:
             if line.get("dir") == "in":
                 self.asked(m.get("method"), m)
             else:
-                src = (m.get("params") or {}).get("source")
+                src = obj(obj(m.get("params")).get("source"))
                 if src and m.get("method") == "get_session_model_settings":
                     key = key_of(src)
                     read = str(m["id"]) if "id" in m else key
@@ -266,7 +284,7 @@ class Translator:
         elif via == "result":
             method = m.get("method")
             if method in ("send", "_send_exec_approval_prompt") and self.last_send is not None:
-                mid = (m.get("result") or {}).get("message_id")
+                mid = text_of(obj(m.get("result")).get("message_id"))
                 if mid:
                     self.sent[mid] = self.last_send
         elif via == "hook":
@@ -279,7 +297,7 @@ class Translator:
         return self.out
 
     def hook(self, m):
-        method, p = m.get("method"), m.get("params") or {}
+        method, p = text_of(m.get("method")), obj(m.get("params"))
         if method in NOT_SENT:
             if method == "send_final_ledgered":
                 self.final_next = True
@@ -317,20 +335,21 @@ class Translator:
     def inbound(self, m):
         text = str(m.get("text") or "").strip()
         word, *args = text.split() or [""]
+        message = text_of(m.get("message_id"))
         key = None
         if m.get("chat_type"):
             # The plugin says what kind of chat a message is typed in, so a reply to it reaches the
             # sender's own session, whichever turn is the latest.
             key = key_of({"chat_type": m["chat_type"], "chat_id": m.get("chat"), "user_id": m.get("user")})
-            self.typed_key[m.get("message_id")] = key
+            self.typed_key[message] = key
         # Hermes reads a typed answer as the answer to the confirmation in the sender's own session.
         asked = self.confirm_of(key, m.get("chat"), m.get("user"))
         choice = confirm_choice(text) if asked else None
         if choice is not None:
-            self.typed_confirm[m.get("message_id")] = (asked, choice)
+            self.typed_confirm[message] = (asked, choice)
         confirming = choice is not None and word.startswith("/")
         if not confirming and word.startswith("/") and word not in ("/approve", "/deny"):
-            self.typed[m.get("message_id")] = self.typed_control(word, args)
+            self.typed[message] = self.typed_control(word, args)
         if confirming or (self.approval and word in ("/approve", "/deny")) or word.startswith("/"):
             # A slash command is never the answer to a question: Hermes leaves the question waiting.
             return
@@ -466,19 +485,19 @@ class Translator:
             self.session = self.name(key)
 
     def plugin_hook(self, m):
-        hook, p = m.get("hook"), m.get("params") or {}
+        hook, p = text_of(m.get("hook")), obj(m.get("params"))
         if hook == "on_session_start":
             if self.key is None:
                 return
-            self.hermes_ids[p.get("session_id")] = self.key
-            self.put(self.key, "model", "Model", p.get("model"))
+            self.hermes_ids[text_of(p.get("session_id"))] = self.key
+            self.put(self.key, "model", "Model", text_of(p.get("model")) or None)
             return self.session_changed(self.key)
         if hook == "on_session_reset":
-            key = self.hermes_ids.get(p.get("old_session_id")) or self.key
+            key = self.hermes_ids.get(text_of(p.get("old_session_id"))) or self.key
             if key is None:
                 self.unknown["on_session_reset for a chat the translator cannot name"] += 1
                 return
-            self.hermes_ids[p.get("new_session_id")] = key
+            self.hermes_ids[text_of(p.get("new_session_id"))] = key
             self.reset_by_hook = True
             return self.session_replaced(key)
         if hook not in HOOKS_NOT_SENT:
@@ -496,8 +515,8 @@ class Translator:
         if "error" in m:
             return
         if method == "hermes_cli.commands.COMMAND_REGISTRY":
-            self.commands = [command(c.get("name"), c.get("description"), c.get("args_hint"))
-                             for c in result or [] if c.get("gateway_available")]
+            self.commands = [command(c["name"], text_of(c.get("description")) or None, text_of(c.get("args_hint")))
+                             for c in map(obj, list_of(result)) if c.get("gateway_available") and text_of(c.get("name"))]
             # The sessions this chat has shown: the count of sessions is shared with other chats.
             for key in list(self.generation):
                 if f"session:{self.name(key)}" in self.sessions:
@@ -515,7 +534,7 @@ class Translator:
                     or switches != self.switches[key]):
                 return
             self.put(key, "model", "Model", result.get("model"))
-            self.put(key, "provider", "Provider", result.get("provider"))
+            self.put(key, "provider", "Provider", text_of(result.get("provider")) or None)
             self.model_read = True
             # The read after a switch shows the session even when nothing changed, as a reset to the
             # model shown: it is the switch's outcome.
@@ -528,44 +547,49 @@ class Translator:
                       {"kind": "command_output"})
 
     def model_options(self, key, providers):
+        providers = [obj(p) for p in providers]
         current = next((p for p in providers if p.get("is_current")), None)
-        options = [x for p in providers for x in p.get("models") or []]
+        options = [x for p in providers for x in texts(p.get("models"))]
         known = self.settings.setdefault(self.name(key), {})
         self.put(key, "model", "Model", (known.get("model") or {}).get("value"), options)
         if current:
-            self.put(key, "provider", "Provider", current.get("slug"), [p.get("slug") for p in providers])
+            self.put(key, "provider", "Provider", text_of(current.get("slug")) or None,
+                     texts([p.get("slug") for p in providers]))
         self.session_changed(key)
 
     def model_picker(self, p):
         if self.key is not None:
             known = self.settings.setdefault(self.name(self.key), {})
-            if p.get("current_model") and "model" not in known:
-                self.put(self.key, "model", "Model", p.get("current_model"))
-            self.model_options(self.key, p.get("providers") or [])
+            model = text_of(p.get("current_model"))
+            if model and "model" not in known:
+                self.put(self.key, "model", "Model", model)
+            self.model_options(self.key, list_of(p.get("providers")))
         self.last_send = None
 
     # -- turns
 
     def turn_start(self, p):
-        ev = p.get("event") or {}
-        self.key = key_of(ev.get("source") or {})
+        ev = obj(p.get("event"))
+        self.key = key_of(obj(ev.get("source")))
         self.session = self.name(self.key)
+        message = text_of(ev.get("message_id")) or None
         if str(ev.get("text") or "").strip().startswith("/"):
-            self.slash.add(ev.get("message_id"))
+            self.slash.add(message)
         self.session_changed(self.key, native=None)
-        self.turn = ev.get("message_id")
+        self.turn = message
         self.turn_key.pop(self.turn, None)
         self.turn_key[self.turn] = self.key
         self.emit(f"turn:{self.turn}", "turn", "running", "Working", body={"started_by": "user"})
 
     def turn_end(self, p):
         """The end of the turn Hermes names by its message, or else of the latest turn."""
-        turn = p.get("message_id") if p.get("message_id") in self.turn_key else self.turn
+        message = text_of(p.get("message_id"))
+        turn = message if message in self.turn_key else self.turn
         if turn is None:
             return
         latest = turn == self.turn
         others = [t for t in self.turn_key if t != turn and f"turn:{t}" in self.open]
-        outcome = p.get("outcome")
+        outcome = text_of(p.get("outcome"))
         state = {"success": "done", "failure": "failed", "cancelled": "cancelled"}.get(outcome, "done")
         still = [i for i, e in self.open.items()
                  if e["type"] not in ("turn", "task", "session") and e.get("turn") not in others]
@@ -651,8 +675,9 @@ class Translator:
         self.last_send = self.emit(item, "notice", "done", title, content, {"kind": "command_output"}, owner=owner)
 
     def send(self, p):
+        self.last_send = None  # until this one is shown: its id, which comes next, is not the last one's
         content = str(p.get("content") or "")
-        meta = p.get("metadata") or {}
+        meta, reply_to = obj(p.get("metadata")), text_of(p.get("reply_to"))
         item = f"sent:{self.ids}{self.seq + 1}"
         final, self.final_next = self.final_next, False
         if meta.get("is_approval_prompt") or content.startswith("⚠️ **Hermes wants"):
@@ -669,10 +694,9 @@ class Translator:
             self.approval = None
             return
         if content.startswith("❓") and self.question in self.open:
-            self.last_send = None
             return
-        typed = self.typed.get(p.get("reply_to"))
-        key = self.typed_key.get(p.get("reply_to")) or self.key
+        typed = self.typed.get(reply_to)
+        key = self.typed_key.get(reply_to) or self.key
         for asking in self.confirm_waiting.values():
             prev = self.open.get(asking)
             if (prev is not None and content == prev["text"]
@@ -683,7 +707,7 @@ class Translator:
         # Hermes's reply to a typed answer to a confirmation shows it answered, unless the plugin found Hermes
         # still holding it (`looked`): the reply is then the confirmed command's. Only the first answer still
         # waiting for its reply can show it answered (`answering`).
-        answer = p.get("reply_to") or self.turn or ""
+        answer = reply_to or self.turn or ""
         asked, choice = self.typed_confirm.get(answer, (None, None))
         confirmed = asked in self.open and self.answering(asked) == answer
         self.typed_confirm.pop(answer, None)
@@ -691,7 +715,7 @@ class Translator:
             self.confirm_done(asked, choice, message=answer)
         if typed or ((asked is not None or answer in self.slash) and (meta.get("notify") or final)):
             return self.command_reply(item, content, typed, key, turn=answer)
-        owner = self.owner_of(p.get("reply_to") or meta.get("reply_to_message_id"))
+        owner = self.owner_of(reply_to or text_of(meta.get("reply_to_message_id")))
         if content.startswith(WARNINGS):
             self.last_send = self.emit(item, "notice", "done", "Notice", content, {"kind": "warning"}, owner=owner)
             return
@@ -699,7 +723,7 @@ class Translator:
         self.last_send = self.emit(item, "message", "done", "Message", content, {"phase": phase}, owner=owner)
 
     def edit(self, p):
-        prev = self.sent.get(p.get("message_id"))
+        prev = self.sent.get(text_of(p.get("message_id")))
         if prev is None:
             self.unknown["edit_message for a message that was not sent"] += 1
             return
@@ -709,21 +733,24 @@ class Translator:
     # -- the structured calls
 
     def clarify(self, p):
-        qs = [{"id": "q0", "text": p.get("question"), "multiple": False, "allow_text": True,
-               "options": [{"id": f"o{k}", "label": c} for k, c in enumerate(p.get("choices") or [])]}]
+        question = str(p.get("question") or "")
+        qs = [{"id": "q0", "text": question, "multiple": False, "allow_text": True,
+               "options": [{"id": f"o{k}", "label": str(c)} for k, c in enumerate(list_of(p.get("choices")))]}]
         self.question = f"question:{p.get('clarify_id')}"
         turn = self.turn_of_session(p.get("session_key"))
         self.questions[self.question] = self.turn_key.get(turn, self.key)
-        self.emit(self.question, "question", "waiting", "Question", p.get("question"),
+        self.emit(self.question, "question", "waiting", "Question", question,
                   {"answer_via": "message", "questions": qs}, owner=self.owner_of(turn))
 
     def approval_card(self, p):
-        prompt = p.get("prompt") or {}
-        actions = prompt.get("actions") or []
+        self.last_send = None
+        prompt = obj(p.get("prompt"))
+        # Each is a label, Hermes's value for it, and a style. One without the first two is not offered.
+        actions = [a for a in list_of(prompt.get("actions")) if len(texts(list_of(a)[:2])) == 2]
         self.approval = f"approval:{prompt.get('request_id')}"
-        self.natives[self.approval] = [choice for _label, choice, _style in actions]
+        self.natives[self.approval] = [choice for _label, choice, *_ in actions]
         choices = [{"id": f"c{n}", "label": label, "effect": "deny" if choice == "deny" else "allow"}
-                   for n, (label, choice, _style) in enumerate(actions)]
+                   for n, (label, choice, *_) in enumerate(actions)]
         owner = self.owner_of(self.turn_of_session(prompt.get("session_key")))
         self.last_send = self.emit(self.approval, "approval", "waiting", "Allow this command?", prompt.get("command"),
                                    {"choices": choices}, owner=owner)
@@ -741,9 +768,10 @@ class Translator:
         self.confirm_waiting[session_key] = item
         self.confirm_key[item] = session_key
         self.confirm_commands[item] = p.get("title")
-        qs = [{"id": "q0", "text": p.get("message"), "multiple": False, "allow_text": False, "options": options}]
+        message = str(p.get("message") or "")
+        qs = [{"id": "q0", "text": message, "multiple": False, "allow_text": False, "options": options}]
         # The session Hermes asks in, which in a group need not be the latest turn's.
         key = self.key_named(p.get("session_key"))
         owner = None if key is None else (self.name(key), self.turn_of_session(p.get("session_key")))
-        self.emit(item, "question", "waiting", "Confirm this command?", p.get("message"),
+        self.emit(item, "question", "waiting", "Confirm this command?", message,
                   {"answer_via": "message", "questions": qs}, owner=owner)
