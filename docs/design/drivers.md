@@ -1035,8 +1035,10 @@ the translator reads in use what it was tested on:
   Marmot chat sends only there
   ([D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)): the
   plugin asks OpenClaw's scheduler which session made it. Only another job, a hook and a send that names no session may
-  send to any chat. The plugin refuses every other send, such as one from the agent's main session, or from a kind of
-  session it does not know ([the kinds](../reference/openclaw-messages.md#which-session-a-send-names)).
+  send to any chat. A hook's run is named like a job's that the scheduler does not know, and OpenClaw marks its session.
+  Without that mark the plugin takes it for a job that is gone, and refuses the send. It refuses every other send too,
+  such as one from the agent's main session, or from a kind of session it does not know
+  ([the kinds](../reference/openclaw-messages.md#which-session-a-send-names)).
 - **OpenClaw's tools are kept to the chat**
   ([D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)).
   OpenClaw asks the plugin before such a tool runs, through its hook `before_tool_call`. A table in `src/scope.ts` says

@@ -25,6 +25,9 @@ const ENTRIES: Record<string, Json> = {
   "agent:main:subagent:of-owners-job": { spawnedBy: "agent:main:cron:j-owners:run:r-1" },
   "agent:main:subagent:round": { spawnedBy: "agent:main:subagent:about" },
   "agent:main:subagent:about": { spawnedBy: "agent:main:subagent:round" },
+  // A webhook's run is named like a job's, and OpenClaw marks its session. The other is of a job that has been deleted.
+  "agent:main:cron:webhook": { createdVia: "cron", hookExternalContentSource: "webhook" },
+  "agent:main:cron:gone": { createdVia: "cron" },
 };
 
 /** The session each scheduled job was made in, which OpenClaw's scheduler says. Its operator makes one in none. */
@@ -46,13 +49,11 @@ const chats: Chats = {
   owners: noted(Promise.resolve(true)),
   entry: async ({ agentId, sessionKey }) => {
     assert.ok(sessionKey.startsWith(`agent:${agentId}:`), "an entry is asked for in its own agent's store");
-    assert.ok(!sessionKey.includes(":cron:"), "a job's entry does not say where it was made");
+    const job = sessionKey.split(":cron:")[1];
+    assert.ok(job === undefined || !(job in JOBS), "a job's entry does not say where it was made");
     return ENTRIES[sessionKey];
   },
-  maker: async (job) => {
-    if (!(job in JOBS)) throw new Error("no such job");
-    return JOBS[job]!;
-  },
+  maker: async (job) => JOBS[job],
 };
 
 /** Once somebody else has written in the owner's chat. */
@@ -312,7 +313,9 @@ test("a job looks into every chat until somebody else writes, and always writes 
   }
   // Somebody who has joined the chat could else have a job's session look into the others.
   assert.equal(await call(OWNERS, "sessions_send", { sessionKey: run, message: "Hello" }), "refused");
-  await assert.rejects(call("agent:main:cron:gone:run:r-1", "sessions_list"), /no such job/, "OpenClaw stops a call whose hook fails");
+  for (const job of ["gone", "gone-with-its-session"]) {
+    await assert.rejects(call(`agent:main:cron:${job}:run:r-1`, "sessions_list"), /does not know this job/, "OpenClaw stops a call whose hook fails");
+  }
 });
 
 test("a call that does not come from a Marmot chat is left as it is", async () => {
@@ -324,6 +327,7 @@ test("a call that does not come from a Marmot chat is left as it is", async () =
     ["agent:main:cron:j-telegram:run:r-1", "marmot"],
     ["agent:main:cron:j-old:run:r-1", "marmot"],
     ["agent:main:hook:mail", "marmot"],
+    ["agent:main:cron:webhook:run:r-1", "marmot"],
     ["agent:main:subagent:of-job", "marmot"],
     ["agent:main:subagent:round", "telegram"],
   ];

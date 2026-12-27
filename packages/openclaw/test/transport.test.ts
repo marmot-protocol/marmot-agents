@@ -19,6 +19,8 @@ type Json = Record<string, unknown>;
 type Callback = (...args: unknown[]) => unknown;
 
 const KEY = "agent:main:marmot:group:c-1";
+/** The session of a webhook's run, which is named like a job's. OpenClaw marks it, and its scheduler knows no such job. */
+const WEBHOOK = "agent:main:cron:webhook-1";
 
 /** One run of `inbound.run`, driven by the test. */
 class FakeRun {
@@ -109,14 +111,13 @@ class FakeOpenClaw implements Port {
   }
   /** The stored session entry, as the last command left it. */
   entry: Json = { sessionId: "s-1" };
-  async sessionEntry(): Promise<unknown> {
-    return this.entry;
+  async sessionEntry({ sessionKey }: Json): Promise<unknown> {
+    return sessionKey === WEBHOOK ? { sessionId: "s-2", hookExternalContentSource: "webhook" } : this.entry;
   }
   /** The session each scheduled job was made in. Its operator made the first in none. */
   readonly jobs: Record<string, string> = { "job-1": "", "job-2": KEY, "job-old": "agent:main:marmot:group:0b7f" };
-  async jobMaker(job: string): Promise<string> {
-    if (!(job in this.jobs)) throw new Error("no such job");
-    return this.jobs[job]!;
+  async jobMaker(job: string): Promise<string | undefined> {
+    return this.jobs[job];
   }
   forbidden(reason: string): Error {
     return Object.assign(new Error(reason), { forbidden: true });
@@ -1794,7 +1795,7 @@ test("while no turn is open in it, only a chat's own session, a scheduled job's 
   const { events, connector } = setUp();
   // The shapes that release 2026.11.5 makes. The first list ends with an approval's or a failed job's, which name none.
   const may = [
-    KEY, "agent:other:marmot:group:c-1", "agent:main:cron:job-1", JOB, "agent:main:hook:box", "agent:main:hook:gmail:mail-1", "",
+    KEY, "agent:other:marmot:group:c-1", "agent:main:cron:job-1", JOB, `${WEBHOOK}:run:run-1`, "agent:main:hook:box", "agent:main:hook:gmail:mail-1", "",
   ];
   const mayNot = [
     // The agent's main session, which other messengers' direct chats share and an agent in any chat can prompt.
@@ -1822,7 +1823,7 @@ test("a scheduled job that was made in a Marmot chat writes in that chat alone",
     await say(connector, "c-1", from, `From ${from}`);
     await assert.rejects(say(connector, "c-2", from, "Good morning"), REFUSED, from);
   }
-  await assert.rejects(say(connector, "c-1", "agent:main:cron:gone:run:run-1", "Good morning"), /no such job/);
+  await assert.rejects(say(connector, "c-1", "agent:main:cron:gone:run:run-1", "Good morning"), /does not know this job/);
   assert.deepEqual(shown(events, "c-1"), mine.map((from) => ["message", undefined, `From ${from}`]));
   assert.deepEqual(shown(events, "c-2"), []);
   // Its operator says where a job goes that was made with the connector of before the move, which knew no such chat.

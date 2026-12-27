@@ -508,7 +508,7 @@ holds. The keys come from the tries, or from the code or documentation of the re
 | A Marmot chat | `agent:<agent>:marmot:group:<chat>` | That chat |
 | A scheduled job, also with `--session current` | `agent:<agent>:cron:<job>:run:<run>` | Any chat. If it was made in a Marmot chat, that chat |
 | A tool that a job's script calls | `agent:<agent>:cron:<job>:trigger` | The same |
-| A webhook, `POST /hooks/agent` | A scheduled job's, or `agent:<agent>:hook:<name>` when its session is `persistent` | Any chat |
+| A webhook, `POST /hooks/agent` | One like a scheduled job's, or `agent:<agent>:hook:<name>` when its session is `persistent` | Any chat |
 | A job that runs a command or a script, the notice of a failed job, the notice after a restart, an approval | None | Any chat |
 | The agent's main session: a job added with `--session main`, a heartbeat, `openclaw agent` in it, a system event (read, `docs/automation/cron-jobs/payloads.md`) | `agent:<agent>:main`, or `global` when `session.scope` is `global` | None |
 | A visible helper (`sessions_spawn` with `visible: true`) | `agent:<agent>:dashboard:<id>` | None |
@@ -528,6 +528,16 @@ holds. The keys come from the tries, or from the code or documentation of the re
   Tried with a job, and with a script, that were made in the owner's own chat: what they sent there arrived, and a send
   to another Marmot chat failed with the plugin's words. A run may remove its own job, so the plugin remembers what it
   has read. A job that the scheduler does not know may send to no Marmot chat.
+- **A webhook's key looks like a job's.** By default each call of `/hooks/agent` has a session of its own,
+  `agent:<agent>:cron:<id>`, and the scheduler knows no job with that id. Nor does it know a job that is gone, and that
+  one may have been made in a Marmot chat. What tells them apart is `hookExternalContentSource`, in OpenClaw's stored
+  entry of that session: `webhook`, or `gmail` or `email` for the hooks that bring mail. OpenClaw writes it there before
+  the run starts, and never for a scheduled job (read). The plugin goes by it since 2026-12-27, also for
+  [the agent's tools](#what-the-agents-tools-reach). Before, it refused a webhook's words, and OpenClaw blocked those
+  tools in the webhook's run. Tried on that day: a webhook's words arrived, also after they had waited for the core and
+  OpenClaw had started anew. Its agent could use its memory, list the sessions and jobs, and write in a second chat. The
+  session of a one-time job from the owner's own chat had no mark. Once that job was deleted and OpenClaw had started
+  anew, what its session said was refused in both chats.
 - **What names no session cannot be judged when it is sent.** The notice of a failed job, and what a script reports
   (`notify`), came without a `sessionKey`. The plugin judges the call that makes such a job instead
   ([below](#what-the-agents-tools-reach)).
@@ -588,6 +598,10 @@ any other error it gives the text up, also when it starts anew, since the text m
   | 80 to 84 seconds | 79 to 95 seconds after it was back, or 9 minutes when only the last try was left |
   | 14 minutes | Not at all |
 
+  The plugin cannot tell it either. OpenClaw's own channels have a call for that, `drainPendingDeliveries` in
+  `openclaw/plugin-sdk/delivery-queue-runtime`. But OpenClaw does not publish it for plugins from outside, and says that
+  nothing published takes its place (`docs/plugins/sdk-subpaths.md`, `docs/plugins/sdk-migration/how-to-migrate.md`).
+  Each time it sends a text also counts as one of the five tries (read).
 - **When the core stays away longer, the text is lost.** After the fifth failure OpenClaw moves it to its failed
   deliveries. Nothing sends it from there, also not when OpenClaw starts anew. `openclaw health` counts it under
   `Delivery queue`.
@@ -1726,6 +1740,12 @@ hook's, and refuses the sends of any other
 documents many shapes of a key, but its plugin SDK exports nothing that reads one. While a turn is open, the plugin
 compares whole keys and does not depend on their shape. If the shapes change, it refuses more than it should, such as a
 scheduled job's result. OpenClaw's record then says that the send failed, and no test here notices.
+
+Since 2026-12-27 it also reads `hookExternalContentSource` of a stored session, which says that a run is
+[a webhook's](#which-session-a-send-names) and not that of a job which is gone. The field is in the published type. That
+OpenClaw sets it before the run starts, and for no scheduled job, is not. No test here notices a change. Without the
+field, a webhook's words and tools are refused again. If OpenClaw set it for a scheduled job too, a job from a Marmot
+chat could write in any chat once it is gone. So this has to be read again with each new OpenClaw.
 
 Also since 2026-12-25, for
 [D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat): the
