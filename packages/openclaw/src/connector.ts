@@ -73,8 +73,8 @@ export interface Port {
   resolveQuestion(params: Json): Promise<unknown>;
   /** The stored entry of a session. */
   sessionEntry(params: { agentId: unknown; sessionKey: unknown }): Promise<unknown>;
-  /** The session a scheduled job was made in, or nothing if it was made in none. Throws for a job it does not know. */
-  jobMaker(job: string): Promise<string>;
+  /** The session a scheduled job was made in, empty if it was made in none. Nothing for a job that the scheduler does not know. */
+  jobMaker(job: string): Promise<string | undefined>;
   /** The error for a send that may never go to its chat, so OpenClaw need not try it again. */
   forbidden(reason: string): Error;
   /** Whether a message is a command OpenClaw answers itself. */

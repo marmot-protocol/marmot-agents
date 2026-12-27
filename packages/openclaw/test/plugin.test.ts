@@ -472,6 +472,7 @@ test("OpenClaw's scheduler says in which chat a job was made, also after the job
   assert.equal(await runs(run), false, "no core has said who wrote last in the job's chat");
   assert.equal(await writes("agent:main:cron:by-hand:run:r-1", "c-2"), true, "one that was made in no chat is its operator's");
   await assert.rejects(writes("agent:main:cron:other:run:r-1", "c-2"), /does not know this job/);
+  assert.equal(await writes("agent:main:cron:webhook:run:r-1", "c-2"), true, "a webhook's run is no job, and its operator's");
 
   // A job that runs once is taken away while its run may still go on.
   jobs = [];
@@ -497,9 +498,11 @@ test("OpenClaw may try again what a job's run sent while the core was away, and 
   const over = start();
   await until(() => said.includes("connected to the core"));
   for (const send of sends) await send();
+  // What a webhook makes the agent say comes from a session named like a job's, and OpenClaw's scheduler never knew that job.
+  await text({ to: "marmot:c-2", sessionKey: "agent:main:cron:webhook:run:r-1", text: "The build is done" });
   const words = () => core.lines.filter((m) => m["method"] === "event").map((m) => object(m["params"])["text"]);
-  await until(() => words().length >= 3);
-  assert.deepEqual(words(), ["Good morning", "A chart", "Good night"]);
+  await until(() => words().length >= 4);
+  assert.deepEqual(words(), ["Good morning", "A chart", "Good night", "The build is done"]);
   assert.equal(core.lines.filter((m) => m["method"] === "send_file").length, 1);
   // A refusal is as final with a core as without one.
   assert.equal(await told(text({ to: "marmot:c-2", sessionKey: chat("c-1"), text: "Good morning" })), "never");

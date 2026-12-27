@@ -82,15 +82,18 @@ const MARMOT_SESSION = /^agent:[^:]+:marmot:group:(c-[^:]+)/;
  */
 const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
 
-/** A job's own part of its session's key: a run's ends in the run, and a script's in `trigger`. */
+/**
+ * A job's own part of its session's key: a run's ends in the run, and a script's in `trigger`. Unless its session is
+ * persistent, a webhook's run has such a key too, with an id that OpenClaw's scheduler never hears of.
+ */
 const JOB_SESSION = /^agent:[^:]+:cron:(.+?)(?::run:.+|:trigger)?$/;
 
 /** What OpenClaw knows of where a session comes from. */
 export interface Sessions {
   /** The stored entry of a session. */
   entry(session: { agentId: string; sessionKey: string }): Promise<unknown>;
-  /** The session a scheduled job was made in, or nothing if it was made in none. Throws for a job it does not know. */
-  maker(job: string): Promise<string>;
+  /** The session a scheduled job was made in, empty if it was made in none. Nothing for a job that the scheduler does not know. */
+  maker(job: string): Promise<string | undefined>;
 }
 
 /** What the rules ask of the plugin and of OpenClaw. */
@@ -116,6 +119,19 @@ function sessionKey(params: Json): string {
 }
 
 /**
+ * The session a scheduled job was made in, empty if it was made in none. Empty for a webhook's run too, which is no job.
+ * The scheduler knows neither that nor a job that is gone, and such a job may have been made in a Marmot chat. What tells
+ * them apart is a mark that OpenClaw keeps with the session of a webhook's run, and with no job's. Without it, this throws.
+ */
+async function madeIn(agentId: string, job: string, sessions: Sessions): Promise<string> {
+  const made = await sessions.maker(job);
+  if (made !== undefined) return made;
+  const run = object(await sessions.entry({ agentId, sessionKey: `agent:${agentId}:cron:${job}` }));
+  if (text(run["hookExternalContentSource"]) !== "") return "";
+  throw new Error("marmot: OpenClaw's scheduler does not know this job");
+}
+
+/**
  * The Marmot chat a session goes back to, if any: its own, or that of the session which started this helper, or which
  * made this scheduled job. Neither key says: a helper's stored entry names the session that started it, and OpenClaw's
  * scheduler the one that made a job. `operator` says whether a job or a hook lies on the way.
@@ -130,7 +146,7 @@ async function origin(key: string, sessions: Sessions): Promise<{ chat: string |
     if (chat !== undefined || agentId === undefined) return { chat, operator };
     operator ||= OPERATOR_SESSION.test(at);
     const job = JOB_SESSION.exec(at)?.[1];
-    if (job !== undefined) at = await sessions.maker(job);
+    if (job !== undefined) at = await madeIn(agentId, job, sessions);
     else {
       const entry = object(await sessions.entry({ agentId, sessionKey: at }));
       at = text(entry["spawnedBy"]) || text(entry["parentSessionKey"]);

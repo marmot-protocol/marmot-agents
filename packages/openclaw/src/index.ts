@@ -363,15 +363,13 @@ let scheduler: (() => unknown) | undefined;
 /** The session each job was made in, as last read. A job may be gone while its run still goes on. */
 const makers = new Map<string, string>();
 
-/** The session a scheduled job was made in: the scheduler's `owner` of it, which OpenClaw's types leave out. */
-async function jobMaker(job: string): Promise<string> {
+/** See {@link Chats.maker}: the scheduler's `owner` of the job, which OpenClaw's types leave out. */
+async function jobMaker(job: string): Promise<string | undefined> {
   const { list } = object(scheduler?.()) as { list?(options: Json): Promise<unknown[]> };
   for (const stored of ((await list?.({ includeDisabled: true })) ?? []).map(object)) {
     makers.set(String(stored["id"]).toLowerCase(), String(object(stored["owner"])["sessionKey"] ?? ""));
   }
-  const made = makers.get(job.toLowerCase());
-  if (made === undefined) throw new Error("marmot: OpenClaw's scheduler does not know this job");
-  return made;
+  return makers.get(job.toLowerCase());
 }
 
 /** With no core connected, no chat is known to be the owner's own. */

@@ -22,10 +22,12 @@ export class PlatformMessageNotDispatchedError extends Error {
 }
 export const resolveApprovalOverGateway = absent;
 export const questionGatewayRuntime = { resolveOption: absent };
-/** Every session asked for here is a helper that one chat started. The chat c-2 has switched to another model. */
+/** Every session asked for here is a helper that one chat started. The chat c-2 has switched to another model, and OpenClaw
+ * marks the session of a webhook's run. */
 export const getSessionEntryAsync = async ({ sessionKey }: Json): Promise<Json> => ({
   spawnedBy: "agent:main:marmot:group:c-1",
   ...(String(sessionKey).endsWith(":c-2") && { modelOverride: "m2" }),
+  ...(sessionKey === "agent:main:cron:webhook" && { hookExternalContentSource: "webhook" }),
 });
 /** One command, whose choices say for what they were asked. */
 export const listChatCommands = (): Json[] => [{ key: "think", textAliases: ["/think"], args: [{ name: "level", choices: () => [] }] }];
