@@ -352,7 +352,8 @@ The Claude Code and OpenClaw packages and the Hermes plugin check themselves aga
 tests, so a change on one side only fails one of them. A field a connector sends that the core's types do not
 hold fails too.
 
-The core links MDK as a library; the MDK revision and the `[patch]` entries in `Cargo.toml` move together.
+The core links MDK as a library. The MDK revision moves together with what `Cargo.toml` copies from MDK's: the
+`[patch]` entries and how test builds treat dependencies (`[profile.dev.package]`).
 
 For any change to a Markdown file, or to a file a Markdown file links to:
 
