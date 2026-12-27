@@ -645,13 +645,15 @@ impl Acp {
             return false;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(left, self.next_read()).await {
-            Err(_) => {
-                self.end();
-                false
-            }
-            Ok(read) => self.handle(read).await,
+        // Once no time is left nothing more is read, even if it is ready: an agent that writes
+        // without a pause would never be given up otherwise.
+        if !left.is_zero()
+            && let Ok(read) = tokio::time::timeout(left, self.next_read()).await
+        {
+            return self.handle(read).await;
         }
+        self.end();
+        false
     }
 
     /// Gives a message from the agent to the chat it is for, and answers the agent's requests
