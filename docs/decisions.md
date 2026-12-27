@@ -3830,6 +3830,9 @@ and [D-161](#d-161-ci-no-longer-runs-on-pushes-to-master):
 Replaced in part by [D-223](#d-223-a-canary-failure-that-may-be-random-is-run-again-in-the-same-run): `canary.yml`
 skips a commit after two failed attempts, not after two failed runs, because a run can be run again.
 
+Replaced in part by [D-240](#d-240-the-tla-models-are-checked-when-they-change-and-every-night): canary checks the TLA+
+models only when they changed since the commit that the `canary` branch is at.
+
 **Why.** Running the full 21-job gate on every PR in a merge queue and again on every `push: master` burned ~150+
 runner-minutes per merged PR and serialized merges behind slow queue runs. Batching full-gate verification and
 cache warming into an hourly `canary` run keeps `master`'s caches fresh and guarantees every heavy check (Docker
@@ -4015,6 +4018,10 @@ Decided 2026-11-26 by the project owner (as Phase 2 of #222).
 
 Narrowed by [D-239](#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate): the fast gate and
 the external one are for pull requests into `master`. One with another target runs the full gate.
+
+Replaced in part by [D-240](#d-240-the-tla-models-are-checked-when-they-change-and-every-night): on a pull request into
+`master`, with `ci:full` too, the TLA+ models run only when they changed. A change to code that a model follows no longer
+starts them.
 
 **Why.** Team changes are already verified locally and cross-model reviewed before opening a PR ([D-068](#d-068-work-follows-the-plan-and-the-builder-decides-what-is-internal), [D-162](#d-162-pull-requests-record-verification-review-and-release-impact-trailers-on-the-tip-commit)). Removing redundant per-PR Rust compilation cuts team PR turnaround to ~60 seconds and eliminates ~85–90% of Actions compute while keeping external/fork PRs fully tested and maintainer-merged, and keeping `master` protected by hourly full-gate `canary` + revert-only bisection + Meltdown Mode (Phase 3 of #222).
 
@@ -6232,6 +6239,36 @@ beforehand too.
 Decided 2026-12-27 by the project owner, who agreed to
 [#496](https://github.com/marmot-protocol/marmot-agents/issues/496). The builder chose the rest, such as which runs
 count.
+
+## D-240 The TLA+ models are checked when they change, and every night
+
+**Decision.** This replaces parts of
+[D-163](#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches) and
+[D-169](#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent):
+
+- **Canary and a pull request into `master` check the models only when `formal/`, `tools/tla/` or
+  `.github/workflows/ci.yml` changed.** A pull request is compared with its base, and canary with the commit that the
+  `canary` branch is at, the last one that passed. The commit before would not do: a change whose models failed would
+  pass unseen an hour later. A team pull request's fast gate checks no model, as before.
+- **Every other run checks all of them**, because it has no good commit to compare with: a pull request into another
+  branch, a push to a release branch, a run started by hand, and a canary run forced on a commit that passed already. So
+  does a run that cannot find its commit.
+- **The nightly run checks all of them once too**, beside the larger bounds of `CoreLifecycle`.
+- **When code that a model follows changed, the run's summary names the model to look at.** The fast gate's does too. A
+  run that compares with nothing names none. A release branch loses nothing by that, because a fix goes to `master`
+  first ([D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
+
+**Why.** The check reads the models and never the code. While the models stay the same, so does its answer. And it cannot
+see that the code moved away from a model: a person has to look, and put the change into the model. The models took about
+a third of canary's runner time, typically 1,190 of 3,260 seconds. Checking them on every fourth canary run was the other
+choice. It would have saved most of that time, but kept a check that cannot find anything.
+
+**The cost.** The check also needs Java and a runner, and those can change by themselves. The nightly run would find that,
+and canary would not.
+
+Decided 2026-12-25 by the project owner, who agreed to
+[#508](https://github.com/marmot-protocol/marmot-agents/issues/508), and written down on 2026-12-27. The builder chose what
+a run compares with.
 
 ## D-243 The connectors' translators are tested on changed recordings too, and no line fails Hermes's call
 

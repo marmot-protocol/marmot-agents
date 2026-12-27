@@ -46,7 +46,7 @@ on:
           - openclaw
           - hermes
       channel:
-        description: Release channel (`rc` can cut directly from canary; `stable` prints signed tag steps)
+        description: Release channel (`rc` can cut directly from canary; `stable` builds nothing, and with dry_run off it prints the steps of a stable release)
         type: choice
         required: true
         default: rc

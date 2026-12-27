@@ -9,15 +9,16 @@ name: CI
 #   `cargo fmt --all --check`, ShellCheck, Recordings, TypeScript, Python, and Documents.
 # - External / fork PR into `master` (or a Team PR labeled `ci:full`): full Rust Clippy, workspace
 #   tests with conformance + property + fuzz-seed checks, Simulator, socket conformance, Install
-#   scripts, and TLA+ models (trailers remain advisory on external PRs; GitHub already ensures only
-#   collaborators with write access can merge external PRs).
+#   scripts, and the TLA+ models if they changed (trailers remain advisory on external PRs; GitHub
+#   already ensures only collaborators with write access can merge external PRs).
 # - Release branches (D-239): a PR whose target is not `master`, and a push to a `release/*` branch,
 #   run the full gate, because canary tests only `master`. Before release.yml builds a stable tag, it
 #   looks for a full gate that passed on exactly the tag's commit.
 # - Hourly canary (`canary.yml`, D-163, #222) calls this workflow via `workflow_call` with
 #   `tier: full` and `save_caches: true` whenever `master` moves past `canary`: it runs the full
-#   gate (simulator at 200 runs, Docker move-over tests, Kani proofs, and all TLA+ models),
-#   refreshes `master`'s Rust build caches once per batch, and fast-forwards `canary` on green.
+#   gate (simulator at 200 runs, Docker move-over tests, Kani proofs, and the TLA+ models if they
+#   changed since the commit `canary` points to), refreshes `master`'s Rust build caches once per
+#   batch, and fast-forwards `canary` on green.
 #   The revert-only bisect agent (D-168) watches canary and isolates regressions or activates
 #   Meltdown Mode (`tree-state=red`).
 # - Pushes to master do not trigger CI (D-161). `workflow_dispatch` runs either tier on any branch
@@ -51,6 +52,10 @@ on:
         default: false
       job_prefix:
         description: Caller job prefix GitHub prepends to called job names (for passed.py)
+        type: string
+        default: ""
+      last_verified:
+        description: An older commit that passed the full gate. The TLA+ models run only if they changed since, and always without one
         type: string
         default: ""
   workflow_dispatch:
@@ -201,23 +206,23 @@ jobs:
           fetch-depth: 2
 
       - name: Choose the tier, and whether the models run
-        # The models follow code: CoreLifecycle and ActivityHoldBack the core (formal/tla/README.md,
-        # ActivityHoldBack.md), SocketProtocol the core's socket and the three connectors on it
-        # (SocketProtocol.md), DriverTransport the built-in drivers (DriverTransport.md),
-        # InstallUpgrade the install scripts (InstallUpgrade.md). So they run when that code, the
-        # models or their tools change, or this file. Anything that cannot tell runs them.
+        # The TLA+ models are checked from their own files alone, never against the code. So their
+        # answer can change only when they do, or what checks them: these paths, and this file. A run
+        # that has nothing to compare with checks them too (D-240). A change to code that a model
+        # follows starts no check, as none could see it: the summary names the model to look at.
         id: tier
         env:
           EVENT: ${{ github.event_name }}
           TIER: ${{ inputs.tier }}
           TARGET: ${{ github.base_ref }}
+          LAST_VERIFIED: ${{ inputs.last_verified }}
           IS_TEAM_PR: ${{ steps.trust.outputs.is_team_pr }}
           HAS_CI_FULL: ${{ steps.trust.outputs.has_ci_full }}
         run: |
           set -euo pipefail
           fast=false
           full=false
-          models=true
+          since="${LAST_VERIFIED}"
           if [ -n "${TIER}" ]; then
             [ "${TIER}" = full ] && full=true
           elif [ "${EVENT}" = pull_request ]; then
@@ -226,29 +231,55 @@ jobs:
               full=true
             elif [ "${IS_TEAM_PR}" = true ]; then
               fast=true
-              models=false
+            fi
+            if [ "${TARGET}" = master ]; then
+              since=HEAD^1
             fi
           else
             full=true
           fi
-          if [ "${fast}" = false ] && [ "${full}" = false ] && [ "${EVENT}" = pull_request ]; then
-            # --no-renames: a file moved out of a watched path counts there as deleted. git exits
-            # 0 when nothing there changed and 1 when something did; anything else is an error,
-            # and the models run.
-            echo "Changed files:"
-            git diff --name-only --no-renames HEAD^1 HEAD || true
-            status=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- \
-              formal/ tools/tla/ .github/workflows/ci.yml \
-              crates/marmot-agent/src/ \
-              packages/claude-code/src/ packages/openclaw/src/ python/marmot_hermes/ \
+
+          # The checkout does not hold the commit that canary verified last.
+          if [ -n "${since}" ] && ! git cat-file -e "${since}^{commit}" 2> /dev/null &&
+            ! git fetch --quiet --no-tags --depth=1 origin "${since}"; then
+            echo "::warning::${since} is not there to compare with, so the TLA+ models run."
+            since=""
+          fi
+          models=true
+          if [ -n "${since}" ]; then
+            echo "Changed since ${since}:"
+            git diff --name-only "${since}" HEAD || true # only for the log
+            unchanged() { git diff --quiet "${since}" HEAD -- "$@"; }
+            if unchanged formal/ tools/tla/ .github/workflows/ci.yml; then
+              models=false
+            fi
+            look=""
+            follows() { # <model> <its page> <the code it follows>...
+              local model="$1" page="$2"
+              shift 2
+              unchanged "$@" || look+="- \`${model}\`: \`formal/tla/${page}\`"$'\n'
+            }
+            follows CoreLifecycle README.md crates/marmot-agent/src/
+            follows ActivityHoldBack ActivityHoldBack.md crates/marmot-agent/src/
+            follows SocketProtocol SocketProtocol.md \
+              crates/marmot-agent/src/socket.rs crates/marmot-agent/src/socket/ \
+              packages/claude-code/src/ packages/openclaw/src/ python/marmot_hermes/
+            follows DriverTransport DriverTransport.md \
               crates/marmot-agent-driver/src/ crates/marmot-agent-codex/src/ \
-              crates/marmot-agent-acp/src/ crates/marmot-agent-pi/src/ install/ || status=$?
-            case "${status}" in
-              0) models=false ;;
-              1) ;;
-              *) echo "::warning::git could not compare the paths the models follow, so the models run." ;;
-            esac
+              crates/marmot-agent-acp/src/ crates/marmot-agent-pi/src/
+            follows InstallUpgrade InstallUpgrade.md 'install/*.sh'
+            if [ -n "${look}" ]; then
+              {
+                echo "### TLA+ models to look at"
+                echo
+                echo "Code that a model follows has changed. No check can tell whether the model still says what the code does, so look yourself:"
+                echo
+                echo "${look}"
+              } | tee -a "${GITHUB_STEP_SUMMARY}"
+            fi
+          fi
+          if [ "${fast}" = true ]; then
+            models=false
           fi
           echo "fast=${fast}" >> "${GITHUB_OUTPUT}"
           echo "full=${full}" >> "${GITHUB_OUTPUT}"
@@ -820,8 +851,7 @@ jobs:
   models:
     name: TLA+ models (${{ matrix.part }})
     needs: changes
-    # On a pull request, only when the code a model follows or the models changed; always in the
-    # full gate.
+    # When they changed, or when nothing tells whether they did: see the step that chooses the tier.
     if: needs.changes.outputs.models == 'true'
     runs-on: ubuntu-24.04
     # The small bounds, in six jobs side by side: CoreLifecycle's fair configuration, its give-up

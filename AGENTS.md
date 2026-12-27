@@ -264,10 +264,10 @@ team PRs run a fast static gate in CI and rely on local verification + hourly `c
 | Tier | When | What |
 | --- | --- | --- |
 | Fast Team PR | Same-repo PR into `master` by a `write`/`maintain`/`admin` collaborator without `ci:full`; ~45–60 seconds, zero Rust compile | Verified PR commit signatures, `tree-state` check (fails closed when `red` unless labeled `tree-fix` or `revert`), hard-enforced D-162 commit trailers, `Rust format` (`cargo fmt --all --check`), `ShellCheck`, `Recordings`, `TypeScript`, `Python`, `Documents`, and `CI passed` |
-| External / fork PR (or `ci:full` label) | PRs into `master` from forks, non-collaborators or read-only members, or any PR labeled `ci:full`; under 10 minutes (`ci:full` runs the full gate) | All Rust Clippy, workspace tests, conformance, simulator, install scripts, and TLA+ models when watched paths changed; external PRs are merged only by a collaborator with write access after reviewing the head commit |
+| External / fork PR (or `ci:full` label) | PRs into `master` from forks, non-collaborators or read-only members, or any PR labeled `ci:full`; under 10 minutes (`ci:full` runs the full gate) | All Rust Clippy, workspace tests, conformance, simulator, install scripts, and the TLA+ models when they changed ([D-240](docs/decisions.md#d-240-the-tla-models-are-checked-when-they-change-and-every-night)); external PRs are merged only by a collaborator with write access after reviewing the head commit |
 | Release branches | A PR whose target is not `master`, and every push to `release/*` ([D-239](docs/decisions.md#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate)) | Full gate whatever changed, because canary tests only `master`. `release.yml` builds a stable tag, of any track, only when a full gate passed on exactly its commit: this push's, one started by hand, or a `canary` run. So tag once the branch's own run has passed |
-| Hourly `canary` | Hourly on `master` (`.github/workflows/canary.yml`), skipping when `master == canary`; aim under 30 minutes ([D-161](docs/decisions.md#d-161-ci-no-longer-runs-on-pushes-to-master), [D-163](docs/decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches), [D-168](docs/decisions.md#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) | Full gate whatever changed, simulator at `MARMOT_AGENT_SIM_RUNS=200`, Docker move-over tests, Kani proofs, and `master` cache refresh; fast-forwards `canary` on green, or watched by the revert-only bisect agent |
-| Nightly | Once a night on the verified `canary` branch (`.github/workflows/nightly.yml`, [D-164](docs/decisions.md#d-164-nightly-verification-runs-against-the-verified-canary-branch)), and by hand | The simulator on a new seed with many runs, the property tests at `PROPTEST_CASES=10000`, five minutes of each fuzz target, TLC on larger bounds, a coverage report, a 64th of the core's mutants, and `check_cassettes.py`'s report on the model double's cassettes; a failed job opens an issue; once the night's checks pass, it asks `release.yml` for a release candidate of each track, built from that commit ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)) |
+| Hourly `canary` | Hourly on `master` (`.github/workflows/canary.yml`), skipping when `master == canary`; aim under 30 minutes ([D-161](docs/decisions.md#d-161-ci-no-longer-runs-on-pushes-to-master), [D-163](docs/decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches), [D-168](docs/decisions.md#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) | Full gate whatever changed, simulator at `MARMOT_AGENT_SIM_RUNS=200`, Docker move-over tests, Kani proofs, the TLA+ models when they changed since the commit `canary` is at ([D-240](docs/decisions.md#d-240-the-tla-models-are-checked-when-they-change-and-every-night)), and `master` cache refresh; fast-forwards `canary` on green, or watched by the revert-only bisect agent |
+| Nightly | Once a night on the verified `canary` branch (`.github/workflows/nightly.yml`, [D-164](docs/decisions.md#d-164-nightly-verification-runs-against-the-verified-canary-branch)), and by hand | The simulator on a new seed with many runs, the property tests at `PROPTEST_CASES=10000` and the connectors' changed recordings at `MARMOT_AGENT_CHANGED_RUNS=5000`, five minutes of each fuzz target, TLC on every model and on larger bounds, a coverage report, a 64th of the core's mutants, and `check_cassettes.py`'s report on the model double's cassettes; a failed job opens an issue; once the night's checks pass, it asks `release.yml` for a release candidate of each track, built from that commit ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)) |
 
 The job `CI passed` needs every other job of `ci.yml` and is the one check `master` requires. It checks the run's
 jobs against the list of names each tier expects (`EXPECTED` in `ci.yml`), so a new job, or a new leg of a matrix,
@@ -460,11 +460,8 @@ individual failing tests from JUnit XML artifacts on trusted same-repository run
 stderr, or failure messages. The workflow runs only from `master`; once it is there,
 `gh workflow run flake-report.yml` brings the tracker up to date by hand, and opens it if none is open.
 
-For any change under `formal/` or `tools/tla/`, or to the code a model follows (the core for `CoreLifecycle`,
-`formal/tla/README.md`; the core's socket and the Claude Code, OpenClaw and Hermes connectors for
-`SocketProtocol`, `formal/tla/SocketProtocol.md`; the built-in drivers for `DriverTransport`,
-`formal/tla/DriverTransport.md`), with Java 21, or Docker when there is no Java (the script then runs TLC in a
-pinned Java image):
+For any change under `formal/` or `tools/tla/`, with Java 21, or Docker when there is no Java (the script then runs
+TLC in a pinned Java image):
 
 ```sh
 python3 tools/tla/check.py   # the fair models pass; every counterexample, deliberate defect and
@@ -473,8 +470,14 @@ python3 tools/tla/check.py   # the fair models pass; every counterexample, delib
                              # checksum, by tools/tla/run.sh
 ```
 
-The nightly workflow runs `python3 tools/tla/check.py --bounds larger`, safety on `CoreLifecycle`'s larger
-bounds in `formal/tla/README.md`, which takes longer than a pull request may.
+The check reads the models, never the code. So after a change to code that a model follows, look whether the model
+still says what the code does, and change it if not: the core for `CoreLifecycle` (`formal/tla/README.md`) and
+`ActivityHoldBack`, the core's socket and the Claude Code, OpenClaw and Hermes connectors for `SocketProtocol`, the
+built-in drivers for `DriverTransport`, and the install scripts for `InstallUpgrade`, each on its page in
+`formal/tla/`. The summary of a pull request's run into `master`, and of `canary`'s, names them.
+
+The nightly workflow runs `python3 tools/tla/check.py` as above, and with `--bounds larger`, safety on
+`CoreLifecycle`'s larger bounds in `formal/tla/README.md`, which takes longer than a pull request may.
 
 For a change to a diagram, which CI does not check:
 
