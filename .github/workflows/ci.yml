@@ -321,7 +321,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Cargo runs one test program at a time, and the core's take about three minutes, so the
     # workspace's tests run in two jobs side by side: the core's package, and every other but the
-    # simulator's, which runs in release in its own job. The conformance suite
+    # simulator's, which runs in a job of its own. The conformance suite
     # (crates/marmot-agent-conformance) is in the second, in about 30 s; its Pi tests need the
     # runner's python3. The core's run the real Claude Code and Codex on the model double
     # (tools/model_double), with no key, in about 30 s. The property tests run in both at
@@ -387,10 +387,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fast != 'true'
     runs-on: ubuntu-24.04
-    # In release, with the build cached: with the dependencies cached, the build takes about
-    # 30 s and 200 runs of each gate family about 10 s; without a cache the build takes about 7
-    # minutes on a runner. A pull request runs the normal count (20 of each family); the full
-    # gate runs 200. Many more seeds are for the nightly run.
+    # Built with the profile `simulator` (Cargo.toml). With the dependencies cached, the build
+    # takes about 40 s and the tests, with 200 runs of each gate family, about 30 s; without a
+    # cache the build takes 9 to 14 minutes on a runner. A pull request runs the normal count (20
+    # of each family); the full gate runs 200. Many more seeds are for the nightly run.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -400,13 +400,13 @@ jobs:
       - uses: ./.github/actions/rust
         id: rust
         with:
-          cache: rust-simulator
+          cache: rust-simulator-checked
           skip_fallback: ${{ inputs.save_caches == true && 'true' || 'false' }}
 
       - uses: ./.github/actions/nextest
 
       - name: Build the simulator's tests
-        run: cargo nextest run --locked --release -p marmot-agent-sim --all-features --no-run
+        run: cargo nextest run --locked --cargo-profile simulator -p marmot-agent-sim --all-features --no-run
 
       - name: The simulator's tests, with the seeds
         # Each family of the gate runs this many schedules from seed 0; the bug switches and the
@@ -415,7 +415,7 @@ jobs:
         # left; the job's own limit would cancel the job instead.
         env:
           MARMOT_AGENT_SIM_RUNS: ${{ needs.changes.outputs.full == 'true' && '200' || '20' }}
-        run: timeout --kill-after=30s 4m cargo nextest run --locked --release -p marmot-agent-sim --all-features --profile ci
+        run: timeout --kill-after=30s 4m cargo nextest run --locked --cargo-profile simulator -p marmot-agent-sim --all-features --profile ci
 
       - name: Upload JUnit test results
         if: failure()
@@ -440,7 +440,7 @@ jobs:
       - if: (github.event_name == 'workflow_dispatch' || inputs.save_caches == true) && steps.rust.outputs.hit != 'true'
         uses: ./.github/actions/rust
         with:
-          cache: rust-simulator
+          cache: rust-simulator-checked
           save: "true"
           key: ${{ steps.rust.outputs.key }}
 

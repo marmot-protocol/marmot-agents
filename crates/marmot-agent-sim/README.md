@@ -89,13 +89,17 @@ token MDK keeps, `Sent before, same token`, `still to land, same token` or `Reje
 
 ```sh
 cargo test -p marmot-agent-sim --all-features          # the gate, the bug switches, replay
-MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --release -p marmot-agent-sim --all-features   # as hourly canary
-MARMOT_AGENT_SIM_SEED=42 MARMOT_AGENT_SIM_RUNS=5000 cargo test --release -p marmot-agent-sim --test seeds  # nightly
+MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --profile simulator -p marmot-agent-sim --all-features   # as hourly canary
+MARMOT_AGENT_SIM_SEED=42 MARMOT_AGENT_SIM_RUNS=5000 cargo test --profile simulator -p marmot-agent-sim --test seeds  # nightly
 
-cargo run --release -p marmot-agent-sim -- run --family gate --seed 0 --runs 100 --out /tmp/sim
-cargo run --release -p marmot-agent-sim -- show crash 0 7         # the schedule a name makes
-cargo run --release -p marmot-agent-sim -- schedule FILE          # run a schedule, print its trace
+cargo run --profile simulator -p marmot-agent-sim -- run --family gate --seed 0 --runs 100 --out /tmp/sim
+cargo run --profile simulator -p marmot-agent-sim -- show crash 0 7         # the schedule a name makes
+cargo run --profile simulator -p marmot-agent-sim -- schedule FILE          # run a schedule, print its trace
 ```
+
+The profile `simulator` (the workspace's `Cargo.toml`) is release with the debug checks of our own crates. The core
+skips a save when its state's number has not changed, and one of these checks stops it when the state did change
+(`Store::save_now`). Plain `--release` leaves the checks out, so the simulator does not build with it.
 
 `run` writes each schedule to `--out` before it runs, and removes it when the run passes; a run that hangs or panics
 leaves it behind. A schedule that cannot be written stops `run` before that run, and a capsule that cannot be written
@@ -110,7 +114,7 @@ the run prints.
 ## Replaying a capsule
 
 ```sh
-cargo run --release -p marmot-agent-sim -- replay path/to/NAME.capsule.json
+cargo run --profile simulator -p marmot-agent-sim -- replay path/to/NAME.capsule.json
 ```
 
 It runs the capsule's schedule and says whether it fails the same property at the same step with the same trace, then

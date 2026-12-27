@@ -26,3 +26,13 @@ libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1a
 # Unoptimised SQLite dominates MDK's test time, so MDK builds it optimised even in tests.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+# What the simulator is built with: release, but with the debug checks of the workspace's own crates,
+# so that its many random runs also stop on a change to the core's state that a save would miss
+# (`Store::save_now`). MDK and the other dependencies are built as in release.
+[profile.simulator]
+inherits = "release"
+debug-assertions = true
+
+[profile.simulator.package."*"]
+debug-assertions = false
