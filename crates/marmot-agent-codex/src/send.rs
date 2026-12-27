@@ -219,10 +219,12 @@ pub(crate) fn clean_title(raw: &str) -> Option<String> {
     (!capped.is_empty()).then(|| capped.to_string())
 }
 
-/// A session Codex kept, taken up again with the setup sent afresh.
+/// A session Codex kept, taken up again with the setup sent afresh. Nobody reads the chat's earlier turns here, so
+/// Codex is asked to leave them out: a reply that holds them grows with the chat.
 pub(crate) fn thread_resume(id: i64, thread: &str, setup: &Setup) -> String {
     let mut params = setup.params();
     params.insert("threadId".into(), thread.into());
+    params.insert("excludeTurns".into(), true.into());
     request(id, "thread/resume", params.into())
 }
 

@@ -171,6 +171,10 @@ class AppServer:
         self.model = r["result"].get("model")
         return r["result"]["thread"]["id"]
 
+    def resume_thread(self, thread_id: str, cwd: str, **extra):
+        """Take up a thread Codex kept, without having its turns sent again, as the driver does."""
+        self.request("thread/resume", {"threadId": thread_id, "cwd": cwd, "excludeTurns": True, **extra})
+
     def start_turn(self, thread_id: str, text: str, inputs: list | None = None, **extra) -> tuple[str, int]:
         mark = len(self.inbox)
         r = self.request(
@@ -346,7 +350,7 @@ def resume(s: AppServer, cwd: str):
     s.turn(t, "Remember the word 'marmot'. Reply with: Noted.")
     s.restart()
     s.initialize()
-    s.request("thread/resume", {"threadId": t, "cwd": cwd})
+    s.resume_thread(t, cwd)
     s.turn(t, "What word did I ask you to remember? Reply with just the word.")
 
 
@@ -455,7 +459,7 @@ def send_file(s: AppServer, cwd: str):
     )
     s.restart()
     s.initialize()
-    s.request("thread/resume", {"threadId": t, "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write"})
+    s.resume_thread(t, cwd, approvalPolicy="never", sandbox="workspace-write")
     s.turn(t, "Send notes.txt to the chat again with your send_file tool, then say done.")
 
 
@@ -522,7 +526,7 @@ def restart_mid_turn(s: AppServer, cwd: str):
     time.sleep(3)
     s.restart(hard=True)
     s.initialize()
-    s.request("thread/resume", {"threadId": t, "cwd": cwd})
+    s.resume_thread(t, cwd)
     time.sleep(5)
     s.turn(t, "You were stopped and restarted. What happened to the command you were running? Answer in one sentence.")
 
@@ -577,7 +581,7 @@ def resume_with_settings(s: AppServer, cwd: str):
     s.turn(t, "Remember the word 'marmot'. Reply with: Noted.")
     s.restart()
     s.initialize()
-    s.request("thread/resume", {"threadId": t, "cwd": cwd, "approvalPolicy": "never", "sandbox": "workspace-write"})
+    s.resume_thread(t, cwd, approvalPolicy="never", sandbox="workspace-write")
     s.turn(t, "What word did I ask you to remember? Reply with just the word.")
 
 
