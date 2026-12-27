@@ -345,6 +345,8 @@ elif args[:2] == ["config", "unset"]:
         sys.exit(1)
     del parent[last]
     save(c)
+    if os.environ.get("FAKE_OPENCLAW_NOT_APPLIED") == " ".join(args):
+        sys.exit("config.patch persisted but was not applied to the active Gateway (failed)")
 elif args[:2] == ["agents", "list"] and "--json" in args:
     valid()
     # Each agent with its workspace, resolved as OpenClaw resolves it, and whether it takes what no
@@ -1994,13 +1996,31 @@ class Boundaries(unittest.TestCase):
         return old_home, old_channel, old
 
     @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_an_openclaw_plugin_too_old_to_load_is_replaced(self):
+        """A gateway that runs loads the old plugin again once its channel is out. Where this OpenClaw cannot load it,
+        the command that took the channel out fails."""
+        m = Machine(self)
+        old_home, _, _ = self.old_openclaw(m)
+        out = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service", "--replace-plugin"),
+                    env={"FAKE_OPENCLAW_NOT_APPLIED": "config unset channels.marmot"}).stdout
+        self.assertIn("the old plugin's settings are out all the same", out)
+        config = json.loads((m.home / ".openclaw/openclaw.json").read_text())
+        self.assertEqual(config["channels"]["marmot"], {"enabled": True, "home": str(old_home)})
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
     def test_a_failed_openclaw_replacement_puts_the_old_plugin_back(self):
-        """The old channel comes out before our plugin goes in; if that fails, both come back."""
+        """The old channel comes out before our plugin goes in; if either fails, both are as they were."""
+        for step in ("config unset channels.marmot", "plugins install"):
+            with self.subTest(step):
+                self.fails_to_replace(step)
+
+    def fails_to_replace(self, step):
         m = Machine(self)
         _, old_channel, old = self.old_openclaw(m)
         result = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service", "--replace-plugin"),
-                       env={"FAKE_OPENCLAW_FAIL": "plugins install"}, check=False)
+                       env={"FAKE_OPENCLAW_FAIL": step}, check=False)
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("the old plugin's settings are out all the same", result.stdout)
         self.assertIn("openclaw config unset channels.marmot", m.calls())
         config = json.loads((m.home / ".openclaw/openclaw.json").read_text())
         self.assertEqual(config["channels"]["marmot"], old_channel)

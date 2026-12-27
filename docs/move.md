@@ -366,9 +366,17 @@ again finishes it, taking no copies of its own, and a run made to fail instead p
 had before. Once the move is finished, the copies `backups/before-move` lists are what the gateway had. A
 move killed part way and given up with `--uninstall` is not put back by a later run that fails.
 
-No test moves an install over on a real machine, with systemd or launchd and the real harnesses. The project owner
-has moved many agents, and counts them as that test
+No test in this repository moves an install over on a real machine, with systemd or launchd and the real harnesses. The
+project owner has moved many agents, and counts them as that test
 ([D-238](decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)).
+
+By hand, on 27 December 2026, real releases of the old connectors were put in by their own installers, used, and moved over
+to `v0.2.0-rc.12` by the steps above, on Linux with systemd and a scripted model: Codex and Claude Code from `wn-agent`
+0.14.0, 0.19.0, 0.23.0 and 0.24.0-rc.1, and the plugins for Hermes and OpenClaw, in the repository's images of the two, from
+the same releases, and for Hermes from 0.17.0 as well. Each agent went on in its chat, under its identity, and nothing said
+before the move reached it a second time. OpenClaw 2026.11.5 cannot load the plugin of 0.14.0 any more: that agent had fallen
+silent before the move, and answered after it. Its move needs an installer newer than `v0.2.0-rc.12`, or the gateway stopped
+while the installer runs.
 
 ## Going back
 
