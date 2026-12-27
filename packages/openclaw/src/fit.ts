@@ -1,11 +1,10 @@
 /**
  * An event cut to fit one line of the socket (D-033).
  *
- * Copied from `fitEvent` in `packages/claude-code/src/connector.ts`, made to take any event: each package
- * stands alone. Keep the two the same.
+ * The packages `claude-code` and `openclaw` each have this file, the same in both, as each is installed on its own.
  */
 
-type Json = Record<string, unknown>;
+import type { Json } from "./fields.ts";
 
 /** What of an event can be cut. */
 export interface Fittable {

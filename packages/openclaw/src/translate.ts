@@ -14,22 +14,8 @@
  * beside them say.
  */
 
-/** What an agent item is. */
-export type ItemType =
-  | "turn"
-  | "message"
-  | "reasoning"
-  | "tool"
-  | "approval"
-  | "question"
-  | "plan"
-  | "task"
-  | "notice"
-  | "error"
-  | "session";
-
-/** Where an item stands. */
-export type State = "running" | "waiting" | "done" | "failed" | "declined" | "cancelled";
+import { command, settingsText, toolTitle, written, type AgentEvent, type ItemType, type Kept, type State } from "./event.ts";
+import { asText, isObject, list, nonNegInt, object, plain, word, type Json } from "./fields.ts";
 
 /**
  * One call, as the recordings hold it (`tools/record/openclaw/plugin/index.js`): `dir` is `in` for what
@@ -47,71 +33,6 @@ export interface Line {
   run?: string;
 }
 
-/** The harness's own message: its kind, and the message itself as it was handed over (D-059). */
-export interface Native {
-  kind: string;
-  payload: unknown;
-}
-
-/**
- * An agent event, in the shape `marmot-agent-events` reads: a field with no value is left out, and so
- * is a flag that is false. `body` holds the item type's own fields
- * (`crates/marmot-agent-events/src/body.rs`).
- */
-export interface AgentEvent {
-  harness: string;
-  session?: string;
-  turn?: string;
-  item: string;
-  seq: number;
-  state: State;
-  title: string;
-  text: string;
-  type: ItemType;
-  body: Record<string, unknown>;
-  native?: Native;
-}
-
-type Json = Record<string, unknown>;
-
-/** An event as the translator keeps it, before the fields with no value are left out. */
-interface Kept {
-  session: string | null;
-  turn: string | null;
-  item: string;
-  seq: number;
-  type: ItemType;
-  state: State;
-  title: string;
-  text: string;
-  body: Json;
-  native: Native | null;
-}
-
-// How a field of a message is read: the harness can leave any out, or hold any kind of value in it (D-243).
-
-function isObject(value: unknown): value is Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function object(value: unknown): Json {
-  return isObject(value) ? value : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-/** A value as a part of an id or of a text, `None` when there is none. */
-function word(value: unknown): string {
-  return value === null || value === undefined ? "None" : String(value);
-}
-
-/** Text as an event carries it. Nothing is cut: the core applies the size limit (D-057). */
-function plain(value: unknown): string {
-  return value === null || value === undefined ? "" : String(value);
-}
-
 /**
  * The chat that a target of OpenClaw's names. OpenClaw also writes a chat as `marmot:<id>`, as `group:<id>`, and
  * as `channel:<id>`, which is how it keeps a chat that it has sent something to.
@@ -125,56 +46,11 @@ function words(text: string): string[] {
   return text.split(/\s+/).filter(Boolean);
 }
 
-const LEFT_OUT_WHEN_FALSE = new Set(["secret", "approve"]);
-const LEFT_OUT_WHEN_EMPTY = new Set(["changes", "entries"]);
+const COMMAND_TITLES: Partial<Record<State, string>> = { failed: "Command failed", declined: "Command not allowed" };
 
-/** An event as `marmot-agent-events` writes it. The harness's own JSON is kept as it is. */
-function crateShape(value: unknown, key?: string): unknown {
-  if (Array.isArray(value)) return value.map((v) => crateShape(v, key));
-  if (!isObject(value)) return value;
-  const out: Json = {};
-  for (const [k, v] of Object.entries(value)) {
-    if ((key === "native" && k === "payload") || (key === "body" && k === "input")) {
-      out[k] = v;
-      continue;
-    }
-    const empty = Array.isArray(v) && v.length === 0;
-    if (v === null || v === undefined) continue;
-    if (LEFT_OUT_WHEN_FALSE.has(k) && v === false) continue;
-    if (LEFT_OUT_WHEN_EMPTY.has(k) && empty) continue;
-    if (key === "answer" && k === "options" && empty) continue;
-    out[k] = crateShape(v, k);
-  }
-  return out;
-}
-
-/** A slash command: always a name and a hint, the hint empty when it takes nothing (D-045). */
-function command(name: unknown, description: unknown = null, hint: unknown = null): Json {
-  return { name: asText(name), description: asText(description), hint: asText(hint || "") };
-}
-
-const VERBS = new Map<unknown, [string, string]>([
-  ["command", ["Running a command", "Ran a command"]],
-  ["edit", ["Editing a file", "Edited a file"]],
-  ["read", ["Reading a file", "Read a file"]],
-  ["search", ["Searching", "Searched"]],
-  ["fetch", ["Fetching", "Fetched"]],
-  ["mcp", ["Using a tool", "Used a tool"]],
-  ["subagent", ["Starting a subagent", "Started a subagent"]],
-  ["other", ["Using a tool", "Used a tool"]],
-]);
-
-const COMMAND_TITLES: Partial<Record<State, string>> = {
-  running: "Running a command",
-  done: "Ran a command",
-  failed: "Command failed",
-  declined: "Command not allowed",
-};
-
-function toolTitle(kind: unknown, state: State): string {
-  if (kind === "command") return COMMAND_TITLES[state] ?? `Running a command: ${state}`;
-  const [doing, done] = VERBS.get(kind) ?? ["Using a tool", "Used a tool"];
-  return state === "running" ? doing : state === "done" ? done : `${doing}: ${state}`;
+/** The title of a tool's item. A command that did not go well has one of its own. */
+function titleOf(kind: unknown, state: State): string {
+  return (kind === "command" ? COMMAND_TITLES[state] : undefined) ?? toolTitle(kind, state);
 }
 
 const NOT_SENT = new Map<string, string>([
@@ -268,18 +144,6 @@ const HOOKS_NOT_SENT = new Map<unknown, string>([
 
 /** The release every OpenClaw recording was made with. OpenClaw names its version to no channel. */
 export const RECORDED_VERSION = "2026.11.5";
-
-/**
- * A value as a text field of an event's body carries it, or nothing. OpenClaw stores some settings as true or false, and
- * the core reads no event that holds anything but text in such a field (D-243).
- */
-function asText(value: unknown): unknown {
-  return value === null || value === undefined || typeof value === "string" ? (value ?? null) : JSON.stringify(value);
-}
-
-function nonNegInt(v: unknown): number | null {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
-}
 
 interface ToolCall extends Json {
   name: unknown;
@@ -483,22 +347,7 @@ export class Translator {
   }
 
   private shaped(): AgentEvent[] {
-    const events = this.made.map(
-      (e) =>
-        crateShape({
-          harness: "openclaw",
-          session: e.session,
-          turn: e.turn,
-          item: e.item,
-          seq: e.seq,
-          type: e.type,
-          state: e.state,
-          title: e.title,
-          text: e.text,
-          body: e.body,
-          native: e.native,
-        }) as AgentEvent,
-    );
+    const events = written("openclaw", this.made);
     this.made = [];
     return events;
   }
@@ -559,12 +408,8 @@ export class Translator {
     const key = JSON.stringify(body);
     if (this.sessions.get(item) === key) return;
     this.sessions.set(item, key);
-    const text = settings
-      .filter((x) => x["value"] !== null && x["value"] !== undefined)
-      .map((x) => `${word(x["label"])}: ${word(x["value"])}`)
-      .join(", ");
     // A session belongs to no turn.
-    this.emit(item, "session", "running", "Session", text, body, nativeKind, native, [this.session, null]);
+    this.emit(item, "session", "running", "Session", settingsText(settings), body, nativeKind, native, [this.session, null]);
   }
 
   private skip(kind: string): void {
@@ -1072,7 +917,7 @@ export class Translator {
       this.sending.add(tid);
       return this.skip("tool call that is really a message (message send)");
     }
-    this.emit(word(tid), "tool", "running", toolTitle(kind, "running"), t["text"], body, `${method} [${word(name)}]`, p);
+    this.emit(word(tid), "tool", "running", titleOf(kind, "running"), t["text"], body, `${method} [${word(name)}]`, p);
   }
 
   private commandOutput(method: string, p: Json): void {
@@ -1094,7 +939,7 @@ export class Translator {
       duration_ms: nonNegInt(p["durationMs"]),
       output: plain(p["output"]),
     };
-    this.emit(word(tid), "tool", state, toolTitle("command", state), t["text"], object(t["body"]), `${method} [end]`, p);
+    this.emit(word(tid), "tool", state, titleOf("command", state), t["text"], object(t["body"]), `${method} [end]`, p);
     // OpenClaw reports a command that was denied as failed. That it was denied, it may say later in the turn.
     if (state !== "failed") this.tools.set(tid, null);
   }
@@ -1112,7 +957,7 @@ export class Translator {
       word(e.tid),
       "tool",
       e.state,
-      toolTitle(body["kind"], e.state),
+      titleOf(body["kind"], e.state),
       t["text"],
       body,
       "onItemEvent [end]" + (delivery !== undefined ? " and its tool delivery" : ""),
@@ -1129,7 +974,7 @@ export class Translator {
     if (status !== "denied" || !t || !("body" in t)) return this.noRule(`onApprovalEvent [${word(status)}]`);
     // The command was reported as failed. Only this call says that it was denied.
     const body = object(t["body"]);
-    this.emit(word(tid), "tool", "declined", toolTitle(body["kind"], "declined"), t["text"], body, `${method} [denied]`, p);
+    this.emit(word(tid), "tool", "declined", titleOf(body["kind"], "declined"), t["text"], body, `${method} [denied]`, p);
     this.tools.set(tid, null);
   }
 

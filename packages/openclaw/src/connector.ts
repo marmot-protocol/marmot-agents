@@ -25,12 +25,11 @@ import { homedir } from "node:os";
 import { isAbsolute, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import type { AgentEvent, CoreEvent } from "./event.ts";
+import { object, text, type Json } from "./fields.ts";
 import { OWNER, refused } from "./scope.ts";
-import type { AgentEvent, Line } from "./translate.ts";
-import { chatOf, endsSession, Translator } from "./translate.ts";
+import { chatOf, endsSession, Translator, type Line } from "./translate.ts";
 import { Refusal, type Capabilities } from "./socket.ts";
-
-type Json = Record<string, unknown>;
 
 /** An inbound attachment passed from the core over the local socket. */
 export interface InboundAttachment {
@@ -107,13 +106,6 @@ export interface RunInput {
 
 /** What OpenClaw calls for a message it answers. For one it drops it calls none of these, and says nothing of it. */
 const ANSWERS = new Set(["deliver", "onPreparedAgentRunStart", "onAgentRunTerminalOutcome"]);
-
-/** An event as it goes to the core: the translator's, with `chat`, `prompts` and `settles` added. */
-export type CoreEvent = Omit<AgentEvent, "harness" | "seq"> & {
-  chat: string;
-  prompts?: string[];
-  settles?: string[];
-};
 
 export interface ConnectorOptions {
   port: Port;
@@ -228,14 +220,6 @@ export function jsonable(v: unknown, seen = new Set<unknown>()): unknown {
   } finally {
     seen.delete(o);
   }
-}
-
-function object(value: unknown): Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {};
-}
-
-function text(value: unknown): string {
-  return typeof value === "string" ? value : "";
 }
 
 /** The media a delivery's payload carries, each once, in order: `mediaUrl`, then `mediaUrls`. */

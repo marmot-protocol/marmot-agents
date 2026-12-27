@@ -38,7 +38,9 @@ import { buildModelsProviderData } from "openclaw/plugin-sdk/models-provider-run
 import { loadPreparedModelCatalog, resolveAgentDir, resolveAgentWorkspaceDir, resolveDefaultAgentId } from "openclaw/plugin-sdk/agent-runtime";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 
-import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.ts";
+import { CAPABILITIES, Connector, type Port } from "./connector.ts";
+import type { CoreEvent } from "./event.ts";
+import { object, type Json } from "./fields.ts";
 import { fitEvent } from "./fit.ts";
 import { redactor, secretsFrom } from "./redact.ts";
 import { type Chats, refused, SCOPED_TOOLS, scoped } from "./scope.ts";
@@ -58,14 +60,8 @@ function packageVersion(): string {
 
 const PLUGIN_VERSION = packageVersion();
 
-type Json = Record<string, unknown>;
-
 function say(kind: string): void {
   console.error(`marmot-agent-openclaw: ${kind}`);
-}
-
-function object(value: unknown): Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {};
 }
 
 function section(cfg: unknown): Json {

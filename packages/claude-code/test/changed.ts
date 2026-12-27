@@ -12,14 +12,16 @@
 // connector's itself.
 //
 // A case is a recording's name and a number, and those two alone make it. So a test that fails names both and no value,
-// and the same case is made again from them. The OpenClaw package has a copy, `packages/openclaw/test/changed.ts`; keep
-// the two the same. `python/tests/changed.py` and `test_changed.py` do the same for Hermes.
+// and the same case is made again from them. `python/tests/changed.py` and `test_changed.py` do the same for Hermes.
+//
+// The packages `claude-code` and `openclaw` each have this file, the same in both, as each is installed on its own.
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { AgentEvent, Line } from "../src/translate.ts";
+import type { AgentEvent } from "../src/event.ts";
+import type { Line } from "../src/translate.ts";
 import { eventProblems } from "./protocol.ts";
 
 /** How many times each recording is changed. */

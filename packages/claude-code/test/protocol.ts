@@ -1,8 +1,9 @@
 // The core's socket messages, as the core's own types describe them: the JSON Schema and the examples in
 // `fixtures/socket`, which a test in `crates/marmot-agent` writes and keeps true. The tests here check
 // against them that what this connector sends is what the core reads, and that what it reads from the
-// core is what the core sends. The OpenClaw package has a copy, `packages/openclaw/test/protocol.ts`;
-// keep the two the same.
+// core is what the core sends.
+//
+// The packages `claude-code` and `openclaw` each have this file, the same in both, as each is installed on its own.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

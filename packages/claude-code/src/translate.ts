@@ -8,22 +8,8 @@
  * {@link Line}, and sends the events it gets back.
  */
 
-/** What an agent item is. */
-export type ItemType =
-  | "turn"
-  | "message"
-  | "reasoning"
-  | "tool"
-  | "approval"
-  | "question"
-  | "plan"
-  | "task"
-  | "notice"
-  | "error"
-  | "session";
-
-/** Where an item stands. */
-export type State = "running" | "waiting" | "done" | "failed" | "declined" | "cancelled";
+import { command, settingsText, toolTitle, written, type AgentEvent, type ItemType, type Kept, type State } from "./event.ts";
+import { asText, isObject, list, nonNegInt, object, plain, word, type Json } from "./fields.ts";
 
 /**
  * One message, as the recordings hold it (`fixtures/recordings/README.md`): `dir` is `out` for what the
@@ -36,113 +22,12 @@ export interface Line {
   msg: unknown;
 }
 
-/** The harness's own message: its kind, and the message itself as it was handed over (D-059). */
-export interface Native {
-  kind: string;
-  payload: unknown;
-}
-
-/**
- * An agent event, in the shape `marmot-agent-events` reads: a field with no value is left out, and so
- * is a flag that is false or a list of changes or steps that is empty. `body` holds the item type's
- * own fields (`crates/marmot-agent-events/src/body.rs`).
- */
-export interface AgentEvent {
-  harness: string;
-  session?: string;
-  turn?: string;
-  item: string;
-  seq: number;
-  state: State;
-  title: string;
-  text: string;
-  type: ItemType;
-  body: Record<string, unknown>;
-  native?: Native;
-}
-
-type Json = Record<string, unknown>;
-
-/** An event as the translator keeps it, before the fields with no value are left out. */
-interface Kept {
-  session: string | null;
-  turn: string | null;
-  item: string;
-  seq: number;
-  type: ItemType;
-  state: State;
-  title: string;
-  text: string;
-  body: Json;
-  native: Native | null;
-}
-
-// How a field of a message is read: the harness can leave any out, or hold any kind of value in it (D-243).
-
-function isObject(value: unknown): value is Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function object(value: unknown): Json {
-  return isObject(value) ? value : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-/** A value as a part of an id or of a text, `None` when there is none. */
-function word(value: unknown): string {
-  return value === null || value === undefined ? "None" : String(value);
-}
-
-/** Text as an event carries it. Nothing is cut: the core applies the size limit (D-057). */
-function plain(value: unknown): string {
-  return value === null || value === undefined ? "" : String(value);
-}
-
 function idOrNull(value: unknown): string | null {
   return value === null || value === undefined ? null : String(value);
 }
 
-/**
- * A value as a text field of an event's body carries it, or nothing. The core reads no event that holds anything but text
- * in such a field (D-243).
- */
-function asText(value: unknown): unknown {
-  return value === null || value === undefined || typeof value === "string" ? (value ?? null) : JSON.stringify(value);
-}
-
 function own(record: Json, key: unknown): unknown {
   return typeof key === "string" && Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-const LEFT_OUT_WHEN_FALSE = new Set(["secret", "approve"]);
-const LEFT_OUT_WHEN_EMPTY = new Set(["changes", "entries"]);
-
-/** An event as `marmot-agent-events` writes it. The harness's own JSON is kept as it is. */
-function crateShape(value: unknown, key?: string): unknown {
-  if (Array.isArray(value)) return value.map((v) => crateShape(v, key));
-  if (!isObject(value)) return value;
-  const out: Json = {};
-  for (const [k, v] of Object.entries(value)) {
-    if ((key === "native" && k === "payload") || (key === "body" && k === "input")) {
-      out[k] = v;
-      continue;
-    }
-    const empty = Array.isArray(v) && v.length === 0;
-    if (v === null || v === undefined) continue;
-    if (LEFT_OUT_WHEN_FALSE.has(k) && v === false) continue;
-    if (LEFT_OUT_WHEN_EMPTY.has(k) && empty) continue;
-    if (key === "answer" && k === "options" && empty) continue;
-    out[k] = crateShape(v, k);
-  }
-  return out;
-}
-
-/** A slash command: always a name and a hint, the hint empty when it takes nothing (D-045). */
-function command(name: unknown, description: unknown = null, hint: unknown = null): Json {
-  return { name: asText(name), description: asText(description), hint: asText(hint || "") };
 }
 
 /**
@@ -242,22 +127,6 @@ const NOT_SENT_SYSTEM = new Set<unknown>([
   "hook_response",
 ]);
 
-const VERBS = new Map<unknown, [string, string]>([
-  ["command", ["Running a command", "Ran a command"]],
-  ["edit", ["Editing a file", "Edited a file"]],
-  ["read", ["Reading a file", "Read a file"]],
-  ["search", ["Searching", "Searched"]],
-  ["fetch", ["Fetching", "Fetched"]],
-  ["mcp", ["Using a tool", "Used a tool"]],
-  ["subagent", ["Starting a subagent", "Started a subagent"]],
-  ["other", ["Using a tool", "Used a tool"]],
-]);
-
-function toolTitle(kind: unknown, state: State): string {
-  const [doing, done] = VERBS.get(kind) ?? ["Using a tool", "Used a tool"];
-  return state === "running" ? doing : state === "done" ? done : `${doing}: ${state}`;
-}
-
 const TASK_ENDS = new Map<unknown, State>([
   ["completed", "done"],
   ["failed", "failed"],
@@ -319,10 +188,6 @@ function suggestionLabel(s: Json): string | null {
     return null;
   }
   return session ? `Allow ${what} for this session` : `Always allow ${what}${where}`;
-}
-
-function nonNegInt(v: unknown): number | null {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
 }
 
 function posInt(v: unknown): number | null {
@@ -486,22 +351,7 @@ export class Translator {
   }
 
   private shaped(): AgentEvent[] {
-    const events = this.made.map(
-      (e) =>
-        crateShape({
-          harness: "claude",
-          session: e.session,
-          turn: e.turn,
-          item: e.item,
-          seq: e.seq,
-          type: e.type,
-          state: e.state,
-          title: e.title,
-          text: e.text,
-          body: e.body,
-          native: e.native,
-        }) as AgentEvent,
-    );
+    const events = written("claude", this.made);
     this.made = [];
     return events;
   }
@@ -648,12 +498,8 @@ export class Translator {
     const key = JSON.stringify(body);
     if (this.sessions.get(item) === key) return this.skip(`${nativeKind}, nothing new for the session item`);
     this.sessions.set(item, key);
-    const text = settings
-      .filter((x) => x["value"] !== null && x["value"] !== undefined)
-      .map((x) => `${word(x["label"])}: ${word(x["value"])}`)
-      .join(", ");
     // A session belongs to no turn.
-    this.emit(item, "session", "running", "Session", text, body, nativeKind, native, [this.session, null]);
+    this.emit(item, "session", "running", "Session", settingsText(settings), body, nativeKind, native, [this.session, null]);
   }
 
   /** End the old item when Claude Code resets the conversation or the driver replaces the query. */

@@ -12,17 +12,17 @@
  * The SDK's `query` is a parameter, so tests can run the transport without Claude Code.
  */
 
-import type { AgentEvent, Line } from "./translate.ts";
-import { Translator } from "./translate.ts";
+import { Translator, type Line } from "./translate.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { renameSession } from "@anthropic-ai/claude-agent-sdk";
+import type { AgentEvent, CoreEvent } from "./event.ts";
+import { object, text, type Json } from "./fields.ts";
 import { fileServer, SEND_FILE_TOOL, type FileServer } from "./files.ts";
+import { fitEvent } from "./fit.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal, type Capabilities, type Hello } from "./socket.ts";
-
-type Json = Record<string, unknown>;
 
 /**
  * How long an interrupt waits for Claude Code's reply before it counts as taken. Claude Code can reply
@@ -81,13 +81,6 @@ export interface QueryLike extends AsyncIterable<unknown> {
 
 /** The SDK's `query`, or a stand-in for it. */
 export type QueryFn = (params: { prompt: AsyncIterable<UserMessage>; options: Json }) => QueryLike;
-
-/** An event as it goes to the core: the translator's, with `chat`, `prompts` and `settles` added. */
-export type CoreEvent = Omit<AgentEvent, "harness" | "seq"> & {
-  chat: string;
-  prompts?: string[];
-  settles?: string[];
-};
 
 export interface ConnectorOptions {
   query: QueryFn;
@@ -202,14 +195,6 @@ class Chat {
   constructor(id: string) {
     this.id = id;
   }
-}
-
-function object(value: unknown): Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {};
-}
-
-function text(value: unknown): string {
-  return typeof value === "string" ? value : "";
 }
 
 /** The value of each setting a session item shows. */
@@ -1001,75 +986,6 @@ export class Connector {
 
   private warn(kind: string): void {
     this.options.warn?.(kind);
-  }
-}
-
-/** What is put where text was cut to fit the socket. */
-const CUT = "\n[… cut to fit …]\n";
-const CUT_BYTES = Buffer.byteLength(JSON.stringify(CUT)) - 2;
-
-/** Whether the UTF-16 unit at `i` starts or ends a pair, which a cut must not split. */
-function high(s: string, i: number): boolean {
-  const c = s.charCodeAt(i);
-  return c >= 0xd800 && c <= 0xdbff;
-}
-function low(s: string, i: number): boolean {
-  const c = s.charCodeAt(i);
-  return c >= 0xdc00 && c <= 0xdfff;
-}
-
-/** Where a string is: the object or list that holds it, and its key there. */
-interface Spot {
-  owner: Record<string | number, unknown>;
-  key: string | number;
-  length: number;
-}
-
-/** The longest string in `value`, or in `best` if that is longer. */
-function longest(value: unknown, at: Spot | null = null): Spot | null {
-  let best = at;
-  const visit = (owner: Record<string | number, unknown>, key: string | number, v: unknown) => {
-    if (typeof v === "string") {
-      if (best === null || v.length > best.length) best = { owner, key, length: v.length };
-    } else if (typeof v === "object" && v !== null) {
-      best = longest(v, best);
-    }
-  };
-  if (typeof value === "object" && value !== null) {
-    for (const [k, v] of Object.entries(value)) visit(value as Record<string, unknown>, Array.isArray(value) ? Number(k) : k, v);
-  }
-  return best;
-}
-
-/**
- * An event as it fits on one line of the socket (D-033). One over the limit goes without its native
- * message; if it is still over, its longest texts are cut in the middle, keeping their start and end
- * with a mark between, until it fits. Only `title`, `text` and `body` are cut: the event's ids, state,
- * `prompts` and `settles` stay as they are. This is the socket's limit, not the item's 64 KB, which the
- * core applies (D-057). Says what it did, or returns null when nothing could make it fit.
- */
-export function fitEvent(event: CoreEvent, size: (e: CoreEvent) => number, limit: number): { event: CoreEvent; did: string | null } | null {
-  if (size(event) <= limit) return { event, did: null };
-  const { native: _native, ...rest } = event;
-  let out = rest as CoreEvent;
-  if (size(out) <= limit) return { event: out, did: "sent without its native message" };
-  out = structuredClone(out);
-  const parts: Json = { title: out.title, text: out.text, body: out.body };
-  for (;;) {
-    const over = size(out) - limit;
-    if (over <= 0) return { event: out, did: "cut to fit" };
-    const at = longest(parts);
-    if (at === null || at.length <= 2 * CUT.length) return null;
-    const s = at.owner[at.key] as string;
-    // Removing a UTF-16 unit removes at least a byte, so this many go, at least.
-    const keep = Math.max(0, s.length - over - CUT_BYTES);
-    let head = Math.ceil(keep / 2);
-    let tail = s.length - (keep - head);
-    if (head > 0 && high(s, head - 1)) head -= 1;
-    if (tail < s.length && low(s, tail)) tail += 1;
-    at.owner[at.key] = s.slice(0, head) + CUT + s.slice(tail);
-    out.title = parts["title"] as string;
-    out.text = parts["text"] as string;
   }
 }
 

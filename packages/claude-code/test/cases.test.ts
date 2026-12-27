@@ -3,7 +3,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Translator, type AgentEvent, type Line } from "../src/translate.ts";
+import type { AgentEvent } from "../src/event.ts";
+import { Translator, type Line } from "../src/translate.ts";
 import { assertValid } from "./protocol.ts";
 
 const QUESTIONS = [

@@ -13,7 +13,7 @@
  * (`docs/reference/openclaw-messages.md`).
  */
 
-type Json = Record<string, unknown>;
+import { object, type Json } from "./fields.ts";
 
 /**
  * The owner's id in their own two-person chat, and nowhere else (D-224). OpenClaw takes for its owner whom its
@@ -103,10 +103,6 @@ export interface Chats extends Sessions {
    * with whether it answers them alone, with no goal to go on with. Null if the last prompt there was not theirs.
    */
   owners(chat: string): ReadonlyMap<string, Promise<boolean>> | null;
-}
-
-function object(value: unknown): Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {};
 }
 
 function text(value: unknown): string {
