@@ -152,7 +152,7 @@ class FakeOpenClaw implements Port {
     return /^(@Pip )?\/(new|reset)(\s|$)/i.test(text);
   }
   stops(text: string): boolean {
-    return text === "/stop";
+    return /^(@Pip )?\/?stop$/.test(text);
   }
   /** The levels to think at depend on the session's model. */
   async commands(): Promise<unknown> {
@@ -580,6 +580,26 @@ test("an interrupt is /stop from the person who sent it, settled by the end of t
   // effect, and could settle nothing (D-059).
   assert.equal((end as unknown as { native?: { kind: string } }).native?.kind, "deliver [final, reply to /stop]");
   await refused(connector.serve("control", { request: "r-6", by: alice, action: { type: "interrupt", turn } }), "nothing_to_do");
+});
+
+test("what OpenClaw answers to a Stop in plain words is a notice, in the turn that it ended or in none", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  for (const [message, typed] of [["m-2", "stop"], ["m-3", "@Pip stop"]] as const) {
+    await connector.serve("prompt", prompt(message, typed));
+    // The run that the first one stops is over before OpenClaw answers. Nothing runs when the second comes.
+    run.end(result(false));
+    await settle();
+    openclaw.last().deliver({ text: "Agent was aborted." }, { kind: "final" });
+    openclaw.last().end(result(true));
+    await settle();
+  }
+  assert.deepEqual(
+    events.slice(2).map((e) => [e.type, e.state, e.title, e.turn]),
+    [["notice", "done", "Stopped", "r-1"], ["turn", "cancelled", "Interrupted", "r-1"], ["notice", "done", "Stopped", undefined]],
+  );
 });
 
 test("a new session is /new, settled by the session's end, and its count outlives a restart", async () => {

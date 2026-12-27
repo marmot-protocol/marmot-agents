@@ -8,11 +8,11 @@
 //! tries to look into its other chats: from the owner's own chat it can, and from a group it cannot,
 //! nor can a helper it sends from there (D-222). In Hermes, the owner answers a question, picks a
 //! model and starts a new session (D-118, D-146), and what somebody else started in the owner's chat
-//! before they left it cannot look into other chats either (D-230). In OpenClaw a webhook has the
-//! agent write in its chats (D-219), and the owner asks for a reminder, which arrives. Nobody else
-//! gets the rights they have for it (D-224). What they send right after `/new`, or behind it, is
-//! answered in the new session (D-235), and the chat is told of a message that OpenClaw drops
-//! (D-229).
+//! before they left it cannot look into other chats either (D-230). In OpenClaw the owner answers a
+//! question with a tap and another in words (D-241), a webhook has the agent write in its chats
+//! (D-219), and the owner asks for a reminder, which arrives. Nobody else gets the rights they have
+//! for it (D-224). What they send right after `/new`, or behind it, is answered in the new session
+//! (D-235), and the chat is told of a message that OpenClaw drops (D-229).
 //!
 //! Beside them, in the same images, the core's reading of a typed command is checked against each
 //! gateway's own (D-150): [`the_core_reads_a_command_at_least_as_hermes_does`] and its OpenClaw twin.
@@ -57,6 +57,10 @@ const ANEW: &str = "the last boat leaves at dusk";
 const ASK: &str = "ask me which colour";
 const CHOICES: [&str; 2] = ["red", "blue"];
 const ASKED_ANSWER: &str = "colour taken";
+/// What the person writes in the chat as the answer to a second question of OpenClaw's agent, and what
+/// the plugin refuses a question with that nobody could answer.
+const IN_WORDS: &str = "the green of the sea";
+const NO_TAP: &str = "Nobody can tap an answer to a question here";
 /// What the person writes in a group, what the scripted model says once it has tried to look into
 /// another chat and once it has sent a helper to, and what the plugins refuse such a look with.
 const IN_GROUP: &str = "we meet at the harbour";
@@ -411,22 +415,9 @@ impl Invited {
         );
     }
 
-    /// The person asks the agent to ask them something: the question reaches the chat, their
-    /// answer, the second choice, reaches Hermes's clarify tool through Hermes's own call for a
-    /// platform's answer, and the model, given it, answers (D-118).
-    async fn question_answered(
-        &self,
-        group: &cgka_traits::GroupId,
-        group_hex: &str,
-        model: &Model,
-    ) {
-        let from = model.requests().await;
-        let sent = self
-            .person_runtime
-            .send_message(&self.person, group, ASK.as_bytes().to_vec())
-            .await
-            .unwrap();
-        let prompt = EventKey(sent.message_ids[0].clone());
+    /// The person taps the second choice of the question that waits in the chat, and the question
+    /// shows the answer.
+    async fn taps_a_choice(&self, group: &cgka_traits::GroupId, group_hex: &str) {
         let (target, read) = self
             .wait_for(group_hex, "the question", |r| {
                 matches!(r.item.event.body(), Body::Question(_))
@@ -452,17 +443,7 @@ impl Invited {
                 text: None,
             }],
         };
-        let out = carrier::request(
-            &marmot_agent::PubKey(self.agent.clone()),
-            Some(&target),
-            &answer,
-            CHOICES[1],
-        );
-        let sent = (self.person_runtime)
-            .send_custom_event(&self.person, group, out.kind, out.tags, out.content)
-            .await
-            .unwrap();
-        let answered = EventKey(sent.message_ids[0].clone());
+        let answered = self.ask(group, Some(&target), &answer, CHOICES[1]).await;
         let (_, done) = self
             .wait_for(group_hex, "the answer's effect", |r| {
                 r.item.settles.contains(&answered)
@@ -473,15 +454,21 @@ impl Invited {
             "the question shows the answer: {}",
             done.item.event.header().text
         );
-        for _ in 0..ANSWER * 2 {
-            if self.answered_in(group_hex, &prompt, ASKED_ANSWER).is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        assert!(
-            self.answered_in(group_hex, &prompt, ASKED_ANSWER).is_some(),
-            "the agent answered once it had the reply"
+    }
+
+    /// The person asks the agent to ask them something: the question reaches the chat, their
+    /// answer, the second choice, reaches Hermes's clarify tool through Hermes's own call for a
+    /// platform's answer, and the model, given it, answers (D-118).
+    async fn question_answered(
+        &self,
+        group: &cgka_traits::GroupId,
+        group_hex: &str,
+        model: &Model,
+    ) {
+        let from = model.requests().await;
+        tokio::join!(
+            self.taps_a_choice(group, group_hex),
+            self.exchange_after(group, group_hex, ASK, ASKED_ANSWER),
         );
         // Hermes's tool result names it as `user_response`, inside the result's text.
         let given = |body: &String| {
@@ -805,16 +792,32 @@ fn openclaw_helper(task: &str) -> Value {
     dispatch("sessions_spawn", json!({"task": task}))
 }
 
+/// OpenClaw's agent asks which colour a thing is to have, and waits this long for an answer.
+fn openclaw_question(thing: &str, seconds: u64) -> Value {
+    let options = CHOICES.map(|choice| json!({"label": choice, "description": choice}));
+    let question = json!({
+        "id": thing, "header": thing, "question": format!("Which colour for the {thing}?"),
+        "options": options,
+    });
+    let args = json!({"questions": [question], "timeoutSeconds": seconds});
+    dispatch("ask_user", args)
+}
+
 /// What OpenClaw's agent does when it is asked for scheduled jobs and for a setting of the gateway,
-/// which OpenClaw gives its owner alone (D-224), and when it is asked for something that takes a
-/// while.
+/// which OpenClaw gives its owner alone (D-224), when it is asked for something that takes a while,
+/// and when it is to ask something itself.
 fn openclaw_asks(chats: &[String]) -> Vec<Value> {
     let ask = |when: &str, calls: Vec<Value>, then: &str| json!({"when": when, "replies": [calls, [{"text": then}]], "repeat": true});
     let mut asks = Vec::new();
     for chat in chats {
         let write =
             json!({"action": "send", "channel": "marmot", "target": chat, "message": ELSEWHERE});
-        let run = vec![call("message", write), dispatch("sessions_list", json!({}))];
+        let run = vec![
+            call("message", write),
+            dispatch("sessions_list", json!({})),
+            // The shortest wait that OpenClaw allows, for the day it is not refused any more.
+            openclaw_question("job", 30),
+        ];
         let make = |mut job: Value| {
             job["schedule"] = json!({"kind": "every", "everyMs": 5000});
             job["payload"] = json!({"kind": "agentTurn", "message": run_job(chat)});
@@ -845,9 +848,15 @@ fn openclaw_asks(chats: &[String]) -> Vec<Value> {
         json!({"command": "sleep 2", "yieldMs": 60000})
     )]);
     let done = json!([dispatch("update_goal", json!({"status": "complete"}))]);
+    let ask_both = json!([
+        [openclaw_question("door", ANSWER)],
+        [openclaw_question("roof", ANSWER)],
+        [{"text": ASKED_ANSWER}],
+    ]);
     // OpenClaw names a goal and the helpers' errands to the agent with every message, so their words
     // come last.
     for (when, replies) in [
+        (ASK, ask_both),
         (ADMIN, json!([&admin, [{"text": TRIED}]])),
         (REACHED, json!([done, &admin, [{"text": TRIED}]])),
         (LONG, json!([wait(GO), &admin, &over])),
@@ -993,10 +1002,39 @@ async fn a_fresh_install_works_in_openclaw() {
             assert!(result.contains(ONLY_THERE), "from no answer: {result}");
         }
     }
+    lap("looks into its other chats");
+
+    // The agent asks the owner two things, and goes on with each answer: a choice that they tap, and
+    // words that they write in the chat as usual (D-241).
+    let from = model.requests().await;
+    let answers = async {
+        install.taps_a_choice(&group, &group_hex).await;
+        install
+            .wait_for(&group_hex, "the second question", |r| {
+                matches!(r.item.event.body(), Body::Question(q)
+                    if q.questions()[0].text.contains("roof"))
+            })
+            .await;
+        install.say(&group, IN_WORDS).await;
+        install
+            .wait_for(&group_hex, "the words as its answer", |r| {
+                matches!(r.item.event.body(), Body::Question(q)
+                    if q.answer().is_some_and(|a| a[0].text.as_deref() == Some(IN_WORDS)))
+            })
+            .await;
+    };
+    let turn = install.exchange_after(&group, &group_hex, ASK, ASKED_ANSWER);
+    tokio::join!(answers, turn);
+    let sent = model.since(from).await;
+    for given in [format!("door: {}", CHOICES[1]), format!("roof: {IN_WORDS}")] {
+        let got = sent.iter().any(|body| body.contains(&given));
+        assert!(got, "the agent was not given {given:?}");
+    }
+    lap("two questions");
 
     // In their own chat the owner is OpenClaw's owner too, and nowhere else (D-224). There a
     // reminder is made and arrives. It can write in no other chat, but look into them, as the chat
-    // can that it was made in.
+    // can that it was made in. Nor can it ask anything, as nobody could answer (D-241).
     let (other, other_hex) = (install.chat_id(&team), hex::encode(team.as_slice()));
     let jobs = make_jobs(&other);
     install.exchange_after(&team, &other_hex, &jobs, MADE).await;
@@ -1011,6 +1049,7 @@ async fn a_fresh_install_works_in_openclaw() {
     let run = &model.tried(&run_job(&other), 1).await[0];
     assert!(run[0].contains(ONLY_ITS_OWN), "from the job: {}", run[0]);
     assert!(run[1].contains(&session), "from the job: {}", run[1]);
+    assert!(run[2].contains(NO_TAP), "from the job: {}", run[2]);
     install.says(&group_hex, REMINDER).await;
     for text in [REMINDER, ELSEWHERE] {
         assert_eq!(install.answers(&other_hex, text), 0);
@@ -1039,6 +1078,7 @@ async fn a_fresh_install_works_in_openclaw() {
     assert_eq!(done["completion"]["delivered"], true, "{done}");
     let run = &model.tried(&run_job(&own), 1).await[0];
     assert!(run[1].contains(&session), "from the webhook: {}", run[1]);
+    assert!(run[2].contains(NO_TAP), "from the webhook: {}", run[2]);
     install.says(&other_hex, REMINDER).await;
     install.says(&group_hex, ELSEWHERE).await;
     // In the record both are where the plugin looks for the mark, and the webhook's alone has it.
@@ -1236,18 +1276,31 @@ async fn a_fresh_install_works_in_openclaw() {
     somebody.shutdown().await;
 
     // OpenClaw drops what waits when it stops a turn, and tells nobody. The chat is told (D-229).
+    // OpenClaw also takes a Stop in plain words, and what it answers shows in the turn that it ended.
     std::fs::remove_file(work.join(GO)).unwrap();
     let long_turn = async || {
         let asked = model.asked(LONG, 1).await.len();
-        install.say(&group, LONG).await;
+        let sent = install.say(&group, LONG).await;
         model.asked(LONG, asked + 1).await;
+        sent
     };
-    long_turn().await;
+    let long = long_turn().await;
     arrives(FIRST).await;
-    install.say(&group, "/stop").await;
+    install.say(&group, "stop").await;
     install
         .wait_for(&group_hex, "that a message was lost", |r| {
             r.item.event.header().title == "OpenClaw dropped a message"
+        })
+        .await;
+    let (_, stopped) = install
+        .wait_for(&group_hex, "the turn that was stopped", |r| {
+            r.item.started_by.as_ref() == Some(&long)
+        })
+        .await;
+    install
+        .wait_for(&group_hex, "what OpenClaw answers to the Stop", |r| {
+            let header = r.item.event.header();
+            header.title == "Stopped" && header.turn == stopped.item.event.header().turn
         })
         .await;
     // It does the same when it starts a new session. So what is sent after `/new` is held back until

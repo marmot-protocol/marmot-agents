@@ -383,11 +383,12 @@ gateway's own protocol, which OpenClaw's own app and `openclaw gateway call` use
 [a turn that no message started](#a-turn-that-no-message-started) `onQueuedFollowupSettled` comes instead. After a reset
 `session_end` followed 0.1 to 0.3 seconds later, and after a deletion 1.3 to 1.7 seconds later. After `chat.abort` it did
 not come, since the conversation goes on. So the plugin closes a turn that is still open when its run is over, as
-interrupted. Only when a `/stop` waits for its answer does it leave that to the answer, which came 0.03 to 0.04 seconds
+interrupted. Only when a Stop waits for its answer does it leave that to the answer, which came 0.03 to 0.04 seconds
 after the stopped run was over.
 
-A plain `stop` does the same as `/stop`, with the same answer in the same order. The plugin takes that answer for one to a
-message, so the chat shows it after the interrupted turn, in a turn of its own.
+A plain `stop` does the same as `/stop`, with the same answer in the same order. So do some forty other words and phrases
+in several languages, such as `abort`, `please stop` and `停止` (read). The plugin asks OpenClaw whether a message is one of
+them, with `isAbortRequestText` of its SDK, and shows the answer as it does for `/stop`.
 
 The commands for a new session and for settings were recorded on 2026-11-18. See
 [Controls and sessions](#controls-and-sessions).
@@ -1844,8 +1845,9 @@ came with it, also:
 
 Since 2026-12-27, for
 [D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too), also
-([how a question is answered](#how-a-question-is-answered-and-how-it-ends)). No test notices a change in the first
-three. The gateway test can, once it asks a question, and answers one by a tap and one in words.
+([how a question is answered](#how-a-question-is-answered-and-how-it-ends)). The gateway test fails when any of them
+changes: it answers a question with a tap and another in words, and has a scheduled job and a webhook ask one. No test
+notices when only a further turn towards a goal is no longer refused its question.
 
 | What | Read for | What happens when it changes |
 | --- | --- | --- |
