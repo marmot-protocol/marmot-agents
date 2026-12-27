@@ -1112,31 +1112,6 @@ fn manual(event: &AgentEvent) -> bool {
     })
 }
 
-/// What Pi reads for a chat message. Pi has one user per session, so in a group the text names
-/// who wrote it, and a reply quotes the message it answers, as for Codex (D-062). A slash command
-/// goes exactly as typed (D-031).
-fn text(prompt: &Prompt) -> String {
-    if prompt.text.starts_with('/') {
-        return prompt.text.clone();
-    }
-    let mut text = String::new();
-    if let Some(quoted) = &prompt.reply_to {
-        let said = format!("{}: {}", quoted.author.name, quoted.text);
-        for line in said.lines() {
-            text.push_str("> ");
-            text.push_str(line);
-            text.push('\n');
-        }
-        text.push('\n');
-    }
-    if prompt.chat.group {
-        text.push_str(&prompt.sender.name);
-        text.push_str(": ");
-    }
-    text.push_str(&prompt.text);
-    text
-}
-
 impl Driver for Pi {
     fn harness(&self) -> Harness {
         Harness {
@@ -1187,7 +1162,7 @@ impl Driver for Pi {
         let record = json!({
             "id": id,
             "type": "prompt",
-            "message": text(&prompt),
+            "message": prompt.words(),
             "streamingBehavior": "steer",
         });
         // Pi's response says which turn responds to it.

@@ -121,6 +121,10 @@ one only to resume it, so opening and resuming one happen when a prompt arrives
 ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)). A message sent during a turn is a prompt like any other, so there
 is no "steer". And "new session" is a control.
 
+What the drivers in Rust do alike, apart from input and output, is in the same crate and written once: a prompt's words,
+with the sender's name in a group and the quote in a reply (`Prompt::words`); and each event's number, the items still
+open, and closing those that a turn leaves behind (`Items`).
+
 A driver also says when each output it hands back reached it (`arrived`): one that reads its harness while a
 request waits, and holds what it read, says when it read it. It hands its outputs back in the order they reached
 it, so what a request makes is said to have reached it no later than anything it read before and holds still, as

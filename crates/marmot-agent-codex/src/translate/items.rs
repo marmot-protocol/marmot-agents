@@ -1,10 +1,11 @@
-use super::{Translator, native, native_text, notice, show};
+use super::Translator;
 use crate::messages::{ChangeKind as NativeChange, ItemNote, PlanUpdated};
+use marmot_agent_driver::show;
 use marmot_agent_events::body::{
     AnswerVia, Asked, Change, ChangeKind, Message, Notice, NoticeKind, Offered, Phase, Plan,
     PlanEntry, PlanEntryState, Question, Reasoning, Tool, ToolKind,
 };
-use marmot_agent_events::{AgentEvent, Body, State};
+use marmot_agent_events::{AgentEvent, Body, Native, State};
 use serde_json::{Value, json};
 
 impl Translator {
@@ -19,7 +20,7 @@ impl Translator {
         let started = method == "item/started";
         let kind = it.kind.as_deref();
         let native_kind = format!("{method} [{}]", show(kind));
-        let native = || Some(native_text(&native_kind, params));
+        let native = || Native::new(&native_kind, params);
         let iid = show(it.id.as_deref());
         let finished = |status: Option<&str>| match status {
             Some("failed") => State::Failed,
@@ -120,7 +121,7 @@ impl Translator {
                 } else {
                     ToolKind::Command
                 };
-                let mut tool = tool(tool_kind, "shell");
+                let mut tool = Tool::new(tool_kind, "shell");
                 tool.command = it.command.clone();
                 tool.cwd = it.cwd.clone();
                 if !started {
@@ -160,7 +161,7 @@ impl Translator {
                     State::Declined => "Edit not allowed",
                     _ => "Edited files",
                 };
-                let mut tool = tool(ToolKind::Edit, "apply_patch");
+                let mut tool = Tool::new(ToolKind::Edit, "apply_patch");
                 tool.changes = changes;
                 self.emit(out, &iid, Body::Tool(tool), state, title, &text, native());
             }
@@ -177,7 +178,7 @@ impl Translator {
                     show(it.server.as_deref()),
                     show(it.tool.as_deref())
                 );
-                let mut tool = tool(ToolKind::Mcp, &name);
+                let mut tool = Tool::new(ToolKind::Mcp, &name);
                 tool.input = it.arguments.filter(|v| !v.is_null());
                 if !started {
                     // The result as the text it arrived as.
@@ -213,7 +214,7 @@ impl Translator {
                     Some(namespace) => format!("{namespace}.{}", show(it.tool.as_deref())),
                     None => show(it.tool.as_deref()).to_string(),
                 };
-                let mut tool = tool(ToolKind::Other, &name);
+                let mut tool = Tool::new(ToolKind::Other, &name);
                 tool.input = it.arguments.filter(|v| !v.is_null());
                 if !started {
                     let said = (it.content_items.iter().flatten())
@@ -236,7 +237,7 @@ impl Translator {
             }
             Some("webSearch") => {
                 let state = running_or(State::Done);
-                let mut tool = tool(ToolKind::Search, "web_search");
+                let mut tool = Tool::new(ToolKind::Search, "web_search");
                 tool.query = it.query.clone();
                 let title = if started {
                     "Searching the web"
@@ -262,22 +263,20 @@ impl Translator {
                 let seconds = (it.duration_ms.unwrap_or(0) as f64 / 1000.0).round_ties_even();
                 let text = format!("Waiting up to {seconds} seconds");
                 let body = Body::Notice(Notice {
-                    kind: NoticeKind::Waiting,
                     duration_ms: it.duration_ms,
-                    reason: None,
-                    liveness: None,
+                    ..Notice::new(NoticeKind::Waiting)
                 });
                 self.emit(out, &iid, body, state, "Waiting", &text, native());
             }
             Some("contextCompaction") => {
                 let state = running_or(State::Done);
-                let body = Body::Notice(notice(NoticeKind::Compaction));
+                let body = Body::Notice(Notice::new(NoticeKind::Compaction));
                 let title = "Compacting the conversation";
                 self.emit(out, &iid, body, state, title, "", native());
             }
             Some("imageView") => {
                 let state = running_or(State::Done);
-                let mut tool = tool(ToolKind::Read, "view_image");
+                let mut tool = Tool::new(ToolKind::Read, "view_image");
                 tool.path = it.path.clone();
                 let text = it.path.unwrap_or_default();
                 let title = "Viewing an image";
@@ -297,7 +296,7 @@ impl Translator {
                 };
                 let state = running_or(State::Done);
                 let title = if started { doing } else { done };
-                let tool = tool(ToolKind::Subagent, "subAgentActivity");
+                let tool = Tool::new(ToolKind::Subagent, "subAgentActivity");
                 let text = it.agent_path.unwrap_or_default();
                 let body = Body::Tool(tool);
                 self.emit_owned(out, in_turn, &iid, body, state, title, &text, native());
@@ -316,7 +315,7 @@ impl Translator {
                         _ => State::Done,
                     }
                 };
-                let mut tool = tool(kind, &name);
+                let mut tool = Tool::new(kind, &name);
                 if let Some(prompt) = it.prompt.clone().filter(|p| !p.is_empty()) {
                     tool.input = Some(json!({"prompt": prompt}));
                 }
@@ -381,7 +380,7 @@ impl Translator {
             text: p.explanation,
             entries,
         });
-        let native = native(method, params);
+        let native = Native::new(method, params);
         self.emit(out, &item, body, state, "Plan", &text, native);
     }
 }
@@ -443,22 +442,5 @@ fn collab_tool(name: &str) -> (ToolKind, &'static str, &'static str) {
             "Using a subagent tool",
             "Used a subagent tool",
         ),
-    }
-}
-
-fn tool(kind: ToolKind, name: &str) -> Tool {
-    Tool {
-        kind,
-        name: name.to_string(),
-        command: None,
-        cwd: None,
-        exit_code: None,
-        duration_ms: None,
-        output: None,
-        changes: Vec::new(),
-        query: None,
-        path: None,
-        input: None,
-        error: None,
     }
 }

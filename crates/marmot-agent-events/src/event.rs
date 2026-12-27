@@ -152,6 +152,24 @@ pub struct Header {
     pub text: String,
 }
 
+impl Header {
+    /// The parts that say what an item is and where it stands. It names no session, turn or
+    /// subagent, and has no number yet (`seq` is 0): whoever makes the event adds those.
+    pub fn new(harness: &str, item: &str, state: State, title: &str, text: &str) -> Self {
+        Self {
+            harness: harness.into(),
+            session: None,
+            turn: None,
+            subagent: None,
+            item: item.into(),
+            seq: 0,
+            state,
+            title: title.into(),
+            text: text.into(),
+        }
+    }
+}
+
 /// An event would have carried a native message that could repeat the answer to a secret
 /// question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +219,17 @@ pub struct Native {
     pub kind: String,
     /// The message itself.
     pub payload: Box<RawValue>,
+}
+
+impl Native {
+    /// The harness's own message as it arrived. None for a text that is not JSON, which a driver
+    /// that has read the message never holds.
+    pub fn new(kind: &str, message: &str) -> Option<Self> {
+        Some(Self {
+            kind: kind.into(),
+            payload: RawValue::from_string(message.into()).ok()?,
+        })
+    }
 }
 
 impl PartialEq for Native {

@@ -15,7 +15,7 @@
 //! reports, normally the person's, by the session and that message's timestamp, so a resumed
 //! session never reuses the id of a turn from before Pi restarted.
 
-use marmot_agent_driver::{Answer, Given, Reason, Refusal};
+use marmot_agent_driver::{Answer, Given, Items, Reason, Refusal, show, tool_title};
 use marmot_agent_events::body::{
     Action, AnswerVia, Answered, Asked, Change, ChangeKind, Command, Error, Message, Notice,
     NoticeKind, Offered, Question, Reasoning, Session, Setting, StartedBy, Tool, ToolKind, Turn,
@@ -23,7 +23,6 @@ use marmot_agent_events::body::{
 };
 use marmot_agent_events::{AgentEvent, Body, Header, Native, State};
 use serde_json::Value;
-use serde_json::value::RawValue;
 use std::collections::HashMap;
 
 /// Which way a record went.
@@ -72,14 +71,9 @@ struct Dialog {
 /// Turns the records of one Pi, serving one chat, into agent events.
 #[derive(Default)]
 pub struct Translator {
-    /// Every event made so far.
-    made: u64,
-    /// Events made in each session, for each event's `seq`.
-    seq: HashMap<Option<String>, u64>,
+    items: Items,
     session: Option<String>,
     turn: Option<String>,
-    /// Items not yet finished, in the order they started, with their last event.
-    open: Vec<(String, AgentEvent)>,
     /// Each session item's body as it was last sent.
     sessions: HashMap<String, Value>,
     /// Pi's version, which the driver asks `pi --version` for, since RPC does not say it.
@@ -175,7 +169,7 @@ impl Translator {
         self.close_open_items(&mut out);
         if let Some(turn) = self.turn.clone() {
             let item = format!("turn:{turn}");
-            if let Some(prev) = self.open_event(&item) {
+            if let Some(prev) = self.items.open_event(&item) {
                 let text = "The harness stopped before the turn finished.";
                 self.emit(
                     &mut out,
@@ -192,7 +186,6 @@ impl Translator {
         self.starting = false;
         self.prompted = false;
         self.aborting = false;
-        self.dialogs.clear();
         out
     }
 
@@ -213,7 +206,7 @@ impl Translator {
         let kind = format!("response to {command}");
         if m["success"].as_bool() != Some(true) {
             let compacted =
-                self.compactions > 0 && self.open_event(&self.compaction_item()).is_none();
+                self.compactions > 0 && self.items.open_event(&self.compaction_item()).is_none();
             if command == "compact" && compacted {
                 return; // the compaction notice already says why
             }
@@ -231,7 +224,7 @@ impl Translator {
                 State::Failed,
                 "Pi refused a request",
                 text,
-                native(&kind, record),
+                Native::new(&kind, record),
             );
             return;
         }
@@ -241,7 +234,7 @@ impl Translator {
                 if let Some(old) = self.session.clone()
                     && sid.as_deref() != Some(old.as_str())
                 {
-                    self.end_session(&old, out);
+                    self.items.end_session(out, &old);
                     self.ready = false;
                 }
                 self.session = sid;
@@ -291,13 +284,13 @@ impl Translator {
                     State::Failed,
                     "Pi refused a request",
                     text,
-                    native(&kind, record),
+                    Native::new(&kind, record),
                 );
                 return;
             }
             "new_session" => {
                 if let Some(old) = self.session.take() {
-                    self.end_session(&old, out);
+                    self.items.end_session(out, &old);
                     self.ready = false;
                 }
                 return;
@@ -331,7 +324,7 @@ impl Translator {
     /// carries none.
     pub fn stopped_before_acting(&mut self) -> AgentEvent {
         let mut out = Vec::new();
-        let item = format!("stopped:{}", self.made + 1);
+        let item = format!("stopped:{}", self.items.made() + 1);
         let text = "Pi stopped before it carried out a request.";
         let body = Body::Error(Error::default());
         self.emit(
@@ -358,8 +351,8 @@ impl Translator {
         let session = Session {
             harness_version: self.version.clone().unwrap_or_default(),
             settings: vec![
-                setting("model", "Model", self.model.clone(), self.models.clone()),
-                setting(
+                Setting::new("model", "Model", self.model.clone(), self.models.clone()),
+                Setting::new(
                     "thinking",
                     "Thinking",
                     self.thinking.clone(),
@@ -393,23 +386,8 @@ impl Translator {
             State::Running,
             "Session",
             &text,
-            native(kind, record),
+            Native::new(kind, record),
         );
-        self.turn = turn;
-    }
-
-    /// Nothing Pi sends says a session is over. The driver ends the item itself, when the chat's
-    /// session is replaced.
-    fn end_session(&mut self, sid: &str, out: &mut Vec<AgentEvent>) {
-        let item = format!("session:{sid}");
-        let Some(prev) = self.open_event(&item) else {
-            return;
-        };
-        let turn = self.turn.take();
-        let session = self.session.replace(sid.to_string());
-        let (body, text) = (prev.body().clone(), prev.header().text.clone());
-        self.emit(out, &item, body, State::Done, "Session ended", &text, None);
-        self.session = session;
         self.turn = turn;
     }
 
@@ -440,7 +418,7 @@ impl Translator {
                 let turn = self.turn.clone().unwrap_or_default();
                 let item = format!("retry:{turn}:{}", m["attempt"]);
                 let text = m["errorMessage"].as_str().unwrap_or_default();
-                let body = Body::Notice(notice(NoticeKind::Retry));
+                let body = Body::Notice(Notice::new(NoticeKind::Retry));
                 self.emit(
                     out,
                     &item,
@@ -448,13 +426,13 @@ impl Translator {
                     State::Done,
                     "Retrying",
                     text,
-                    native(t, record),
+                    Native::new(t, record),
                 );
             }
             "compaction_start" => {
                 self.compactions += 1;
                 let item = self.compaction_item();
-                let body = Body::Notice(notice(NoticeKind::Compaction));
+                let body = Body::Notice(Notice::new(NoticeKind::Compaction));
                 let title = "Compacting the conversation";
                 self.emit(
                     out,
@@ -463,7 +441,7 @@ impl Translator {
                     State::Running,
                     title,
                     "",
-                    native(t, record),
+                    Native::new(t, record),
                 );
             }
             "compaction_end" => {
@@ -476,7 +454,7 @@ impl Translator {
                 } else {
                     (State::Done, "Conversation compacted")
                 };
-                let body = Body::Notice(notice(NoticeKind::Compaction));
+                let body = Body::Notice(Notice::new(NoticeKind::Compaction));
                 self.emit(
                     out,
                     &item,
@@ -484,7 +462,7 @@ impl Translator {
                     state,
                     title,
                     error.unwrap_or_default(),
-                    native(t, record),
+                    Native::new(t, record),
                 );
             }
             // The session was named, or its name cleared, with no `name`.
@@ -498,7 +476,7 @@ impl Translator {
             }
             "extension_ui_request" => self.extension_ui(m, record, out),
             "extension_error" => {
-                let item = format!("extension-error:{}", self.made + 1);
+                let item = format!("extension-error:{}", self.items.made() + 1);
                 let body = Body::Error(Error {
                     request: m["event"].as_str().map(String::from),
                     ..Error::default()
@@ -511,7 +489,7 @@ impl Translator {
                     State::Failed,
                     "An extension failed",
                     text,
-                    native(t, record),
+                    Native::new(t, record),
                 );
             }
             other => self.unknown.push(other.to_string()),
@@ -537,7 +515,7 @@ impl Translator {
     ) {
         self.starting = false;
         let stamp = match timestamp {
-            Value::Null => format!("seq{}", self.made + 1),
+            Value::Null => format!("seq{}", self.items.made() + 1),
             stamp => text_of(stamp),
         };
         self.turn = Some(format!("{}:{stamp}", show(self.session.as_deref())));
@@ -563,7 +541,7 @@ impl Translator {
             State::Running,
             "Working",
             "",
-            native(kind, record),
+            Native::new(kind, record),
         );
     }
 
@@ -609,7 +587,7 @@ impl Translator {
             state,
             title,
             &text,
-            native("agent_settled", record),
+            Native::new("agent_settled", record),
         );
         self.turn = None;
         self.aborting = false;
@@ -650,7 +628,7 @@ impl Translator {
                             State::Done,
                             "Message",
                             text,
-                            native("message_end", record),
+                            Native::new("message_end", record),
                         );
                     }
                 }
@@ -665,7 +643,7 @@ impl Translator {
                             State::Done,
                             "Thinking",
                             text,
-                            native("message_end", record),
+                            Native::new("message_end", record),
                         );
                     }
                 }
@@ -688,7 +666,7 @@ impl Translator {
             "grep" | "find" | "ls" => ToolKind::Search,
             _ => ToolKind::Other,
         };
-        let mut body = tool(kind, name);
+        let mut body = Tool::new(kind, name);
         match kind {
             ToolKind::Command => body.command = given(&args["command"]),
             ToolKind::Edit | ToolKind::Read => body.path = given(&args["path"]),
@@ -708,13 +686,13 @@ impl Translator {
             State::Running,
             &title,
             &text,
-            native("tool_execution_start", record),
+            Native::new("tool_execution_start", record),
         );
     }
 
     fn tool_end(&mut self, m: &Value, record: &str, out: &mut Vec<AgentEvent>) {
         let item = m["toolCallId"].as_str().unwrap_or_default().to_string();
-        let Some(prev) = self.open_event(&item) else {
+        let Some(prev) = self.items.open_event(&item) else {
             return; // a tool that never started
         };
         let Body::Tool(mut body) = prev.body().clone() else {
@@ -768,7 +746,7 @@ impl Translator {
             state,
             &title,
             &text,
-            native("tool_execution_end", record),
+            Native::new("tool_execution_end", record),
         );
     }
 
@@ -790,7 +768,7 @@ impl Translator {
                 NoticeKind::Warning
             };
             let text = m["message"].as_str().unwrap_or_default();
-            let body = Body::Notice(notice(about));
+            let body = Body::Notice(Notice::new(about));
             self.emit(
                 out,
                 &format!("notify:{id}"),
@@ -798,7 +776,7 @@ impl Translator {
                 State::Done,
                 "Notice",
                 text,
-                native(&kind, record),
+                Native::new(&kind, record),
             );
             return;
         }
@@ -854,14 +832,15 @@ impl Translator {
             State::Waiting,
             "Question",
             &text,
-            native(&kind, record),
+            Native::new(&kind, record),
         );
     }
 
     fn answered(&mut self, m: &Value, record: &str, out: &mut Vec<AgentEvent>) {
         let id = m["id"].as_str().unwrap_or_default();
         let item = format!("question:{id}");
-        let (Some(dialog), Some(prev)) = (self.dialogs.remove(id), self.open_event(&item)) else {
+        let (Some(dialog), Some(prev)) = (self.dialogs.remove(id), self.items.open_event(&item))
+        else {
             return;
         };
         let Body::Question(question) = prev.body().clone() else {
@@ -880,7 +859,7 @@ impl Translator {
                 State::Cancelled,
                 &title,
                 "Not answered",
-                native(kind, record),
+                Native::new(kind, record),
             );
             return;
         }
@@ -917,49 +896,18 @@ impl Translator {
             State::Done,
             &title,
             "Answered",
-            native(kind, record),
+            Native::new(kind, record),
         );
     }
 
     // -- events
 
+    /// The run ended, or Pi did. Pi resolves a dialog itself when its run ends (an abort, or the
+    /// dialog's timeout) and drops a reply that comes later, so a question closed here takes no
+    /// answer.
     fn close_open_items(&mut self, out: &mut Vec<AgentEvent>) {
-        let open: Vec<(String, AgentEvent)> = self.open.clone();
-        for (item, prev) in open {
-            if matches!(
-                prev.body(),
-                Body::Turn(_) | Body::Task(_) | Body::Session(_)
-            ) {
-                continue; // sessions outlive the turn; the turn closes itself
-            }
-            // Pi resolves a dialog itself when its run ends (an abort, or the dialog's timeout)
-            // and drops a reply that comes later, so a question closed here takes no answer.
-            if let Some(id) = item.strip_prefix("question:") {
-                self.dialogs.remove(id);
-            }
-            let header = prev.header();
-            let (title, text) = (header.title.clone(), header.text.clone());
-            let owner = (
-                header.session.as_ref().map(|s| s.as_str().to_string()),
-                header.turn.as_ref().map(|t| t.as_str().to_string()),
-            );
-            self.emit_owned(
-                out,
-                owner,
-                &item,
-                prev.body().clone(),
-                State::Cancelled,
-                &title,
-                &text,
-                None,
-            );
-        }
-    }
-
-    fn open_event(&self, item: &str) -> Option<AgentEvent> {
-        (self.open.iter())
-            .find(|(open, _)| open == item)
-            .map(|(_, ev)| ev.clone())
+        self.dialogs.clear();
+        self.items.close_open_items(out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -973,52 +921,12 @@ impl Translator {
         text: &str,
         native: Option<Native>,
     ) {
-        let owner = (self.session.clone(), self.turn.clone());
-        self.emit_owned(out, owner, item, body, state, title, text, native);
-    }
-
-    /// An event for an item that belongs to `owner`, a session and a turn, which need not be the
-    /// current ones: an item the driver closes keeps the session and turn it was in.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_owned(
-        &mut self,
-        out: &mut Vec<AgentEvent>,
-        (session, turn): (Option<String>, Option<String>),
-        item: &str,
-        body: Body,
-        state: State,
-        title: &str,
-        text: &str,
-        native: Option<Native>,
-    ) {
-        self.made += 1;
-        let seq = self.seq.entry(session.clone()).or_default();
-        *seq += 1;
         let header = Header {
-            harness: "pi".into(),
-            session: session.map(Into::into),
-            turn: turn.map(Into::into),
-            subagent: None,
-            item: item.into(),
-            seq: *seq,
-            state,
-            title: title.into(),
-            text: text.into(),
+            session: self.session.as_deref().map(Into::into),
+            turn: self.turn.as_deref().map(Into::into),
+            ..Header::new("pi", item, state, title, text)
         };
-        // No question Pi asks is secret, so every event can carry its native message.
-        let Ok(event) = AgentEvent::new(header, body, native) else {
-            return;
-        };
-        let waiting = matches!(state, State::Running | State::Waiting);
-        match self.open.iter().position(|(open, _)| open == item) {
-            Some(at) if waiting => self.open[at].1 = event.clone(),
-            Some(at) => {
-                self.open.remove(at);
-            }
-            None if waiting => self.open.push((item.to_string(), event.clone())),
-            None => {}
-        }
-        out.push(event);
+        self.items.emit(out, header, body, native);
     }
 }
 
@@ -1073,14 +981,6 @@ impl Translator {
     }
 }
 
-fn native(kind: &str, record: &str) -> Option<Native> {
-    let payload = RawValue::from_string(record.to_string()).ok()?;
-    Some(Native {
-        kind: kind.to_string(),
-        payload,
-    })
-}
-
 /// A model as a setting's value: its provider and its id.
 fn model_name(model: &Value) -> String {
     format!("{}/{}", text_of(&model["provider"]), text_of(&model["id"]))
@@ -1098,75 +998,4 @@ fn text_of(value: &Value) -> String {
 /// A string that is there and not empty.
 fn given(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(String::from)
-}
-
-fn show(value: Option<&str>) -> String {
-    value.unwrap_or("None").to_string()
-}
-
-fn tool(kind: ToolKind, name: &str) -> Tool {
-    Tool {
-        kind,
-        name: name.to_string(),
-        command: None,
-        cwd: None,
-        exit_code: None,
-        duration_ms: None,
-        output: None,
-        changes: Vec::new(),
-        query: None,
-        path: None,
-        input: None,
-        error: None,
-    }
-}
-
-fn notice(kind: NoticeKind) -> Notice {
-    Notice {
-        kind,
-        duration_ms: None,
-        reason: None,
-        liveness: None,
-    }
-}
-
-fn setting(id: &str, label: &str, value: Option<String>, options: Option<Vec<String>>) -> Setting {
-    Setting {
-        id: id.to_string(),
-        label: label.to_string(),
-        value,
-        options,
-        option_labels: std::collections::BTreeMap::new(),
-        approve: false,
-        owner_only: false,
-    }
-}
-
-/// What a tool item's title says, by its kind and its state.
-fn tool_title(kind: ToolKind, state: State) -> String {
-    let (running, done) = match kind {
-        ToolKind::Command => ("Running a command", "Ran a command"),
-        ToolKind::Edit => ("Editing a file", "Edited a file"),
-        ToolKind::Read => ("Reading a file", "Read a file"),
-        ToolKind::Search => ("Searching", "Searched"),
-        ToolKind::Fetch => ("Fetching", "Fetched"),
-        ToolKind::Mcp | ToolKind::Other => ("Using a tool", "Used a tool"),
-        ToolKind::Subagent => ("Starting a subagent", "Started a subagent"),
-    };
-    match state {
-        State::Running => running.to_string(),
-        State::Done => done.to_string(),
-        other => format!("{running}: {}", state_word(other)),
-    }
-}
-
-fn state_word(state: State) -> &'static str {
-    match state {
-        State::Running => "running",
-        State::Waiting => "waiting",
-        State::Done => "done",
-        State::Failed => "failed",
-        State::Declined => "declined",
-        State::Cancelled => "cancelled",
-    }
 }

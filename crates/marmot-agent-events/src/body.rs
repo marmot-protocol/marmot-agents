@@ -179,6 +179,26 @@ pub struct Tool {
     pub error: Option<String>,
 }
 
+impl Tool {
+    /// A tool of which only the kind and the name are known.
+    pub fn new(kind: ToolKind, name: &str) -> Self {
+        Self {
+            kind,
+            name: name.into(),
+            command: None,
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+            output: None,
+            changes: Vec::new(),
+            query: None,
+            path: None,
+            input: None,
+            error: None,
+        }
+    }
+}
+
 /// The sort of tool. A harness that gives only a tool name leaves the driver to decide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -567,6 +587,18 @@ pub struct Notice {
     pub liveness: Option<Liveness>,
 }
 
+impl Notice {
+    /// A notice that says no more than what it is about.
+    pub fn new(kind: NoticeKind) -> Self {
+        Self {
+            kind,
+            duration_ms: None,
+            reason: None,
+            liveness: None,
+        }
+    }
+}
+
 /// What a notice is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -808,6 +840,19 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// A setting that needs no right to approve, and whose options show as they are written.
+    pub fn new(id: &str, label: &str, value: Option<String>, options: Option<Vec<String>>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            value,
+            options,
+            option_labels: BTreeMap::new(),
+            approve: false,
+            owner_only: false,
+        }
+    }
+
     /// Human-readable display text for the current `value`, using `option_labels` when present
     /// and falling back to the raw `value`.
     pub fn display_value(&self) -> Option<&str> {

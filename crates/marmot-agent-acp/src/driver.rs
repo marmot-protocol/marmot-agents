@@ -1048,30 +1048,6 @@ fn unclaimed(message: &Value) -> Option<Value> {
     Some(reply)
 }
 
-/// What the agent reads for a chat message, as Codex does (D-062): in a group the sender's name,
-/// a reply's quote first, and a slash command exactly as typed. ACP has one user per session.
-fn text(prompt: &Prompt) -> String {
-    if prompt.text.starts_with('/') {
-        return prompt.text.clone();
-    }
-    let mut text = String::new();
-    if let Some(quoted) = &prompt.reply_to {
-        let said = format!("{}: {}", quoted.author.name, quoted.text);
-        for line in said.lines() {
-            text.push_str("> ");
-            text.push_str(line);
-            text.push('\n');
-        }
-        text.push('\n');
-    }
-    if prompt.chat.group {
-        text.push_str(&prompt.sender.name);
-        text.push_str(": ");
-    }
-    text.push_str(&prompt.text);
-    text
-}
-
 // -- the core's requests
 
 impl Acp {
@@ -1555,7 +1531,9 @@ async fn prompt_blocks(
     prompt: &Prompt,
     prompt_image: bool,
 ) -> Result<Vec<acp::ContentBlock>, Refusal> {
-    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text(prompt)))];
+    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(
+        prompt.words(),
+    ))];
     for attachment in &prompt.attachments {
         if !attachment.path.is_absolute() {
             return Err(Refusal::new(Reason::Invalid));

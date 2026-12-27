@@ -248,7 +248,7 @@ pub(crate) fn request(id: i64, method: &str, params: Value) -> String {
 /// file notes go in a separate text item.
 pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
     let slash = prompt.text.starts_with('/');
-    let mut body = text(prompt);
+    let mut body = prompt.words();
     let mut slash_notes = String::new();
     let mut images = Vec::new();
     for attachment in &prompt.attachments {
@@ -328,29 +328,4 @@ fn sanitize_attachment_name(raw: &str, path: &std::path::Path) -> String {
         .map(|n| collapse_newlines(&n.to_string_lossy()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "file".into())
-}
-
-/// What Codex reads for a message. Codex has one user per thread, so in a group the text names
-/// who wrote it, and a reply quotes the message it answers (D-062). A slash command goes exactly
-/// as typed (D-031).
-fn text(prompt: &Prompt) -> String {
-    if prompt.text.starts_with('/') {
-        return prompt.text.clone();
-    }
-    let mut text = String::new();
-    if let Some(quoted) = &prompt.reply_to {
-        let said = format!("{}: {}", quoted.author.name, quoted.text);
-        for line in said.lines() {
-            text.push_str("> ");
-            text.push_str(line);
-            text.push('\n');
-        }
-        text.push('\n');
-    }
-    if prompt.chat.group {
-        text.push_str(&prompt.sender.name);
-        text.push_str(": ");
-    }
-    text.push_str(&prompt.text);
-    text
 }

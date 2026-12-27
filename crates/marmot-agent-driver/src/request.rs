@@ -110,6 +110,33 @@ pub struct Prompt {
     pub owners_chat: bool,
 }
 
+impl Prompt {
+    /// What the model reads for the message. A harness has one user for each session, so in a group
+    /// the words name who wrote them, and a reply quotes the message it answers (D-062). A slash
+    /// command goes exactly as typed (D-031).
+    pub fn words(&self) -> String {
+        if self.text.starts_with('/') {
+            return self.text.clone();
+        }
+        let mut words = String::new();
+        if let Some(quoted) = &self.reply_to {
+            let said = format!("{}: {}", quoted.author.name, quoted.text);
+            for line in said.lines() {
+                words.push_str("> ");
+                words.push_str(line);
+                words.push('\n');
+            }
+            words.push('\n');
+        }
+        if self.chat.group {
+            words.push_str(&self.sender.name);
+            words.push_str(": ");
+        }
+        words.push_str(&self.text);
+        words
+    }
+}
+
 /// The message a prompt replies to. The text is quoted because some harnesses cannot look a
 /// message up by its id.
 #[derive(Clone, PartialEq, Eq)]
@@ -387,4 +414,52 @@ pub enum Reason {
     /// The core does not allow it: a file outside the folders the settings allow (D-090). Only
     /// the core gives this reason; a driver refuses with the others.
     NotAllowed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(name: &str) -> Person {
+        Person {
+            id: "u-1".into(),
+            name: name.into(),
+        }
+    }
+
+    // A harness has one user for each session. So in a group the model must read who wrote, and in
+    // a reply what is answered, line by line (D-062). A slash command works only as it was typed:
+    // nothing goes before it, in a group or a reply either (D-031).
+    #[test]
+    fn a_prompts_words_name_its_sender_in_a_group_and_quote_what_it_answers() {
+        let mut prompt = Prompt {
+            message: "m-1".into(),
+            text: "yes, that one".into(),
+            chat: Chat {
+                id: "c-1".into(),
+                group: false,
+                name: None,
+                folder: None,
+            },
+            sender: person("Alice"),
+            reply_to: None,
+            attachments: Vec::new(),
+            session: None,
+            owners_chat: false,
+        };
+        assert_eq!(prompt.words(), "yes, that one");
+        prompt.chat.group = true;
+        assert_eq!(prompt.words(), "Alice: yes, that one");
+        prompt.reply_to = Some(Quoted {
+            message: "m-0".into(),
+            text: "Which file?\nThe first or the second?".into(),
+            author: person("Bob"),
+        });
+        assert_eq!(
+            prompt.words(),
+            "> Bob: Which file?\n> The first or the second?\n\nAlice: yes, that one"
+        );
+        prompt.text = "/compact".into();
+        assert_eq!(prompt.words(), "/compact");
+    }
 }
