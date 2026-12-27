@@ -41,7 +41,7 @@ import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.
 import { fitEvent } from "./fit.ts";
 import { redactor, secretsFrom } from "./redact.ts";
 import { type Chats, SCOPED_TOOLS, scoped } from "./scope.ts";
-import { CoreConnection, MAX_MESSAGE, notificationSize, type Hello } from "./socket.ts";
+import { CoreConnection, HelloRefused, MAX_MESSAGE, notificationSize, type Hello } from "./socket.ts";
 import { chatOf } from "./translate.ts";
 
 const ID = "marmot";
@@ -215,7 +215,30 @@ function port(gw: Gateway): Port {
   };
 }
 
-/** Connects to the core, serves it until the socket closes, and gives back whether to try again. */
+/**
+ * Why the plugin could not connect, by kind only (D-071): an error's own words may name a path. In a container `run.sh`
+ * passes on only letters, digits, spaces and `._:/-` of it.
+ */
+function why(error: unknown): string {
+  const { code, syscall, name, message } = object(error);
+  if (error instanceof HelloRefused) {
+    if (code === -32001) return "it speaks another protocol version";
+    if (code === -32002) return "it refused the token";
+    return typeof code === "number" ? `it refused the hello: ${code}` : String(message);
+  }
+  if (typeof code !== "string") return String(name);
+  return syscall === "connect" ? `its socket could not be opened: ${code}` : `its token could not be read: ${code}`;
+}
+
+/**
+ * How long the plugin waits after this many tries in a row that failed, in ms. For two minutes it is two seconds, so the
+ * agent is back as soon as the core is after an upgrade. Then each wait is twice the last, up to half a minute.
+ */
+function waitAfter(failed: number): number {
+  return Math.min(2_000 * 2 ** Math.max(0, failed - 60), 30_000);
+}
+
+/** Connects to the core and serves it until the socket closes. Throws if it cannot connect. */
 async function connectOnce(gw: Gateway, home: string, generations: [string, number][]): Promise<void> {
   const token = readFileSync(join(home, "connector.token"), "utf8").trim();
   const core = await CoreConnection.open(join(home, "socket", "marmot-agent.sock"));
@@ -256,6 +279,8 @@ async function connectOnce(gw: Gateway, home: string, generations: [string, numb
   };
   const stop = () => core.close();
   gw.abortSignal.addEventListener("abort", stop, { once: true });
+  // OpenClaw may have stopped the account while the socket was being opened.
+  if (gw.abortSignal.aborted) stop();
   try {
     await core.hello(hello, (method, params) => connector.serve(method, params));
     current = connector;
@@ -284,17 +309,31 @@ async function startAccount(ctx: Json): Promise<void> {
   if (!home) throw new Error("marmot: set MARMOT_AGENT_HOME, or channels.marmot.home, to the agent's home");
   // OpenClaw keeps a channel account alive for as long as this promise is pending. The plugin connects,
   // and connects again whenever the core goes, until OpenClaw stops the account.
+  let failed = 0;
+  /** Why the last try failed, which the log then says already. */
+  let said = "";
   while (!gw.abortSignal.aborted) {
     try {
       await connectOnce(gw, home, loadGenerations());
       say("the core closed the socket");
-    } catch {
-      say("the core could not be reached");
+      failed = 0;
+      said = "";
+    } catch (error) {
+      failed += 1;
+      const kind = why(error);
+      // OpenClaw's stop while the plugin connects is no failure.
+      if (kind !== said && !gw.abortSignal.aborted) say(`could not connect to the core (${kind})`);
+      said = kind;
     }
     if (gw.abortSignal.aborted) break;
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, 2000);
-      gw.abortSignal.addEventListener("abort", () => (clearTimeout(timer), resolve(undefined)), { once: true });
+    await new Promise<void>((resolve) => {
+      const over = () => {
+        clearTimeout(timer);
+        gw.abortSignal.removeEventListener("abort", over);
+        resolve();
+      };
+      const timer = setTimeout(over, waitAfter(failed));
+      gw.abortSignal.addEventListener("abort", over);
     });
   }
 }

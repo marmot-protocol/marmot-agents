@@ -982,6 +982,10 @@ the translator reads in use what it was tested on:
   started through that connection, starts none for a message still on its way, and waits for every run to
   end before it connects again, however long that takes, so an old run never shares a session with a new
   one. Until then the core cannot reach the agent.
+- **While it cannot connect, the plugin's log says why**, by kind only: the system's error code for the socket or the
+  token, or how the core refused its hello. It says so once, and again only when the reason changes. For two minutes it
+  tries every 2 seconds, so the agent is back as soon as the core is after an upgrade. After that it tries less and less
+  often, up to 30 seconds apart.
 - **The session item lists OpenClaw's commands and the models** the agent may use, asked for through the
   plugin SDK when a chat first reaches OpenClaw, as the recorder asks for them. Each model has thinking levels of its
   own, so the plugin asks for the commands again, with their values for the model in use: after each command, with the

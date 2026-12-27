@@ -1670,6 +1670,83 @@ test("a send from another chat's session is refused, and the agent's tool call s
   assert.deepEqual(shown(events, "c-2"), []);
 });
 
+/** How many characters of text can be reached from here, through every map, set, list and object. */
+function held(root: unknown): number {
+  const seen = new Set<unknown>();
+  const left = [root];
+  let size = 0;
+  while (left.length > 0) {
+    const value = left.pop();
+    if (typeof value === "string") size += value.length;
+    if (typeof value !== "object" || value === null || seen.has(value)) continue;
+    seen.add(value);
+    if (value instanceof Map) left.push(...value.keys(), ...value.values());
+    else if (value instanceof Set) left.push(...value);
+    else left.push(...Object.values(value));
+  }
+  return size;
+}
+
+/** A command, as OpenClaw reports one from its start to its end. */
+function command(run: FakeRun, toolCallId: string, text: string, status: string, output: string): void {
+  const call = { toolCallId, name: "exec" };
+  run.on("onItemEvent", { ...call, phase: "start", status: "running", commandBearing: true });
+  run.on("onToolStart", { ...call, phase: "start", args: { command: text } });
+  run.on("onItemEvent", { ...call, phase: "end", status });
+  run.on("onCommandOutput", { ...call, phase: "end", itemId: `command:${toolCallId}`, status, output });
+}
+
+test("the plugin lets go of a tool call once it is over, and of a failed command once its turn is", async () => {
+  const { openclaw, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  const much = "x".repeat(10_000);
+  const calls: Record<string, (id: string) => unknown> = {
+    command: (id) => command(run, id, much, "completed", much),
+    denied: (id) => {
+      command(run, id, much, "failed", much);
+      run.on("onApprovalEvent", { toolCallId: id, phase: "resolved", status: "denied" });
+    },
+    file: (id) => {
+      const call = { toolCallId: id, name: "write" };
+      run.on("onToolStart", { ...call, phase: "start", args: { path: "a.txt", content: much } });
+      run.on("onItemEvent", { ...call, phase: "end", status: "completed" });
+      run.deliver({ text: much }, { kind: "tool" });
+    },
+    message: async (id) => {
+      const call = { toolCallId: id, name: "message" };
+      run.on("onToolStart", { ...call, phase: "start", args: { action: "send", message: much } });
+      await say(connector, "c-1", KEY, much);
+      run.on("onItemEvent", { ...call, phase: "end", status: "completed" });
+    },
+    failed: (id) => command(run, id, much, "failed", much),
+  };
+  /** How many texts as long as `much` the plugin still holds after 50 calls of each kind. */
+  const kept: Record<string, number> = {};
+  for (const [kind, call] of Object.entries(calls)) {
+    const before = held(connector);
+    for (let n = 0; n < 50; n += 1) await call(`${kind}-${n}`);
+    // The denial of a command that failed may still come, until the turn is over.
+    if (kind === "failed") run.on("onAgentRunTerminalOutcome", "completed");
+    kept[kind] = Math.max(0, Math.floor((held(connector) - before) / much.length));
+  }
+  assert.deepEqual(kept, { command: 0, denied: 0, file: 0, message: 0, failed: 0 });
+});
+
+test("a command that failed shows as declined once OpenClaw says that it was denied, also after other calls", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "hello"));
+  const run = openclaw.last();
+  run.start("r-1");
+  for (const id of ["t-1", "t-2", "t-3"]) command(run, id, `touch ${id}`, "failed", `Not allowed: ${id}`);
+  for (const toolCallId of ["t-1", "t-2"]) run.on("onApprovalEvent", { toolCallId, phase: "resolved", status: "denied" });
+  assert.deepEqual(
+    events.filter((e) => e.state === "declined").map((e) => [e.item, e.turn, e.text, e.body["output"]]),
+    [["t-1", "r-1", "touch t-1", "Not allowed: t-1"], ["t-2", "r-1", "touch t-2", "Not allowed: t-2"]],
+  );
+});
+
 test("while no turn is open in it, only a chat's own session, a scheduled job's and a hook's send to it", async () => {
   const { events, connector } = setUp();
   // The shapes that release 2026.11.5 makes. The first list ends with an approval's or a failed job's, which name none.

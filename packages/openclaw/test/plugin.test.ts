@@ -3,12 +3,13 @@
 // adapters, end to end to the core. Every value here is made up.
 
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { OWNER } from "../src/scope.ts";
 import { eventMessageProblems, problems } from "./protocol.ts";
 
@@ -42,15 +43,25 @@ afterEach(() => rmSync(openclawHome, { recursive: true, force: true }));
 /** How the fake core answers a `send_file`: done, refused, or by closing the socket. */
 type Answer = "sent" | "refused" | "close";
 
+/** How the core refuses a hello, by its error's code (`fixtures/socket/examples.json`). */
+const REFUSALS = {
+  "-32001": "the core speaks marmot.agent-control.v3",
+  "-32002": "not this agent's token",
+  "-32602": "capabilities missing or invalid",
+};
+
+/** How the fake core answers a hello: with a welcome, a refusal, or by closing the socket. */
+type Hello = "welcome" | keyof typeof REFUSALS | "close";
+
 /**
- * A fake core: it welcomes the plugin, keeps every line it is sent, and answers each `send_file`. Every
+ * A fake core: it answers the plugin's hello, keeps every line it is sent, and answers each `send_file`. Every
  * line either way is checked against the core's own schema (`fixtures/socket`); what is not as the core's
  * types say is kept in `invalid`.
  */
 async function fakeCore(dir: string) {
   const lines: Json[] = [];
   const invalid: string[] = [];
-  const state = { answer: "sent" as Answer, welcomed: false };
+  const state = { answer: "sent" as Answer, welcomed: false, hello: "welcome" as Hello };
   const sockets: Socket[] = [];
   const server = createServer((socket) => {
     sockets.push(socket);
@@ -70,8 +81,14 @@ async function fakeCore(dir: string) {
           socket.write(JSON.stringify(answer) + "\n");
         };
         if (m["method"] === "hello") {
-          reply({ result: { core: { version: "0" }, agent: { name: "a" } } });
-          state.welcomed = true;
+          if (state.hello === "welcome") {
+            reply({ result: { core: { version: "0" }, agent: { name: "a" } } });
+            state.welcomed = true;
+            continue;
+          }
+          // The core closes the connection of a connector it refuses.
+          if (state.hello !== "close") reply({ error: { code: Number(state.hello), message: REFUSALS[state.hello] } });
+          socket.end();
         } else if (m["method"] === "send_file") {
           if (state.answer === "sent") reply({ result: {} });
           else if (state.answer === "refused") {
@@ -94,11 +111,12 @@ async function fakeCore(dir: string) {
   return { lines, invalid, state, ask, close: () => (sockets.forEach((s) => s.destroy()), server.close()) };
 }
 
+/** Waits in real time, also in a test that has set the clock itself. */
 async function until(done: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5000;
+  const deadline = performance.now() + 5000;
   while (!done()) {
-    if (Date.now() > deadline) throw new Error("timed out");
-    await new Promise((r) => setTimeout(r, 5));
+    if (performance.now() > deadline) throw new Error("timed out");
+    await new Promise((r) => setImmediate(r));
   }
 }
 
@@ -158,6 +176,108 @@ test("what OpenClaw sends through the channel goes to the core, a caption before
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** The plugin while no core takes it: its home, what it says in OpenClaw's log, and a clock that the test moves on. */
+function away(t: TestContext) {
+  delete process.env["MARMOT_AGENT_HOME"];
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const said: string[] = [];
+  t.mock.method(console, "error", (line: string) => void said.push(line.replace("marmot-agent-openclaw: ", "")));
+  const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const abort = new AbortController();
+  /** Starts the account, and gives back whether OpenClaw's call of it is over. */
+  const start = () => {
+    let over = false;
+    const cfg = { channels: { marmot: { home: dir } } };
+    void startAccount({ cfg, accountId: "default", channelRuntime: {}, abortSignal: abort.signal }).then(() => (over = true));
+    return () => over;
+  };
+  /** Lets the time go by until a wait of the plugin's is over, and gives back how many seconds that was. */
+  const wait = async () => {
+    const from = Date.now();
+    await until(() => (t.mock.timers.runAll(), Date.now() > from));
+    return (Date.now() - from) / 1000;
+  };
+  return { said, dir, abort, start, wait, listeners: () => getEventListeners(abort.signal, "abort").length };
+}
+
+test("the plugin says why it cannot connect, by kind only, and again only when that changes", async (t) => {
+  const { said, dir, abort, start, wait } = away(t);
+  const over = start();
+  let core!: Awaited<ReturnType<typeof fakeCore>>;
+  t.after(() => core?.close());
+  for (const [change, why] of [
+    [() => undefined, "its token could not be read: ENOENT"],
+    [() => writeFileSync(join(dir, "connector.token"), "a-token\n"), "its socket could not be opened: ENOENT"],
+    [async () => void ((core = await fakeCore(dir)).state.hello = "-32001"), "it speaks another protocol version"],
+    [() => (core.state.hello = "-32002"), "it refused the token"],
+    [() => (core.state.hello = "-32602"), "it refused the hello: -32602"],
+    [() => (core.state.hello = "close"), "the connection closed"],
+  ] as [() => unknown, string][]) {
+    await change();
+    while (said.length === 0) await wait();
+    // Three more waits: two more tries have failed in the same way.
+    for (let n = 0; n < 3; n += 1) await wait();
+    assert.deepEqual(said.splice(0), [`could not connect to the core (${why})`]);
+  }
+
+  core.state.hello = "welcome";
+  await until(() => (t.mock.timers.runAll(), said.length > 0));
+  assert.deepEqual(said.splice(0), ["connected to the core"]);
+  core.close();
+  for (let n = 0; n < 4; n += 1) await wait();
+  assert.deepEqual(said.splice(0), ["the core closed the socket", "could not connect to the core (its socket could not be opened: ENOENT)"]);
+  abort.abort();
+  await until(over);
+  assert.deepEqual(said, [], "a stop is no failure");
+});
+
+test("the longer the core is away, the less often the plugin tries, and no try leaves a listener behind", async (t) => {
+  const { said, dir, abort, start, wait, listeners } = away(t);
+  const core = await fakeCore(dir);
+  t.after(() => core.close());
+  const over = start();
+  const waits = async (tries: number) => {
+    const seconds: number[] = [];
+    while (seconds.length < tries) {
+      seconds.push(await wait());
+      assert.equal(listeners(), 0, `${seconds.length} tries have left nothing behind`);
+    }
+    return seconds;
+  };
+
+  // The core is back from an upgrade within two minutes, and the agent answers again as soon as before.
+  core.state.hello = "-32002";
+  assert.deepEqual(await waits(60), Array(60).fill(2));
+  assert.deepEqual(await waits(6), [4, 8, 16, 30, 30, 30]);
+
+  // Once it has been connected, the plugin starts again with the short wait.
+  core.state.hello = "welcome";
+  await until(() => (t.mock.timers.runAll(), said.includes("connected to the core")));
+  core.close();
+  assert.deepEqual(await waits(3), [2, 2, 2]);
+
+  // OpenClaw's stop ends a wait at once.
+  await until(() => listeners() === 1);
+  abort.abort();
+  await until(over);
+  assert.equal(listeners(), 0);
+});
+
+for (const when of ["while the plugin connects", "once it is connected"]) {
+  test(`OpenClaw's stop ends the connection at once, and the account with it, ${when}`, async (t) => {
+    const { said, dir, abort, start, listeners } = away(t);
+    const core = await fakeCore(dir);
+    t.after(() => core.close());
+    const over = start();
+    if (when === "once it is connected") await until(() => said.includes("connected to the core"));
+    abort.abort();
+    // The clock stands still: the plugin waits for nothing more.
+    await until(over);
+    assert.equal(listeners(), 0);
+  });
+}
 
 /**
  * The plugin as OpenClaw loads it: whether a tool call from a session runs, what it does when a session ends, and the

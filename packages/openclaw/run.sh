@@ -103,12 +103,13 @@ run=(docker run --rm -i --log-driver=none \
     ${EXEC_MODE:+-e EXEC_MODE="$EXEC_MODE"} \
     "$image")
 # The plugin's messages (`say` in src/index.ts, `warn` in src/connector.ts), each fixed but for a kind
-# in brackets: an event's type, a call's method or OpenClaw's reason code. The gateway puts a timestamp
-# before each line. install/test_install.py checks this list against the plugin's source.
+# in brackets: an event's type, a call's method, OpenClaw's reason code or why the plugin cannot connect.
+# The gateway puts a timestamp before each line. install/test_install.py checks this list against the
+# plugin's source.
 kind='\([A-Za-z0-9 ._:/-]*\)'
 messages="the session counts could not be saved|an event over the size limit was (sent without its native message|cut to fit) $kind"
 messages="$messages|an event could not be sent $kind|connected to the core|the core closed the socket"
-messages="$messages|the core could not be reached|a call for no chat this plugin knows $kind"
+messages="$messages|could not connect to the core $kind|a call for no chat this plugin knows $kind"
 messages="$messages|a run went on after it was cancelled|OpenClaw did not let a message in $kind"
 messages="$messages|OpenClaw's run of a message failed|OpenClaw refused a call $kind"
 messages="$messages|a file was not sent $kind|a file was not sent: the core cannot be asked|a file not on this machine was not sent|an inbound attachment could not be staged for OpenClaw"
