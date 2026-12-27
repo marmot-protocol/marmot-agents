@@ -7,6 +7,8 @@
 //! marmot-agent groups <settings.toml> print the groups the agent is in, with their ids, for
 //!                                     `full_activity`; with the agent stopped (D-136)
 //! marmot-agent key <hex or npub>      print a public key in hex, or fail (for the install scripts)
+//! marmot-agent key npub <hex or npub>
+//!                                     print it as an npub, or fail (for the install scripts, D-245)
 //! marmot-agent version                print which core this is, and how new the stores are that it
 //!                                     opens, by which the install scripts compare two (D-226)
 //! marmot-agent home copy <home> <copy>
@@ -25,6 +27,7 @@ use marmot_agent::PubKey;
 use marmot_agent::config::Config;
 use marmot_agent::home;
 use marmot_agent::import::{self, Options, Places};
+use marmot_agent::keys::{public_key_hex, public_key_npub};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::run::{Core, Prepared, Store, say_stopped, serve, start_harness};
 use marmot_agent::socket::Endpoint;
@@ -45,9 +48,15 @@ fn main() -> ExitCode {
         return usage();
     };
     if command == "key" {
-        return match marmot_agent::keys::public_key_hex(path) {
-            Some(hex) => {
-                println!("{hex}");
+        // `npub` goes before the key: there, a core that does not know it fails. After the key, such a core
+        // would ignore it and print the key in hex.
+        let key = match &args[2..] {
+            [form, key] if form == "npub" => public_key_npub(key),
+            _ => public_key_hex(path),
+        };
+        return match key {
+            Some(key) => {
+                println!("{key}");
                 ExitCode::SUCCESS
             }
             None => fail("not a public key in hex or as an npub"),
@@ -117,6 +126,7 @@ fn usage() -> ExitCode {
     );
     eprintln!("       marmot-agent version");
     // By these the install scripts are to tell a core that has the commands from an older one (D-245).
+    eprintln!("       marmot-agent key npub <hex or npub>");
     eprintln!("       marmot-agent home copy <home> <copy>");
     eprintln!("       marmot-agent home restore <copy> <home>");
     eprintln!(

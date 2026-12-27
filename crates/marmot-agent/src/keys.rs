@@ -46,7 +46,7 @@ key!(
 );
 
 /// The hex form of a public key given in hex or as an npub (NIP-19), checksum checked; `None` when
-/// the text is neither. The install scripts ask for it with `marmot-agent key`.
+/// the text is neither. `marmot-agent key` prints it.
 pub fn public_key_hex(text: &str) -> Option<String> {
     let text = text.trim();
     if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -58,6 +58,11 @@ pub fn public_key_hex(text: &str) -> Option<String> {
     }
     let bytes: Vec<u8> = checked.byte_iter().collect();
     (bytes.len() == 32).then(|| hex::encode(bytes))
+}
+
+/// The npub of a public key that [`public_key_hex`] reads. `marmot-agent key npub` prints it.
+pub fn public_key_npub(text: &str) -> Option<String> {
+    marmot_app::npub_for_account_id(&public_key_hex(text)?).ok()
 }
 
 #[cfg(test)]
