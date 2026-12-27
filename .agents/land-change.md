@@ -2,11 +2,11 @@
 
 This repository's rules for the `land-change` skill, under the skill's own step numbers. Where the two differ, this
 file wins. [docs/decisions.md](../docs/decisions.md) has the reasons: D-068 for the way of working, D-162 for the
-trailers, D-168 for a frozen `master` and D-169 for what CI runs.
+trailers, D-168 for a frozen `master`, and D-169 and D-239 for what CI runs.
 
-On a pull request from the team, CI compiles no Rust. It checks signatures, trailers, formatting, scripts, TypeScript,
-Python and links in about a minute, and the hourly `canary` tests `master` afterwards. So step 2 is the only time the
-change is tested before it lands.
+On a pull request from the team into `master`, CI compiles no Rust. It checks signatures, trailers, formatting,
+scripts, TypeScript, Python and links in about a minute, and the hourly `canary` tests `master` afterwards. So step 2
+is the only time the change is tested before it lands. A pull request into any other branch runs the full gate.
 
 ## Merge, or stop at a ready PR
 

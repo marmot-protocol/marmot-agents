@@ -91,7 +91,6 @@ MAX_PAGES = 10
 EVENTS = {
     "pull_request": "pull request",
     "merge_group": "merge queue",
-    "push": "master",
     "schedule": "scheduled",
     "workflow_dispatch": "by hand",
 }

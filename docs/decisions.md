@@ -3774,6 +3774,9 @@ on manual `workflow_dispatch` runs with `tier=full` (and in `merge_group` whenev
 build caches are saved only by `workflow_dispatch` runs (until hourly `canary` takes over cache saving in Phase 1
 of #222); if `master`'s caches are stale or evicted, run `ci.yml` by hand on `master` with `tier=full`.
 
+Extended by [D-239](#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate): a push to a
+release branch runs the full gate.
+
 **Why.** Every merge to `master` was running the full 21-job CI workflow a third time (`pull_request` ~47 min,
 `merge_group` ~53 min, `push: master` ~51 min) on the exact tree just verified, burning ~51 runner-minutes per merge
 even when every cache already hit. Dropping the `push: master` trigger saves ~51 runner-minutes per merge immediately
@@ -4009,6 +4012,9 @@ Decided 2026-11-26 by the project owner (as Phase 2 of #222).
   - `Rust format` (`cargo fmt --all --check`, installing only `rustfmt` with zero compilation), `ShellCheck` (lint only), `Recordings`, `TypeScript (claude-code)`, `TypeScript (openclaw)`, `Python` (including socket compatibility and release planner tests), `Documents` (`lychee`), and `CI passed` (which also runs `tools/ci` unit tests).
 - **External / fork PR gate (and `ci:full` Team PRs):** any pull request from a fork, a non-collaborator, a read-only member, or when the live permission lookup fails fails closed into the full PR suite (`Rust format and Clippy`, `Rust tests (core)`, `Rust tests (drivers and the rest)`, `Simulator`, `Conformance (socket)`, `Install scripts`, path-scoped `TLA+ models`, plus all fast static checks), with commit trailers kept advisory so outside contributors are not blocked by internal agent conventions. Merging an external/fork PR requires a repository collaborator with write access to review the head commit and merge it (GitHub already prevents non-write contributors from merging or arming auto-merge, and clears auto-merge if a non-write user pushes). Adding the `ci:full` label to any PR and re-running CI runs the complete `full` tier (including `Move-over tests (Docker)`, `Kani proofs`, `Simulator` at 200 runs, and all `TLA+ models`).
 - **Hourly `canary` and Nightly:** unchanged from [D-163](#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches) and [D-164](#d-164-nightly-verification-runs-against-the-verified-canary-branch). Hourly `canary` runs the full gate on `master` via `workflow_call` (with `pull-requests: read` granted to the called workflow), refreshes Rust build caches once per batch, and fast-forwards `canary` on green; the always-on bisect agent ([D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) isolates deterministic regressions or activates Meltdown Mode.
+
+Narrowed by [D-239](#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate): the fast gate and
+the external one are for pull requests into `master`. One with another target runs the full gate.
 
 **Why.** Team changes are already verified locally and cross-model reviewed before opening a PR ([D-068](#d-068-work-follows-the-plan-and-the-builder-decides-what-is-internal), [D-162](#d-162-pull-requests-record-verification-review-and-release-impact-trailers-on-the-tip-commit)). Removing redundant per-PR Rust compilation cuts team PR turnaround to ~60 seconds and eliminates ~85–90% of Actions compute while keeping external/fork PRs fully tested and maintainer-merged, and keeping `master` protected by hourly full-gate `canary` + revert-only bisection + Meltdown Mode (Phase 3 of #222).
 
@@ -4890,6 +4896,9 @@ follow MDK's shape: one trunk that is the staging line, and a short-lived branch
    release candidate or stable, and lets the discovery of standalone connector releases take release candidates.
    An installer given no channel installs stable releases only, as before. An install remembers its channel, so
    running the script again to upgrade stays on it until `--channel stable` is given.
+
+Extended by [D-239](#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate): pull requests and
+pushes to a release branch run the full gate, and a stable tag is built only from a commit that passed it.
 
 **Why.** An account home that an MDK release candidate has migrated can be opened only by that MDK or a newer one
 (#356). So installs that run release candidates of today's connectors need a core built on the same MDK, while
@@ -6189,6 +6198,40 @@ it. People rely on the new core already, so a rehearsal would come too late to p
 out of date with every release.
 
 Decided 2026-12-27. The project owner decided.
+
+## D-239 A stable release is built only from a commit that passed the full gate
+
+**Decision.** This adds to
+[D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch) and
+[D-161](#d-161-ci-no-longer-runs-on-pushes-to-master), and narrows
+[D-169](#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent):
+
+- **A pull request whose target is not `master` runs the full gate**, whoever opened it. Canary tests only what lands on
+  `master`, so on any other branch nothing makes up for the fast gate.
+- **A push to a release branch (`release/*`) runs the full gate too.** A stable tag names the commit that a merge left
+  on that branch, and no pull request's run tested exactly that commit.
+- **Before `release.yml` builds a stable tag, of any track, it looks for a full gate that passed on exactly the commit
+  that the tag names** (`tools/release/full_gate.py`). A run of `ci.yml` in the full tier counts, whether a push or a
+  person started it, and so does a canary run that ran the tests. What does not count is a run of a smaller tier, a run
+  that failed or has not finished, a pull request's run, which tested the merge into its target, and a canary run that
+  found nothing to test, which GitHub shows as passed too. When none counts, nothing is built, and the job lists the
+  runs and says what to do next.
+- **`existing_tag` may name a stable tag on a release branch**, not only a tag on `canary`.
+- **Release candidates stay as they are.** They are cut from `canary` and need no full gate of their own.
+
+**Why.** A team pull request gets a fast gate that compiles no Rust, because the hourly canary run tests `master`
+afterwards. Nothing tested a release branch afterwards, and for a pushed tag only the version numbers were checked. So a
+stable release could have gone out with code that was never tested as a whole. The check at the tag is the one that
+counts: a pull request can be moved to another target after its checks passed, and GitHub starts no new run then.
+
+**The cost.** A change to a release branch runs the full gate twice, in its pull request and after its merge, for about
+10 to 30 minutes each. And a stable tag can be neither moved nor deleted, so a version is lost when its commit turns
+out not to pass. So wait for the release branch's own run before you tag. `tools/release/full_gate.py` answers
+beforehand too.
+
+Decided 2026-12-27 by the project owner, who agreed to
+[#496](https://github.com/marmot-protocol/marmot-agents/issues/496). The builder chose the rest, such as which runs
+count.
 
 ## D-243 The connectors' translators are tested on changed recordings too, and no line fails Hermes's call
 

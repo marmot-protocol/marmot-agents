@@ -12,7 +12,7 @@ The list is one job's name per line, as the run shows it (a matrix leg with its 
 be followed by a condition tag:
 - `[fast]`: expected only in the fast Team PR gate;
 - `[slow]`: expected whenever the run is not the fast Team PR gate (external/fork PR, `ci:full`,
-  manual dispatch, or hourly `canary`);
+  release branch, manual dispatch, or hourly `canary`);
 - `[full]`: expected only in the full gate;
 - `[models]`: expected only when the TLA+ models run.
 Any untagged job is expected in every tier.
