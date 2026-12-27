@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -21,6 +22,7 @@ for p in (str(RELEASE_DIR), str(CI_DIR)):
 
 import resolve_release as rr  # noqa: E402
 import write_manifest as wm  # noqa: E402
+from test_bisect_agent import _extract_step_run_script  # noqa: E402
 from test_plan_release import commit_file, git, make_git_repo  # noqa: E402
 
 
@@ -261,6 +263,68 @@ class ResolveReleaseTests(unittest.TestCase):
                 rr.resolve_dispatch(repo, ref="HEAD", track="hermes", channel="stable", dry_run=False)
         finally:
             tmp.cleanup()
+
+
+class PublishStepTests(unittest.TestCase):
+    """Run the step of release.yml that publishes a release itself, with a fake `gh` and the real `jq`."""
+
+    def publish(self, track: str, tag: str, releases: dict[str, str]) -> list[str]:
+        """Publish `tag` when GitHub has these `releases`, and return the options `gh release create` got.
+
+        Forty connector releases are newer than they are: more than `gh release list` shows by default.
+        """
+        listed = [
+            {"tagName": name, "isDraft": state == "draft", "isPrerelease": state == "pre-release"}
+            for name, state in ({f"openclaw-v0.40.{n}": "stable" for n in range(40, 0, -1)} | releases).items()
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            created = Path(tmp) / "created.json"
+            gh = Path(tmp) / "gh"
+            gh.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+if args[:2] == ["release", "create"]:
+    json.dump(args[2:], open({str(created)!r}, "w"))
+    sys.exit()
+shown = [
+    r for r in {listed!r}
+    if not (r["isDraft"] and "--exclude-drafts" in args) and not (r["isPrerelease"] and "--exclude-pre-releases" in args)
+]
+limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 30
+sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(shown[:limit]), text=True).returncode)
+""",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            env = os.environ | {
+                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "marmot-protocol/marmot-agents",
+                "TRACK": track,
+                "TAG": tag,
+                "COMMIT": "a" * 40,
+                "PRERELEASE": "false",
+                "VERIFY_TAG": "true",
+            }
+            script = _extract_step_run_script("release.yml", "Publish GitHub release")
+            subprocess.run(["bash", "-c", script], env=env, cwd=tmp, check=True)
+            return json.loads(created.read_text(encoding="utf-8"))
+
+    def test_only_the_highest_stable_core_release_becomes_githubs_latest(self) -> None:
+        # The installers download what GitHub calls "Latest" (#497).
+        for name, track, tag, releases, latest in (
+            ("the first core release of all", "marmot-agent", "v0.1.0", {}, True),
+            ("the next version", "marmot-agent", "v0.10.0", {"v0.9.1": "stable", "v0.9.0": "stable"}, True),
+            ("a fix for an older line", "marmot-agent", "v0.2.1", {"v0.3.0": "stable", "v0.2.0": "stable"}, False),
+            ("the newer one was never published", "marmot-agent", "v0.2.1", {"v0.3.0": "draft"}, True),
+            ("the newer one was taken back", "marmot-agent", "v0.2.1", {"v0.3.0": "pre-release"}, True),
+            ("a connector", "openclaw", "openclaw-v0.41.0", {"v0.3.0": "stable"}, False),
+        ):
+            with self.subTest(name):
+                options = self.publish(track, tag, releases)
+                self.assertEqual(
+                    [o for o in options if o.startswith("--latest")], ["--latest" if latest else "--latest=false"]
+                )
 
 
 if __name__ == "__main__":

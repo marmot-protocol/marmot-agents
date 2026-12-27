@@ -97,33 +97,23 @@ def parse_trailers(message: str) -> tuple[dict[str, str], list[str]]:
 
 
 def strip_github_squash_footer(message: str) -> str | None:
-    """Return `message` before GitHub's trailing `---------` trailer footer, if present."""
-    lines = message.splitlines()
-    while lines and not lines[-1].strip():
-        lines.pop()
+    """Return `message` without the co-authors that GitHub puts at its end, or `None` if there are none.
 
-    sep_idx = None
-    for idx in range(len(lines) - 1, -1, -1):
-        if lines[idx] == GITHUB_SQUASH_SEPARATOR:
-            sep_idx = idx
-            break
-    if sep_idx is None:
+    GitHub moves the `Co-authored-by:` lines of a squashed pull request, and sign-offs with them, into a
+    last paragraph. If the pull request had several commits, a `---------` line comes before it; if it had
+    one, nothing does (#535).
+    """
+    body, _, footer = "\n".join(message.splitlines()).rstrip().rpartition("\n\n")
+    if not all(GITHUB_SQUASH_FOOTER_LINE.match(line) for line in footer.splitlines()):
         return None
-
-    footer_slice = lines[sep_idx + 1 :]
-    while footer_slice and not footer_slice[0].strip():
-        footer_slice.pop(0)
-    if not footer_slice or any(not GITHUB_SQUASH_FOOTER_LINE.match(line) for line in footer_slice):
-        return None
-    return "\n".join(lines[:sep_idx]).rstrip() + "\n"
+    return body.rstrip().removesuffix("\n" + GITHUB_SQUASH_SEPARATOR).rstrip() + "\n"
 
 
 def extract_landed_trailers(message: str) -> tuple[dict[str, str], list[str]]:
     """Extract workflow trailers from a landed commit message on `master`.
 
     Handles single-commit squash messages, multi-commit `COMMIT_MESSAGES` squashes where the tip
-    commit sits at the end, and multi-commit squashes where GitHub appends a `---------` co-author
-    footer after the tip commit.
+    commit sits at the end, and both when GitHub appends the co-authors after that.
     """
     trailers, errors = parse_trailers(message)
     if any(key in trailers for key in UNIQUE_TRAILER_KEYS):

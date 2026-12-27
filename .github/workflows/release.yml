@@ -8,8 +8,8 @@ name: Release
 #
 # Every release publishes SHA256SUMS and a `latest.json` compatibility manifest (track, version,
 # tag, commit, socket_protocol, asset SHA-256 digests). GitHub's repository-wide "Latest" release
-# always tracks the latest stable `marmot-agent` core release (`--latest=false` on connector
-# releases) so install scripts downloading from `/releases/latest` keep working. Manual
+# is always the highest stable `marmot-agent` core release, never a connector's or a fix for an older
+# line, so install scripts downloading from `/releases/latest` keep working. Manual
 # `workflow_dispatch` plans from the verified `canary` branch (`dry_run: true` by default) and can
 # cut `-rc.N` prereleases directly from `canary` once the track's manifest matches the planned base
 # version; nightly.yml dispatches it for every track after a night that passes, with the commit it
@@ -374,6 +374,12 @@ jobs:
       && needs.plan.result == 'success'
       && needs.plan.outputs.should_build == 'true'
       && needs.finalize.result == 'success'
+    # Stable core releases are published one after the other. Two that come out together would otherwise not
+    # see each other when they ask below which one is the highest. Only one can wait: when a third comes,
+    # GitHub cancels the one that waits, and it has to be run again.
+    concurrency:
+      group: publish-${{ needs.plan.outputs.track == 'marmot-agent' && needs.plan.outputs.prerelease == 'false' && 'stable-core' || needs.plan.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -413,7 +419,17 @@ jobs:
           if [ "${PRERELEASE}" = "true" ]; then
             args+=(--prerelease)
           elif [ "${TRACK}" = "marmot-agent" ]; then
-            args+=(--latest)
+            # The installers download what GitHub calls "Latest", so that has to be the highest stable core
+            # release, also after a fix for an older line (#497). Asked here and not in `plan`, because
+            # another release can come out while this one is built. A tag whose release failed does not count.
+            published="$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
+              --limit 1000 --json tagName --jq '.[].tagName')"
+            highest="$(printf '%s\n' "${published}" "${TAG}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            if [ "${TAG}" = "${highest}" ]; then
+              args+=(--latest)
+            else
+              args+=(--latest=false)
+            fi
           else
             # Keep GitHub's repository-wide "Latest" release pointing at marmot-agent core so
             # install/lib.sh's default `/releases/latest/download/marmot-agent-<target>.tar.gz`
