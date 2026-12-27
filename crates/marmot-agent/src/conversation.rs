@@ -680,10 +680,22 @@ mod tracked {
     }
 
     impl Tracked<super::Saved> {
-        /// What the core has found out of `group`'s chat, to be changed. It is not kept, so this is
-        /// no change of the state, and the number stays.
+        /// What the core has found out of `group`'s chat, to be changed. It is no part of what is
+        /// saved here, so the number stays: a save looks at the read marks themselves.
         pub(super) fn progress_mut(&mut self, group: &super::GroupKey) -> &mut super::Progress {
             &mut self.value.chats.entry(group).progress
+        }
+
+        /// The same of every chat, with its group.
+        pub(super) fn each_progress_mut(
+            &mut self,
+        ) -> impl Iterator<Item = (&super::GroupKey, &mut super::Progress)> {
+            (self.value.chats.iter_mut()).map(|(group, chat)| (group, &mut chat.progress))
+        }
+
+        /// Drops the entries of groups that nothing is known of any more.
+        pub(super) fn drop_empty_chats(&mut self) {
+            self.value.chats.drop_empty();
         }
     }
 
@@ -2636,14 +2648,38 @@ impl Conversation {
         self.saved.chats.by_id(chat)?.session.as_ref()
     }
 
-    /// What the core has found out of `group`'s chat since it started.
-    fn progress(&self, group: &GroupKey) -> Option<&Progress> {
+    /// What the core has found out of `group`'s chat as it runs, and still has to do there.
+    pub(crate) fn progress(&self, group: &GroupKey) -> Option<&Progress> {
         (self.saved.chats.get(group)).map(|chat| &chat.progress)
     }
 
-    /// The same, to be changed: no change to save.
-    fn progress_mut(&mut self, group: &GroupKey) -> &mut Progress {
+    /// The same, to be changed: no change of what [`Self::saved`] keeps.
+    pub(crate) fn progress_mut(&mut self, group: &GroupKey) -> &mut Progress {
         self.saved.progress_mut(group)
+    }
+
+    /// The same of every chat, with its group.
+    pub(crate) fn each_progress(&self) -> impl Iterator<Item = (&GroupKey, &Progress)> {
+        (self.saved.chats.iter()).map(|(group, chat)| (group, &chat.progress))
+    }
+
+    /// The same of every chat, with its group, to be changed.
+    pub(crate) fn each_progress_mut(&mut self) -> impl Iterator<Item = (&GroupKey, &mut Progress)> {
+        self.saved.each_progress_mut()
+    }
+
+    /// Drops the entries of groups that nothing is known of any more: no change of what
+    /// [`Self::saved`] keeps.
+    pub(crate) fn drop_empty_chats(&mut self) {
+        self.saved.drop_empty_chats();
+    }
+
+    /// The groups whose progress `is` as asked for, in order.
+    pub(crate) fn groups_where(&self, is: impl Fn(&Progress) -> bool) -> Vec<GroupKey> {
+        (self.each_progress())
+            .filter(|(_, chat)| is(chat))
+            .map(|(group, _)| group.clone())
+            .collect()
     }
 
     /// Notes that the driver took a prompt or a new session for the chat the core calls `chat`

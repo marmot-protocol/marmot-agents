@@ -3,17 +3,21 @@
 //! The core calls a chat by an id of its own (D-036), which never changes. Its group does change
 //! when MDK gives it a new ciphersuite: a new group then takes the place of the old one (`ReInit`).
 //! Whatever is known of one chat alone therefore belongs in its [`ChatState`], and the move is one
-//! step, [`Chats::rebind`]. Items, requests and sends are kept elsewhere and name their group;
-//! `Saved::rebind` in [`crate::conversation`] takes them along.
+//! step, [`Chats::rebind`]. Items, requests, sends and files under way are kept elsewhere and name
+//! their group: `Saved::rebind` in [`crate::conversation`] and `Core::rebind_group` in
+//! [`crate::run`] take them along.
 
 use crate::activity::Level;
 use crate::answers::Answers;
 use crate::keys::{GroupKey, PubKey};
 use crate::rights::ChatRights;
+use crate::run::Again;
 use marmot_agent_events::SessionId;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// What the core knows of a group's chat.
 #[derive(Clone, Default, PartialEq)]
@@ -53,9 +57,17 @@ pub(crate) struct Named {
 }
 
 /// What a running core has found out of a chat, and what it still has to do there. None of it is
-/// part of the conversation's state: a core that starts finds it out again.
+/// part of the conversation's state. How far it has read is kept beside that state
+/// ([`crate::run::Kept`]); a core that starts finds out the rest again.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Progress {
+    /// The place in storage order of the last message read in the group: its read mark. Kept.
+    pub(crate) read: Option<i64>,
+    /// For a group the core had no read mark for when it started, as on an imported account's
+    /// first run or after a lost state file, the second the core had subscribed in then: what
+    /// arrived in it by that second is its history, marked read and never handed on, in this run
+    /// and every one after (L3, D-111). Kept with the marks.
+    pub(crate) history: Option<u64>,
     /// Who is in the group, as MDK last listed its members: what a session item there shows of the
     /// rights (D-176).
     pub(crate) members: Option<Vec<PubKey>>,
@@ -69,9 +81,32 @@ pub(crate) struct Progress {
     /// Whether the driver has taken a prompt or a new session for the chat since it started
     /// (D-065).
     pub(crate) taken: bool,
+    /// For an owner's two-person chat this core is tracking liveness for, when its next heartbeat
+    /// is due on the core's monotonic clock (D-197).
+    pub(crate) next_heartbeat: Option<Instant>,
+    /// Whether more is stored after the group's mark than one turn of the core's loop reads: it is
+    /// read on from its mark in the next turn, so a long catch-up holds up nothing else.
+    pub(crate) behind: bool,
+    /// When MDK could not read the group for a moment: when to read it again from its mark.
+    /// Nothing more of it is read until then, so what comes after the message that could not be
+    /// read never goes ahead of it.
+    pub(crate) unread: Option<Again>,
+    /// Whether an attachment of the group's is being downloaded, or waits to be: one prompt's at a
+    /// time, and the group's mark does not advance until that prompt is handed over (D-197).
+    pub(crate) downloading: bool,
+    /// For a pending invitation whose last decision failed: when to try again, and how long it
+    /// waited last.
+    pub(crate) invite: Option<Again>,
+    /// When the group's last send failed: when to try again, and how long it waited last.
+    pub(crate) retry: Option<(Instant, Duration)>,
+    /// Whether MDK has queued the group's next send, and has not taken it into its engine yet.
+    pub(crate) queued: bool,
+    /// How many sends the group made in this turn of the core's loop.
+    pub(crate) drained: usize,
 }
 
-/// The chats the core knows, by group.
+/// The chats the core knows, by group: in order, so the core goes over them the same way every
+/// time.
 #[derive(Clone, Default, PartialEq, Deserialize)]
 #[serde(from = "InFile")]
 pub(crate) struct Chats {
@@ -97,17 +132,41 @@ impl ChatState {
             progress,
         } = old;
         let Progress {
+            read,
+            history,
             members,
             owners,
             direct,
             taken,
+            next_heartbeat,
+            behind,
+            unread,
+            downloading,
+            invite,
+            retry,
+            queued,
+            drained,
         } = progress;
         self.agents.extend(agents);
         let own = &mut self.progress;
+        // MDK gives the old group's messages with the new one's, in one order: the later mark is
+        // past all that was read of either. Of two times, the earlier holds.
+        own.read = own.read.max(read);
+        own.history = own.history.into_iter().chain(history).min();
+        own.next_heartbeat = own.next_heartbeat.into_iter().chain(next_heartbeat).min();
+        own.behind |= behind;
+        own.downloading |= downloading;
+        own.queued |= queued;
         // What the new group has of its own stays.
         own.members = own.members.take().or(members);
         own.owners = own.owners.or(owners);
         own.direct = own.direct.or(direct);
+        own.unread = own.unread.or(unread);
+        own.invite = own.invite.or(invite);
+        own.retry = own.retry.or(retry);
+        if own.drained == 0 {
+            own.drained = drained;
+        }
         // The chat keeps the id it had, and so its session, folder and settings, unless the new
         // group has a session of its own already.
         let has_session = (self.named.as_ref()).is_some_and(|n| n.session.is_some());
@@ -136,6 +195,16 @@ impl Chats {
         (self.by_group.iter())
             .filter(|(_, chat)| **chat != ChatState::default())
             .map(|(group, _)| group)
+    }
+
+    /// Every chat, with its group.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&GroupKey, &ChatState)> {
+        self.by_group.iter()
+    }
+
+    /// The same, to be changed.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&GroupKey, &mut ChatState)> {
+        self.by_group.iter_mut()
     }
 
     /// What belongs to the id of `group`'s chat, once it has one.
@@ -203,12 +272,18 @@ impl Chats {
         true
     }
 
+    /// Drops the entries of groups that nothing is known of any more.
+    pub(crate) fn drop_empty(&mut self) {
+        self.by_group
+            .retain(|_, chat| *chat != ChatState::default());
+    }
+
     /// Forgets what an earlier core found out of the chats as it ran.
     pub(crate) fn start_again(&mut self) {
-        self.by_group.retain(|_, chat| {
+        for (_, chat) in self.iter_mut() {
             chat.progress = Progress::default();
-            *chat != ChatState::default()
-        });
+        }
+        self.drop_empty();
     }
 }
 
@@ -264,9 +339,9 @@ struct ToFile<'a> {
 }
 
 /// What [`as_map`] writes as a map.
-type Pairs<'a, K, V> = Vec<(&'a K, &'a V)>;
+pub(crate) type Pairs<'a, K, V> = Vec<(&'a K, &'a V)>;
 
-fn as_map<K: Serialize, V: Serialize, S: Serializer>(
+pub(crate) fn as_map<K: Serialize, V: Serialize, S: Serializer>(
     pairs: &Pairs<'_, K, V>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {

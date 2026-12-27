@@ -1329,8 +1329,8 @@ async fn reply_to_agent_sent_file_forwards_quoted_attachment() {
 }
 
 // Contract (D-197, #575): covers existing sequential serialization of a multi-message attachment
-// burst via `busy_groups`. While the first attachment download is held, two more addressed
-// attachment messages arrive and are stored; `busy_groups` prevents overlapping per-group
+// burst via `downloading`. While the first attachment download is held, two more addressed
+// attachment messages arrive and are stored; `downloading` prevents overlapping per-group
 // downloads, and once released every file is delivered once in the agent's storage order with
 // zero drops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1503,7 +1503,7 @@ async fn multi_message_attachment_burst_delivers_all_files_in_order() {
     assert_eq!(
         gets.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "busy_groups must serialize per-group downloads while the first is in flight"
+        "downloading must serialize per-group downloads while the first is in flight"
     );
 
     // Record the exact storage order on the agent's side before releasing the gate.

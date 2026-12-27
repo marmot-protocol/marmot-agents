@@ -31,6 +31,7 @@
 
 use crate::carrier;
 use crate::chat_folder::FolderRule;
+use crate::chats::{Pairs, Progress, as_map};
 use crate::config::Config;
 use crate::conversation::{
     Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
@@ -51,7 +52,7 @@ use marmot_agent_driver::{
 };
 use marmot_agent_events::body::LivenessStatus;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -118,11 +119,12 @@ const READS: usize = 8;
 const DRAIN: usize = 8;
 
 /// When to read again what MDK could not read for a moment, and how long that waited.
-struct Again {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Again {
     /// When it is read again; `None` while it is being read.
-    at: Option<Instant>,
+    pub(crate) at: Option<Instant>,
     /// How long it waited last.
-    wait: Duration,
+    pub(crate) wait: Duration,
 }
 
 impl Again {
@@ -217,7 +219,15 @@ impl Default for Files {
 
 impl Files {
     fn rebind(&mut self, old: &GroupKey, new: &GroupKey) {
-        for item in &mut self.waiting {
+        let Self {
+            uploading: _,
+            running: _,
+            waiting,
+            untold: _,
+            reads: _,
+            owns_reads: _,
+        } = self;
+        for item in waiting {
             if item.group == *old {
                 item.group = new.clone();
             }
@@ -317,47 +327,38 @@ struct WaitingDownload {
 }
 
 /// Bounded background inbound attachment downloads owned by the core (D-145, D-197).
-/// At most one download is active or waiting per group, and that group's read mark does not
-/// advance until the download finishes and the prompt is handed over.
+/// At most one download is active or waiting per group ([`Progress::downloading`]), and that
+/// group's read mark does not advance until the download finishes and the prompt is handed over.
 #[derive(Default)]
 struct Downloads {
     running: tokio::task::JoinSet<DownloadedPrompt>,
     active_groups: HashMap<tokio::task::Id, GroupKey>,
-    busy_groups: HashSet<GroupKey>,
     waiting: VecDeque<WaitingDownload>,
 }
 
 impl Downloads {
     fn rebind(&mut self, old: &GroupKey, new: &GroupKey) {
-        for group in self.active_groups.values_mut() {
+        let Self {
+            running: _,
+            active_groups,
+            waiting,
+        } = self;
+        for group in active_groups.values_mut() {
             if group == old {
                 *group = new.clone();
             }
         }
-        if self.busy_groups.remove(old) {
-            self.busy_groups.insert(new.clone());
-        }
-        for item in &mut self.waiting {
+        for item in waiting {
             if item.group == *old {
                 item.group = new.clone();
             }
         }
     }
 
-    fn is_group_busy(&self, group: &GroupKey) -> bool {
-        self.busy_groups.contains(group)
-    }
-
-    fn enqueue(&mut self, item: WaitingDownload) {
-        self.busy_groups.insert(item.group.clone());
-        self.waiting.push_back(item);
-    }
-
     async fn stop(&mut self) {
         self.running.abort_all();
         while self.running.join_next().await.is_some() {}
         self.active_groups.clear();
-        self.busy_groups.clear();
         self.waiting.clear();
     }
 }
@@ -386,23 +387,20 @@ pub struct Kept {
 #[derive(Serialize)]
 struct KeptNow<'a> {
     conversation: &'a Saved,
-    read: &'a BTreeMap<GroupKey, i64>,
-    #[serde(skip_serializing_if = "no_history")]
-    history: &'a BTreeMap<GroupKey, u64>,
+    #[serde(serialize_with = "as_map")]
+    read: Pairs<'a, GroupKey, i64>,
+    #[serde(serialize_with = "as_map", skip_serializing_if = "Vec::is_empty")]
+    history: Pairs<'a, GroupKey, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_start: Option<u64>,
-}
-
-fn no_history(history: &&BTreeMap<GroupKey, u64>) -> bool {
-    history.is_empty()
 }
 
 impl KeptNow<'_> {
     fn of(kept: &Kept) -> KeptNow<'_> {
         KeptNow {
             conversation: &kept.conversation,
-            read: &kept.read,
-            history: &kept.history,
+            read: kept.read.iter().collect(),
+            history: kept.history.iter().collect(),
             first_start: kept.first_start,
         }
     }
@@ -410,11 +408,17 @@ impl KeptNow<'_> {
     fn to_kept(&self) -> Kept {
         Kept {
             conversation: self.conversation.clone(),
-            read: self.read.clone(),
-            history: self.history.clone(),
+            read: owned(&self.read),
+            history: owned(&self.history),
             first_start: self.first_start,
         }
     }
+}
+
+/// The marks in `marks`, copied.
+fn owned<T: Copy>(marks: &Pairs<'_, GroupKey, T>) -> BTreeMap<GroupKey, T> {
+    let marks = marks.iter().copied();
+    marks.map(|(group, mark)| (group.clone(), *mark)).collect()
 }
 
 /// The bytes the last save wrote, and the core's state they were made from, when known.
@@ -568,11 +572,14 @@ impl Store {
             failed.store(true, SeqCst);
             return Err(std::io::Error::other("a save made to fail"));
         }
-        let from = state.map(|state| (state, kept.read, kept.history, kept.first_start));
+        let from = state.map(|state| (state, kept.first_start));
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(last), Some((state, read, history, start))) = (written.as_ref(), from)
-            && (last.from.as_ref())
-                .is_some_and(|(s, r, h, f)| (*s, r, h, *f) == (state, read, history, start))
+        if let (Some(last), Some(from)) = (written.as_ref(), from)
+            && (last.from.as_ref()).is_some_and(|(state, read, history, start)| {
+                (*state, *start) == from
+                    && kept.read.iter().copied().eq(read)
+                    && kept.history.iter().copied().eq(history)
+            })
         {
             #[cfg(debug_assertions)]
             assert!(
@@ -582,7 +589,7 @@ impl Store {
             return Ok(());
         }
         let from =
-            from.map(|(state, read, history, start)| (state, read.clone(), history.clone(), start));
+            from.map(|(state, start)| (state, owned(&kept.read), owned(&kept.history), start));
         let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
         if let Some(last) = written.as_mut()
             && last.bytes == bytes
@@ -788,8 +795,10 @@ impl<D: Driver> Driven<D> {
 pub struct Core<D: Driver, M: Side = Marmot> {
     marmot: M,
     driver: Driven<D>,
+    /// The conversation, and with it all that the core knows of each chat: what the loop notes of
+    /// one belongs there too ([`Progress`]), so that it goes along when the chat moves to another
+    /// group ([`Core::rebind_group`]).
     conversation: Conversation,
-    read: BTreeMap<GroupKey, i64>,
     store: Store,
     config: Config,
     /// The folders the agent may send files from (D-090).
@@ -803,10 +812,6 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// The core's clock, which never jumps, for how long a control has waited (D-087). Tokio's,
     /// which is the system's except in a simulation, whose clock is virtual.
     started: Instant,
-    /// Owner two-person chats this core is tracking liveness for, with when each chat's next
-    /// heartbeat is due on the core's monotonic clock (D-197). In order, so heartbeats and clean
-    /// shutdown iterate groups deterministically.
-    next_heartbeat: BTreeMap<GroupKey, Instant>,
     /// Whether the core is ending: everything it closes is queued and saved before any of it is
     /// sent, and before the driver hears how its files went.
     closing: bool,
@@ -817,32 +822,10 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// The start the state file keeps ([`Kept::first_start`]), until [`Core::note_history`] has
     /// noted it for each group.
     first_start: Option<u64>,
-    /// For each group the core had no read mark for when it started, as on an imported account's
-    /// first run or after a lost state file, the second the core had subscribed in then: what
-    /// arrived in it by that second is its history, marked read and never handed on, in this run
-    /// and every one after (L3, D-111). Kept with the marks ([`Core::note_history`]).
-    history: BTreeMap<GroupKey, u64>,
-    /// The groups with more stored after their marks than one turn of the core's loop reads:
-    /// each is read on from its mark in the next turn, so a long catch-up holds up nothing else.
-    behind: BTreeSet<GroupKey>,
-    /// For each group whose last send failed: when to try again, and how long it waited last.
-    retry: HashMap<GroupKey, (Instant, Duration)>,
-    /// The groups whose next send MDK has queued, not yet taken into its engine.
-    queued: HashSet<GroupKey>,
-    /// For each group MDK could not read for a moment: when to read it again from its mark.
-    /// Nothing more of it is read until then, so what comes after the message that could not be
-    /// read never goes ahead of it. In order, so groups due at the same moment are read again in
-    /// the same order every time.
-    unread: BTreeMap<GroupKey, Again>,
     /// When to list the groups again, for a catch-up that MDK could not list them for.
     listing: Option<Again>,
-    /// For each pending invitation whose last decision failed: when to try again, and how long it
-    /// waited last.
-    invites: BTreeMap<GroupKey, Again>,
     /// How many tries of a send MDK may drop before it is given up: [`REJECTED_TRIES`].
     rejected_tries: u32,
-    /// How many sends each group made in this turn of the loop, at most [`DRAIN`].
-    drained: HashMap<GroupKey, usize>,
     /// Whether [`DRAIN`] holds: not when the core stops, which sends all it can.
     bounded: bool,
     /// Which of the things the loop waits for is looked at first in its next turn: each in its
@@ -964,6 +947,12 @@ impl<D: Driver, M: Side> Core<D, M> {
             let rule = FolderRule::new(folder, config.folders.as_deref(), &config.home);
             conversation = conversation.with_folders(rule);
         }
+        for (group, mark) in kept.read {
+            conversation.progress_mut(&group).read = Some(mark);
+        }
+        for (group, by) in kept.history {
+            conversation.progress_mut(&group).history = Some(by);
+        }
         // Files come from the folders listed, or else the harness's working folder, which a
         // connector states in its hello (D-090).
         let folders = if config.files_from.is_none() && config.file_folders().is_empty() {
@@ -975,8 +964,6 @@ impl<D: Driver, M: Side> Core<D, M> {
             marmot,
             driver: Driven::new(driver),
             conversation,
-            read: kept.read,
-            history: kept.history,
             first_start: kept.first_start,
             store,
             folders,
@@ -985,17 +972,10 @@ impl<D: Driver, M: Side> Core<D, M> {
             files: Files::default(),
             config: config.clone(),
             started: Instant::now(),
-            next_heartbeat: BTreeMap::new(),
             closing: false,
             since: 0,
-            behind: BTreeSet::new(),
-            retry: HashMap::new(),
-            queued: HashSet::new(),
-            unread: BTreeMap::new(),
             listing: None,
-            invites: BTreeMap::new(),
             rejected_tries: REJECTED_TRIES,
-            drained: HashMap::new(),
             bounded: true,
             first: 0,
             early: None,
@@ -1217,20 +1197,26 @@ impl<D: Driver, M: Side> Core<D, M> {
     async fn send_what_is_left(&mut self) -> Result<(), Unsaved> {
         // A stop whose time is over by now is looked at first: then nothing more is sent.
         tokio::task::yield_now().await;
-        self.retry.clear();
+        for (_, chat) in self.conversation.each_progress_mut() {
+            chat.retry = None;
+        }
         self.bounded = false;
         self.flush_all().await?;
         let began = Instant::now();
-        while !self.queued.is_empty() && began.elapsed() < ENDED_WAIT {
-            let next = (self.queued.iter())
-                .filter_map(|g| self.retry.get(g).map(|(at, _)| *at))
+        loop {
+            let queued = self.conversation.groups_where(|chat| chat.queued);
+            if queued.is_empty() || began.elapsed() >= ENDED_WAIT {
+                return Ok(());
+            }
+            let next = (self.conversation.each_progress())
+                .filter(|(_, chat)| chat.queued)
+                .filter_map(|(_, chat)| chat.retry.map(|(at, _)| at))
                 .min();
             tokio::time::sleep_until(next.unwrap_or_else(Instant::now)).await;
-            for group in self.queued.clone() {
+            for group in queued {
                 self.flush(&group).await?;
             }
         }
-        Ok(())
     }
 
     /// Notes, for each group with no read mark, what is its history: what arrived by the time this
@@ -1250,8 +1236,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             return Ok(());
         };
         for group in groups {
-            if !self.read.contains_key(&group) {
-                self.history.entry(group).or_insert(self.since);
+            let chat = self.conversation.progress_mut(&group);
+            if chat.read.is_none() {
+                chat.history.get_or_insert(self.since);
             }
         }
         self.first_start = None;
@@ -1260,7 +1247,18 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// The second by which what arrived in `group`, which has no read mark, is its history.
     fn history_until(&self, group: &GroupKey) -> u64 {
-        self.history.get(group).copied().unwrap_or(self.since)
+        let known = self.conversation.progress(group);
+        known.and_then(|chat| chat.history).unwrap_or(self.since)
+    }
+
+    /// The read mark of `group`, once it has one.
+    fn mark(&self, group: &GroupKey) -> Option<i64> {
+        self.conversation.progress(group)?.read
+    }
+
+    /// Whether an attachment is being downloaded for `group`, or waits to be.
+    fn downloading(&self, group: &GroupKey) -> bool {
+        (self.conversation.progress(group)).is_some_and(|chat| chat.downloading)
     }
 
     /// Runs until the driver or MDK ends, or a save fails. A stop drops it at what it waits for.
@@ -1278,14 +1276,16 @@ impl<D: Driver, M: Side> Core<D, M> {
             tokio::task::yield_now().await;
             self.log_notes();
             // Each group may send a few more events in this turn.
-            self.drained.clear();
-            let sends = self.retry.values().map(|(at, _)| *at);
-            let reads = (self.unread.values())
-                .chain(&self.listing)
-                .chain(self.invites.values())
-                .filter_map(|a| a.at);
+            for (_, chat) in self.conversation.each_progress_mut() {
+                chat.drained = 0;
+            }
+            let chats = || self.conversation.each_progress().map(|(_, chat)| chat);
+            let sends = chats().filter_map(|chat| chat.retry.map(|(at, _)| at));
+            let reads = (chats().flat_map(|chat| [chat.unread, chat.invite]))
+                .chain([self.listing])
+                .filter_map(|again| again?.at);
             // A group with more to read is read on in this turn, after other work.
-            let behind = (!self.behind.is_empty()).then(Instant::now);
+            let behind = chats().any(|chat| chat.behind).then(Instant::now);
             let retry = sends.chain(reads).chain(behind).min();
             let retry = async move {
                 match retry {
@@ -1488,6 +1488,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         S: Future<Output = Instant> + Unpin,
     {
         (stop.within(stop::CORE, "while downloads ended", self.downloads.stop())).await;
+        for (_, chat) in self.conversation.each_progress_mut() {
+            chat.downloading = false;
+        }
         let mut tell = Vec::new();
         for (done, stopped) in self.files.stop(stop).await {
             (self.files.untold).push_back((done.id.clone(), done.result.clone()));
@@ -1574,11 +1577,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// Tries again each pending invitation whose backoff has elapsed.
     async fn retry_invitations(&mut self) -> Result<(), Unsaved> {
         let now = Instant::now();
-        if !self
-            .invites
-            .values()
-            .any(|a| a.at.is_some_and(|at| at <= now))
-        {
+        let due = |again: Again| again.at.is_some_and(|at| at <= now);
+        if !(self.conversation.each_progress()).any(|(_, chat)| chat.invite.is_some_and(due)) {
             return Ok(());
         }
         if self.reconcile_invitations().await? {
@@ -1596,17 +1596,23 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// which would take what arrived meanwhile as history.
     async fn reconcile_invitations(&mut self) -> Result<bool, Unsaved> {
         let now = Instant::now();
-        for again in self.invites.values_mut() {
-            if again.at.is_some_and(|at| at <= now) {
+        for (_, chat) in self.conversation.each_progress_mut() {
+            if let Some(again) = &mut chat.invite
+                && again.at.is_some_and(|at| at <= now)
+            {
                 again.at = None;
             }
         }
         let pending = self.marmot.invitations();
-        self.invites
-            .retain(|group, _| pending.iter().any(|(g, _)| g == group));
+        for (group, chat) in self.conversation.each_progress_mut() {
+            chat.invite = (chat.invite).filter(|_| pending.iter().any(|(g, _)| g == group));
+        }
         let invitations: Vec<(GroupKey, bool)> = pending
             .into_iter()
-            .filter(|(group, _)| self.invites.get(group).is_none_or(|a| a.at.is_none()))
+            .filter(|(group, _)| {
+                let chat = self.conversation.progress(group);
+                (chat.and_then(|chat| chat.invite)).is_none_or(|a| a.at.is_none())
+            })
             .map(|(group, welcomer)| {
                 let allowed = welcomer.as_ref().is_some_and(|w| self.config.may_invite(w));
                 (group, allowed)
@@ -1618,8 +1624,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             .collect();
         if !accepting.is_empty() {
             for group in accepting {
-                self.read.insert(group.clone(), 0);
-                self.history.remove(group);
+                let chat = self.conversation.progress_mut(group);
+                (chat.read, chat.history) = (Some(0), None);
             }
             self.save()?;
         }
@@ -1627,21 +1633,24 @@ impl<D: Driver, M: Side> Core<D, M> {
         for (group, allowed) in invitations {
             // A mark left for an invitation not accepted is never read: only accepted groups are.
             if self.marmot.decide(&group, allowed).await {
-                self.invites.remove(&group);
+                self.conversation.progress_mut(&group).invite = None;
                 joined |= allowed;
             } else {
-                let last = self.invites.get(&group);
-                if last.is_none() {
+                let invite = &mut self.conversation.progress_mut(&group).invite;
+                if invite.is_none() {
                     // Neither the group nor MDK's words are printed (D-071).
                     eprintln!(
                         "marmot-agent: an invitation could not be decided; it will be tried again"
                     );
                 }
-                if let Some(again) = Again::after(last) {
-                    self.invites.insert(group, again);
+                if let Some(again) = Again::after(invite.as_ref()) {
+                    *invite = Some(again);
                 }
             }
         }
+        // Anybody can invite the agent, as often as they like: a group it declined, or is no longer
+        // offered, leaves no entry behind.
+        self.conversation.drop_empty_chats();
         Ok(joined)
     }
 
@@ -1724,7 +1733,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// the grace period ensures a harness that fails on every start never announces `Running` and
     /// never floods the owner's chat during a restart loop.
     async fn liveness_start(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
-        if self.next_heartbeat.contains_key(group) {
+        let known = self.conversation.progress(group);
+        if known.is_some_and(|chat| chat.next_heartbeat.is_some()) {
             return Ok(());
         }
         let two = match self.marmot.two_people(group) {
@@ -1738,8 +1748,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
             return Ok(());
         }
-        self.next_heartbeat
-            .insert(group.clone(), Instant::now() + START_GRACE);
+        self.conversation.progress_mut(group).next_heartbeat = Some(Instant::now() + START_GRACE);
         Ok(())
     }
 
@@ -1747,11 +1756,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// has elapsed (D-197).
     async fn heartbeat(&mut self) -> Result<(), Unsaved> {
         let now = Instant::now();
-        let due: Vec<GroupKey> = (self.next_heartbeat.iter())
-            .filter(|(_, at)| **at <= now)
-            .map(|(group, _)| group.clone())
-            .collect();
-        for group in due {
+        let due = |at| at <= now;
+        for group in (self.conversation).groups_where(|chat| chat.next_heartbeat.is_some_and(due)) {
             self.send_liveness(&group, LivenessStatus::Running, true)
                 .await?;
         }
@@ -1777,21 +1783,19 @@ impl<D: Driver, M: Side> Core<D, M> {
         };
         self.conversation.members_now(group, two.as_deref());
         if !crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref()) {
-            self.next_heartbeat.remove(group);
+            self.conversation.progress_mut(group).next_heartbeat = None;
             return Ok(());
         }
         let acts = self
             .conversation
             .liveness(group, status, unix_now(), coalesce);
+        let chat = self.conversation.progress_mut(group);
         if status == LivenessStatus::Running {
             if !acts.is_empty() {
-                self.next_heartbeat.insert(
-                    group.clone(),
-                    Instant::now() + Duration::from_secs(HEARTBEAT_SECS),
-                );
+                chat.next_heartbeat = Some(Instant::now() + Duration::from_secs(HEARTBEAT_SECS));
             }
         } else {
-            self.next_heartbeat.remove(group);
+            chat.next_heartbeat = None;
         }
         self.carry_out(acts).await
     }
@@ -1808,7 +1812,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.conversation.forget_releases();
             return self.show_updates().await;
         }
-        if self.next_heartbeat.is_empty() || !self.checking.is_empty() {
+        let tracks_one =
+            (self.conversation.each_progress()).any(|(_, chat)| chat.next_heartbeat.is_some());
+        if !tracks_one || !self.checking.is_empty() {
             return Ok(());
         }
         let now = Instant::now();
@@ -1857,8 +1863,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if self.started.elapsed() < START_GRACE {
             return Ok(());
         }
-        let groups: Vec<GroupKey> = self.next_heartbeat.keys().cloned().collect();
-        for group in groups {
+        for group in (self.conversation).groups_where(|chat| chat.next_heartbeat.is_some()) {
             if self.conversation.status_out_of_date(&group) {
                 self.send_liveness(&group, LivenessStatus::Running, false)
                     .await?;
@@ -1876,20 +1881,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         };
         let accepted: HashSet<GroupKey> = accepted.into_iter().collect();
 
-        let mut known: BTreeSet<GroupKey> = self.read.keys().cloned().collect();
-        known.extend(self.history.keys().cloned());
-        known.extend(self.next_heartbeat.keys().cloned());
-        known.extend(self.behind.iter().cloned());
-        known.extend(self.retry.keys().cloned());
-        known.extend(self.queued.iter().cloned());
-        known.extend(self.unread.keys().cloned());
-        known.extend(self.invites.keys().cloned());
-        known.extend(self.drained.keys().cloned());
-        known.extend(self.conversation.known_groups());
-
         let mut complete = true;
         let mut migrated = false;
-        for old in known {
+        for old in self.conversation.known_groups() {
             if accepted.contains(&old) {
                 continue;
             }
@@ -1915,55 +1909,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         if old == new {
             return false;
         }
-        let mut changed = self.conversation.rebind_group(old, new);
-        if let Some(mark) = self.read.remove(old) {
-            self.read
-                .entry(new.clone())
-                .and_modify(|existing| *existing = (*existing).max(mark))
-                .or_insert(mark);
-            changed = true;
-        }
-        if let Some(since) = self.history.remove(old) {
-            self.history
-                .entry(new.clone())
-                .and_modify(|existing| *existing = (*existing).min(since))
-                .or_insert(since);
-            changed = true;
-        }
-        if let Some(at) = self.next_heartbeat.remove(old) {
-            self.next_heartbeat
-                .entry(new.clone())
-                .and_modify(|existing| *existing = (*existing).min(at))
-                .or_insert(at);
-            changed = true;
-        }
-        if self.behind.remove(old) {
-            self.behind.insert(new.clone());
-            changed = true;
-        }
-        if let Some(retry) = self.retry.remove(old) {
-            self.retry.entry(new.clone()).or_insert(retry);
-            changed = true;
-        }
-        if self.queued.remove(old) {
-            self.queued.insert(new.clone());
-            changed = true;
-        }
-        if let Some(again) = self.unread.remove(old) {
-            self.unread.entry(new.clone()).or_insert(again);
-            changed = true;
-        }
-        if let Some(again) = self.invites.remove(old) {
-            self.invites.entry(new.clone()).or_insert(again);
-            changed = true;
-        }
-        if let Some(count) = self.drained.remove(old) {
-            self.drained.entry(new.clone()).or_insert(count);
-            changed = true;
-        }
         self.files.rebind(old, new);
         self.downloads.rebind(old, new);
-        changed
+        self.conversation.rebind_group(old, new)
     }
 
     /// Reads what was stored for each group after its mark: what arrived while the core was down,
@@ -2001,7 +1949,8 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// Whether a group waits to be read again.
     fn waits(&self, group: &GroupKey) -> bool {
-        self.unread.get(group).is_some_and(|a| a.at.is_some())
+        let known = self.conversation.progress(group);
+        (known.and_then(|chat| chat.unread)).is_some_and(|again| again.at.is_some())
     }
 
     /// Reads again what is due: the catch-up MDK could not list the groups for, or else each
@@ -2010,24 +1959,26 @@ impl<D: Driver, M: Side> Core<D, M> {
     async fn read_again(&mut self) -> Result<(), Unsaved> {
         let now = Instant::now();
         let due = |again: &Again| again.at.is_some_and(|at| at <= now);
-        let groups: Vec<GroupKey> = (self.unread.iter())
-            .filter(|(_, again)| due(again))
-            .map(|(group, _)| group.clone())
-            .collect();
+        let unread = |chat: &Progress| chat.unread.as_ref().is_some_and(due);
+        let groups = self.conversation.groups_where(unread);
         if let Some(listing) = self.listing.as_mut().filter(|a| due(a)) {
             listing.at = None;
             // It reads each group with more to read too, which reads on in the next turn (#106).
             self.catch_up().await?;
         } else {
             // A group that waits is read at its time, as one of `groups` if that is now.
-            for group in std::mem::take(&mut self.behind) {
+            let behind = self.conversation.groups_where(|chat| chat.behind);
+            for (_, chat) in self.conversation.each_progress_mut() {
+                chat.behind = false;
+            }
+            for group in behind {
                 if !self.waits(&group) {
                     self.catch_up_group(group).await?;
                 }
             }
         }
         for group in groups {
-            if let Some(again) = self.unread.get_mut(&group) {
+            if let Some(again) = &mut self.conversation.progress_mut(&group).unread {
                 again.at = None;
             }
             self.catch_up_group(group).await?;
@@ -2039,8 +1990,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// it, of which at most [`READS`] messages are handed on, each once, the mark moving past
     /// each, and past what the core does not read, such as the agent's own messages. When more
     /// is left, the group is read on from its mark in the next turn of the core's loop
-    /// ([`Core::behind`]). When MDK cannot be read, or a message in it cannot, the group waits to
-    /// be read again from its mark; when it was read, it waits no more. A group with no mark
+    /// ([`Progress::behind`]). When MDK cannot be read, or a message in it cannot, the group waits
+    /// to be read again from its mark; when it was read, it waits no more. A group with no mark
     /// starts where [`Core::start_of`] says. When the driver has given something meanwhile, the
     /// group is read on from its mark after the loop has taken it in its turn, but each read
     /// reads one message at least, so neither waits behind the other for long; once the driver
@@ -2048,7 +1999,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// driver that ended after the look refuses that message's prompt as one that has ended: it
     /// was never given, and the mark stays before it (D-180).
     async fn catch_up_group(&mut self, mut group: GroupKey) -> Result<(), Unsaved> {
-        self.behind.remove(&group);
+        self.conversation.progress_mut(&group).behind = false;
         // Resolve the requested group to its ReInit lineage head before reading so a queued
         // predecessor notification or retry never reads successor rows under the old group id and
         // advances the mark past undelivered messages.
@@ -2058,7 +2009,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.save()?;
                 }
                 group = head;
-                self.behind.remove(&group);
+                self.conversation.progress_mut(&group).behind = false;
             }
             Ok(_) => {}
             Err(NotNow) => {
@@ -2068,18 +2019,18 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
         // The next driver reads on from the mark (D-139). A group with an inbound attachment
         // download in flight pauses reading until that download finishes (D-197).
-        if self.gone || self.downloads.is_group_busy(&group) {
+        if self.gone || self.downloading(&group) {
             return Ok(());
         }
-        let mark = match self.read.get(&group) {
-            Some(&mark) => mark,
+        let mark = match self.mark(&group) {
+            Some(mark) => mark,
             None => {
                 // Before treating a group with no read mark as brand new, check whether MDK
                 // replaced one of our known groups with it via ReInit (e.g. a classical-to-PQ
                 // upgrade): MDK stitches predecessor messages into the successor's timeline, so
                 // starting fresh would replay prompts and drop the chat's session.
                 let complete = self.reconcile_reinit()?;
-                if let Some(&mark) = self.read.get(&group) {
+                if let Some(mark) = self.mark(&group) {
                     mark
                 } else if !complete {
                     self.read_later(&group);
@@ -2110,7 +2061,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
                 Ok(Some(head)) => {
                     let _ = self.reconcile_reinit()?;
-                    self.behind.insert(head);
+                    self.conversation.progress_mut(&head).behind = true;
                     return Ok(());
                 }
                 Ok(None) | Err(NotNow) => {
@@ -2131,21 +2082,21 @@ impl<D: Driver, M: Side> Core<D, M> {
             if handed == READS || (self.driver_ready().await && (handed > 0 || self.ended)) {
                 // The rest of the page is read again from the mark next turn.
                 self.read_through(&group);
-                self.behind.insert(group);
+                self.conversation.progress_mut(&group).behind = true;
                 return Ok(());
             }
             self.handle(message).await?;
-            if self.waits(&group) || self.gone || self.downloads.is_group_busy(&group) {
+            if self.waits(&group) || self.gone || self.downloading(&group) {
                 return Ok(());
             }
         }
         // Past the rows the core does not read too, so the next page starts after them. Not
         // saved now: read again after a crash, they are passed again.
-        let mark = last.max(self.read.get(&group).copied().unwrap_or(last));
-        self.read.insert(group.clone(), mark);
+        let read = &mut self.conversation.progress_mut(&group).read;
+        *read = (*read).max(Some(last));
         self.read_through(&group);
         if page.more {
-            self.behind.insert(group);
+            self.conversation.progress_mut(&group).behind = true;
         }
         Ok(())
     }
@@ -2272,16 +2223,16 @@ impl<D: Driver, M: Side> Core<D, M> {
         for member in agents {
             self.conversation.agent_seen(group, &member);
         }
-        self.history.insert(group.clone(), since);
-        self.read.insert(group.clone(), start);
+        let chat = self.conversation.progress_mut(group);
+        (chat.read, chat.history) = (Some(start), Some(since));
         self.save()?;
         Ok(Some(start))
     }
 
     /// A group was read through: unless it waits again, it no longer waits at all.
     fn read_through(&mut self, group: &GroupKey) {
-        if self.unread.get(group).is_some_and(|a| a.at.is_none()) {
-            self.unread.remove(group);
+        if !self.waits(group) {
+            self.conversation.progress_mut(group).unread = None;
         }
     }
 
@@ -2300,7 +2251,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if self.waits(&group) {
             return Ok(());
         }
-        if !self.read.contains_key(&group) && message.received_at <= self.history_until(&group) {
+        if self.mark(&group).is_none() && message.received_at <= self.history_until(&group) {
             return Ok(());
         }
         self.catch_up_group(group).await
@@ -2322,20 +2273,21 @@ impl<D: Driver, M: Side> Core<D, M> {
         // waits for the next start.
         tokio::task::yield_now().await;
         let group = message.group.clone();
-        if self.downloads.is_group_busy(&group) {
+        if self.downloading(&group) {
             return Ok(());
         }
-        let (Some(&read), Some(order)) = (self.read.get(&group), message.order) else {
+        let (Some(read), Some(order)) = (self.mark(&group), message.order) else {
             return Ok(());
         };
         if order <= read {
             return Ok(());
         }
-        if (self.history.get(&group)).is_some_and(|&since| message.received_at <= since) {
+        let history = (self.conversation.progress(&group)).and_then(|chat| chat.history);
+        if history.is_some_and(|since| message.received_at <= since) {
             if carrier::is_session_item(message.kind, &message.tags) {
                 self.conversation.agent_seen(&group, &message.sender);
             }
-            self.read.insert(group, order);
+            self.conversation.progress_mut(&group).read = Some(order);
             return self.save();
         }
         let acts = match self.marmot.incoming(message).await {
@@ -2378,7 +2330,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             else {
                 unreachable!()
             };
-            self.downloads.enqueue(WaitingDownload {
+            self.conversation.progress_mut(&group).downloading = true;
+            self.downloads.waiting.push_back(WaitingDownload {
                 order,
                 prompt,
                 group,
@@ -2388,12 +2341,12 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.start_downloads();
             return Ok(());
         }
-        self.read.insert(group.clone(), order);
+        self.conversation.progress_mut(&group).read = Some(order);
         // Saved before the first act, or at the end when there is none.
         self.carry_out(acts).await?;
         if self.gone {
             // Never given: the mark goes back before it, for the next driver (D-139).
-            self.read.insert(group, read);
+            self.conversation.progress_mut(&group).read = Some(read);
             return self.save();
         }
         Ok(())
@@ -2403,13 +2356,13 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// after each time it fails again, up to [`SEND_WAIT_MAX`]. It is never given up, since a
     /// message is never skipped; a group MDK no longer has is not read at all.
     fn read_later(&mut self, group: &GroupKey) {
-        let last = self.unread.get(group);
-        if last.is_none() {
+        let unread = &mut self.conversation.progress_mut(group).unread;
+        if unread.is_none() {
             // Neither the group nor MDK's words are printed (D-071).
             eprintln!("marmot-agent: a message could not be read; it will be read again");
         }
-        if let Some(again) = Again::after(last) {
-            self.unread.insert(group.clone(), again);
+        if let Some(again) = Again::after(unread.as_ref()) {
+            *unread = Some(again);
         }
     }
 
@@ -2531,8 +2484,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             if let Err(err) = ended
                 && let Some(group) = self.downloads.active_groups.remove(&err.id())
             {
-                self.downloads.busy_groups.remove(&group);
-                self.behind.insert(group);
+                let chat = self.conversation.progress_mut(&group);
+                (chat.downloading, chat.behind) = (false, true);
                 self.start_downloads();
             }
             return Ok(());
@@ -2546,7 +2499,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             files,
         } = downloaded;
         let group = active_group.unwrap_or(group);
-        self.downloads.busy_groups.remove(&group);
+        self.conversation.progress_mut(&group).downloading = false;
 
         let mut failure: Option<&'static str> = None;
         for (file, result) in files {
@@ -2591,18 +2544,18 @@ impl<D: Driver, M: Side> Core<D, M> {
             let notice =
                 self.conversation
                     .attachment_notice(&group, &prompt.chat, Some(event), detail);
-            self.read.insert(group.clone(), order);
+            self.conversation.progress_mut(&group).read = Some(order);
             self.carry_out(vec![notice]).await?;
         } else {
             // Save the advanced read mark BEFORE handing the prompt to the driver so a crash or
             // save failure never delivers the same prompt twice (D-037, S4). Restore it only when
             // the driver reports it had already ended (D-180).
-            let prev_read = self.read.insert(group.clone(), order);
+            let prev_read = (self.conversation.progress_mut(&group).read).replace(order);
             self.save()?;
             let result = self.hand_over(&prompt).await;
             if result.as_ref().is_err_and(|r| r.ended) {
-                if let Some(prev) = prev_read {
-                    self.read.insert(group, prev);
+                if prev_read.is_some() {
+                    self.conversation.progress_mut(&group).read = prev_read;
                     self.save()?;
                 }
                 self.gone = true;
@@ -2621,7 +2574,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.carry_out(acts).await?;
         }
 
-        self.behind.insert(group);
+        self.conversation.progress_mut(&group).behind = true;
         self.start_downloads();
         Ok(())
     }
@@ -2668,11 +2621,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// otherwise never given up while the core runs, so a later version never goes out as if it
     /// were new, and one still queued when the core stops goes out when it starts again (S1, S3).
     async fn flush(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
-        if self
-            .retry
-            .get(group)
-            .is_some_and(|(at, _)| *at > Instant::now())
-        {
+        let retry = (self.conversation.progress(group)).and_then(|chat| chat.retry);
+        if retry.is_some_and(|(at, _)| at > Instant::now()) {
             return Ok(());
         }
         loop {
@@ -2743,14 +2693,14 @@ impl<D: Driver, M: Side> Core<D, M> {
                     }
                 }
             }
-            let made = self.drained.entry(group.clone()).or_default();
-            if self.bounded && *made >= DRAIN {
+            let chat = self.conversation.progress_mut(group);
+            if self.bounded && chat.drained >= DRAIN {
                 // More is queued: come back to it in the loop's next turn, after other work.
-                let wait = self.retry.get(group).map_or(Duration::ZERO, |(_, w)| *w);
-                self.retry.insert(group.clone(), (Instant::now(), wait));
+                let wait = chat.retry.map_or(Duration::ZERO, |(_, w)| w);
+                chat.retry = Some((Instant::now(), wait));
                 return Ok(());
             }
-            *made += 1;
+            chat.drained += 1;
             // Saved before MDK has it, so the token MDK keeps it under is on disk first.
             if self.conversation.attempting(&token.send, unix_now()) && !self.bug_save_after_send()
             {
@@ -2797,9 +2747,14 @@ impl<D: Driver, M: Side> Core<D, M> {
                 },
             }
         }
-        self.retry.remove(group);
-        self.queued.remove(group);
+        self.sends_go_on(group);
         Ok(())
+    }
+
+    /// Nothing holds up the group's sends any more.
+    fn sends_go_on(&mut self, group: &GroupKey) {
+        let chat = self.conversation.progress_mut(group);
+        (chat.retry, chat.queued) = (None, false);
     }
 
     /// The send named `token` will not go out: the conversation drops it with a notice and what
@@ -2814,8 +2769,7 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// The oldest send queued for `group`, of the item named `key`, went out as `event`.
     fn went(&mut self, group: &GroupKey, key: &str, event: EventKey) -> Result<(), Unsaved> {
-        self.retry.remove(group);
-        self.queued.remove(group);
+        self.sends_go_on(group);
         self.conversation.sent(key, event);
         self.save()
     }
@@ -2848,28 +2802,30 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// The group's sends wait before they are tried again, longer each time.
     fn wait_longer(&mut self, group: &GroupKey) {
-        self.queued.remove(group);
-        let wait = (self.retry.get(group)).map_or(Duration::from_millis(100), |(_, w)| {
-            (*w * 2).clamp(Duration::from_millis(100), SEND_WAIT_MAX)
+        let chat = self.conversation.progress_mut(group);
+        chat.queued = false;
+        let wait = (chat.retry).map_or(Duration::from_millis(100), |(_, w)| {
+            (w * 2).clamp(Duration::from_millis(100), SEND_WAIT_MAX)
         });
-        (self.retry).insert(group.clone(), (Instant::now() + wait, wait));
+        chat.retry = Some((Instant::now() + wait, wait));
     }
 
     /// MDK has the group's next send queued: it is asked after again soon, a little later each
     /// time, up to [`QUEUED_WAIT_MAX`], and the group's sends after it wait for it.
     fn wait_queued(&mut self, group: &GroupKey) {
-        self.queued.insert(group.clone());
-        let wait = (self.retry.get(group)).map_or(Duration::from_millis(10), |(_, w)| {
-            (*w * 2).clamp(Duration::from_millis(10), QUEUED_WAIT_MAX)
+        let chat = self.conversation.progress_mut(group);
+        chat.queued = true;
+        let wait = (chat.retry).map_or(Duration::from_millis(10), |(_, w)| {
+            (w * 2).clamp(Duration::from_millis(10), QUEUED_WAIT_MAX)
         });
-        (self.retry).insert(group.clone(), (Instant::now() + wait, wait));
+        chat.retry = Some((Instant::now() + wait, wait));
     }
 
     /// Whether the bug "a live message moves the mark to its place" is put back and applies to a
     /// message in `group`: one with a mark.
     #[cfg(feature = "sim-bugs")]
     fn bug_marks_from_live(&self, group: &GroupKey) -> bool {
-        self.bugs.mark_from_live && self.read.contains_key(group)
+        self.bugs.mark_from_live && self.mark(group).is_some()
     }
 
     /// The bug "a live message moves the mark to its place": the message is found in storage, by
@@ -2914,12 +2870,19 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     fn save(&self) -> Result<(), Unsaved> {
-        let kept = KeptNow {
+        // The marks are borrowed, not copied: many a save finds nothing new and writes nothing.
+        let chats = self.conversation.each_progress();
+        let room = chats.size_hint().0;
+        let mut kept = KeptNow {
             conversation: self.conversation.saved(),
-            read: &self.read,
-            history: &self.history,
+            read: Vec::with_capacity(room),
+            history: Vec::with_capacity(room),
             first_start: self.first_start,
         };
+        for (group, chat) in chats {
+            kept.read.extend(chat.read.iter().map(|m| (group, m)));
+            kept.history.extend(chat.history.iter().map(|h| (group, h)));
+        }
         (self.store)
             .save_core(&kept, self.conversation.saved_state())
             .map_err(|_| Unsaved)
@@ -3551,13 +3514,14 @@ mod tests {
         };
         let mut core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
         let group = GroupKey::from("g");
-        core.read.insert(group.clone(), 0);
-        core.behind.insert(group.clone());
+        let chat = core.conversation.progress_mut(&group);
+        (chat.read, chat.behind) = (Some(0), true);
         core.listing = Again::after(None);
         tokio::time::advance(Duration::from_secs(1)).await;
         core.read_again().await.unwrap();
         assert_eq!(read.lock().unwrap().len(), READS, "one turn's reads");
-        assert!(core.behind.contains(&group), "the rest in the next turn");
+        let chat = core.conversation.progress(&group).unwrap();
+        assert!(chat.behind, "the rest in the next turn");
     }
 
     /// Uploads a small file from a folder of its own to `side`, and says how it went and how long
@@ -6169,7 +6133,7 @@ mod tests {
         let first = prompts_rx.try_recv().unwrap();
         assert_eq!(first.text, "before reinit");
         let chat_id = first.chat.clone();
-        assert_eq!(core.read.get(&old), Some(&1));
+        assert_eq!(core.mark(&old), Some(1));
 
         // Now MDK performs ReInit: `accepted` switches from `old` to `new`. An unread message
         // from before ReInit (`e2`, still carrying `group = old`) is stitched into `new`'s
@@ -6206,9 +6170,9 @@ mod tests {
         //    stored(): catch_up_group(old) sees a row keyed by `new`, must NOT advance `read[old]`
         //    past `e2`/`e3`, and queues `new` for catch-up instead.
         core.catch_up_group(old.clone()).await.unwrap();
-        assert_eq!(core.read.get(&old), Some(&1));
+        assert_eq!(core.mark(&old), Some(1));
         assert!(prompts_rx.try_recv().is_err());
-        assert!(core.behind.contains(&new));
+        assert!(core.conversation.progress(&new).unwrap().behind);
 
         // 2. Simulate a transient NotNow on lineage_head(old): show_rights() must defer rather
         //    than minting a fresh chat_id for `new`, and catch_up_group(new) must defer rather
@@ -6232,7 +6196,7 @@ mod tests {
             .insert(old.clone(), Ok(Some(new.clone())));
         core.show_rights().await.unwrap();
         assert!(!core.members_again);
-        if let Some(again) = core.unread.get_mut(&new) {
+        if let Some(again) = &mut core.conversation.progress_mut(&new).unread {
             again.at = None;
         }
         core.catch_up_group(old.clone()).await.unwrap();
@@ -6253,7 +6217,7 @@ mod tests {
             prompts_rx.try_recv().is_err(),
             "predecessor prompt must not be replayed after ReInit"
         );
-        assert!(!core.read.contains_key(&old));
-        assert_eq!(core.read.get(&new), Some(&3));
+        assert_eq!(core.mark(&old), None);
+        assert_eq!(core.mark(&new), Some(3));
     }
 }
