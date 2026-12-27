@@ -13,94 +13,36 @@
 //! - With the update check on (D-210), the status names what has a newer stable release: edited
 //!   once when that changes, and never on a check that finds the same, failed, or was off.
 
-use marmot_agent::carrier::Asked;
-use marmot_agent::carrier::{self, EDIT_KIND, ITEM_KIND};
-use marmot_agent::config::Config;
-use marmot_agent::files::Outgoing;
-use marmot_agent::marmot::{
-    FileFailed, Incoming, Live, Message, NotNow, Outcome, Page, SendFailed, Side, Subscribed,
-};
+mod common;
+
+use common::Running;
+use common::driver::{Scripted, plain, scripted};
+use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
+use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND};
 use marmot_agent::run::{Core, Store};
 use marmot_agent::updates::{Failed, Release, Releases};
-use marmot_agent::{EventKey, GroupKey, HeardRequest, PubKey, Sending, Token, Where};
-use marmot_agent_driver::{
-    Answer, Capabilities, Connector, Control, Driver, FilesIn, Harness, MidTurn, Output, Prompt,
-    Refusal, Sessions,
-};
+use marmot_agent::{EventKey, GroupKey, Sending};
+use marmot_agent_driver::Connector;
+use marmot_agent_events::State;
 use marmot_agent_events::body::{Body, Liveness, LivenessStatus, NoticeKind, Update};
-use marmot_agent_events::{State, TurnId};
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
 
-fn owner() -> PubKey {
-    PubKey(format!("0e{:062x}", 1))
-}
-
-fn agent() -> PubKey {
-    PubKey(format!("a9{:062x}", 1))
-}
-
-fn someone() -> PubKey {
-    PubKey(format!("5e{:062x}", 1))
-}
-
+/// The one chat of most tests.
 fn chat() -> GroupKey {
-    GroupKey(format!("6c{:062x}", 1))
+    group(1)
 }
-
-#[derive(Clone)]
-enum Members {
-    Owners,
-    Someone,
-    Group,
-}
-
-struct MdkState {
-    members: Members,
-    /// The agent's other chats, each with who is in it.
-    others: Vec<(GroupKey, Members)>,
-    /// Answers and controls stored in the chat, each read as the one at its place, from 1.
-    asked: Vec<HeardRequest>,
-    status_busy: bool,
-    sent: Vec<(GroupKey, EventKey, Sending)>,
-    next_event: u64,
-}
-
-impl MdkState {
-    fn members_of(&self, group: &GroupKey) -> &Members {
-        (self.others.iter().find(|(other, _)| other == group))
-            .map_or(&self.members, |(_, members)| members)
-    }
-}
-
-#[derive(Clone)]
-struct Mdk(Arc<Mutex<MdkState>>);
 
 impl Mdk {
-    fn new(members: Members) -> Self {
-        Self(Arc::new(Mutex::new(MdkState {
-            members,
-            others: Vec::new(),
-            asked: Vec::new(),
-            status_busy: false,
-            sent: Vec::new(),
-            next_event: 0,
-        })))
-    }
-
-    fn set(&self, change: impl FnOnce(&mut MdkState)) {
-        change(&mut self.0.lock().unwrap());
-    }
-
     /// Every status notice sent, with its event id, version, edit target, state, text, and liveness.
     fn statuses(&self) -> Vec<(EventKey, u64, Option<EventKey>, State, String, Liveness)> {
-        (self.0.lock().unwrap().sent.iter())
-            .filter_map(|(_, event, sending)| {
-                let Sending::Item { item, .. } = sending else {
+        (self.sent().iter())
+            .filter_map(|sent| {
+                let Sending::Item { item, .. } = &sent.what else {
                     return None;
                 };
                 let Body::Notice(notice) = item.event.body() else {
@@ -129,7 +71,7 @@ impl Mdk {
                     other => panic!("unexpected event kind {other}"),
                 }
                 Some((
-                    event.clone(),
+                    sent.event.clone(),
                     item.version,
                     item.first.clone(),
                     item.event.header().state,
@@ -147,9 +89,9 @@ impl Mdk {
     /// one without that setting.
     fn update_checks(&self, group: &GroupKey) -> Vec<Option<String>> {
         let mut shown = Vec::new();
-        for (to, _, sending) in &self.0.lock().unwrap().sent {
-            if to == group
-                && let Sending::Item { item, .. } = sending
+        for sent in self.sent() {
+            if sent.group == *group
+                && let Sending::Item { item, .. } = &sent.what
                 && let Body::Session(session) = item.event.body()
             {
                 let setting = session.settings.iter().find(|s| s.id == "update_check");
@@ -160,227 +102,19 @@ impl Mdk {
     }
 }
 
-impl Side for Mdk {
-    type Events = mpsc::UnboundedReceiver<Live>;
-
-    fn agent(&self) -> &PubKey {
-        static AGENT: std::sync::OnceLock<PubKey> = std::sync::OnceLock::new();
-        AGENT.get_or_init(agent)
-    }
-
-    async fn next(&self, events: &mut Self::Events) -> Live {
-        match events.recv().await {
-            Some(live) => live,
-            None => std::future::pending().await,
+/// MDK is busy for each status, which it is handed and does not take.
+fn status_busy(call: &Call) -> Goes {
+    match call {
+        Call::Send(Sending::Item { item, .. }) if matches!(item.event.body(), Body::Notice(n) if n.kind == NoticeKind::Status) => {
+            Goes::NotNow
         }
-    }
-
-    async fn publish_name(&self, _name: &str, _relays: &[String]) -> Result<(), NotNow> {
-        Ok(())
-    }
-
-    async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
-        let at = message.order.expect("stored") as usize - 1;
-        let asked = self.0.lock().unwrap().asked[at].clone();
-        Ok(Some(Incoming::Asked(asked)))
-    }
-
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        Vec::new()
-    }
-
-    async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
-        true
-    }
-
-    fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-        let mut groups = vec![chat()];
-        groups.extend((self.0.lock().unwrap().others.iter()).map(|(other, _)| other.clone()));
-        Ok(groups)
-    }
-
-    fn two_people(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-        Ok(match self.0.lock().unwrap().members_of(group) {
-            Members::Owners => Some(vec![agent(), owner()]),
-            Members::Someone => Some(vec![agent(), someone()]),
-            Members::Group => None,
-        })
-    }
-
-    async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-        Ok(Some(match self.0.lock().unwrap().members_of(group) {
-            Members::Owners => vec![agent(), owner()],
-            Members::Someone => vec![agent(), someone()],
-            Members::Group => vec![agent(), owner(), someone()],
-        }))
-    }
-
-    fn stored(&self, group: &GroupKey, after: i64, _limit: usize) -> Result<Page, NotNow> {
-        let stored = if *group == chat() {
-            self.0.lock().unwrap().asked.len() as i64
-        } else {
-            0
-        };
-        let messages: Vec<Message> = ((after.max(0) + 1)..=stored)
-            .map(|order| Message {
-                group: group.clone(),
-                event: EventKey(format!("{order:064x}")),
-                sender: owner(),
-                sender_name: None,
-                kind: 1202,
-                content: String::new(),
-                tags: Vec::new(),
-                recorded_at: 1000,
-                received_at: 1000,
-                order: Some(order),
-                source_epoch: None,
-            })
-            .collect();
-        let last = messages.last().and_then(|m| m.order);
-        Ok(Page {
-            messages,
-            last,
-            more: false,
-        })
-    }
-
-    async fn send(
-        &self,
-        group: &GroupKey,
-        what: &Sending,
-        _token: &Token,
-    ) -> Result<EventKey, SendFailed> {
-        let mut state = self.0.lock().unwrap();
-        if state.status_busy
-            && matches!(
-                what,
-                Sending::Item { item, .. }
-                    if matches!(item.event.body(), Body::Notice(n) if n.kind == NoticeKind::Status)
-            )
-        {
-            return Err(SendFailed::Busy);
-        }
-        state.next_event += 1;
-        let event = EventKey(format!("{:064x}", state.next_event));
-        (state.sent).push((group.clone(), event.clone(), what.clone()));
-        Ok(event)
-    }
-
-    async fn send_file(
-        &self,
-        _group: &GroupKey,
-        _file: &Outgoing,
-        _turn: Option<&TurnId>,
-    ) -> Result<EventKey, FileFailed> {
-        Err(FileFailed::Failed)
-    }
-
-    fn outcome(&self, _group: &GroupKey, _token: &Token) -> Result<Outcome, NotNow> {
-        Ok(Outcome::NotTaken)
+        _ => Goes::Well,
     }
 }
 
-struct Quiet;
-
-impl Driver for Quiet {
-    fn harness(&self) -> Harness {
-        Harness {
-            name: "quiet".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            interrupt: false,
-            mid_turn: MidTurn::Queue,
-            sessions: Sessions::Core,
-            resume: false,
-            approvals: false,
-            files_in: FilesIn::None,
-            subagents: false,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(&mut self, _prompt: Prompt) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        std::future::pending().await
-    }
-}
-
-/// A harness that exits immediately, simulating a crash-looping driver (D-180, #44).
-struct Dying;
-
-impl Driver for Dying {
-    fn harness(&self) -> Harness {
-        Quiet.harness()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Quiet.capabilities()
-    }
-
-    async fn prompt(&mut self, _prompt: Prompt) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        None
-    }
-}
-
-/// A connector on the socket, as its hello names it, that does nothing else.
-struct Connected(Connector);
-
-impl Driver for Connected {
-    fn harness(&self) -> Harness {
-        Quiet.harness()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Quiet.capabilities()
-    }
-
-    fn connector(&self) -> Option<Connector> {
-        Some(self.0.clone())
-    }
-
-    async fn prompt(&mut self, _prompt: Prompt) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        std::future::pending().await
-    }
+/// A harness that says nothing.
+fn quiet() -> Scripted {
+    scripted("quiet", plain()).0
 }
 
 /// A stand-in for GitHub's list of releases, in one page, or failing; it counts the pages asked
@@ -437,65 +171,22 @@ impl Releases for Listed {
     }
 }
 
-struct Running {
-    stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<(), String>>,
-}
-
 impl Running {
-    fn start(mdk: &Mdk, state: &std::path::Path, full_activity_all: bool) -> Self {
-        Self::start_with(mdk, state, full_activity_all, Quiet)
-    }
-
-    fn start_with<D: Driver + 'static>(
-        mdk: &Mdk,
-        state: &std::path::Path,
-        full_activity_all: bool,
-        driver: D,
-    ) -> Self {
+    fn start(mdk: &Mdk, state: &Path, full_activity_all: bool) -> Self {
         let extra = if full_activity_all {
             "full_activity = \"all\"\n"
         } else {
             ""
         };
-        Self::checking(mdk, state, extra, driver, &Listed::default())
+        Self::checking(mdk, state, extra, quiet(), &Listed::default())
     }
 
     /// A core with `extra` in its settings, listing releases from `releases`.
-    fn checking<D: Driver + 'static>(
-        mdk: &Mdk,
-        state: &std::path::Path,
-        extra: &str,
-        driver: D,
-        releases: &Listed,
-    ) -> Self {
-        let settings = format!(
-            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n{extra}[connector]\n",
-            owner().as_str()
-        );
-        let config = Config::parse(&settings).unwrap();
-        let store = Store::new(state);
-        let core = Core::new(mdk.clone(), driver, &config, store)
+    fn checking(mdk: &Mdk, state: &Path, extra: &str, driver: Scripted, releases: &Listed) -> Self {
+        let core = Core::new(mdk.clone(), driver, &config(extra), Store::new(state))
             .unwrap()
             .checking_releases(Arc::new(releases.clone()));
-        let (_live, events) = mpsc::unbounded_channel();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let subscribed = Subscribed { events, since: 1 };
-        let task = tokio::spawn(core.run(subscribed, async {
-            let _ = stopped.await;
-            tokio::time::Instant::now()
-        }));
-        Self { stop, task }
-    }
-
-    async fn stop(self) {
-        let _ = self.stop.send(());
-        assert!(self.task.await.unwrap().is_ok(), "the core ends cleanly");
-    }
-
-    async fn crash(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        Self::of(core, mdk.subscribe(1))
     }
 }
 
@@ -504,7 +195,7 @@ impl Running {
 // heartbeat, and edits it to `stopped` on clean shutdown.
 #[tokio::test(start_paused = true)]
 async fn the_owner_chat_receives_start_heartbeat_and_clean_shutdown_liveness() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
 
@@ -559,7 +250,7 @@ async fn the_owner_chat_receives_start_heartbeat_and_clean_shutdown_liveness() {
 // same item back to `running`.
 #[tokio::test(start_paused = true)]
 async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_item() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
     tokio::time::sleep(Duration::from_secs(65)).await;
@@ -602,11 +293,13 @@ async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_it
 // so the owner's app shows it as offline rather than "Running" forever.
 #[tokio::test(start_paused = true)]
 async fn a_crash_looping_driver_does_not_flood_the_owners_chat() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     for _ in 0..5 {
-        let core = Running::start_with(&mdk, state.path(), false, Dying);
-        assert!(core.task.await.unwrap().is_ok());
+        let (dying, harness) = scripted("dying", plain());
+        harness.end();
+        let core = Running::checking(&mdk, state.path(), "", dying, &Listed::default());
+        assert!(core.ended().await.is_ok());
     }
     assert!(
         mdk.statuses().is_empty(),
@@ -619,8 +312,8 @@ async fn a_crash_looping_driver_does_not_flood_the_owners_chat() {
 // promptly once the pending send drains.
 #[tokio::test(start_paused = true)]
 async fn a_skipped_heartbeat_retries_promptly_after_pending_delivery_drains() {
-    let mdk = Mdk::new(Members::Owners);
-    mdk.set(|s| s.status_busy = true);
+    let mdk = Mdk::with(&[owner()]);
+    mdk.goes(status_busy);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
 
@@ -631,7 +324,7 @@ async fn a_skipped_heartbeat_retries_promptly_after_pending_delivery_drains() {
 
     // Release delivery: v1 drains, and on the next tick a fresh v2 heartbeat goes out promptly
     // instead of waiting another 15 minutes.
-    mdk.set(|s| s.status_busy = false);
+    mdk.recovers();
     tokio::time::sleep(Duration::from_secs(25)).await;
     let statuses = mdk.statuses();
     assert_eq!(
@@ -650,8 +343,8 @@ async fn a_skipped_heartbeat_retries_promptly_after_pending_delivery_drains() {
 // someone else) never receive liveness status items, even when `full_activity = "all"`.
 #[tokio::test(start_paused = true)]
 async fn non_owner_chats_never_receive_liveness_even_with_full_activity_all() {
-    for members in [Members::Group, Members::Someone] {
-        let mdk = Mdk::new(members);
+    for others in [vec![owner(), someone()], vec![someone()]] {
+        let mdk = Mdk::with(&others);
         let state = tempfile::tempdir().unwrap();
         let core = Running::start(&mdk, state.path(), true);
         tokio::time::sleep(Duration::from_secs(980)).await;
@@ -667,18 +360,16 @@ async fn non_owner_chats_never_receive_liveness_even_with_full_activity_all() {
 // queued, that unsent update is dropped and no later heartbeat or shutdown status is sent there.
 #[tokio::test(start_paused = true)]
 async fn a_status_update_is_dropped_if_someone_joins_the_owners_chat() {
-    let mdk = Mdk::new(Members::Owners);
-    mdk.set(|s| s.status_busy = true);
+    let mdk = Mdk::with(&[owner()]);
+    mdk.goes(status_busy);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
     tokio::time::sleep(Duration::from_secs(65)).await;
     assert!(mdk.statuses().is_empty(), "held while MDK is busy");
 
     // A third person joins before MDK takes the status item.
-    mdk.set(|s| {
-        s.members = Members::Group;
-        s.status_busy = false;
-    });
+    mdk.joins(&chat(), &[owner(), someone()]);
+    mdk.recovers();
     tokio::time::sleep(Duration::from_secs(920)).await;
     core.stop().await;
     assert!(
@@ -695,24 +386,11 @@ const CHECK_ON: &str = "update_check = true\n";
 /// The core's own version, which a release is newer than or not.
 const CORE: &str = env!("CARGO_PKG_VERSION");
 
-/// The owner's `set` of the update check to `value`, in [`chat`].
-fn set_check(value: &str) -> HeardRequest {
-    HeardRequest {
-        chat: Where {
-            group: chat(),
-            name: None,
-            direct: true,
-            members: 2,
-        },
-        event: EventKey(format!("{:064x}", 0xfeed)),
-        author: owner(),
-        author_name: String::new(),
-        age_secs: 0,
-        target: None,
-        asked: Ok(Asked::Set {
-            setting: "update_check".into(),
-            value: value.into(),
-        }),
+/// The owner's `set` of the update check to `value`.
+fn set_check(value: &str) -> Asked {
+    Asked::Set {
+        setting: "update_check".into(),
+        value: value.into(),
     }
 }
 
@@ -730,10 +408,10 @@ fn update(name: &str, running: &str, newest: &str) -> Update {
 // by default, which would tell GitHub that this machine runs an agent.
 #[tokio::test(start_paused = true)]
 async fn the_update_check_makes_no_request_while_off() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let releases = Listed::of(&[("v99.0.0", false)]);
-    let core = Running::checking(&mdk, state.path(), "", Quiet, &releases);
+    let core = Running::checking(&mdk, state.path(), "", quiet(), &releases);
     tokio::time::sleep(Duration::from_secs(3 * 24 * 60 * 60)).await;
     core.stop().await;
     assert_eq!(releases.asked(), 0, "no request while off");
@@ -749,7 +427,7 @@ async fn the_update_check_makes_no_request_while_off() {
 // is off.
 #[tokio::test(start_paused = true)]
 async fn a_newer_core_release_is_shown_once_and_not_again_after_a_restart() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let releases = Listed::of(&[
         ("v999.0.0-rc.1", true),
@@ -757,7 +435,7 @@ async fn a_newer_core_release_is_shown_once_and_not_again_after_a_restart() {
         ("v99.0.0", false),
         ("v0.0.1", false),
     ]);
-    let core = Running::checking(&mdk, state.path(), CHECK_ON, Quiet, &releases);
+    let core = Running::checking(&mdk, state.path(), CHECK_ON, quiet(), &releases);
     tokio::time::sleep(Duration::from_secs(65)).await;
     let first = mdk.statuses();
     assert_eq!(first.len(), 1);
@@ -781,7 +459,7 @@ async fn a_newer_core_release_is_shown_once_and_not_again_after_a_restart() {
         "Stopped · v99.0.0 available"
     );
 
-    let restarted = Running::checking(&mdk, state.path(), CHECK_ON, Quiet, &releases);
+    let restarted = Running::checking(&mdk, state.path(), CHECK_ON, quiet(), &releases);
     tokio::time::sleep(Duration::from_secs(3595)).await;
     let before = mdk.statuses().len();
     assert_eq!(releases.asked(), 1, "no second request within the hour");
@@ -796,7 +474,7 @@ async fn a_newer_core_release_is_shown_once_and_not_again_after_a_restart() {
     let since_restart = &mdk.statuses()[3..];
     assert!(since_restart.iter().all(|s| s.5.updates.len() == 1));
 
-    let off = Running::checking(&mdk, state.path(), "", Quiet, &releases);
+    let off = Running::checking(&mdk, state.path(), "", quiet(), &releases);
     tokio::time::sleep(Duration::from_secs(2 * 24 * 60 * 60)).await;
     off.stop().await;
     assert_eq!(releases.asked(), 2, "nothing asked once off");
@@ -809,10 +487,10 @@ async fn a_newer_core_release_is_shown_once_and_not_again_after_a_restart() {
 // Catches a connector compared with the core's releases, or not checked at all.
 #[tokio::test(start_paused = true)]
 async fn a_connectors_newer_release_is_shown() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let releases = Listed::of(&[("claude-code-v0.5.0", false), ("v0.0.1", false)]);
-    let connector = Connected(Connector {
+    let connector = quiet().connected(Connector {
         name: "marmot-agent-claude-code".into(),
         version: "0.1.0".into(),
     });
@@ -832,10 +510,10 @@ async fn a_connectors_newer_release_is_shown() {
 // a day later, not sooner. Catches a failure that clears or edits the status, and a fast retry.
 #[tokio::test(start_paused = true)]
 async fn a_failed_check_changes_nothing_and_waits_a_day() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let releases = Listed::failing();
-    let core = Running::checking(&mdk, state.path(), CHECK_ON, Quiet, &releases);
+    let core = Running::checking(&mdk, state.path(), CHECK_ON, quiet(), &releases);
     tokio::time::sleep(Duration::from_secs(135)).await;
     assert_eq!(releases.asked(), 1);
     assert_eq!(mdk.statuses().len(), 1, "no edit for a failure");
@@ -852,11 +530,11 @@ async fn a_failed_check_changes_nothing_and_waits_a_day() {
 // included. Catches an update reported where others can see it, and a request made for nothing.
 #[tokio::test(start_paused = true)]
 async fn the_update_check_reports_in_the_owners_chat_alone() {
-    for members in [Members::Group, Members::Someone] {
-        let mdk = Mdk::new(members);
+    for others in [vec![owner(), someone()], vec![someone()]] {
+        let mdk = Mdk::with(&others);
         let state = tempfile::tempdir().unwrap();
         let releases = Listed::of(&[("v99.0.0", false)]);
-        let core = Running::checking(&mdk, state.path(), CHECK_ON, Quiet, &releases);
+        let core = Running::checking(&mdk, state.path(), CHECK_ON, quiet(), &releases);
         tokio::time::sleep(Duration::from_secs(2 * 24 * 60 * 60)).await;
         core.stop().await;
         assert_eq!(releases.asked(), 0);
@@ -869,7 +547,7 @@ async fn the_update_check_reports_in_the_owners_chat_alone() {
 // shown. Catches a check that runs on until the next tick, asking GitHub after the owner said no.
 #[tokio::test(start_paused = true)]
 async fn turning_the_check_off_stops_one_under_way() {
-    let mdk = Mdk::new(Members::Owners);
+    let mdk = Mdk::with(&[owner()]);
     let state = tempfile::tempdir().unwrap();
     let full_page: Vec<(String, bool)> = (1..=100)
         .map(|n| (format!("v99.0.0-rc.{n}"), true))
@@ -881,7 +559,7 @@ async fn turning_the_check_off_stops_one_under_way() {
         gate: Some(gate),
         ..Listed::of(&tags[1..])
     };
-    let core = Running::checking(&mdk, state.path(), CHECK_ON, Quiet, &releases);
+    let core = Running::checking(&mdk, state.path(), CHECK_ON, quiet(), &releases);
     tokio::time::sleep(Duration::from_secs(125)).await;
     assert_eq!(
         releases.asked(),
@@ -890,7 +568,7 @@ async fn turning_the_check_off_stops_one_under_way() {
     );
 
     // The owner turns it off; the next tick reads the `set`.
-    mdk.set(|s| s.asked.push(set_check("off")));
+    mdk.owner_asks(&chat(), &set_check("off"), 1000);
     tokio::time::sleep(Duration::from_secs(11)).await;
     open.send(true).unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -911,21 +589,15 @@ async fn turning_the_check_off_stops_one_under_way() {
 // who was in them before.
 #[tokio::test(start_paused = true)]
 async fn the_update_check_set_in_one_of_the_owners_chats_shows_in_the_others() {
-    let mdk = Mdk::new(Members::Owners);
-    let [other, joined] = [2, 3].map(|n| GroupKey(format!("6c{n:062x}")));
-    mdk.set(|s| {
-        s.others = vec![
-            (other.clone(), Members::Owners),
-            (joined.clone(), Members::Owners),
-        ]
-    });
+    let mdk = Mdk::with(&[owner()]);
+    let [other, joined] = [2, 3].map(group);
+    mdk.joins(&other, &[owner()]);
+    mdk.joins(&joined, &[owner()]);
     let state = tempfile::tempdir().unwrap();
     let core = Running::start(&mdk, state.path(), false);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    mdk.set(|s| {
-        s.others[1].1 = Members::Group;
-        s.asked.push(set_check("on"));
-    });
+    mdk.joins(&joined, &[owner(), someone()]);
+    mdk.owner_asks(&chat(), &set_check("on"), 1000);
     tokio::time::sleep(Duration::from_secs(20)).await;
     core.stop().await;
     let [before, on] = ["default", "on"].map(|value| Some(value.to_string()));

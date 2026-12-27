@@ -4,94 +4,37 @@
 
 mod common;
 
+use common::driver::{Handed, Script, Scripted, Takes, plain, scripted, turn};
 use common::{Chat, World, first, within};
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::{self, Fault, Subscribed, now};
 use marmot_agent::run::{Core, Kept, Store};
 use marmot_agent::{Conversation, EventKey, GroupKey, Heard, PubKey, Sending, Where};
-use marmot_agent_driver::{
-    Answer, Capabilities, ChatId, Control, Driver, Emitted, FilesIn, Harness, MidTurn, Output,
-    Prompt, Refusal, Sessions,
-};
-use marmot_agent_events::body::{
-    Approval, Body, Choice, Effect, Message, NoticeKind, StartedBy, Turn,
-};
+use marmot_agent_driver::{Capabilities, ChatId, Emitted};
+use marmot_agent_events::body::{Approval, Body, Choice, Effect, Message, NoticeKind};
 use marmot_agent_events::{AgentEvent, Header, State};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
 
-/// What the stand-in harness was handed, and the chat it was prompted in.
-#[derive(Default)]
-struct Seen {
-    prompts: Vec<String>,
-    answers: usize,
-    chat: Option<ChatId>,
+/// What the stand-in harness can do.
+fn capabilities() -> Capabilities {
+    Capabilities {
+        interrupt: true,
+        approvals: true,
+        ..plain()
+    }
 }
 
-/// A stand-in harness: it takes every prompt and emits what the test hands it. With `hang`, an
-/// answer reaches it and is never taken, as a harness that is slow or stuck.
-struct Stub {
-    events: mpsc::UnboundedReceiver<Emitted>,
-    seen: Arc<Mutex<Seen>>,
-    hang: bool,
+/// A stand-in harness: it takes every prompt and emits what the test hands it.
+fn stub() -> (Scripted, Script) {
+    scripted("stub", capabilities())
 }
 
-fn stub(hang: bool) -> (Stub, mpsc::UnboundedSender<Emitted>, Arc<Mutex<Seen>>) {
-    let (send, events) = mpsc::unbounded_channel();
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let stub = Stub {
-        events,
-        seen: seen.clone(),
-        hang,
-    };
-    (stub, send, seen)
-}
-
-impl Driver for Stub {
-    fn harness(&self) -> Harness {
-        Harness {
-            name: "stub".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            interrupt: true,
-            mid_turn: MidTurn::Queue,
-            sessions: Sessions::Core,
-            resume: false,
-            approvals: true,
-            files_in: FilesIn::None,
-            subagents: false,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        let mut seen = self.seen.lock().unwrap();
-        seen.prompts.push(prompt.text);
-        seen.chat = Some(prompt.chat.id);
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        self.seen.lock().unwrap().answers += 1;
-        if self.hang {
-            std::future::pending::<()>().await;
-        }
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        self.events.recv().await.map(Output::from)
+impl Script {
+    /// The chat the harness was prompted in last.
+    fn chat(&self) -> Option<ChatId> {
+        self.prompts().pop().map(|prompt| prompt.chat.id)
     }
 }
 
@@ -122,16 +65,8 @@ fn approval() -> Body {
     })
 }
 
-fn turn() -> Body {
-    Body::Turn(Turn {
-        started_by: StartedBy::User,
-        duration_ms: None,
-        usage: None,
-    })
-}
-
 /// A direct chat with the agent, and the core's id for it, learnt from a first prompt.
-async fn a_chat<'a>(world: &'a World, seen: &Arc<Mutex<Seen>>) -> (Chat<'a>, ChatId) {
+async fn a_chat<'a>(world: &'a World, harness: &Script) -> (Chat<'a>, ChatId) {
     let group = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -145,7 +80,7 @@ async fn a_chat<'a>(world: &'a World, seen: &Arc<Mutex<Seen>>) -> (Chat<'a>, Cha
         turn: 30,
     };
     chat.say("hello").await;
-    let id = within(30, || seen.lock().unwrap().chat.clone()).await;
+    let id = within(30, || harness.chat()).await;
     (chat, id)
 }
 
@@ -208,17 +143,14 @@ fn refused(event: &AgentEvent) -> Option<String> {
 async fn an_answer_the_driver_held_at_a_crash_is_settled_after() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(true);
-    let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
-    events
-        .send(Emitted {
-            event: event("ap", State::Waiting, approval()),
-            chat: Some(id),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    let (driver, harness) = stub();
+    // An answer reaches it and is never taken, as by a harness that is slow or stuck.
+    let core = world.start(driver.takes(|handed| match handed {
+        Handed::Answer(_) => Takes::Never,
+        _ => Takes::Now,
+    }));
+    let (chat, id) = a_chat(&world, &harness).await;
+    harness.show(&id, event("ap", State::Waiting, approval()));
     let (target, read) = within(30, || {
         chat.latest()
             .into_iter()
@@ -230,10 +162,10 @@ async fn an_answer_the_driver_held_at_a_crash_is_settled_after() {
         choice: "allow".into(),
     };
     let request = chat.ask(Some(&target), &choice, "Allow once").await;
-    within(30, || (seen.lock().unwrap().answers == 1).then_some(())).await;
+    within(30, || (harness.answers().len() == 1).then_some(())).await;
     core.crash().await;
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let settled = settled_by(&chat, &request, 20).await;
     assert_eq!(refused(&settled).as_deref(), Some("failed"));
@@ -248,10 +180,10 @@ async fn an_answer_the_driver_held_at_a_crash_is_settled_after() {
 async fn a_prompt_whose_read_mark_cannot_be_saved_is_not_delivered() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let (store, armed, failed) = armed_store(&world);
     let core = world.start_with(driver, store);
-    let (chat, _) = a_chat(&world, &seen).await;
+    let (chat, _) = a_chat(&world, &harness).await;
     // The save that fails is the one that marks "second" read: past the mark "hello" left.
     let group = GroupKey(chat.hex.clone());
     let kept = Store::new(world.state.path()).load().unwrap();
@@ -261,7 +193,7 @@ async fn a_prompt_whose_read_mark_cannot_be_saved_is_not_delivered() {
     }));
     chat.say("second").await;
     let stopped = core.stops_within(20).await;
-    assert_eq!(seen.lock().unwrap().prompts, vec!["hello".to_string()]);
+    assert_eq!(harness.texts(), vec!["hello".to_string()]);
     assert!(stopped, "the core stops when it cannot save");
     assert!(failed.load(SeqCst), "the save that failed was the mark's");
     assert!(core.ended().await.is_err(), "it says it could not save");
@@ -274,21 +206,14 @@ async fn a_prompt_whose_read_mark_cannot_be_saved_is_not_delivered() {
 async fn nothing_is_sent_that_was_not_saved_first() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let (store, armed, failed) = armed_store(&world);
     let core = world.start_with(driver, store);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     // The save that fails is the one that queues the turn's first version.
     let first_version = format!("{}/t@1", id.0);
     *armed.lock().unwrap() = Some(Box::new(move |state| queues(state, &first_version)));
-    events
-        .send(Emitted {
-            event: event("t", State::Running, turn()),
-            chat: Some(id),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    harness.show(&id, event("t", State::Running, turn()));
     let stopped = core.stops_within(20).await;
     // The chat holds only the session item the core sent when it joined (D-175).
     let turns = (chat.items().into_iter())
@@ -308,9 +233,9 @@ async fn nothing_is_sent_that_was_not_saved_first() {
 async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, _) = a_chat(&world, &seen).await;
+    let (chat, _) = a_chat(&world, &harness).await;
     core.stop().await;
 
     // As the core left it, had it stopped after saving the turn's second version and before
@@ -321,7 +246,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
         PubKey(world.agent.clone()),
         "stub",
         world.config.rights(),
-        Stub::caps(),
+        capabilities(),
         kept.conversation,
     );
     let place = Where {
@@ -341,7 +266,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
         attachments: Vec::new(),
         incoming_files: Vec::new(),
     });
-    let id = seen.lock().unwrap().chat.clone().unwrap();
+    let id = harness.chat().unwrap();
     let emitted = |state| Emitted {
         event: event("t", state, turn()),
         chat: Some(id.clone()),
@@ -358,7 +283,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
         })
         .unwrap();
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let read = within(20, || {
         let items = chat.items().into_iter().map(|(_, r)| r);
@@ -383,18 +308,11 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
 async fn an_answer_is_marked_read_only_with_its_request() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let (store, armed, failed) = armed_store(&world);
     let core = world.start_with(driver, store);
-    let (chat, id) = a_chat(&world, &seen).await;
-    events
-        .send(Emitted {
-            event: event("ap", State::Waiting, approval()),
-            chat: Some(id),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    let (chat, id) = a_chat(&world, &harness).await;
+    harness.show(&id, event("ap", State::Waiting, approval()));
     let (target, read) = within(30, || {
         chat.latest()
             .into_iter()
@@ -433,7 +351,7 @@ async fn an_answer_is_marked_read_only_with_its_request() {
     assert!(failed.load(SeqCst));
     assert!(core.ended().await.is_err(), "it says it could not save");
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let settled = settled_by(&chat, &request, 20).await;
     assert_eq!(refused(&settled).as_deref(), Some("failed"));
@@ -456,21 +374,21 @@ fn versions(chat: &Chat<'_>, item: &str) -> Vec<(EventKey, u64, Option<EventKey>
 async fn a_message_that_cannot_be_read_for_a_moment_is_read_after() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, _) = a_chat(&world, &seen).await;
+    let (chat, _) = a_chat(&world, &harness).await;
     core.stop().await;
     // Both are stored when the core first tries to read "second", so it could go on to "third".
     chat.say("second").await;
     chat.say("third").await;
     world.marmot.faults.push(Fault::PlaceFails);
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let third = |seen: &Seen| seen.prompts.iter().any(|p| p == "third");
-    within(30, || third(&seen.lock().unwrap()).then_some(())).await;
+    let third = || harness.texts().iter().any(|p| p == "third");
+    within(30, || third().then_some(())).await;
     // A message read again, and anything read twice, would come by now.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let prompts = seen.lock().unwrap().prompts.clone();
+    let prompts = harness.texts();
     assert_eq!(prompts, ["second", "third"]);
     core.stop().await;
     world.runtime.shutdown().await;
@@ -486,9 +404,9 @@ async fn a_message_that_cannot_be_read_for_a_moment_is_read_after() {
 async fn a_message_that_arrives_while_a_new_group_cannot_be_read_is_read() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, _) = a_chat(&world, &seen).await;
+    let (chat, _) = a_chat(&world, &harness).await;
     core.stop().await;
     // Listening before MDK announces the message, so the core hears it live when it starts,
     // though it arrived before the core subscribed.
@@ -507,17 +425,17 @@ async fn a_message_that_arrives_while_a_new_group_cannot_be_read_is_read() {
     for _ in 0..6 {
         world.marmot.faults.push(Fault::StoredFails);
     }
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let since = live.since;
     let core = world.start_on(driver, live);
     // MDK gives the time a message arrived in whole seconds, so only one that arrived in a later
     // second than the core subscribed is known to have come after it.
     within(5, || (now() >= since + 2).then_some(())).await;
     chat.say("new").await;
-    within(30, || seen.lock().unwrap().prompts.first().cloned()).await;
+    within(30, || harness.texts().first().cloned()).await;
     // A message read twice, or history read as a prompt, would come by now.
     tokio::time::sleep(Duration::from_secs(8)).await;
-    assert_eq!(seen.lock().unwrap().prompts, ["new"]);
+    assert_eq!(harness.texts(), ["new"]);
     core.stop().await;
     world.runtime.shutdown().await;
 }
@@ -529,9 +447,9 @@ async fn a_message_that_arrives_while_a_new_group_cannot_be_read_is_read() {
 async fn a_message_that_arrives_while_the_harness_starts_is_read() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, _) = a_chat(&world, &seen).await;
+    let (chat, _) = a_chat(&world, &harness).await;
     core.stop().await;
     let group = GroupKey(chat.hex.clone());
     let store = Store::new(world.state.path());
@@ -545,12 +463,12 @@ async fn a_message_that_arrives_while_the_harness_starts_is_read() {
     within(5, || (now() >= subscribed + 2).then_some(())).await;
     chat.say("new").await;
     within(5, || (now() >= subscribed + 4).then_some(())).await;
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start_on(driver, live);
-    within(30, || seen.lock().unwrap().prompts.first().cloned()).await;
+    within(30, || harness.texts().first().cloned()).await;
     // A message read twice, or history read as a prompt, would come by now.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(seen.lock().unwrap().prompts, ["new"]);
+    assert_eq!(harness.texts(), ["new"]);
     core.stop().await;
     world.runtime.shutdown().await;
 }
@@ -561,19 +479,14 @@ async fn a_message_that_arrives_while_the_harness_starts_is_read() {
 async fn a_send_whose_reply_was_lost_is_not_sent_twice() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     world.marmot.faults.push(Fault::LoseReply);
-    let emit = |state| Emitted {
-        event: event("t", state, turn()),
-        chat: Some(id.clone()),
-        prompts: Vec::new(),
-        settles: Vec::new(),
-    };
-    events.send(emit(State::Running)).unwrap();
+    let emit = |state| harness.show(&id, event("t", state, turn()));
+    emit(State::Running);
     within(20, || (!versions(&chat, "t").is_empty()).then_some(())).await;
-    events.send(emit(State::Done)).unwrap();
+    emit(State::Done);
     within(30, || {
         versions(&chat, "t").iter().find(|v| v.1 == 2).cloned()
     })
@@ -625,7 +538,7 @@ fn conversation_of(world: &World, kept: &Kept, group: &GroupKey) -> Conversation
         PubKey(world.agent.clone()),
         "stub",
         world.config.rights(),
-        Stub::caps(),
+        capabilities(),
         kept.conversation.clone(),
     );
     let owners = [PubKey(world.agent.clone()), PubKey(world.person.clone())];
@@ -653,17 +566,10 @@ fn save_conversation(store: &Store, kept: Kept, talk: &Conversation) {
 async fn a_send_mdk_keeps_is_not_handed_to_it_again_after_someone_joins() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
-    events
-        .send(Emitted {
-            event: event("t", State::Running, turn()),
-            chat: Some(id.clone()),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    let (chat, id) = a_chat(&world, &harness).await;
+    harness.show(&id, event("t", State::Running, turn()));
     let (target, read) = within(30, || {
         let items = chat.latest().into_iter();
         items
@@ -688,14 +594,12 @@ async fn a_send_mdk_keeps_is_not_handed_to_it_again_after_someone_joins() {
         queued: Duration::from_secs(20),
         owned: Duration::from_secs(3600),
     });
-    events
-        .send(Emitted {
-            event: a_tool(),
-            chat: Some(id.clone()),
-            prompts: Vec::new(),
-            settles: vec![marmot_agent_driver::RequestId(taken)],
-        })
-        .unwrap();
+    harness.emit(Emitted {
+        event: a_tool(),
+        chat: Some(id.clone()),
+        prompts: Vec::new(),
+        settles: vec![marmot_agent_driver::RequestId(taken)],
+    });
     // The tool's event, as MDK named it when it took it, saved before someone joins.
     let tried = |state: serde_json::Value| {
         (state["conversation"]["outbox"].as_array()).is_some_and(|queue| {
@@ -741,9 +645,9 @@ async fn a_send_mdk_keeps_is_not_handed_to_it_again_after_someone_joins() {
 async fn a_send_mdk_no_longer_knows_is_told_as_not_known_after_someone_joins() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
 
     // As the core left it, had it handed the tool to MDK two minutes ago and stopped before it
@@ -775,7 +679,7 @@ async fn a_send_mdk_no_longer_knows_is_told_as_not_known_after_someone_joins() {
     .await;
     someone_joins(&world, &chat).await;
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let told = within(30, || {
         (chat.items().into_iter())
@@ -803,9 +707,9 @@ async fn a_send_mdk_no_longer_knows_is_told_as_not_known_after_someone_joins() {
 async fn a_send_whose_event_was_saved_is_told_as_not_known_when_mdk_no_longer_knows_it() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
 
     // As the core left it, had MDK taken the tool a moment ago and named its event, which the core
@@ -826,7 +730,7 @@ async fn a_send_whose_event_was_saved_is_told_as_not_known_when_mdk_no_longer_kn
     save_conversation(&store, kept, &talk);
     someone_joins(&world, &chat).await;
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let told = within(30, || {
         (chat.items().into_iter())
@@ -854,9 +758,9 @@ async fn a_send_whose_event_was_saved_is_told_as_not_known_when_mdk_no_longer_kn
 async fn a_send_an_older_core_handed_over_goes_on_as_mdk_took_it_after_someone_joins() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
 
     // As an older core left it: the turn's first version, with its native message, handed to and
@@ -895,23 +799,16 @@ async fn a_send_an_older_core_handed_over_goes_on_as_mdk_took_it_after_someone_j
             PubKey(world.agent.clone()),
             "stub",
             world.config.rights(),
-            Stub::caps(),
+            capabilities(),
             old.conversation,
         ),
     );
     someone_joins(&world, &chat).await;
 
-    let (driver, events, _) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
     world.nothing_queued().await;
-    events
-        .send(Emitted {
-            event: event("t", State::Done, turn()),
-            chat: Some(id),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    harness.show(&id, event("t", State::Done, turn()));
     within(30, || {
         versions(&chat, "t").iter().find(|v| v.1 == 2).cloned()
     })
@@ -944,9 +841,9 @@ async fn a_send_an_older_core_handed_over_goes_on_as_mdk_took_it_after_someone_j
 async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
     if keep > 0 {
         (world.runtime)
@@ -995,7 +892,7 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
         marmot_app::AppError::InvalidAppMessagePayload("handed again".into()),
     ));
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     if queued {
         within(10, || {
@@ -1061,9 +958,9 @@ async fn a_send_mdks_engine_keeps_is_never_handed_again() {
 async fn a_send_of_unknown_form_is_never_handed_again() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
     someone_joins(&world, &chat).await;
 
@@ -1076,7 +973,7 @@ async fn a_send_of_unknown_form_is_never_handed_again() {
         PubKey(world.agent.clone()),
         "stub",
         world.config.rights(),
-        Stub::caps(),
+        capabilities(),
         kept.conversation.clone(),
     );
     talk.members_now(&group, None);
@@ -1114,12 +1011,12 @@ async fn a_send_of_unknown_form_is_never_handed_again() {
             PubKey(world.agent.clone()),
             "stub",
             world.config.rights(),
-            Stub::caps(),
+            capabilities(),
             old.conversation,
         ),
     );
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     within(20, || {
         let state = json(&store.load().unwrap());
@@ -1155,9 +1052,9 @@ async fn a_send_of_unknown_form_is_never_handed_again() {
 async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
 
     // As the core left it, had it crashed after MDK sent the turn's first version and before the
@@ -1168,7 +1065,7 @@ async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
         PubKey(world.agent.clone()),
         "stub",
         world.config.rights(),
-        Stub::caps(),
+        capabilities(),
         kept.conversation,
     );
     talk.emitted(Emitted {
@@ -1191,7 +1088,7 @@ async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
         .unwrap();
 
     // Starting again closes the open turn: its second version names the first that went out.
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     within(20, || {
         versions(&chat, "t").iter().find(|v| v.1 == 2).cloned()
@@ -1217,18 +1114,13 @@ async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
 async fn a_send_mdk_drops_is_tried_again_under_a_new_token() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     world.marmot.faults.push(Fault::Reject);
-    let emit = |state| Emitted {
-        event: event("t", state, turn()),
-        chat: Some(id.clone()),
-        prompts: Vec::new(),
-        settles: Vec::new(),
-    };
-    events.send(emit(State::Running)).unwrap();
-    events.send(emit(State::Done)).unwrap();
+    let emit = |state| harness.show(&id, event("t", state, turn()));
+    emit(State::Running);
+    emit(State::Done);
     within(30, || {
         versions(&chat, "t").iter().find(|v| v.1 == 2).cloned()
     })
@@ -1254,7 +1146,7 @@ async fn a_send_mdk_drops_is_tried_again_under_a_new_token() {
 async fn a_group_is_read_from_its_start_after_a_failed_save() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     // The save that fails is the first that marks a group to be read from its start.
     let (store, failed) = Store::failing_when(world.state.path(), |kept| {
         kept.read.values().any(|&m| m == 0)
@@ -1273,9 +1165,9 @@ async fn a_group_is_read_from_its_start_after_a_failed_save() {
     assert!(core.ended().await.is_err());
     world.say(&group, "hello").await;
 
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let prompts = || seen.lock().unwrap().prompts.clone();
+    let prompts = || harness.texts();
     within(20, || (prompts() == ["hello"]).then_some(())).await;
     core.stop().await;
     world.runtime.shutdown().await;
@@ -1329,9 +1221,9 @@ fn sent_item(chat: &Chat<'_>, item: &str) -> bool {
 async fn a_send_mdk_refuses_does_not_hold_up_the_chat() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     let said = |text: &str, chat: &ChatId| {
         let header = Header {
             text: text.into(),
@@ -1346,7 +1238,7 @@ async fn a_send_mdk_refuses_does_not_hold_up_the_chat() {
             settles: Vec::new(),
         }
     };
-    events.send(said("first words", &id)).unwrap();
+    harness.emit(said("first words", &id));
     let sent = world.words(&chat.hex, "first words").await;
     world
         .runtime
@@ -1377,7 +1269,7 @@ async fn a_send_mdk_refuses_does_not_hold_up_the_chat() {
             .await
             .unwrap();
         for _ in 0..100 {
-            other_id = seen.lock().unwrap().chat.clone().filter(|c| *c != id);
+            other_id = harness.chat().filter(|c| *c != id);
             if other_id.is_some() {
                 break;
             }
@@ -1396,23 +1288,9 @@ async fn a_send_mdk_refuses_does_not_hold_up_the_chat() {
     };
 
     tokio::time::sleep(Duration::from_secs(1)).await;
-    events.send(said("second words", &id)).unwrap();
-    events
-        .send(Emitted {
-            event: event("t", State::Running, turn()),
-            chat: Some(id.clone()),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
-    events
-        .send(Emitted {
-            event: event("o", State::Running, turn()),
-            chat: Some(other_id.clone()),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    harness.emit(said("second words", &id));
+    harness.show(&id, event("t", State::Running, turn()));
+    harness.show(&other_id, event("o", State::Running, turn()));
     within(30, || sent_item(&other, "o").then_some(())).await;
     within(30, || {
         words_in(&chat)
@@ -1435,7 +1313,7 @@ fn taken_up(world: &World) -> (Store, Kept, Conversation) {
         PubKey(world.agent.clone()),
         "stub",
         world.config.rights(),
-        Stub::caps(),
+        capabilities(),
         kept.conversation.clone(),
     );
     (store, kept, talk)
@@ -1491,9 +1369,9 @@ fn times_said(chat: &Chat<'_>, text: &str) -> usize {
 async fn a_send_never_tried_is_sent_and_not_taken_for_an_older_one() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
 
     let group = GroupKey(chat.hex.clone());
@@ -1516,7 +1394,7 @@ async fn a_send_never_tried_is_sent_and_not_taken_for_an_older_one() {
         })
         .unwrap();
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     within(20, || (times_said(&chat, text) == 2).then_some(())).await;
     core.stop().await;
@@ -1530,17 +1408,10 @@ async fn a_send_never_tried_is_sent_and_not_taken_for_an_older_one() {
 async fn a_send_tried_is_not_taken_for_an_older_one_like_it() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
-    events
-        .send(Emitted {
-            event: event("t", State::Running, turn()),
-            chat: Some(id.clone()),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        })
-        .unwrap();
+    let (chat, id) = a_chat(&world, &harness).await;
+    harness.show(&id, event("t", State::Running, turn()));
     let (target, read) = within(30, || {
         let items = chat.latest().into_iter();
         items
@@ -1583,7 +1454,7 @@ async fn a_send_tried_is_not_taken_for_an_older_one_like_it() {
         })
         .unwrap();
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     within(20, || (times_said(&chat, text) == 2).then_some(())).await;
     let settling = sent_by_core(&chat, 9).into_iter().filter(|m| {
@@ -1601,12 +1472,10 @@ async fn a_send_tried_is_not_taken_for_an_older_one_like_it() {
 async fn an_edit_that_went_out_before_a_crash_is_not_sent_again() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
-    events
-        .send(words_done("first words", &id, Vec::new()))
-        .unwrap();
+    let (chat, id) = a_chat(&world, &harness).await;
+    harness.emit(words_done("first words", &id, Vec::new()));
     within(20, || (times_said(&chat, "first words") == 1).then_some(())).await;
     core.stop().await;
 
@@ -1631,7 +1500,7 @@ async fn an_edit_that_went_out_before_a_crash_is_not_sent_again() {
         })
         .unwrap();
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let sent = |kept: Kept| (json(&kept)["conversation"]["outbox"].as_array()).map(Vec::len);
     within(20, || {
@@ -1654,9 +1523,9 @@ async fn an_edit_that_went_out_before_a_crash_is_not_sent_again() {
 async fn a_state_with_sends_tried_before_tokens_is_refused() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
     let group = GroupKey(chat.hex.clone());
     let (store, kept, mut talk) = taken_up(&world);
@@ -1678,7 +1547,7 @@ async fn a_state_with_sends_tried_before_tokens_is_refused() {
     let path = world.state.path().join("marmot-agent-state.json");
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let started = Core::new(world.marmot.clone(), driver, &world.config, store);
     let Err(why) = started else {
         panic!("the core starts on a state from before tokens");
@@ -1695,9 +1564,9 @@ async fn a_state_with_sends_tried_before_tokens_is_refused() {
 async fn a_state_with_an_item_tried_before_kind_1201_is_refused() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
     let group = GroupKey(chat.hex.clone());
     let path = world.state.path().join("marmot-agent-state.json");
@@ -1732,12 +1601,12 @@ async fn a_state_with_an_item_tried_before_kind_1201_is_refused() {
     };
 
     let store = before_1201(false);
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let started = Core::new(world.marmot.clone(), driver, &world.config, store);
     assert!(started.is_ok(), "an item never tried is taken up");
 
     let store = before_1201(true);
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let started = Core::new(world.marmot.clone(), driver, &world.config, store);
     let Err(why) = started else {
         panic!("the core starts on an item tried before kind 1201");
@@ -1754,9 +1623,9 @@ async fn an_item_whose_first_event_disappeared_goes_on_as_a_new_one() {
     use marmot_agent::carrier::{ITEM_KIND, read_item};
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     (world.runtime)
         .update_message_retention(&world.person, &chat.group, 60)
         .await
@@ -1767,12 +1636,7 @@ async fn an_item_whose_first_event_disappeared_goes_on_as_a_new_one() {
         (record.message_retention.disappearing_message_secs == 60).then_some(())
     })
     .await;
-    let emit = |state: State| Emitted {
-        event: event("t", state, turn()),
-        chat: Some(id.clone()),
-        prompts: Vec::new(),
-        settles: Vec::new(),
-    };
+    let emit = |state: State| harness.show(&id, event("t", state, turn()));
     let firsts = || -> Vec<(String, u64)> {
         (sent_by_core(&chat, ITEM_KIND).into_iter())
             .filter(|m| m.kind == ITEM_KIND)
@@ -1783,7 +1647,7 @@ async fn an_item_whose_first_event_disappeared_goes_on_as_a_new_one() {
             })
             .collect()
     };
-    events.send(emit(State::Running)).unwrap();
+    emit(State::Running);
     let first = within(20, || firsts().into_iter().next()).await;
     // Only once MDK is done with it: a send MDK still has queued could go out after the sweep.
     world.nothing_queued().await;
@@ -1806,7 +1670,7 @@ async fn an_item_whose_first_event_disappeared_goes_on_as_a_new_one() {
     }
     assert!(gone, "the first event disappeared");
 
-    events.send(emit(State::Done)).unwrap();
+    emit(State::Done);
     let anew = within(20, || {
         (firsts().into_iter()).find(|(_, version)| *version == 2)
     })
@@ -1829,9 +1693,9 @@ async fn an_item_whose_first_event_disappeared_goes_on_as_a_new_one() {
 async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     // The chat's own first sends, such as its session item, go out before the fault is set, so
     // the send MDK holds is `t`'s and not one of them (#365).
     world.nothing_queued().await;
@@ -1849,13 +1713,7 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
         .marmot
         .faults
         .push(Fault::Held(Duration::from_secs(3600)));
-    let emit = Emitted {
-        event: event("t", State::Waiting, approval()),
-        chat: Some(id.clone()),
-        prompts: Vec::new(),
-        settles: Vec::new(),
-    };
-    events.send(emit).unwrap();
+    harness.show(&id, event("t", State::Waiting, approval()));
     let shown = || {
         (chat.latest().into_iter()).find(|(_, r)| matches!(r.item.event.body(), Body::Approval(_)))
     };
@@ -1863,8 +1721,8 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
     chat.say("meanwhile").await;
     chat.allow_once(&target, &read).await;
     within(20, || {
-        let seen = seen.lock().unwrap();
-        let heard = seen.prompts.iter().any(|p| p == "meanwhile") && seen.answers == 1;
+        let meanwhile = harness.texts().iter().any(|p| p == "meanwhile");
+        let heard = meanwhile && harness.answers().len() == 1;
         heard.then_some(())
     })
     .await;
@@ -1892,9 +1750,9 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
 async fn a_chats_backlog_does_not_hold_up_another() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.start(driver);
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     let team = world
         .runtime
         .create_group(
@@ -1964,7 +1822,7 @@ async fn a_chats_backlog_does_not_hold_up_another() {
         })
         .unwrap();
 
-    let (driver, _events, _) = stub(false);
+    let (driver, _) = stub();
     let core = world.start(driver);
     let other = Chat {
         world: &world,
@@ -2010,12 +1868,6 @@ async fn send_queued(world: &World, talk: &mut Conversation, group: &GroupKey) -
     last
 }
 
-impl Stub {
-    fn caps() -> Capabilities {
-        stub(false).0.capabilities()
-    }
-}
-
 /// What makes the next send fail for good: MDK refuses it in a group that stays live, or, with
 /// `give_up`, MDK takes it and drops it before it goes out, so the core gives it up after its one
 /// try. The core is started with one try for a send MDK drops.
@@ -2042,20 +1894,15 @@ async fn dropped_next(world: &World, give_up: bool) {
 async fn closing_version_dropped(give_up: bool) {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.core(driver, Store::new(world.state.path()));
     let core = world.run(core.rejected_sends(1));
-    let (chat, id) = a_chat(&world, &seen).await;
-    let emit = |state| Emitted {
-        event: event("t", state, turn()),
-        chat: Some(id.clone()),
-        prompts: Vec::new(),
-        settles: Vec::new(),
-    };
-    events.send(emit(State::Running)).unwrap();
+    let (chat, id) = a_chat(&world, &harness).await;
+    let emit = |state| harness.show(&id, event("t", state, turn()));
+    emit(State::Running);
     within(20, || (!versions(&chat, "t").is_empty()).then_some(())).await;
     dropped_next(&world, give_up).await;
-    events.send(emit(State::Done)).unwrap();
+    emit(State::Done);
     let (_, read) = within(30, || {
         (chat.items().into_iter())
             .find(|(_, r)| r.item.event.header().item.as_str() == "t" && r.item.version > 2)
@@ -2101,22 +1948,16 @@ async fn an_item_whose_closing_version_is_given_up_is_closed_after_all() {
 async fn the_last_dropped_try_is_saved_with_its_give_up() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, events, seen) = stub(false);
+    let (driver, harness) = stub();
     let (store, failed) = Store::failing_when(world.state.path(), |kept| {
         let kept = json(kept);
         let outbox = kept["conversation"]["outbox"].as_array().cloned();
         (outbox.unwrap_or_default().iter()).any(|q| q["rejected"].as_u64() >= Some(1))
     });
     let core = world.run(world.core(driver, store).rejected_sends(1));
-    let (chat, id) = a_chat(&world, &seen).await;
+    let (chat, id) = a_chat(&world, &harness).await;
     world.marmot.faults.push(Fault::Reject);
-    let emit = Emitted {
-        event: event("t", State::Done, turn()),
-        chat: Some(id.clone()),
-        prompts: Vec::new(),
-        settles: Vec::new(),
-    };
-    events.send(emit).unwrap();
+    harness.show(&id, event("t", State::Done, turn()));
     within(20, || {
         (chat.items().into_iter())
             .any(|(_, r)| refused(&r.item.event).as_deref() == Some("failed"))
@@ -2137,17 +1978,14 @@ async fn the_last_dropped_try_is_saved_with_its_give_up() {
 async fn settling_notice_dropped(give_up: bool) {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let (driver, _events, seen) = stub(false);
+    let (driver, harness) = stub();
     let core = world.core(driver, Store::new(world.state.path()));
     let core = world.run(core.rejected_sends(1));
-    let (chat, _) = a_chat(&world, &seen).await;
+    let (chat, _) = a_chat(&world, &harness).await;
     // A message of the person's, which is no item: an interrupt that names it is refused as for
     // an unknown item, in a notice that settles it.
     let message = chat.say("not an item").await;
-    within(20, || {
-        (seen.lock().unwrap().prompts.len() == 2).then_some(())
-    })
-    .await;
+    within(20, || (harness.texts().len() == 2).then_some(())).await;
     dropped_next(&world, give_up).await;
     let request = chat.ask(Some(&message), &Asked::Interrupt, "Stop").await;
     let settled = settled_by(&chat, &request, 30).await;

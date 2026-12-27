@@ -322,6 +322,12 @@ From cheapest to most thorough. Each lists what it owns.
 The replay tests, hand-written cases and stand-in harnesses stay. Each regression from review keeps its test. New
 rule: every unit test of a state machine checks the properties above on every step, not only the end state.
 
+The core's integration tests share one stand-in for MDK and one scripted driver (`crates/marmot-agent/tests/common`);
+only `tests/saves.rs` still has its own, as the unit tests in `src/run.rs` do. One set of checks, `rules.rs` there, says
+what the core takes for granted of its Marmot side. It runs on MDK itself over its test relay, on the stand-in and on the
+simulator's side, so that the last two stay true to the first. In the simulator no message disappears, so what follows
+from that is not checked on its side.
+
 **The socket's messages are checked in every language** (built 2026-11-23). The core writes and reads them through
 types, and the JSON Schema made from those types is committed with an example of each message,
 [`fixtures/socket`](../../fixtures/socket/schema.json); the core's tests fail when either falls behind. The Claude

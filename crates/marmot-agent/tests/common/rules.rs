@@ -1,0 +1,279 @@
+//! What the core takes for granted of its Marmot side, as one set of checks over any [`Side`]. The
+//! real one, on MDK's test relay, and the stand-in run it in `tests/marmot.rs`, and the simulator's
+//! runs it in its `tests/side.rs`: so none of them drifts from what MDK does.
+
+use marmot_agent::carrier::{Asked, Item};
+use marmot_agent::marmot::{Incoming, Message, Outcome, SendFailed, Side};
+use marmot_agent::{EventKey, GroupKey, PubKey, Sending, Token, Where};
+use marmot_agent_events::body::{Body, StartedBy, Turn};
+use marmot_agent_events::{AgentEvent, Header, State};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// A side whose agent is in no chat yet, and what a person does around it.
+pub trait Scene {
+    type Side: Side;
+
+    fn side(&self) -> Self::Side;
+
+    /// The person.
+    fn person(&self) -> PubKey;
+
+    /// Invites the agent to two new chats with nobody else in them. Gives them once both
+    /// invitations wait.
+    async fn invite_twice(&self) -> [GroupKey; 2];
+
+    /// Writes `text` to a chat the agent is in, and waits until the agent's side has stored it.
+    async fn write(&self, group: &GroupKey, text: &str);
+
+    /// Asks for a new session there, and waits for the same.
+    async fn ask(&self, group: &GroupKey);
+
+    /// Has what the agent sent there as `event` disappear, unless nothing can on this side.
+    async fn disappear(&self, group: &GroupKey, event: &EventKey) -> bool;
+}
+
+pub async fn keeps_the_rules(scene: &impl Scene) {
+    let group = joins_what_it_accepts(scene).await;
+    reads_in_order(scene, &group).await;
+    sends_once(scene, &group).await;
+    knows_no_other_group(&scene.side()).await;
+}
+
+/// An invitation waits until it is decided. The agent is in the chat once it accepted, and not
+/// when it declined.
+async fn joins_what_it_accepts(scene: &impl Scene) -> GroupKey {
+    let (side, person) = (scene.side(), scene.person());
+    let [group, declined] = scene.invite_twice().await;
+    for (group, accept) in [(&group, true), (&declined, false)] {
+        let waits = || (side.invitations()).contains(&(group.clone(), Some(person.clone())));
+        let joined = || side.groups().unwrap().contains(group);
+        assert!(waits() && !joined());
+        decide(&side, group, accept).await;
+        assert!(!waits());
+        assert_eq!(joined(), accept);
+    }
+    let sorted = |mut people: Vec<PubKey>| {
+        people.sort();
+        people
+    };
+    let both = Some(sorted(vec![side.agent().clone(), person]));
+    assert_eq!(side.two_people(&group).unwrap().map(sorted), both);
+    assert_eq!(side.members(&group).await.unwrap().map(sorted), both);
+    group
+}
+
+/// What others sent is read page by page in the order it was stored, and each is told for what it
+/// is.
+async fn reads_in_order(scene: &impl Scene, group: &GroupKey) {
+    let (side, person) = (scene.side(), scene.person());
+    scene.write(group, "first").await;
+    scene.ask(group).await;
+    scene.write(group, "last").await;
+    let page = side.stored(group, i64::MIN, 2).unwrap();
+    let rest = side.stored(group, page.last.unwrap(), 2).unwrap();
+    assert!(page.more && !rest.more);
+    let after = side.stored(group, rest.last.unwrap(), 2).unwrap();
+    assert!(after.last.is_none() && !after.more);
+    let read = [page.messages, rest.messages].concat();
+    let [first, asked, last] = <[Message; 3]>::try_from(read).expect("each once");
+    assert!(None < first.order && first.order < asked.order && asked.order < last.order);
+    assert_eq!((page.last, rest.last), (asked.order, last.order));
+    assert_eq!((&*first.content, &*last.content), ("first", "last"));
+
+    let here = Where {
+        group: group.clone(),
+        name: None,
+        direct: true,
+        members: 2,
+    };
+    let Ok(Some(Incoming::Heard(heard))) = side.incoming(first.clone()).await else {
+        panic!("a message is heard");
+    };
+    assert!(heard.chat == here && heard.author == person && heard.event == first.event);
+    assert_eq!(heard.text, "first");
+    let Ok(Some(Incoming::Asked(request))) = side.incoming(asked).await else {
+        panic!("a control is a request");
+    };
+    assert!(request.chat == here && request.author == person);
+    assert!(request.target.is_none() && request.asked == Ok(Asked::NewSession));
+    let nothing = [
+        Message {
+            sender: side.agent().clone(),
+            ..first.clone()
+        },
+        Message {
+            group: unknown(),
+            ..first
+        },
+    ];
+    for message in nothing {
+        assert!(matches!(side.incoming(message).await, Ok(None)));
+    }
+}
+
+/// A send becomes one event, however often it is tried under its token, and an edit goes by the
+/// token of what it edits.
+async fn sends_once(scene: &impl Scene, group: &GroupKey) {
+    let side = scene.side();
+    let end = || side.stored(group, i64::MIN, 100).unwrap().last;
+    let mut sent: Vec<(Sending, Token, EventKey)> = Vec::new();
+    let mut goes = async |what: Sending, token: Token| {
+        assert_eq!(side.outcome(group, &token), Ok(Outcome::NotTaken));
+        let before = end().unwrap();
+        let event = send(&side, group, &what, &token).await.unwrap();
+        assert!(sent.iter().all(|(_, _, other)| *other != event));
+        let went = Outcome::Went(event.clone());
+        assert_eq!(side.outcome(group, &token), Ok(went));
+        let page = side.stored(group, before, 100).unwrap();
+        assert!(page.last.is_some(), "it has a place among what is stored");
+        assert!(page.messages.is_empty(), "and is no message to the agent");
+        sent.push((what, token, event.clone()));
+        event
+    };
+    let said = goes(words("words", None), token("said", None)).await;
+    goes(words("others", Some(&said)), token("said 2", Some("said"))).await;
+    let shown = goes(item(1, None), token("shown", None)).await;
+    goes(item(2, Some(&shown)), token("shown 2", Some("shown"))).await;
+
+    // MDK dates an event in whole seconds, and the same event made anew in this one would not show.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let refused = Err(SendFailed::Refused { gone: false });
+    let before = end();
+    for (what, token, event) in &sent {
+        let again = send(&side, group, what, token).await;
+        assert_eq!(again, Ok(event.clone()), "the same event");
+        let other = send(&side, group, &words("something else", None), token).await;
+        assert_eq!(other, refused, "a token is for one send");
+    }
+    let (edit, once, _) = &sent[1];
+    let elsewhere = Token {
+        edits: Some("shown".into()),
+        ..once.clone()
+    };
+    let other = send(&side, group, edit, &elsewhere).await;
+    assert_eq!(other, refused, "and an edit's is for one event");
+    assert_eq!(end(), before, "nothing went out again");
+    let unreadable = send(&side, group, &item(0, None), &token("unreadable", None)).await;
+    assert_eq!(unreadable, refused);
+
+    if scene.disappear(group, &shown).await {
+        // An edit goes by its token, though the event it names is there.
+        let there = send(&side, group, &words("new", None), &token("new", None)).await;
+        let edit = item(3, Some(&there.unwrap()));
+        let late = token("shown 3", Some("shown"));
+        let sent_late = send(&side, group, &edit, &late).await;
+        assert_eq!(sent_late, Err(SendFailed::FirstGone));
+        assert_eq!(side.outcome(group, &late), Ok(Outcome::NotTaken));
+        // Its token went with it, so whether it had gone out cannot be told any more.
+        let (what, token, _) = &sent[2];
+        let long_ago = Token {
+            tried_at: Some(1),
+            ..token.clone()
+        };
+        let again = send(&side, group, what, &long_ago).await;
+        assert_eq!(again, Err(SendFailed::Forgotten));
+        assert_eq!(side.outcome(group, &long_ago), Ok(Outcome::Forgotten));
+    }
+}
+
+/// A group the side does not have takes nothing and holds nothing, whatever went to another group
+/// under the same token.
+async fn knows_no_other_group(side: &impl Side) {
+    // What the chat of the checks above was sent first.
+    let (said, token) = (words("words", None), token("said", None));
+    let group = unknown();
+    let lost = send(side, &group, &said, &token).await;
+    assert_eq!(lost, Err(SendFailed::Refused { gone: false }));
+    assert_eq!(side.outcome(&group, &token), Ok(Outcome::NotTaken));
+    let page = side.stored(&group, i64::MIN, 2).unwrap();
+    assert!(page.messages.is_empty() && page.last.is_none() && !page.more);
+    assert_eq!(side.two_people(&group), Ok(None));
+    assert_eq!(side.members(&group).await, Ok(None));
+}
+
+/// Decides on an invitation as the core does, which asks again while the side is busy, for up to
+/// 30 seconds.
+async fn decide(side: &impl Side, group: &GroupKey, accept: bool) {
+    for _ in 0..300 {
+        if side.decide(group, accept).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("MDK was busy for 30 seconds");
+}
+
+/// Sends as the core does, which tries again while the side keeps the send queued, for up to 30
+/// seconds.
+pub async fn send(
+    side: &impl Side,
+    group: &GroupKey,
+    what: &Sending,
+    token: &Token,
+) -> Result<EventKey, SendFailed> {
+    for _ in 0..3000 {
+        match side.send(group, what, token).await {
+            Err(SendFailed::Pending(_)) => tokio::time::sleep(Duration::from_millis(10)).await,
+            done => return done,
+        }
+    }
+    panic!("MDK kept the send queued for 30 seconds");
+}
+
+fn unknown() -> GroupKey {
+    GroupKey("ab".repeat(16))
+}
+
+/// A token first tried now.
+fn token(name: &str, edits: Option<&str>) -> Token {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    Token {
+        send: name.into(),
+        mdk: name.into(),
+        edits: edits.map(Into::into),
+        tried_at: Some(now.as_secs()),
+    }
+}
+
+fn words(text: &str, edit: Option<&EventKey>) -> Sending {
+    Sending::Words {
+        key: "words".into(),
+        text: text.into(),
+        turn: None,
+        remark: false,
+        edit: edit.cloned(),
+        settles: Vec::new(),
+        thread: None,
+    }
+}
+
+/// Version `n` of an item, whose first is numbered 1: MDK reads none numbered 0.
+fn item(n: u64, first: Option<&EventKey>) -> Sending {
+    let header = Header {
+        harness: "rules".into(),
+        session: Some("s1".into()),
+        turn: Some("t1".into()),
+        subagent: None,
+        item: "t1".into(),
+        seq: n,
+        state: State::Running,
+        title: "Turn".into(),
+        text: format!("version {n}"),
+    };
+    let body = Body::Turn(Turn {
+        started_by: StartedBy::User,
+        duration_ms: None,
+        usage: None,
+    });
+    Sending::Item {
+        key: "t1".into(),
+        item: Box::new(Item {
+            event: AgentEvent::new(header, body, None).unwrap(),
+            version: n,
+            first: first.cloned(),
+            started_by: None,
+            settles: Vec::new(),
+            thread: None,
+        }),
+    }
+}

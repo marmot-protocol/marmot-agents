@@ -1,22 +1,22 @@
 //! What the end-to-end tests share: a person and an agent on MDK's test relay, in one runtime,
-//! and the core for the agent.
+//! and the core for the agent. For tests that need no MDK, a stand-in for it is in [`mdk`].
 
 #![allow(dead_code)]
 
 pub mod connector;
+pub mod driver;
+pub mod mdk;
+pub mod rules;
 
 use cgka_traits::GroupId;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND, Read};
 use marmot_agent::config::Config;
-use marmot_agent::marmot::{self, Marmot, Subscribed};
+use marmot_agent::marmot::{self, Marmot, SendFailed, Side, Subscribed};
 use marmot_agent::run::{Core, Store};
-use marmot_agent::{EventKey, PubKey};
-use marmot_agent_driver::{
-    Answer, Capabilities, Control, Driver, Emitted, FilesIn, Harness, MidTurn, Output, Prompt,
-    Refusal, Sessions,
-};
-use marmot_agent_events::body::{Body, Effect, Message, NoticeKind, StartedBy, Turn};
-use marmot_agent_events::{AgentEvent, Header, SessionId, State, TurnId};
+use marmot_agent::{EventKey, GroupKey, PubKey, Sending, Token};
+use marmot_agent_driver::Driver;
+use marmot_agent_events::body::{Body, Effect, NoticeKind};
+use marmot_agent_events::{SessionId, State, TurnId};
 use marmot_app::{
     AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
 };
@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -40,7 +39,7 @@ pub async fn within<T>(seconds: u64, found: impl FnMut() -> Option<T>) -> T {
 }
 
 /// What `found` gives, if it gives something within `seconds`.
-async fn found_within<T>(seconds: u64, mut found: impl FnMut() -> Option<T>) -> Option<T> {
+pub async fn found_within<T>(seconds: u64, mut found: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..seconds * 10 {
         if let Some(value) = found() {
             return Some(value);
@@ -53,111 +52,6 @@ async fn found_within<T>(seconds: u64, mut found: impl FnMut() -> Option<T>) -> 
 /// Waits, up to 30 seconds, for `found` to give something.
 pub async fn eventually<T>(found: impl FnMut() -> Option<T>) -> T {
     within(30, found).await
-}
-
-/// A harness that answers every prompt with "echo: " and the prompt's text, in one turn, and
-/// counts the prompts it was given.
-pub struct Echo {
-    events: mpsc::UnboundedReceiver<Emitted>,
-    to_self: mpsc::UnboundedSender<Emitted>,
-    prompts: Arc<AtomicUsize>,
-    seq: u64,
-}
-
-impl Echo {
-    pub fn new(prompts: Arc<AtomicUsize>) -> Self {
-        let (to_self, events) = mpsc::unbounded_channel();
-        Self {
-            events,
-            to_self,
-            prompts,
-            seq: 0,
-        }
-    }
-
-    fn emit(&mut self, prompt: &Prompt, item: &str, state: State, body: Body, text: &str) {
-        self.seq += 1;
-        // Only a turn names the prompts it responds to.
-        let prompts = if matches!(body, Body::Turn(_)) {
-            vec![prompt.message.clone()]
-        } else {
-            Vec::new()
-        };
-        let header = Header {
-            harness: "echo".into(),
-            session: Some("s1".into()),
-            turn: Some(format!("t{}", self.prompts.load(Ordering::SeqCst)).into()),
-            subagent: None,
-            item: format!("{item}{}", self.prompts.load(Ordering::SeqCst)).into(),
-            seq: self.seq,
-            state,
-            title: item.into(),
-            text: text.into(),
-        };
-        let _ = self.to_self.send(Emitted {
-            event: AgentEvent::new(header, body, None).unwrap(),
-            chat: Some(prompt.chat.id.clone()),
-            prompts,
-            settles: Vec::new(),
-        });
-    }
-}
-
-impl Driver for Echo {
-    fn harness(&self) -> Harness {
-        Harness {
-            name: "echo".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            interrupt: false,
-            mid_turn: MidTurn::Queue,
-            sessions: Sessions::Core,
-            resume: false,
-            approvals: false,
-            files_in: FilesIn::None,
-            subagents: false,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        self.prompts.fetch_add(1, Ordering::SeqCst);
-        let turn = || {
-            Body::Turn(Turn {
-                started_by: StartedBy::User,
-                duration_ms: None,
-                usage: None,
-            })
-        };
-        self.emit(&prompt, "turn", State::Running, turn(), "Working");
-        let words = format!("echo: {}", prompt.text);
-        self.emit(
-            &prompt,
-            "words",
-            State::Done,
-            Body::Message(Message::default()),
-            &words,
-        );
-        self.emit(&prompt, "turn", State::Done, turn(), "Done");
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        self.events.recv().await.map(Output::from)
-    }
 }
 
 /// A person and an agent on MDK's test relay, in one runtime.
@@ -287,45 +181,24 @@ impl World {
 
     /// Runs `core`, as [`World::start`] does.
     pub fn run<D: Driver + 'static>(&self, core: Core<D>) -> Running {
-        self.run_on(core, marmot::subscribe(&self.runtime))
+        Running::of(core, marmot::subscribe(&self.runtime))
     }
 
     /// As [`World::start`], on events subscribed to earlier, as when the harness takes a while to
     /// start: what MDK emitted since reaches the core live, as an event emitted after the core
     /// started does, even for a message MDK stored before.
     pub fn start_on(&self, driver: impl Driver + 'static, live: Live) -> Running {
-        self.run_on(self.core(driver, Store::new(self.state.path())), live)
+        Running::of(self.core(driver, Store::new(self.state.path())), live)
     }
 
-    fn run_on<D: Driver + 'static>(&self, core: Core<D>, live: Live) -> Running {
-        let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            core.run(live, async {
-                let _ = stopped.await;
-                tokio::time::Instant::now()
-            })
-            .await
-        });
-        Running { stop, task }
-    }
-
-    /// Sends something to a group under `token` as the core does, asking MDK again while it has
-    /// the send queued, as the core does through its retries, for up to 30 seconds.
+    /// Sends something to a group under `token` as the core does ([`rules::send`]).
     pub async fn send(
         &self,
-        group: &marmot_agent::GroupKey,
-        what: &marmot_agent::Sending,
-        token: &marmot_agent::Token,
-    ) -> Result<EventKey, marmot_agent::marmot::SendFailed> {
-        for _ in 0..3000 {
-            match self.marmot.send(group, what, token).await {
-                Err(marmot_agent::marmot::SendFailed::Pending(_)) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await
-                }
-                done => return done,
-            }
-        }
-        panic!("MDK kept the send queued for 30 seconds");
+        group: &GroupKey,
+        what: &Sending,
+        token: &Token,
+    ) -> Result<EventKey, SendFailed> {
+        rules::send(&self.marmot, group, what, token).await
     }
 
     /// Waits until the agent has accepted the group, and gives its id as text.
@@ -443,6 +316,23 @@ impl World {
 }
 
 impl Running {
+    /// Runs `core` on what it is told `live`.
+    pub fn of<D, M>(core: Core<D, M>, live: Subscribed<M::Events>) -> Self
+    where
+        D: Driver + 'static,
+        M: Side,
+    {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            core.run(live, async {
+                let _ = stopped.await;
+                tokio::time::Instant::now()
+            })
+            .await
+        });
+        Self { stop, task }
+    }
+
     /// Stops the core and waits for it to finish, which it must do without an error.
     pub async fn stop(self) {
         let _ = self.stop.send(());

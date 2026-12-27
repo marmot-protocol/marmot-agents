@@ -4,11 +4,15 @@
 
 mod common;
 
-use common::{Echo, World, eventually};
+use common::driver::{Script, echo, plain, scripted, turn};
+use common::mdk::{self, Mdk};
+use common::rules::{self, Scene};
+use common::{World, eventually, found_within};
+use marmot_agent::carrier::Asked;
 use marmot_agent::groups::Listed;
 use marmot_agent::marmot::{Fault, Marmot};
 use marmot_agent::run::Store;
-use marmot_agent::{FullActivity, GroupKey, PubKey};
+use marmot_agent::{EventKey, FullActivity, GroupKey, PubKey};
 use marmot_agent_events::State;
 use marmot_agent_events::body::Body;
 use marmot_app::{AppError, MarmotAppEvent};
@@ -60,7 +64,7 @@ async fn the_name_waits_out(fault: Fault) {
     // A second on, so the core's profile is newer than this one.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     world.marmot.faults.push(fault);
-    let core = world.start(Echo::new(Arc::default()));
+    let core = world.start(echo(Arc::default()));
     // The first try meets the fault, and the next is 10 s later.
     eventually(|| world.marmot.faults.is_empty().then_some(())).await;
     let kept = agent_profile(&world).await;
@@ -121,7 +125,7 @@ async fn a_person_writes_to_the_agent_and_reads_its_answer() {
         .publish_user_profile_using_account_relays(&world.marmot.label, before)
         .await
         .unwrap();
-    let core = world.start(Echo::new(prompts.clone()));
+    let core = world.start(echo(prompts.clone()));
     let group = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -174,7 +178,7 @@ async fn a_person_writes_to_the_agent_and_reads_its_answer() {
 async fn messages_sent_one_after_the_other_reach_the_agent_in_that_order() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let core = world.start(Echo::new(Arc::default()));
+    let core = world.start(echo(Arc::default()));
     let group = (world.runtime)
         .start_direct_conversation(&world.person, &world.agent)
         .await
@@ -214,7 +218,7 @@ async fn a_named_group_of_two_is_a_group_and_a_restart_repeats_nothing() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     let prompts = Arc::new(AtomicUsize::new(0));
     world.runtime.start().await.unwrap();
-    let core = world.start(Echo::new(prompts.clone()));
+    let core = world.start(echo(prompts.clone()));
     let named = world
         .runtime
         .create_group(
@@ -275,11 +279,11 @@ async fn a_named_group_of_two_is_a_group_and_a_restart_repeats_nothing() {
         "the recipient stored the gap message after the saved mark"
     );
 
-    let core = world.start(Echo::new(prompts.clone()));
+    let core = world.start(echo(prompts.clone()));
     world.words(&direct_hex, "echo: while away").await;
     core.stop().await;
 
-    let core = world.start(Echo::new(prompts.clone()));
+    let core = world.start(echo(prompts.clone()));
     world.say(&direct, "second").await;
     world.words(&direct_hex, "echo: second").await;
     core.stop().await;
@@ -325,66 +329,104 @@ async fn the_test_relay_takes_more_than_60_events_a_minute_on_one_connection() {
     }
 }
 
-// A send tried again under the token MDK keeps it under gives back the event it made and sends
-// nothing, however long after: the agent's words go out once, with every tag the core gives them.
-// A token MDK holds for one send is refused for another, never taken for it (S3).
+/// The real Marmot side, with no core running: the person's app does what the checks ask for.
+impl Scene for World {
+    type Side = Marmot;
+
+    fn side(&self) -> Marmot {
+        self.marmot.clone()
+    }
+
+    fn person(&self) -> PubKey {
+        PubKey(self.person.clone())
+    }
+
+    async fn invite_twice(&self) -> [GroupKey; 2] {
+        let invite = async || {
+            let made = (self.runtime)
+                .create_group(&self.person, "", std::slice::from_ref(&self.agent), None)
+                .await
+                .unwrap();
+            let id = made.operation.expect("the group is made");
+            let group = GroupKey(hex::encode(id.as_slice()));
+            invited(&self.marmot, &group).await;
+            group
+        };
+        let both = [invite().await, invite().await];
+        // MDK fixes when a message disappears as it stores it, and the checks write in the first.
+        messages_last(self, &both[0], 1800).await;
+        both
+    }
+
+    async fn write(&self, group: &GroupKey, text: &str) {
+        self.say(&group_id(group), text).await;
+    }
+
+    async fn ask(&self, group: &GroupKey) {
+        let chat = common::Chat {
+            world: self,
+            group: group_id(group),
+            hex: group.0.clone(),
+            turn: 30,
+        };
+        chat.ask(None, &Asked::NewSession, "New session").await;
+    }
+
+    async fn disappear(&self, group: &GroupKey, event: &EventKey) -> bool {
+        disappears(self, group, event.as_str()).await;
+        true
+    }
+}
+
+/// The stand-in for it.
+impl Scene for Mdk {
+    type Side = Self;
+
+    fn side(&self) -> Self {
+        self.clone()
+    }
+
+    fn person(&self) -> PubKey {
+        mdk::owner()
+    }
+
+    async fn invite_twice(&self) -> [GroupKey; 2] {
+        [1, 2].map(|n| {
+            self.invite(&mdk::group(n), &mdk::owner());
+            mdk::group(n)
+        })
+    }
+
+    async fn write(&self, group: &GroupKey, text: &str) {
+        self.owner_writes(group, text, 1);
+    }
+
+    async fn ask(&self, group: &GroupKey) {
+        self.owner_asks(group, &Asked::NewSession, 1);
+    }
+
+    async fn disappear(&self, _group: &GroupKey, event: &EventKey) -> bool {
+        self.disappears(event);
+        true
+    }
+}
+
+// What the core takes for granted of its Marmot side: how an invitation is decided, that what was
+// stored is read in order, that a send goes out once under its token, what an edit goes by, and
+// what is refused (S1, S3). It holds of MDK itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_send_tried_again_under_its_token_goes_out_once() {
-    use marmot_agent::marmot::SendFailed;
-    use marmot_agent::{EventKey, GroupKey, Sending, Token};
+async fn the_real_side_keeps_the_rules_the_core_goes_by() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let core = world.start(Echo::new(Arc::new(AtomicUsize::new(0))));
-    let group = world
-        .runtime
-        .start_direct_conversation(&world.person, &world.agent)
-        .await
-        .unwrap();
-    let group = GroupKey(world.joined(&group).await);
-    core.stop().await;
-    let words = |text: &str| Sending::Words {
-        key: "w".into(),
-        text: text.into(),
-        turn: Some("t1".into()),
-        remark: true,
-        edit: None,
-        settles: vec![EventKey::from("e-r1")],
-        thread: None,
-    };
-    let token = Token {
-        send: "w@1".into(),
-        mdk: "a token".into(),
-        edits: None,
-        tried_at: None,
-    };
-    let went = world.send(&group, &words("the words"), &token).await;
-    let went = went.unwrap();
-    // A second send of the same event in the same second would be the same event, so a later one.
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let again = world.send(&group, &words("the words"), &token).await;
-    assert_eq!(again, Ok(went.clone()), "the same event");
-    let other = world.send(&group, &words("other words"), &token).await;
-    assert_eq!(other, Err(SendFailed::Refused { gone: false }));
-    let query = marmot_app::AppMessageQuery {
-        group_id_hex: Some(group.as_str().to_string()),
-        kinds: Some(vec![9]),
-        limit: None,
-    };
-    let sent = (world.marmot.runtime)
-        .messages_with_query(&world.marmot.label, query)
-        .unwrap();
-    let sent: Vec<_> = sent.into_iter().filter(|m| m.direction == "sent").collect();
-    assert_eq!(sent.len(), 1, "sent once");
-    assert_eq!(sent[0].message_id_hex, went.as_str());
-    let tag = |name: &str| {
-        (sent[0].tags.iter())
-            .find(|t| t[0] == name)
-            .map(|t| t[1].clone())
-    };
-    assert_eq!(tag("turn").as_deref(), Some("t1"));
-    assert_eq!(tag("phase").as_deref(), Some("commentary"));
-    assert_eq!(tag("settles").as_deref(), Some("e-r1"));
+    rules::keeps_the_rules(&world).await;
     world.runtime.shutdown().await;
+}
+
+// The same holds of the stand-in, so a test of the core on it shows what the core does on MDK. The
+// simulator checks its own side in its `tests/side.rs`.
+#[tokio::test(start_paused = true)]
+async fn the_stand_in_keeps_the_rules_of_the_real_side() {
+    rules::keeps_the_rules(&Mdk::new()).await;
 }
 
 // An item's later version reaches the person as MDK's edit of its first event (D-025): MDK's row
@@ -538,7 +580,7 @@ fn sent_by_core(world: &World, group: &GroupKey, kind: u64) -> Vec<marmot_app::A
 /// and has sent the chat its session item (D-175).
 async fn a_quiet_chat(world: &World) -> GroupKey {
     world.runtime.start().await.unwrap();
-    let core = world.start(Echo::new(Arc::new(AtomicUsize::new(0))));
+    let core = world.start(echo(Arc::new(AtomicUsize::new(0))));
     let group = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -754,18 +796,15 @@ async fn the_same_words_twice_in_one_second_both_go_out() {
     world.runtime.shutdown().await;
 }
 
-// A send to a group that is disbanded, or that MDK does not have, is refused for good, so the
-// core drops it with its notice and the chat's later sends are not held up behind it for ever.
+// A send to a group that is disbanded is refused for good, as one to a group that MDK does not
+// have, so the core drops it with its notice and the chat's later sends are not held up behind it
+// for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_send_to_a_group_disbanded_or_unknown_is_refused() {
+async fn a_send_to_a_disbanded_group_is_refused() {
     use marmot_agent::marmot::SendFailed;
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     let group = a_quiet_chat(&world).await;
     let (words, _) = words_named("a");
-    let unknown = GroupKey("ab".repeat(16));
-    let tried = world.send(&unknown, &words, &words_named("a").1).await;
-    assert_eq!(tried, Err(SendFailed::Refused { gone: false }), "unknown");
-
     let id = group_id(&group);
     world
         .runtime
@@ -844,49 +883,20 @@ async fn a_send_older_than_its_groups_messages_is_not_sent_again() {
 }
 
 // A send of the agent's full activity that MDK was handed while the chat was the owner's goes on,
-// after someone joins, only as MDK says when asked (`outcome`): once its engine took it, MDK names
-// the event the send became, which is the event MDK gave back when it took it, and names it too
-// while it keeps the send queued or its engine has it (mdk#3712). MDK lets go of a token with the
-// message it made, once the group's messages disappear (D-136, D-109).
+// after someone joins, only as MDK says when asked (`outcome`): MDK names the event the send
+// becomes while it keeps it queued, and once its engine has it, which is the event MDK gave back
+// when it took it (D-136, mdk#3712).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mdk_says_what_became_of_a_send() {
+async fn mdk_names_the_event_of_a_send_it_keeps_queued() {
     use marmot_agent::marmot::{Outcome, Side};
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     let group = a_quiet_chat(&world).await;
-    messages_last(&world, &group, 3600).await;
-    let (words, token) = words_named("kept");
-    let went = world.send(&group, &words, &token).await.unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let now = now.unwrap().as_secs();
-    let tried = |ago: u64| marmot_agent::Token {
-        tried_at: Some(now - ago),
-        ..token.clone()
-    };
-    eventually(|| {
-        (world.marmot.outcome(&group, &tried(0)) == Ok(Outcome::Went(went.clone()))).then_some(())
-    })
-    .await;
-    let (_, never) = words_named("never handed");
-    assert_eq!(world.marmot.outcome(&group, &never), Ok(Outcome::NotTaken));
-    let forgotten = marmot_agent::Token {
-        tried_at: Some(now - 7200),
-        ..never
-    };
-    assert_eq!(
-        world.marmot.outcome(&group, &forgotten),
-        Ok(Outcome::Forgotten),
-        "the group's messages have disappeared since it was first tried"
-    );
-
     // MDK keeps one queued for a while, then its engine has it: MDK names its event throughout.
     world.marmot.faults.push(Fault::Owned {
         queued: std::time::Duration::from_secs(5),
         owned: std::time::Duration::from_secs(3600),
     });
-    let (mut words, held) = words_named("held");
-    if let marmot_agent::Sending::Words { text, .. } = &mut words {
-        *text = "other words".into();
-    }
+    let (words, held) = words_named("held");
     let pending = world.marmot.send(&group, &words, &held).await;
     let Err(marmot_agent::marmot::SendFailed::Pending(event)) = pending else {
         panic!("MDK keeps it queued: {pending:?}");
@@ -899,65 +909,6 @@ async fn mdk_says_what_became_of_a_send() {
         (world.marmot.outcome(&group, &held) == Ok(Outcome::Went(event.clone()))).then_some(())
     })
     .await;
-    world.runtime.shutdown().await;
-}
-
-// In a chat whose messages disappear, an item's first event can be gone while the item goes on.
-// MDK then refuses an edit of it, as it no longer has the event nor the token it went under, and
-// says so: the core is told the first event is gone, apart from any other refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_edit_of_a_first_event_that_disappeared_is_told_apart() {
-    use marmot_agent::carrier::Item;
-    use marmot_agent::marmot::SendFailed;
-    use marmot_agent::{Sending, Token};
-    use marmot_agent_events::body::{StartedBy, Turn};
-    use marmot_agent_events::{AgentEvent, Header};
-    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
-    let group = a_quiet_chat(&world).await;
-    messages_last(&world, &group, 60).await;
-    let session = |version: u64, first: Option<marmot_agent::EventKey>| {
-        let header = Header {
-            harness: "codex".into(),
-            session: Some("s1".into()),
-            turn: Some("t1".into()),
-            subagent: None,
-            item: "t1".into(),
-            seq: version,
-            state: State::Running,
-            title: "Turn".into(),
-            text: format!("version {version}"),
-        };
-        let body = Body::Turn(Turn {
-            started_by: StartedBy::User,
-            duration_ms: None,
-            usage: None,
-        });
-        Sending::Item {
-            key: "t1".into(),
-            item: Box::new(Item {
-                event: AgentEvent::new(header, body, None).unwrap(),
-                version,
-                first,
-                started_by: None,
-                settles: Vec::new(),
-                thread: None,
-            }),
-        }
-    };
-    let now = unix_second();
-    let token = |mdk: &str, edits: Option<&str>| Token {
-        send: mdk.into(),
-        mdk: mdk.into(),
-        edits: edits.map(Into::into),
-        tried_at: Some(now),
-    };
-    let first = (world.send(&group, &session(1, None), &token("v1", None)))
-        .await
-        .unwrap();
-    disappears(&world, &group, first.as_str()).await;
-    let edit = session(2, Some(first.clone()));
-    let sent = world.send(&group, &edit, &token("v2", Some("v1"))).await;
-    assert_eq!(sent, Err(SendFailed::FirstGone));
     world.runtime.shutdown().await;
 }
 
@@ -1114,61 +1065,19 @@ async fn the_agents_words_settle_as_many_as_mdk_takes() {
             }
         }
     }
+    let sent = sent_by_core(&world, &group, 9);
+    let short = (sent.iter())
+        .find(|m| m.plaintext.starts_with("words short"))
+        .expect("sent");
+    let tag = |name: &str| {
+        (short.tags.iter())
+            .find(|t| t[0] == name)
+            .map(|t| t[1].as_str())
+    };
+    assert_eq!(tag("turn"), Some("t1"));
+    assert_eq!(tag("phase"), Some("commentary"));
+    assert_eq!(tag("settles"), Some(requests[0].as_str()));
     world.runtime.shutdown().await;
-}
-
-/// A stand-in harness that keeps every prompt it is handed, and says nothing.
-struct Listener {
-    prompts: Arc<std::sync::Mutex<Vec<marmot_agent_driver::Prompt>>>,
-}
-
-impl marmot_agent_driver::Driver for Listener {
-    fn harness(&self) -> marmot_agent_driver::Harness {
-        marmot_agent_driver::Harness {
-            name: "listener".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-        marmot_agent_driver::Capabilities {
-            interrupt: false,
-            mid_turn: marmot_agent_driver::MidTurn::Queue,
-            sessions: marmot_agent_driver::Sessions::Core,
-            resume: false,
-            approvals: false,
-            files_in: marmot_agent_driver::FilesIn::None,
-            subagents: false,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(
-        &mut self,
-        prompt: marmot_agent_driver::Prompt,
-    ) -> Result<(), marmot_agent_driver::Refusal> {
-        self.prompts.lock().unwrap().push(prompt);
-        Ok(())
-    }
-
-    async fn answer(
-        &mut self,
-        _answer: marmot_agent_driver::Answer,
-    ) -> Result<(), marmot_agent_driver::Refusal> {
-        Ok(())
-    }
-
-    async fn control(
-        &mut self,
-        _control: marmot_agent_driver::Control,
-    ) -> Result<(), marmot_agent_driver::Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<marmot_agent_driver::Output> {
-        std::future::pending().await
-    }
 }
 
 // In a group, a reply to the agent's message is for the agent (D-075): the core reads the message
@@ -1179,10 +1088,8 @@ impl marmot_agent_driver::Driver for Listener {
 async fn a_reply_to_the_agent_in_a_group_quotes_what_it_replies_to() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let core = world.start(Listener {
-        prompts: prompts.clone(),
-    });
+    let (driver, harness) = scripted("listener", plain());
+    let core = world.start(driver);
     let named = world
         .runtime
         .create_group(
@@ -1214,7 +1121,7 @@ async fn a_reply_to_the_agent_in_a_group_quotes_what_it_replies_to() {
         .reply_to_message(&world.person, &named, agents.as_str(), "about that")
         .await
         .unwrap();
-    let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
+    let prompt = eventually(|| harness.prompts().first().cloned()).await;
     assert_eq!(prompt.text, "about that");
     let quoted = prompt.reply_to.expect("the quote");
     assert_eq!(quoted.text, "the agent's earlier words");
@@ -1222,7 +1129,7 @@ async fn a_reply_to_the_agent_in_a_group_quotes_what_it_replies_to() {
     assert_ne!(quoted.message.0, agents.0, "the core's own id");
     assert!(!quoted.author.id.0.contains(&world.agent), "not a key");
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    assert_eq!(prompts.lock().unwrap().len(), 1, "only the reply");
+    assert_eq!(harness.prompts().len(), 1, "only the reply");
     core.stop().await;
     world.runtime.shutdown().await;
 }
@@ -1234,10 +1141,8 @@ async fn a_reply_to_the_agent_in_a_group_quotes_what_it_replies_to() {
 async fn a_quote_of_a_deleted_message_has_no_text_and_an_edited_one_its_new_text() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let core = world.start(Listener {
-        prompts: prompts.clone(),
-    });
+    let (driver, harness) = scripted("listener", plain());
+    let core = world.start(driver);
     let chat = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -1245,8 +1150,8 @@ async fn a_quote_of_a_deleted_message_has_no_text_and_an_edited_one_its_new_text
         .unwrap();
     let group = world.joined(&chat).await;
     let heard = |n: usize| {
-        let prompts = prompts.clone();
-        eventually(move || prompts.lock().unwrap().get(n).cloned())
+        let harness = harness.clone();
+        eventually(move || harness.prompts().get(n).cloned())
     };
     let said = async |text: &str| world.say(&chat, text).await.0;
     let shown = |id: String| {
@@ -1293,10 +1198,8 @@ async fn a_quote_of_a_deleted_message_has_no_text_and_an_edited_one_its_new_text
 async fn a_quote_names_the_files_of_the_message_it_quotes() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let core = world.start(Listener {
-        prompts: prompts.clone(),
-    });
+    let (driver, harness) = scripted("listener", plain());
+    let core = world.start(driver);
     let chat = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -1304,8 +1207,8 @@ async fn a_quote_names_the_files_of_the_message_it_quotes() {
         .unwrap();
     world.joined(&chat).await;
     let heard = |n: usize| {
-        let prompts = prompts.clone();
-        eventually(move || prompts.lock().unwrap().get(n).cloned())
+        let harness = harness.clone();
+        eventually(move || harness.prompts().get(n).cloned())
     };
     let file = marmot_app::MediaUploadRequest {
         attachments: vec![marmot_app::MediaUploadAttachmentRequest {
@@ -1425,7 +1328,7 @@ async fn an_invitation_mdk_is_busy_for_is_put_off_and_accepted_later() {
         "{decided:?}"
     );
     assert!(!faults.is_empty(), "MDK is asked once");
-    let core = world.start(Echo::new(Arc::default()));
+    let core = world.start(echo(Arc::default()));
     world.joined(&group).await;
     assert!(faults.is_empty(), "MDK was busy for the core too");
     core.stop().await;
@@ -1450,7 +1353,7 @@ async fn an_invitation_from_someone_not_allowed_is_declined() {
         waiting.iter().any(|(g, _)| *g == group).then_some(())
     })
     .await;
-    let core = world.start(Echo::new(Arc::new(AtomicUsize::new(0))));
+    let core = world.start(echo(Arc::new(AtomicUsize::new(0))));
     eventually(|| world.marmot.invitations().is_empty().then_some(())).await;
     assert!(
         !world.marmot.groups().unwrap().contains(&group),
@@ -1467,7 +1370,7 @@ async fn an_invitation_from_someone_not_allowed_is_declined() {
 async fn the_groups_the_agent_is_in_are_listed() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let core = world.start(Echo::new(Arc::new(AtomicUsize::new(0))));
+    let core = world.start(echo(Arc::new(AtomicUsize::new(0))));
     let named = world
         .runtime
         .create_group(
@@ -1628,72 +1531,13 @@ fn walk(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-/// A stand-in for a harness whose subagents the test scripts: each prompt is handed to the test,
-/// and what the test hands back is what the driver says (D-121).
-struct Scripted {
-    events: tokio::sync::mpsc::UnboundedReceiver<marmot_agent_driver::Emitted>,
-    prompts: tokio::sync::mpsc::UnboundedSender<marmot_agent_driver::Prompt>,
-}
-
-impl marmot_agent_driver::Driver for Scripted {
-    fn harness(&self) -> marmot_agent_driver::Harness {
-        marmot_agent_driver::Harness {
-            name: "scripted".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-        marmot_agent_driver::Capabilities {
-            interrupt: false,
-            mid_turn: marmot_agent_driver::MidTurn::Queue,
-            sessions: marmot_agent_driver::Sessions::Core,
-            resume: false,
-            approvals: false,
-            files_in: marmot_agent_driver::FilesIn::None,
-            subagents: true,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(
-        &mut self,
-        prompt: marmot_agent_driver::Prompt,
-    ) -> Result<(), marmot_agent_driver::Refusal> {
-        let _ = self.prompts.send(prompt);
-        Ok(())
-    }
-
-    async fn answer(
-        &mut self,
-        _answer: marmot_agent_driver::Answer,
-    ) -> Result<(), marmot_agent_driver::Refusal> {
-        Ok(())
-    }
-
-    async fn control(
-        &mut self,
-        _control: marmot_agent_driver::Control,
-    ) -> Result<(), marmot_agent_driver::Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<marmot_agent_driver::Output> {
-        self.events
-            .recv()
-            .await
-            .map(marmot_agent_driver::Output::from)
-    }
-}
-
-/// A group, "Team", of the person and the agent, whose driver, [`Scripted`], the test speaks for:
-/// the agent was prompted there once, and [`Team::emit`] says what the driver says in that prompt's
-/// turn, `t1` of session `s1`.
+/// A group, "Team", of the person and the agent, whose harness has subagents (D-121): the agent was
+/// prompted there once, and [`Team::emit`] says what the harness says in that prompt's turn, `t1`
+/// of session `s1`.
 struct Team {
     world: World,
     core: common::Running,
-    say: tokio::sync::mpsc::UnboundedSender<marmot_agent_driver::Emitted>,
+    harness: Script,
     prompt: marmot_agent_driver::Prompt,
     group: cgka_traits::GroupId,
     hex: String,
@@ -1705,9 +1549,12 @@ impl Team {
         let mut world = World::new("[codex]\ncwd = \"/unused\"\n").await;
         world.config.full_activity = FullActivity::All;
         world.runtime.start().await.unwrap();
-        let (say, events) = tokio::sync::mpsc::unbounded_channel();
-        let (prompts, mut prompted) = tokio::sync::mpsc::unbounded_channel();
-        let core = world.start(Scripted { events, prompts });
+        let subagents = marmot_agent_driver::Capabilities {
+            subagents: true,
+            ..plain()
+        };
+        let (driver, harness) = scripted("scripted", subagents);
+        let core = world.start(driver);
         let group = (world.runtime)
             .create_group(
                 &world.person,
@@ -1729,9 +1576,8 @@ impl Team {
                 .send_tagged_text(&world.person, &group, "split it up".into(), mention)
                 .await
                 .unwrap();
-            let waited = tokio::time::timeout(std::time::Duration::from_secs(10), prompted.recv());
-            if let Ok(Some(got)) = waited.await {
-                prompt = Some(got);
+            prompt = found_within(10, || harness.prompts().pop()).await;
+            if prompt.is_some() {
                 break;
             }
         }
@@ -1739,7 +1585,7 @@ impl Team {
         Self {
             world,
             core,
-            say,
+            harness,
             prompt,
             group,
             hex,
@@ -1747,7 +1593,7 @@ impl Team {
         }
     }
 
-    /// The driver says `item` is in `state`, as the work of the subagent whose `task` item is `of`.
+    /// The harness says `item` is in `state`, as the work of the subagent whose `task` item is `of`.
     fn emit(&mut self, item: &str, of: Option<&str>, state: State, body: Body, text: &str) {
         use marmot_agent_events::{AgentEvent, Header};
         self.seq += 1;
@@ -1767,14 +1613,12 @@ impl Team {
             _ => Vec::new(),
         };
         let event = AgentEvent::new(header, body, None).unwrap();
-        (self.say)
-            .send(marmot_agent_driver::Emitted {
-                event,
-                chat: Some(self.prompt.chat.id.clone()),
-                prompts,
-                settles: Vec::new(),
-            })
-            .unwrap();
+        self.harness.emit(marmot_agent_driver::Emitted {
+            event,
+            chat: Some(self.prompt.chat.id.clone()),
+            prompts,
+            settles: Vec::new(),
+        });
     }
 
     /// What `account`'s app has of the group now.
@@ -1817,15 +1661,6 @@ fn place(row: &marmot_app::TimelineMessageRecord) -> Option<(String, String)> {
         t.root_message_id_hex.clone(),
         t.parent_message_id_hex.clone(),
     ))
-}
-
-fn turn_body() -> Body {
-    use marmot_agent_events::body::{StartedBy, Turn};
-    Body::Turn(Turn {
-        started_by: StartedBy::User,
-        duration_ms: None,
-        usage: None,
-    })
 }
 
 fn task_body() -> Body {
@@ -1881,7 +1716,7 @@ async fn a_subagents_work_reaches_a_person_in_its_thread() {
         .unwrap();
     let mut alerts = world.runtime.subscribe_notifications().unwrap();
     let person = world.person.clone();
-    team.emit("turn", None, State::Running, turn_body(), "Working");
+    team.emit("turn", None, State::Running, turn(), "Working");
     team.emit("task:a", None, State::Running, task_body(), "look around");
     team.emit(
         "cmd:a",
@@ -2002,7 +1837,7 @@ async fn a_subagents_work_reaches_a_person_in_its_thread() {
     );
     team.emit("cmd:a", Some("task:a"), State::Done, command_body(), "ls");
     team.emit("task:a", None, State::Done, task_body(), "look around");
-    team.emit("turn", None, State::Done, turn_body(), "Done");
+    team.emit("turn", None, State::Done, turn(), "Done");
     let seen: Vec<marmot_app::TimelineMessageRecord> = eventually(|| {
         let rows: Vec<_> = ["task:a", "cmd:a", "task:b", "cmd:b"]
             .iter()
@@ -2037,7 +1872,7 @@ async fn a_subagents_work_reaches_a_person_in_its_thread() {
 async fn a_later_version_of_a_subagents_words_is_mdks_edit_of_its_thread_message() {
     let mut team = Team::new().await;
     let person = team.world.person.clone();
-    team.emit("turn", None, State::Running, turn_body(), "Working");
+    team.emit("turn", None, State::Running, turn(), "Working");
     team.emit("task:a", None, State::Running, task_body(), "look around");
     team.emit(
         "w:a",
@@ -2082,7 +1917,7 @@ async fn a_subagents_words_after_its_task_item_disappeared_go_in_the_main_chat()
     let person = team.world.person.clone();
     let group = GroupKey(team.hex.clone());
     messages_last(&team.world, &group, 60).await;
-    team.emit("turn", None, State::Running, turn_body(), "Working");
+    team.emit("turn", None, State::Running, turn(), "Working");
     team.emit("task:a", None, State::Running, task_body(), "look around");
     let task = eventually(|| team.row_of(&person, "task:a")).await;
     // Only once MDK is done with it: a send MDK still has queued could go out again after the
@@ -2132,7 +1967,7 @@ async fn a_nested_subagents_words_stay_in_a_thread_whose_root_disappeared() {
     let person = team.world.person.clone();
     let group = GroupKey(team.hex.clone());
     messages_last(&team.world, &group, 60).await;
-    team.emit("turn", None, State::Running, turn_body(), "Working");
+    team.emit("turn", None, State::Running, turn(), "Working");
     team.emit("task:a", None, State::Running, task_body(), "look around");
     let outer = eventually(|| team.row_of(&person, "task:a")).await;
     team.world.nothing_queued().await;
@@ -2173,10 +2008,8 @@ async fn a_joined_group_is_sent_its_rights_and_another_agent_is_not_prompted_by(
     let world = World::new("prompt = \"everyone\"\n[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
     let other = world.someone_else().await;
-    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let core = world.start(Listener {
-        prompts: prompts.clone(),
-    });
+    let (driver, harness) = scripted("listener", plain());
+    let core = world.start(driver);
     let named = (world.runtime)
         .create_group(
             &world.person,
@@ -2241,35 +2074,22 @@ async fn a_joined_group_is_sent_its_rights_and_another_agent_is_not_prompted_by(
     };
     let group = GroupKey(hex.clone());
     accept(&theirs, &group).await;
-    let mut sent = None;
-    for _ in 0..3000 {
-        match theirs.send(&group, &item, &token).await {
-            Err(marmot_agent::marmot::SendFailed::Pending(_)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await
-            }
-            done => {
-                sent = Some(done);
-                break;
-            }
-        }
-    }
-    let sent = sent.expect("MDK took the send").expect("it went out");
+    let sent = (rules::send(&theirs, &group, &item, &token).await).expect("it went out");
     world.arrived(&named, sent).await;
     world.mention(&other, &named, "you, do this").await;
     world.mention(&world.person, &named, "and you, this").await;
-    let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
+    let prompt = eventually(|| harness.prompts().first().cloned()).await;
     assert_eq!(prompt.text, "and you, this");
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(
-        prompts.lock().unwrap().len(),
+        harness.prompts().len(),
         1,
         "the other agent's mention is no prompt"
     );
     core.stop().await;
 
-    let core = world.start(Listener {
-        prompts: prompts.clone(),
-    });
+    let (driver, _) = scripted("listener", plain());
+    let core = world.start(driver);
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     core.stop().await;
     assert_eq!(
@@ -2505,27 +2325,13 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
         edits: None,
         tried_at: None,
     };
-    let mut sent = None;
-    for _ in 0..3000 {
-        match theirs.send(&group, &item, &token).await {
-            Err(marmot_agent::marmot::SendFailed::Pending(_)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await
-            }
-            done => {
-                sent = Some(done);
-                break;
-            }
-        }
-    }
-    let sent = sent.expect("MDK took the send").expect("it went out");
+    let sent = (rules::send(&theirs, &group, &item, &token).await).expect("it went out");
     // Wait until the receiving account's storage holds the peer's session item before starting
     // the core, so it is part of local history when the core opens the group for the first time.
     world.arrived(&named, sent).await;
 
-    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let core = world.start(Listener {
-        prompts: prompts.clone(),
-    });
+    let (driver, harness) = scripted("listener", plain());
+    let core = world.start(driver);
     // Wait for the core to send its own session item to the existing chat, then advance past its
     // subscription second so the new mentions arrive after `since`.
     eventually(|| {
@@ -2542,10 +2348,10 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
     world.mention(&other, &named, "you, do this").await;
     world.mention(&world.person, &named, "and you, this").await;
 
-    let prompt = eventually(|| prompts.lock().unwrap().first().cloned()).await;
+    let prompt = eventually(|| harness.prompts().first().cloned()).await;
     assert_eq!(prompt.text, "and you, this");
     assert_eq!(
-        prompts.lock().unwrap().len(),
+        harness.prompts().len(),
         1,
         "the peer agent's mention stays out of the harness"
     );
@@ -2562,7 +2368,7 @@ const CLASSICAL_CIPHERSUITE: u16 = 0x0001;
 async fn a_new_chat_with_an_agent_is_post_quantum() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
-    let core = world.start(Echo::new(Arc::default()));
+    let core = world.start(echo(Arc::default()));
 
     let group = world
         .runtime
