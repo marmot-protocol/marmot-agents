@@ -1175,14 +1175,14 @@ pub enum SendFailed {
     /// it will be when it took it, which the core keeps: should someone join the chat meanwhile,
     /// the send is not handed to MDK again, and is asked after ([`Side::outcome`]).
     Pending(EventKey),
-    /// It was an edit, and MDK no longer has the event it edits, nor the token that event went
-    /// under: the group's messages disappeared since it went. MDK did not take this edit. A
-    /// later version of an item then goes out as a new first event, and the agent's words as a
-    /// new message.
+    /// It was an edit, and MDK no longer has the event it edits: the group's messages disappeared
+    /// since it went, or it reached no one and was deleted. MDK did not take this edit. A later
+    /// version of an item then goes out as a new first event, and the agent's words as a new
+    /// message.
     FirstGone,
     /// It was a subagent's words, a thread message under its `task` item, and MDK no longer has
-    /// that item, or the thread's root, to place it by: the group's messages disappeared since it
-    /// went. MDK did not take it. The words then go in the main chat, as the agent's words.
+    /// that item to place it by: the group's messages disappeared since it went. MDK did not take
+    /// it. The words then go in the main chat, as the agent's words.
     ThreadGone,
     /// It was first tried so long ago that its group's messages have disappeared since, and
     /// MDK no longer knows its token: it may have gone out, and tried again it could go out
@@ -1220,10 +1220,12 @@ fn group_ended(error: &AppError) -> bool {
     )
 }
 
-/// Whether MDK refused an edit because it no longer has the first event it names, nor the token
-/// that event went under: MDK forgets a token with its event once the group's messages disappear.
-/// Not an event someone deleted, or one that never reached the group, which MDK refuses as an
-/// edit target ([`AppError::InvalidEditTarget`]).
+/// Whether MDK refused an edit because it no longer has the first event it names, for which it has
+/// two texts. The first is for an event that disappeared with the group's messages, and with it
+/// the token it went under. The second is for one that reached no one, as when every relay refused
+/// it for good, and was then deleted: MDK keeps its token, and nothing to edit. An event that
+/// reached the group and was deleted there is neither: MDK refuses it as an edit target
+/// ([`AppError::InvalidEditTarget`]).
 fn first_gone(error: &AppError) -> bool {
     matches!(
         error,
@@ -1238,13 +1240,14 @@ fn in_thread(what: &Sending) -> bool {
     matches!(what, Sending::Words { edit: None, thread: Some(t), .. } if t.parent.is_some())
 }
 
-/// Whether MDK refused a thread message because it does not have the message it answers, or the
-/// thread's root, to place it by (`thread_placement`, MDK `029e057`).
+/// Whether MDK refused a thread message because it does not have the message it answers to place it
+/// by (`thread_placement`). MDK has a text for a lost thread root too, which the core never meets:
+/// its thread messages answer its own `task` items, and one in a thread names the root with its
+/// kind and author ([`carrier::thread_tags`]), by which MDK places the message.
 fn thread_gone(error: &AppError) -> bool {
     matches!(
         error,
-        AppError::InvalidAppMessagePayload(why)
-            if why == "thread parent is unavailable" || why == "thread root is unavailable"
+        AppError::InvalidAppMessagePayload(why) if why == "thread parent is unavailable"
     )
 }
 
@@ -1257,8 +1260,8 @@ fn send_failed(error: &AppError) -> SendFailed {
         | AppError::GroupCatchingUp(_)
         | AppError::GroupCommitPending(_) => SendFailed::Busy,
         AppError::InvalidEditTarget => SendFailed::Refused { gone: true },
-        // MDK spaces out the edits of one message a second apart, at most half a minute ahead:
-        // the edit is taken once the ones before it have gone.
+        // MDK dates the edits of one chat message a second apart, and takes none that this puts
+        // more than half a minute ahead: the edit is taken once the clock has caught up.
         AppError::InvalidAppMessagePayload(why) if why.starts_with("pending edit rate limit") => {
             SendFailed::Busy
         }

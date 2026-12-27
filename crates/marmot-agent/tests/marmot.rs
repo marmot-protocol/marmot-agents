@@ -556,6 +556,43 @@ fn group_id(group: &GroupKey) -> cgka_traits::GroupId {
     cgka_traits::GroupId::new(hex::decode(group.as_str()).unwrap())
 }
 
+/// Sets how long messages last in `group`, in seconds, as a person does in their app (0: for good),
+/// and waits until the agent's MDK has it.
+async fn messages_last(world: &World, group: &GroupKey, seconds: u64) {
+    (world.runtime)
+        .update_message_retention(&world.person, &group_id(group), seconds)
+        .await
+        .unwrap();
+    let last = || {
+        let record = world.marmot.app.group(&world.marmot.label, group.as_str());
+        record
+            .ok()
+            .flatten()
+            .map(|r| r.message_retention.disappearing_message_secs)
+    };
+    eventually(|| (last() == Some(seconds)).then_some(())).await;
+}
+
+/// Waits until the agent's MDK has removed `event`, whose time has come: MDK's sweep takes the
+/// clock it is given, here an hour from now.
+async fn disappears(world: &World, group: &GroupKey, event: &str) {
+    let later = (unix_second() + 3600) * 1000;
+    for _ in 0..100 {
+        (world.marmot.runtime)
+            .sweep_expired_retention(&world.marmot.label, later)
+            .await
+            .unwrap();
+        let left = (world.marmot.runtime)
+            .timeline_message(&world.marmot.label, group.as_str(), event)
+            .unwrap();
+        if left.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("the message did not disappear");
+}
+
 /// The agent's own words in `group`, as the core sends them, with a key and a token named `name`.
 fn words_named(name: &str) -> (marmot_agent::Sending, marmot_agent::Token) {
     let words = marmot_agent::Sending::Words {
@@ -784,19 +821,7 @@ async fn a_send_older_than_its_groups_messages_is_not_sent_again() {
         "messages stay"
     );
 
-    let id = group_id(&group);
-    (world.runtime)
-        .update_message_retention(&world.person, &id, 60)
-        .await
-        .unwrap();
-    let keep = || {
-        let record = world.marmot.app.group(&world.marmot.label, group.as_str());
-        record
-            .ok()
-            .flatten()
-            .map(|r| r.message_retention.disappearing_message_secs)
-    };
-    eventually(|| (keep() == Some(60)).then_some(())).await;
+    messages_last(&world, &group, 60).await;
     let (words, token) = tried("forgotten", Some(120));
     let sent = world.send(&group, &words, &token).await;
     assert_eq!(sent, Err(SendFailed::Forgotten), "not sent again");
@@ -828,18 +853,7 @@ async fn mdk_says_what_became_of_a_send() {
     use marmot_agent::marmot::{Outcome, Side};
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     let group = a_quiet_chat(&world).await;
-    (world.runtime)
-        .update_message_retention(&world.person, &group_id(&group), 3600)
-        .await
-        .unwrap();
-    let keep = || {
-        let record = world.marmot.app.group(&world.marmot.label, group.as_str());
-        record
-            .ok()
-            .flatten()
-            .map(|r| r.message_retention.disappearing_message_secs)
-    };
-    eventually(|| (keep() == Some(3600)).then_some(())).await;
+    messages_last(&world, &group, 3600).await;
     let (words, token) = words_named("kept");
     let went = world.send(&group, &words, &token).await.unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -900,18 +914,7 @@ async fn an_edit_of_a_first_event_that_disappeared_is_told_apart() {
     use marmot_agent_events::{AgentEvent, Header};
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     let group = a_quiet_chat(&world).await;
-    (world.runtime)
-        .update_message_retention(&world.person, &group_id(&group), 60)
-        .await
-        .unwrap();
-    let keep = || {
-        let record = world.marmot.app.group(&world.marmot.label, group.as_str());
-        record
-            .ok()
-            .flatten()
-            .map(|r| r.message_retention.disappearing_message_secs)
-    };
-    eventually(|| (keep() == Some(60)).then_some(())).await;
+    messages_last(&world, &group, 60).await;
     let session = |version: u64, first: Option<marmot_agent::EventKey>| {
         let header = Header {
             harness: "codex".into(),
@@ -941,8 +944,7 @@ async fn an_edit_of_a_first_event_that_disappeared_is_told_apart() {
             }),
         }
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let now = now.unwrap().as_secs();
+    let now = unix_second();
     let token = |mdk: &str, edits: Option<&str>| Token {
         send: mdk.into(),
         mdk: mdk.into(),
@@ -952,27 +954,119 @@ async fn an_edit_of_a_first_event_that_disappeared_is_told_apart() {
     let first = (world.send(&group, &session(1, None), &token("v1", None)))
         .await
         .unwrap();
-    // The first event's time comes: MDK's sweep takes the clock it is given.
-    let later = (now + 3600) * 1000;
-    let mut gone = false;
-    for _ in 0..100 {
-        (world.marmot.runtime)
-            .sweep_expired_retention(&world.marmot.label, later)
-            .await
-            .unwrap();
-        gone = (world.marmot.runtime)
-            .timeline_message(&world.marmot.label, group.as_str(), first.as_str())
-            .unwrap()
-            .is_none();
-        if gone {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    assert!(gone, "the first event disappeared");
+    disappears(&world, &group, first.as_str()).await;
     let edit = session(2, Some(first.clone()));
     let sent = world.send(&group, &edit, &token("v2", Some("v1"))).await;
     assert_eq!(sent, Err(SendFailed::FirstGone));
+    world.runtime.shutdown().await;
+}
+
+/// Version `n` of the words named `name`, as the core sends it: MDK's edit of `first`, the message
+/// they went out as.
+fn version_of(
+    name: &str,
+    first: &marmot_agent::EventKey,
+    n: u32,
+) -> (marmot_agent::Sending, marmot_agent::Token) {
+    let (mut words, went) = words_named(name);
+    if let marmot_agent::Sending::Words { text, edit, .. } = &mut words {
+        *text = format!("version {n}");
+        *edit = Some(first.clone());
+    }
+    let token = marmot_agent::Token {
+        send: format!("{name}@{n}"),
+        mdk: format!("token {name}@{n}"),
+        edits: Some(went.mdk),
+        tried_at: None,
+    };
+    (words, token)
+}
+
+// A message of the agent's that reached no one, since the relay refused it for good, and that was
+// then deleted is in MDK's timeline no more, but MDK still knows its token. MDK refuses an edit of
+// it in other words than one of an event that disappeared, and to the core it is the same: the
+// first event is gone, and the words go out as a new message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_of_a_message_that_failed_and_was_deleted_is_told_apart_too() {
+    use marmot_agent::marmot::SendFailed;
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    let group = a_quiet_chat(&world).await;
+    let (agent, id) = (&world.marmot.label, group_id(&group));
+    let (words, token) = words_named("w");
+    world.refusing.store(true, Ordering::SeqCst);
+    let first = world.send(&group, &words, &token).await.unwrap();
+    let row = || {
+        (world.runtime)
+            .timeline_message(agent, group.as_str(), first.as_str())
+            .unwrap()
+    };
+    let failed = |r: &marmot_app::TimelineMessageRecord| {
+        r.invalidation_status.as_deref() == Some("local_publish_failed")
+    };
+    eventually(|| row().filter(failed)).await;
+    world.refusing.store(false, Ordering::SeqCst);
+    (world.runtime)
+        .delete_message(agent, &id, first.as_str())
+        .await
+        .unwrap();
+    eventually(|| row().is_none().then_some(())).await;
+    let status = world.runtime.local_send_status(agent, &id, &token.mdk);
+    assert!(status.unwrap().is_some(), "MDK still knows its token");
+    let (edit, token) = version_of("w", &first, 2);
+    let sent = world.send(&group, &edit, &token).await;
+    assert_eq!(sent, Err(SendFailed::FirstGone));
+    world.runtime.shutdown().await;
+}
+
+// MDK dates each edit of a chat message at least a second after the one before, and takes none that
+// this puts more than half a minute ahead of its clock, as the agent's words edited over and over
+// come to. That is no refusal: MDK takes the same edit, under the same token, once the clock has
+// caught up, and it is what the person sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_too_far_ahead_of_the_clock_is_taken_a_moment_later() {
+    use marmot_agent::marmot::SendFailed;
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    let group = a_quiet_chat(&world).await;
+    let (words, token) = words_named("w");
+    let first = world.send(&group, &words, &token).await.unwrap();
+    let shown = |who: &str| {
+        (world.runtime)
+            .timeline_message(who, group.as_str(), first.as_str())
+            .unwrap()
+    };
+    // The date MDK gave the last edit it took, in seconds.
+    let last_edit = || {
+        let edit = shown(&world.marmot.label).and_then(|m| m.edit);
+        edit.map_or(0, |e| e.edited_at)
+    };
+    let a_moment = std::time::Duration::from_millis(100);
+    let (mut n, mut tries) = (2, 0);
+    let (edit, token) = loop {
+        tries += 1;
+        assert!(tries < 300, "MDK takes edits however far ahead they are");
+        let (edit, token) = version_of("w", &first, n);
+        let now = unix_second();
+        match world.marmot.send(&group, &edit, &token).await {
+            Ok(_) | Err(SendFailed::Pending(_)) => n += 1,
+            // Busy with something else: the edits are not that far ahead yet.
+            Err(SendFailed::Busy) if last_edit() < now + 30 => tokio::time::sleep(a_moment).await,
+            refused => {
+                assert_eq!(refused, Err(SendFailed::Busy), "not refused");
+                break (edit, token);
+            }
+        }
+    };
+    let mut again = Err(SendFailed::Busy);
+    for _ in 0..100 {
+        tokio::time::sleep(a_moment).await;
+        again = world.send(&group, &edit, &token).await;
+        if again != Err(SendFailed::Busy) {
+            break;
+        }
+    }
+    assert!(again.is_ok(), "taken within ten seconds");
+    let last = format!("version {n}");
+    eventually(|| shown(&world.person).filter(|m| m.plaintext == last)).await;
     world.runtime.shutdown().await;
 }
 
@@ -1932,42 +2026,15 @@ async fn a_subagents_words_after_its_task_item_disappeared_go_in_the_main_chat()
     use marmot_agent::carrier::read_item;
     let mut team = Team::new().await;
     let person = team.world.person.clone();
-    (team.world.runtime)
-        .update_message_retention(&person, &team.group, 60)
-        .await
-        .unwrap();
-    let marmot = team.world.marmot.clone();
-    let hex = team.hex.clone();
-    eventually(|| {
-        let record = marmot.app.group(&marmot.label, &hex).ok().flatten()?;
-        (record.message_retention.disappearing_message_secs == 60).then_some(())
-    })
-    .await;
+    let group = GroupKey(team.hex.clone());
+    messages_last(&team.world, &group, 60).await;
     team.emit("turn", None, State::Running, turn_body(), "Working");
     team.emit("task:a", None, State::Running, task_body(), "look around");
     let task = eventually(|| team.row_of(&person, "task:a")).await;
     // Only once MDK is done with it: a send MDK still has queued could go out again after the
     // sweep deletes its token (#96).
     team.world.nothing_queued().await;
-    // The task item's time comes, for the agent: MDK's sweep takes the clock it is given.
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let later = (now.unwrap().as_secs() + 3600) * 1000;
-    let mut gone = false;
-    for _ in 0..100 {
-        (marmot.runtime)
-            .sweep_expired_retention(&marmot.label, later)
-            .await
-            .unwrap();
-        gone = (marmot.runtime)
-            .timeline_message(&marmot.label, &hex, &task.message_id_hex)
-            .unwrap()
-            .is_none();
-        if gone {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    assert!(gone, "the task item disappeared");
+    disappears(&team.world, &group, &task.message_id_hex).await;
 
     team.emit(
         "w:a",
@@ -1998,6 +2065,44 @@ async fn a_subagents_words_after_its_task_item_disappeared_go_in_the_main_chat()
         .filter(|r| matches!(r.item.event.body(), Body::Notice(_)))
         .count();
     assert_eq!(failed, 0, "nothing failed");
+    team.stop().await;
+}
+
+// A nested subagent's words stay in the thread when the thread's root, the outer `task` item, has
+// disappeared and the nested one has not, as when disappearing messages were turned off in between.
+// MDK takes the root's kind and author from the nested item's own tags and places the words by
+// them, so the core never meets the text it has for a root it cannot make out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_subagents_words_stay_in_a_thread_whose_root_disappeared() {
+    let mut team = Team::new().await;
+    let person = team.world.person.clone();
+    let group = GroupKey(team.hex.clone());
+    messages_last(&team.world, &group, 60).await;
+    team.emit("turn", None, State::Running, turn_body(), "Working");
+    team.emit("task:a", None, State::Running, task_body(), "look around");
+    let outer = eventually(|| team.row_of(&person, "task:a")).await;
+    team.world.nothing_queued().await;
+    messages_last(&team.world, &group, 0).await;
+    team.emit(
+        "task:b",
+        Some("task:a"),
+        State::Running,
+        task_body(),
+        "look deeper",
+    );
+    let nested = eventually(|| team.row_of(&person, "task:b")).await;
+    team.world.nothing_queued().await;
+    disappears(&team.world, &group, &outer.message_id_hex).await;
+
+    team.emit("w:b", Some("task:b"), State::Done, words_body(), "found it");
+    let said =
+        eventually(|| (team.words(&person).into_iter()).find(|m| m.plaintext == "found it")).await;
+    assert_eq!(said.kind, 1111);
+    assert_eq!(
+        place(&said),
+        Some((outer.message_id_hex, nested.message_id_hex)),
+        "under the nested task item"
+    );
     team.stop().await;
 }
 

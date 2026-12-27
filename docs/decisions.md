@@ -3027,6 +3027,10 @@ until the owner accepts them.
 Noted 2026-11-27: MDK's history was rewritten on 2026-11-24, and `029e057`, cited above, is no longer on it: it was the merge of MDK pull request 3640. Its content is in `bea7b400`, the revision the
 core uses.
 
+Noted 2026-12-27: of the two cases at the end of point 4, only the first comes about. When the thread's root alone
+has disappeared, the words stay in the thread: MDK places them by the root's kind and author, which the `task` item's
+own tags name.
+
 ## D-143 One issue tracks the CI jobs that flake
 
 **Decision.** One open issue, "Flaky job tracker", ranks the CI jobs that failed and then passed when they were run
