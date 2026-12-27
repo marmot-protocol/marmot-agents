@@ -1,6 +1,5 @@
 //! Cases no recording holds, with messages written by hand in the shapes Codex's schema gives
-//! them. The recordings are the main test (`replay.rs`); `tools/prototype/test_translate.py`
-//! holds the same secret question for the prototype.
+//! them. The recordings are the main test (`replay.rs`).
 
 use marmot_agent_codex::{Direction, Translator};
 use marmot_agent_events::body::{Answered, NoticeKind, StartedBy};

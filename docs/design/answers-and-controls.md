@@ -274,18 +274,15 @@ An answer or a control can arrive long after it was sent, for example when the a
 
 ## Checked against the recordings
 
-The prototype produces `session` items for every recording, and counts which native call each control was
-seen as. First run on 2026-11-18 over 90 recordings. To fill the gaps it showed, 33 more were recorded the
-same day: 7 with Codex and Claude Code, 13 with Hermes and 13 with OpenClaw. That makes 123.
+Checked with a prototype in Python, which made `session` items for every recording and counted which native call
+each control was seen as. It was removed on 2026-12-27
+([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone));
+commit `24fdcab4` still holds it. It first ran on 2026-11-18, over 90 recordings. To fill the gaps it showed, 33 more
+were recorded the same day: 7 with Codex and Claude Code, 13 with Hermes and 13 with OpenClaw. That makes 123.
 
-```sh
-python3 tools/prototype/translate.py --check fixtures/recordings/codex fixtures/recordings/claude \
-    fixtures/recordings/hermes fixtures/recordings/openclaw
-```
-
-The result: 128 sessions and 79 edits of a session item, with no native message left without a rule. Run again
-on 2026-12-19, over 125 recordings, the same command gives 130 sessions and 198 edits, still with no native
-message left without a rule. The table and the list of edits below are from the first runs.
+The result: 128 sessions and 79 edits of a session item, with no native message left without a rule. On
+2026-12-19, over 125 recordings, it gave 130 sessions and 198 edits, still with no native message left without a
+rule. The table and the list of edits below are from the first runs.
 
 ### What each harness says about a session
 

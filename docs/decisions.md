@@ -852,7 +852,7 @@ Decided 2026-11-19.
 
 **Decision.** The first code is the item types, the driver trait and the Codex driver. It is tested by
 replaying the Codex recordings and requiring the events the prototype produces
-([`tools/prototype`](../tools/prototype/README.md)).
+([`tools/prototype`](https://github.com/marmot-protocol/marmot-agents/tree/24fdcab42ba31e296b13d47dbc82646c4df1a1cc/tools/prototype)).
 
 The plan after that, which is not fixed, and is replaced by [`plan.md`](plan.md)
 ([D-068](#d-068-work-follows-the-plan-and-the-builder-decides-what-is-internal)):
@@ -1400,6 +1400,10 @@ the scenario shows the pieces work together. The Codex driver was tested the fir
 finding cases that only a running system could confirm or rule out.
 
 Decided 2026-11-21.
+
+The words "the events the prototype produces for them" are replaced by
+[D-242](#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone):
+the prototype is gone, and a driver must produce the events kept beside its recordings.
 
 ## D-075 In a group the agent answers when mentioned or replied to; in a direct chat, always
 
@@ -6269,6 +6273,42 @@ and canary would not.
 Decided 2026-12-25 by the project owner, who agreed to
 [#508](https://github.com/marmot-protocol/marmot-agents/issues/508), and written down on 2026-12-27. The builder chose what
 a run compares with.
+
+## D-242 Each driver's replay test writes its expected events, and the Python prototype is gone
+
+**Decision.** This replaces the part of
+[D-074](#d-074-every-driver-is-tested-by-replay-and-by-one-end-to-end-scenario) that takes a driver's expected
+events from the prototype.
+
+- **The prototype is removed.** `tools/prototype` translated the messages of every harness, in Python. It was written
+  first, to try [the event model](design/event-model.md) on recorded sessions.
+  [Commit `24fdcab4`](https://github.com/marmot-protocol/marmot-agents/tree/24fdcab42ba31e296b13d47dbc82646c4df1a1cc/tools/prototype)
+  still holds it.
+- **The events it wrote stay the reference.** They are in `expected/` beside the recordings. Each driver and channel
+  plugin must make exactly those, and its replay test checks that. The test also fails when a recording is empty or has
+  no file of expected events, and when such a file has no recording.
+- **The same test writes them again** with the environment variable `MARMOT_AGENT_WRITE_EXPECTED=1`, for a translation
+  that changed on purpose. When nothing changed, no file changes.
+- **A pull request that changes a file in `expected/` says why each kind of change is right**, going by the recording
+  and the event model.
+- **Two more things that the prototype checked stay checked.** A replay test fails when its translator has no rule for
+  a message. And no recording may end with an item left open, except a session, a task, or a question that the
+  person's next message answers (`crates/marmot-agent-events/tests/expected.rs`).
+
+**Why.** Every rule for translating a harness's messages existed twice, in the driver and in the prototype, and most
+changes to the prototype had to be made in a driver as well. It had 3,749 lines, and 805 more of tests. Other tests or
+the recordings hold every case that was in those, except one that cannot happen in the Hermes plugin.
+
+**The cost.** The two were written apart, so a mistake in one showed up as a difference. Now whoever changes a
+translation also writes what is expected of it, and a person has to see the mistake in the change to `expected/`. And
+CI on a team pull request compiles no Rust
+([D-169](#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)), so it no longer
+notices when the expected events of Codex, an ACP agent or Pi are missing or out of date. The author's own run does, and
+so does the hourly canary run. Those of Claude Code, OpenClaw and Hermes are still checked on every pull request.
+
+Decided 2026-12-24. The project owner accepted
+[#505](https://github.com/marmot-protocol/marmot-agents/issues/505). The builder chose the rest on 2026-12-27, such as
+which items may stay open.
 
 ## D-243 The connectors' translators are tested on changed recordings too, and no line fails Hermes's call
 

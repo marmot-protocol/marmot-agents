@@ -6,7 +6,7 @@
 //!
 //! It has two halves. [`Translator`] reads the records of one Pi and makes the events, and builds
 //! the reply to an extension's question. It does no input or output, and is tested by replaying
-//! the recordings in `fixtures/recordings/pi` against the events the prototype makes for each.
+//! the recordings in `fixtures/recordings/pi` against the expected events of each.
 //! [`Pi`] is the transport: it runs one Pi for each chat, feeds each chat's translator, and
 //! implements the driver trait.
 

@@ -1,5 +1,5 @@
-// Cases no recording holds, the same as the prototype's in `tools/prototype/test_translate.py`, so
-// the driver and the prototype stay one translation where the recordings do not reach (D-074).
+// Cases no recording holds, with messages written by hand in the shapes the recordings have. The
+// recordings are the main test (`replay.test.ts`).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";

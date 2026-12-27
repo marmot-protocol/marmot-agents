@@ -111,7 +111,7 @@ Details and reasons are in [`design/drivers.md`](design/drivers.md).
 | What does OpenClaw hand a channel plugin? | [`reference/openclaw-messages.md`](reference/openclaw-messages.md) |
 | Can one program hold several agent identities? | [`reference/mdk-multiple-identities.md`](reference/mdk-multiple-identities.md) |
 | Where are the recorded sessions, and how do I record more? | [`../fixtures/recordings`](../fixtures/recordings/README.md), [`../tools/record`](../tools/record/README.md) |
-| Does the event model survive real sessions? | [`../tools/prototype`](../tools/prototype/README.md) |
+| Does the event model survive real sessions? | [`design/event-model.md`](design/event-model.md#checked-against-real-sessions) |
 
 The `design/` documents are meant to be read by people. The `reference/` documents are long and detailed; they
 exist so that nobody, human or agent, has to redo the research behind a decision.
@@ -132,7 +132,6 @@ The core program is called `marmot-agent`
 | `docs/` | Design, decisions and reference |
 | `fixtures/recordings/` | Real harness sessions, recorded message by message |
 | `tools/record/` | The recorders, the scrubber and the structure inventory |
-| `tools/prototype/` | A prototype that turns recordings into the proposed agent events |
 
 ## Diagrams
 

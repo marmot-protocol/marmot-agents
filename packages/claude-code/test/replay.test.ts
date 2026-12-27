@@ -1,10 +1,10 @@
-// Every Claude Code recording, replayed through the translator, must give the events the prototype
-// gives for it (`fixtures/recordings/claude/expected`, written by
-// `tools/prototype/translate.py --expected`). The two were written apart, from the same design;
-// where they disagree, the recording and the event model decide which is wrong (D-074).
+// Every Claude Code recording, replayed through the translator, gives its expected events
+// (`fixtures/recordings/claude/expected`). `MARMOT_AGENT_WRITE_EXPECTED=1` writes them again, for a
+// change to the translation that is meant: the recording and the event model
+// (`docs/design/event-model.md`) say whether an event is right, not this test.
 
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { Translator, type AgentEvent, type Line } from "../src/translate.ts";
 
@@ -15,6 +15,11 @@ function lines(url: URL): unknown[] {
     .split("\n")
     .filter((line) => line.trim() !== "")
     .map((line) => JSON.parse(line) as unknown);
+}
+
+/** An event as a line of a file, with a blank after each comma and colon, as the recordings have it. */
+function written(event: AgentEvent): string {
+  return JSON.stringify(event, null, 1).replace(/,\n */g, ", ").replace(/\n */g, "") + "\n";
 }
 
 function replay(name: string): { events: AgentEvent[]; translator: Translator } {
@@ -37,18 +42,19 @@ const recordings = readdirSync(folder)
   .filter((name) => name.endsWith(".jsonl"))
   .sort();
 
-test("the Claude Code recordings are here", () => {
-  // The prototype's check finds a recording with no expected events, or the reverse.
-  assert.ok(recordings.length > 0, "no recordings found");
-});
-
 for (const name of recordings) {
-  test(`${name} gives the prototype's events`, () => {
+  test(`${name} gives its expected events`, () => {
     const { events, translator } = replay(name);
     assert.deepEqual([...translator.unknown], [], "every message has a rule");
+    const file = new URL(`expected/${name}`, folder);
+    if (process.env["MARMOT_AGENT_WRITE_EXPECTED"]) writeFileSync(file, events.map(written).join(""));
     // An event goes to the core as JSON, so it is compared as JSON.
-    const made = JSON.parse(JSON.stringify(events)) as unknown[];
-    const want = lines(new URL(`expected/${name}`, folder));
-    assert.deepEqual(made, want);
+    assert.deepEqual(JSON.parse(JSON.stringify(events)), lines(file));
   });
 }
+
+test("the Claude Code recordings are here, each with its expected events and no others", () => {
+  assert.ok(recordings.length > 0, "no recordings found");
+  for (const name of recordings) assert.notDeepEqual(lines(new URL(name, folder)), [], `${name} is empty`);
+  assert.deepEqual(readdirSync(new URL("expected/", folder)).sort(), recordings);
+});

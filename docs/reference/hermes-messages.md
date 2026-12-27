@@ -201,9 +201,10 @@ normally.
 
 ## Through the prototype translator
 
-The prototype that turns recordings into the proposed agent events
-([`tools/prototype`](../../tools/prototype/README.md)) was extended to Hermes, as a check that the event model
-is not shaped around coding harnesses.
+The prototype, a translator in Python that turned recordings into the proposed agent events, was extended to Hermes,
+as a check that the event model is not shaped around coding harnesses. It was removed on 2026-12-27
+([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone);
+commit `24fdcab4` still holds it). The plugin's translator gives the same events.
 
 | | |
 | --- | --- |
@@ -226,7 +227,7 @@ The events by type: 51 `notice`, 40 `turn`, 17 `message`, 10 `approval`, 2 `ques
 
 Changed on 2026-11-21, when the Hermes plugin was built against these rules
 ([`python/marmot_hermes`](../../python/marmot_hermes/translate.py)). The item types have no notice kind for
-tool activity, progress, steering or a stop, so the prototype no longer makes them: a tool line and a heartbeat
+tool activity, progress, steering or a stop, so none is made any more: a tool line and a heartbeat
 are messages in the commentary phase, which is how Hermes shows them on every platform; Hermes's own notices
 (no home channel, steered, interrupted) are of kind `warning`; and Hermes's answer to a slash command, a refusal
 included, is of kind `command_output`, found by the command it replies to. A request to confirm a typed command
@@ -414,7 +415,7 @@ plugin interface from the platform adapter.
 
 Even then the hooks do not name the chat. `on_session_reset` carries session ids and no session key. A plugin
 learns which chat a session id belongs to from `on_session_start`, which fires on the first turn of a session
-and also names no chat. The prototype ties it to the turn in progress. The two approval hooks are the only
+and also names no chat. The plugin's translator ties it to the turn in progress. The two approval hooks are the only
 ones recorded that carry the session id and the session key together.
 
 **The agent still knew the code word.** After the reset it answered `Your code word is **marmot-7** (recorded
@@ -660,7 +661,7 @@ a platform plugin uses, and was not examined.
 
 ### The new recordings through the prototype translator
 
-The prototype was extended to the new recordings on 2026-11-18. All 27 Hermes recordings translate with no
+The prototype was extended to the new recordings on 2026-11-18. All 27 Hermes recordings translated with no
 line left without a rule and no item left open.
 
 | | First 14 recordings | All 27 |
@@ -673,11 +674,11 @@ What changed in the rules:
 
 - **A session item now holds what Hermes reports.** The model and the provider, when the plugin asks or a hook
   says. The accepted models, when the plugin asks. The commands, when the plugin reads the registry.
-- **A replaced session ends one item and starts another.** The prototype names a Hermes session after the chat
+- **A replaced session ends one item and starts another.** The plugin names a Hermes session after the chat
   and the sender, as before, and adds a count: `group:family:alice`, then `group:family:alice#2`. It does so
   on `on_session_reset` when the hook is registered, and otherwise on the reply that starts with `✨`.
 - **Four kinds of setting are read from wording.** After `/yolo`, `/approvals <mode>`, `/reasoning <level>`
-  and `/memory approval <on|off>` the prototype puts the value into the session item from the text of the
+  and `/memory approval <on|off>` the translator puts the value into the session item from the text of the
   reply. It marks all but the reasoning effort as needing the right to approve
   ([D-043](../decisions.md#d-043-a-setting-says-which-right-it-needs)). This is as fragile as the rules for
   tool lines.

@@ -5,8 +5,8 @@
 //!
 //! It has two halves. [`Translator`] reads the messages and makes the events, and builds what the
 //! driver sends for a prompt, an answer or a control. It does no input or output, and is tested by
-//! replaying the recordings in `fixtures/recordings/codex` against the events the prototype makes
-//! for each, and against what the recorded client sent. [`Codex`] is the transport: it runs
+//! replaying the recordings in `fixtures/recordings/codex` against the expected events of each, and
+//! against what the recorded client sent. [`Codex`] is the transport: it runs
 //! `codex app-server`, gives each chat a translator, and implements the driver trait. It is tested
 //! against a stand-in for Codex, and against a real one when asked for.
 

@@ -914,11 +914,13 @@ kept. Not recorded: no session in `fixtures/` sent a file. What the plugin does 
 
 ## Through the prototype translator
 
-The prototype that turns recordings into the proposed agent events
-([`tools/prototype`](../../tools/prototype/README.md)) was extended to OpenClaw on 2026-11-17. The question
-was whether OpenClaw fits the ten item types and six states of
-[the event model](../design/event-model.md), and what does not fit. The prototype is a design tool, not
-connector code. This section reports what it showed. It decides nothing.
+The prototype, a translator in Python that turned recordings into the proposed agent events, was extended to
+OpenClaw on 2026-11-17. The question was whether OpenClaw fits the ten item types and six states of
+[the event model](../design/event-model.md), and what does not fit. The prototype was a design tool, not
+connector code, and was removed on 2026-12-27
+([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone);
+commit `24fdcab4` still holds it). The plugin's translator gives the same events. This section reports what the
+prototype showed. It decides nothing.
 
 | | |
 | --- | --- |
@@ -1538,7 +1540,7 @@ channel plugin is handed.
 
 ### The new recordings through the prototype translator
 
-The prototype was extended to the new recordings on 2026-11-18. All 38 OpenClaw recordings translate with
+The prototype was extended to the new recordings on 2026-11-18. All 38 OpenClaw recordings translated with
 no line left without a rule and no item left open. A thirteenth new recording, `exec_directive_mid_message`,
 was added afterwards. It translates too, and is not in this table.
 
@@ -1554,10 +1556,10 @@ What changed in the rules:
   bear on permissions marked as needing the right to approve
   ([D-043](../decisions.md#d-043-a-setting-says-which-right-it-needs)). The values each setting accepts and
   the commands, from the command list. The models, from the model list.
-- **A replaced session ends one item and starts another.** The prototype names an OpenClaw session by its
+- **A replaced session ends one item and starts another.** The plugin names an OpenClaw session by its
   session key, as before, and adds a count: the second session under a key is `…:family#2`. It does so on
   `session_end`, and since 2026-12-26 on nothing else ([what ends a session](#what-ends-a-session)).
-- **A directive in front of a message is a notice** of kind `directive`. The prototype still matches none of
+- **A directive in front of a message is a notice** of kind `directive`. The translator still matches none of
   OpenClaw's wording.
 - **A typed command is counted as the control it asks for, whether or not OpenClaw accepted it.** Only the
   wording of the reply, or the stored entry, says which.

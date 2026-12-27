@@ -2,8 +2,8 @@
 
 It reads each line as `tools/record/hermes` records it, `{"dir", "via", "msg"}`, and returns the agent
 events the line makes, in the shape the item types read (`crates/marmot-agent-events`). It does no
-I/O. Its rules are the prototype's (`tools/prototype/translate.py`, class `Hermes`), and its test
-replays every Hermes recording against the prototype's expected events (D-074).
+I/O. Its test replays every Hermes recording, each of which must give its expected events
+(`fixtures/recordings/hermes/expected`, D-074), by the rules of the event model (`docs/design/event-model.md`).
 
 Hermes hands a platform formatted text, not tool events. A line about a tool, or a heartbeat, is
 Hermes's running commentary: a message in the commentary phase. What Hermes says for itself is a

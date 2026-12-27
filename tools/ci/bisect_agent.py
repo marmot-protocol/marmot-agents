@@ -172,23 +172,8 @@ JOB_SPECS: dict[str, JobSpec] = {
     ),
     "Recordings": JobSpec(
         command=(
-            "python3 -m unittest discover -s tools/prototype -p 'test_*.py' && "
             "python3 -m unittest discover -s tools/model_double -p 'test_*.py' && "
-            "python3 tools/model_double/check_cassettes.py fixtures/cassettes --offline && "
-            "python3 tools/prototype/translate.py --check "
-            "fixtures/recordings/codex fixtures/recordings/claude "
-            "fixtures/recordings/hermes fixtures/recordings/openclaw "
-            "fixtures/recordings/acp/opencode fixtures/recordings/acp/goose fixtures/recordings/acp/cursor fixtures/recordings/acp/antigravity "
-            "fixtures/recordings/pi && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/codex --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/claude --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/acp/opencode --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/acp/goose --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/acp/cursor --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/acp/antigravity --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/pi --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/openclaw --check && "
-            "python3 tools/prototype/translate.py --expected fixtures/recordings/hermes --check"
+            "python3 tools/model_double/check_cassettes.py fixtures/cassettes --offline"
         ),
         required_bins=("python3",),
     ),

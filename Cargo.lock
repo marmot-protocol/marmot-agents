@@ -2943,6 +2943,7 @@ dependencies = [
 name = "marmot-agent-codex"
 version = "0.2.0"
 dependencies = [
+ "marmot-agent-conformance",
  "marmot-agent-driver",
  "marmot-agent-events",
  "serde",
@@ -3006,6 +3007,7 @@ dependencies = [
 name = "marmot-agent-pi"
 version = "0.2.0"
 dependencies = [
+ "marmot-agent-conformance",
  "marmot-agent-driver",
  "marmot-agent-events",
  "rustix",

@@ -22,6 +22,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
+# Checks the translator against each recording's expected events.
+marmot-agent-conformance = { path = "../marmot-agent-conformance" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
