@@ -279,6 +279,24 @@ for (const when of ["while the plugin connects", "once it is connected"]) {
   });
 }
 
+test("half of a character arrives as a replacement character, in the native message too, and all else as it was", async (t) => {
+  const { said, dir, abort, start } = away(t);
+  const core = await fakeCore(dir);
+  t.after(() => core.close());
+  const over = start();
+  await until(() => said.includes("connected to the core"));
+  // Each half of an emoji, as OpenClaw can cut a text to, a whole one, and a text that names a half.
+  const words = (text: string) => ({ to: "marmot:c-1", payload: { text, channelData: { [text]: true } } });
+  await payload(words("\ude00 cut \ud83d, 😀, \\ud83d"));
+  await until(() => core.lines.length > 1);
+  const message = object(core.lines[1]!["params"]);
+  assert.equal(message["text"], "\ufffd cut \ufffd, 😀, \\ud83d");
+  assert.deepEqual(object(message["native"])["payload"], words("\ufffd cut \ufffd, 😀, \\ud83d"));
+  assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
+  abort.abort();
+  await until(over);
+});
+
 /**
  * The plugin as OpenClaw loads it: whether a tool call from a session runs, what it does when a session ends, and the
  * service that is given the scheduler.

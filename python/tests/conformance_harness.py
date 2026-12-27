@@ -7,7 +7,8 @@ Hermes behind them in place of the real one. No model and no network.
 Hermes's `gateway` module is replaced by a stand-in that holds what the adapter imports, as in
 `test_adapter.py`, and what Hermes itself does with a message is played by `ScriptedAdapter`: it reads
 the same words in a prompt as every fake of the suite (`#ask` an approval card, `#quiz` a question,
-`#sleep` a turn that runs until `/stop`), and echoes the prompt in its reply.
+`#sleep` a turn that runs until `/stop`), and echoes the prompt in its reply, with half of an emoji for
+`#half`.
 
 It tells the suite what it does on its standard output, one JSON object a line, which the plugin uses for
 nothing else (its log goes to standard error):
@@ -209,7 +210,8 @@ class ScriptedAdapter(MarmotAdapter):
     async def finish(self, turn: Turn, outcome: str = "success") -> None:
         if self.turns.get(turn.session) is turn:
             del self.turns[turn.session]
-        await self.send(turn.event.source.chat_id, f"Done: {turn.text}", reply_to=turn.event.message_id,
+        text = turn.text.replace("#half", "\ud83d")
+        await self.send(turn.event.source.chat_id, f"Done: {text}", reply_to=turn.event.message_id,
                         metadata={"notify": True})
         await self.on_processing_complete(turn.event, outcome)
 

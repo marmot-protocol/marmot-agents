@@ -34,8 +34,15 @@ function validator(def: string): ValidateFunction {
   return validate;
 }
 
+/** Whether a text in `value`, or the name of a field, holds half of a character: JavaScript reads one, the core does not. */
+function halved(value: unknown): boolean {
+  if (typeof value === "string") return !value.isWellFormed();
+  return typeof value === "object" && value !== null && Object.entries(value).flat().some(halved);
+}
+
 /** What is wrong with `value` as a `def` of the schema, or nothing. */
 export function problems(def: "FromCore" | "FromConnector" | "EventParams", value: unknown): string[] {
+  if (halved(value)) return ["it holds half of a character, which the core cannot read"];
   const validate = validator(def);
   if (validate(value)) return [];
   return focused(def, value) ?? said(validate);

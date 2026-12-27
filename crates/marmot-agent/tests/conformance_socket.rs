@@ -450,6 +450,9 @@ macro_rules! conformance {
 
 /// A scenario, from the suite's list or the socket's.
 macro_rules! run {
+    (half_a_character, $subject:expr) => {
+        socket::half_a_character($subject).await
+    };
     (reconnect, $subject:expr) => {
         socket::reconnect($subject).await
     };
@@ -461,11 +464,12 @@ macro_rules! run {
     };
 }
 
-// Chat isolation (S5), each request settled once (S1), what the next connection is handed (S1, S11,
-// S13) and a connection that drops after delivery and before the response (S4, S11), for each.
-conformance!(hermes, Connector::Hermes; one_turn, two_chats, answered_once, reconnect, dropped_after_delivery);
-conformance!(claude_code, Connector::ClaudeCode; one_turn, two_chats, answered_once, restart, reconnect, dropped_after_delivery, context, inbound_attachments);
-conformance!(openclaw, Connector::OpenClaw; one_turn, two_chats, answered_once, reconnect);
+// Chat isolation (S5), each request settled once (S1), words the core can read (L2), what the next
+// connection is handed (S1, S11, S13) and a connection that drops after delivery and before the
+// response (S4, S11), for each.
+conformance!(hermes, Connector::Hermes; one_turn, two_chats, answered_once, half_a_character, reconnect, dropped_after_delivery);
+conformance!(claude_code, Connector::ClaudeCode; one_turn, two_chats, answered_once, half_a_character, restart, reconnect, dropped_after_delivery, context, inbound_attachments);
+conformance!(openclaw, Connector::OpenClaw; one_turn, two_chats, answered_once, half_a_character, reconnect);
 
 // OpenClaw's plugin sends the event that settles an answer before its response to it. When the
 // connection drops between the two, the event reached the core, and the answer was taken, settled

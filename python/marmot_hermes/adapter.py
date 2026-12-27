@@ -29,9 +29,9 @@ Environment:
     MARMOT_LOG          optional; a file the plugin appends its own log lines to, and nothing else does
 
 It logs what went wrong by kind only: never a message, a prompt, a key or a path (D-071). Each line is
-one of the fixed descriptions written in this plugin, at most with an event's item type, or with what Hermes
-called and the kind of the error. They go to Hermes's log, and to `MARMOT_LOG` if it is set, which is the only
-log `python/hermes/run.sh` keeps.
+one of the fixed descriptions written in this plugin, at most with an event's item type, with what Hermes
+called and the kind of the error, or with why no core could be reached (`why`). They go to Hermes's log, and to
+`MARMOT_LOG` if it is set, which is the only log `python/hermes/run.sh` keeps.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import enum
+import errno
 import functools
 import inspect
 import logging
@@ -151,6 +152,22 @@ def diagnose(kind: str) -> None:
             f.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} marmot: {kind}\n")
     except OSError:
         pass
+
+
+def why(error: Exception) -> str:
+    """Why the plugin could not connect, by kind only (D-071): an error's own words may name a path. The OpenClaw
+    plugin says it in the same words."""
+    if isinstance(error, HelloRefused):
+        if error.code == -32001:
+            return "it speaks another protocol version"
+        if error.code == -32002:
+            return "it refused the token"
+        return f"it refused the hello: {error.code}" if isinstance(error.code, int) else str(error)
+    code = errno.errorcode.get(error.errno) if isinstance(error, OSError) else None
+    if code is None:
+        return type(error).__name__
+    # Only an error of the token names a file.
+    return f"its token could not be read: {code}" if error.filename else f"its socket could not be opened: {code}"
 
 
 def local_file(url) -> str | None:
@@ -279,36 +296,47 @@ class MarmotAdapter(BasePlatformAdapter):
     # -- the core's socket
 
     async def run_core(self) -> None:
-        """Keeps a connection to the core, and connects again when it goes."""
+        """Keeps a connection to the core, and connects again when it goes or fails, until cancelled."""
+        failed = 0  # the tries in a row that failed
+        said = ""  # why the last one did, which the log says already
         while True:
             try:
-                token = (self.home / "connector.token").read_text(encoding="utf-8").strip()
-                core = await CoreConnection.open(str(self.home / "socket" / "marmot-agent.sock"))
-            except OSError:
-                self.warn("the core's socket or token could not be opened")
-                await asyncio.sleep(RECONNECT_SECONDS)
-                continue
-            try:
-                await core.hello({
-                    "connector": {"name": "marmot-agent-hermes", "version": PLUGIN_VERSION},
-                    "harness": {"name": "hermes", "version": self.connector.version},
-                    "token": token,
-                    "capabilities": CAPABILITIES,
-                }, self.connector.serve)
-                self.core = core
-                log.info("marmot: connected to the core")
-                diagnose("connected to the core")
-                await core.done()
+                await self.connect_once()
                 self.warn("the core closed the socket")
-            except HelloRefused:
-                self.warn("the core refused the hello")
-            finally:
-                core.close()
-                self.core = None
-                # That core closed what was open and settled what it handed over: the next starts
-                # from what it knows.
-                self.connector.core_gone()
-            await asyncio.sleep(RECONNECT_SECONDS)
+                failed, said = 0, ""
+            except Exception as e:
+                failed += 1
+                kind = why(e)
+                if kind != said:
+                    self.warn(f"could not connect to the core ({kind})")
+                said = kind
+            # For two minutes a wait is two seconds, so the agent is back as soon as the core is after an upgrade. Then
+            # each is twice the last, up to half a minute.
+            wait = RECONNECT_SECONDS if failed <= 60 else min(2 * wait, 30.0)
+            await asyncio.sleep(wait)
+
+    async def connect_once(self) -> None:
+        """Connects to the core and serves it until the socket closes. Raises if it cannot connect."""
+        # Bytes that are no text are a token that the core refuses, like any other wrong one.
+        token = (self.home / "connector.token").read_text(encoding="utf-8", errors="replace").strip()
+        core = await CoreConnection.open(str(self.home / "socket" / "marmot-agent.sock"))
+        try:
+            await core.hello({
+                "connector": {"name": "marmot-agent-hermes", "version": PLUGIN_VERSION},
+                "harness": {"name": "hermes", "version": self.connector.version},
+                "token": token,
+                "capabilities": CAPABILITIES,
+            }, self.connector.serve)
+            self.core = core
+            log.info("marmot: connected to the core")
+            diagnose("connected to the core")
+            await core.done()
+        finally:
+            core.close()
+            self.core = None
+            # That core closed what was open and settled what it handed over: the next starts from
+            # what it knows.
+            self.connector.core_gone()
 
     async def handle_message(self, event) -> None:
         """Hermes's own, which every message takes, a loop's too, and which starts what the message asks for."""

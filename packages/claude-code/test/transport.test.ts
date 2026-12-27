@@ -1018,6 +1018,20 @@ test("a model switch's confirmation between turns opens no turn, and the next pr
   await done();
 });
 
+test("half of a character arrives as a replacement character, in the native message too, and all else as it was", async () => {
+  const { core, queries, done } = await start();
+  const { q } = await turn(core, queries);
+  // Each half of an emoji, as Claude Code can cut a text to, a whole one, and a text that names a half.
+  const said = (words: string) => assistant("u2", "a", { type: "text", text: words, [words]: true });
+  q.say(said("\ude00 cut \ud83d, 😀, \\ud83d"));
+  q.say(DONE);
+  await until(() => core.event((e) => e["type"] === "message") !== undefined, "the message");
+  const message = core.event((e) => e["type"] === "message")!;
+  assert.equal(message["text"], "\ufffd cut \ufffd, 😀, \\ud83d");
+  assert.deepEqual((message["native"] as Json)["payload"], said("\ufffd cut \ufffd, 😀, \\ud83d"));
+  await done();
+});
+
 const LIMIT = 4 * 1024 * 1024;
 
 test("an approval too large for the socket goes without its native message, cut to fit, and can still be answered", async () => {
