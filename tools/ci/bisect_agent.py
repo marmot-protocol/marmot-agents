@@ -74,6 +74,10 @@ GATE_JOBS = {"CI passed", "CI / CI passed"}
 # Labels that exempt a recovery PR from Meltdown Mode (`tree-state=red`, D-168 / D-169).
 RECOVERY_LABELS = frozenset({"tree-fix", "revert"})
 
+# cargo and rustc write these into a job's log, also in the middle of what the markers below look for:
+# two of them stand between `error[E0425]` and the colon after it.
+COLOUR_CODES = re.compile(r"\x1b\[[0-9;]*m")
+
 # Test/compiler failure markers that indicate a real failure rather than an infra outage.
 REAL_FAILURE_MARKERS = [
     re.compile(r"test result: FAILED", re.I),
@@ -558,7 +562,7 @@ class GitHubClient:
         proc = self._gh(args, check=False)
         if proc.returncode != 0:
             return ""
-        text = proc.stdout or ""
+        text = COLOUR_CODES.sub("", proc.stdout or "")
         return text[-max_chars:] if len(text) > max_chars else text
 
     def flaky_tracker(self) -> tuple[set[str], set[tuple[str, str]]]:

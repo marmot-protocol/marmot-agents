@@ -587,10 +587,18 @@ class GhCallTests(unittest.TestCase):
 
     def test_a_log_with_colour_codes_is_read_with_an_older_and_a_newer_gh(self):
         gh = FakeGh([])
-        log = gh.api["actions/jobs/1/logs"] = "\x1b[31mtest result: FAILED\x1b[0m"
+        gh.api["actions/jobs/1/logs"] = "\x1b[31mtest result: FAILED\x1b[0m"
         for gh.release in ((2, 96), (2, 97)):
             with self.subTest(gh=gh.release):
-                self.assertEqual(self._call(gh, "job_log_tail", 1), (log, ""))
+                self.assertEqual(self._call(gh, "job_log_tail", 1), ("test result: FAILED", ""))
+
+    def test_a_compile_error_in_a_log_with_colour_codes_is_no_outage(self):
+        gh = FakeGh([])
+        # As rustc writes it, with two codes between the bracket and the colon.
+        error = "\x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: cannot find value `nope` in this scope\x1b[0m"
+        gh.api["actions/jobs/1/logs"] = f"Failed to restore cache\n{error}\n"
+        log, _ = self._call(gh, "job_log_tail", 1)
+        self.assertIsNone(ba.is_infra_failure("failure", log))
 
 
 class CanaryIssueTests(unittest.TestCase):
