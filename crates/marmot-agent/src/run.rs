@@ -61,10 +61,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
+
+mod stopped;
+pub use stopped::say_stopped;
 
 /// The longest a group's sends wait before the next try, after failing again and again.
 const SEND_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// How long every chat waits, at most, for the invitations that are declined at a time, all
+/// together: MDK declines none while it catches up, and anybody can invite the agent, as often as
+/// they like.
+const DECLINE_WITHIN: Duration = Duration::from_secs(1);
 
 /// The longest a group waits before it asks again after a send MDK has queued.
 const QUEUED_WAIT_MAX: Duration = Duration::from_millis(500);
@@ -147,6 +155,13 @@ struct Unsaved;
 
 /// What the core says when it stops because it could not save.
 const UNSAVED: &str = "the state file could not be written, so the core stopped";
+
+/// Says so in the log, and gives it as why the core ended.
+fn not_saved(_: Unsaved) -> String {
+    eprintln!("marmot-agent: {UNSAVED}");
+    UNSAVED.to_string()
+}
+
 /// The same, when the core had said already why it stopped.
 const UNSAVED_AT_THE_END: &str = "the state file could not be written as the core stopped";
 
@@ -1045,10 +1060,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         match self.run_until(live.events, &mut stop).await {
             Ok(None) => Ok(()),
             Ok(Some(why)) => Err(why),
-            Err(Unsaved) => {
-                eprintln!("marmot-agent: {UNSAVED}");
-                Err(UNSAVED.to_string())
-            }
+            Err(unsaved) => Err(not_saved(unsaved)),
         }
     }
 
@@ -1183,15 +1195,21 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
         acts.extend(self.conversation.ended());
         self.carry_out(acts).await?;
-        // Only a core that is asked to stop says so, not one whose driver ended, and wherever its
-        // status shows (D-199): it may be stopped before it has looked at who is in its chats.
+        // Only a core that is asked to stop says so, not one whose driver ended (D-199).
         if stop.is_asked().await {
-            for group in self.conversation.known_groups() {
-                if self.conversation.has_status(&group) {
-                    self.send_liveness(&group, LivenessStatus::Stopped, false)
-                        .await?;
-                }
-            }
+            self.say_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// Queues "Stopped" for each chat that still shows the agent as running (D-199), also one the
+    /// core has not looked at yet, to see who is in it.
+    async fn say_stopped(&mut self) -> Result<(), Unsaved> {
+        let running = self.conversation.saved().shown_running();
+        let groups: Vec<GroupKey> = running.map(|(group, _)| group.clone()).collect();
+        for group in groups {
+            self.send_liveness(&group, LivenessStatus::Stopped, false)
+                .await?;
         }
         Ok(())
     }
@@ -1608,8 +1626,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
         }
         let pending = self.marmot.invitations();
+        let listed: HashSet<&GroupKey> = pending.iter().map(|(group, _)| group).collect();
         for (group, chat) in self.conversation.each_progress_mut() {
-            chat.invite = (chat.invite).filter(|_| pending.iter().any(|(g, _)| g == group));
+            chat.invite = chat.invite.filter(|_| listed.contains(group));
         }
         let invitations: Vec<(GroupKey, bool)> = pending
             .into_iter()
@@ -1633,10 +1652,23 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             self.save()?;
         }
+        // Counted from here: with very many invitations, what comes before takes long as well.
+        let declined_by = Instant::now() + DECLINE_WITHIN;
         let mut joined = false;
         for (group, allowed) in invitations {
+            let decided = if allowed {
+                // Waited for to its end: MDK would go through with it all the same, and the core
+                // would not know.
+                self.marmot.decide(&group, true).await
+            } else {
+                // Given up when the time is over: MDK then lets it be, or goes through with it if
+                // it had begun. One that comes too late is not even asked for, as MDK's queue is
+                // short.
+                let declined = self.marmot.decide(&group, false);
+                Instant::now() < declined_by && timeout_at(declined_by, declined).await == Ok(true)
+            };
             // A mark left for an invitation not accepted is never read: only accepted groups are.
-            if self.marmot.decide(&group, allowed).await {
+            if decided {
                 self.conversation.progress_mut(&group).invite = None;
                 joined |= allowed;
             } else {

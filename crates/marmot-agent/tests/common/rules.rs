@@ -40,7 +40,8 @@ pub async fn keeps_the_rules(scene: &impl Scene) {
 }
 
 /// An invitation waits until it is decided. The agent is in the chat once it accepted, and not
-/// when it declined.
+/// when it declined. A decline can be given up: the side lets it be, or goes through with it if it
+/// had begun.
 async fn joins_what_it_accepts(scene: &impl Scene) -> GroupKey {
     let (side, person) = (scene.side(), scene.person());
     let [group, declined] = scene.invite_twice().await;
@@ -192,10 +193,15 @@ async fn knows_no_other_group(side: &impl Side) {
 }
 
 /// Decides on an invitation as the core does, which asks again while the side is busy, for up to
-/// 30 seconds.
+/// 30 seconds. A decline that takes long it gives up, here the first one at once, and it asks again
+/// if the invitation still waits.
 async fn decide(side: &impl Side, group: &GroupKey, accept: bool) {
+    if !accept {
+        let _ = tokio::time::timeout(Duration::ZERO, side.decide(group, false)).await;
+    }
     for _ in 0..300 {
-        if side.decide(group, accept).await {
+        let waits = side.invitations().iter().any(|(g, _)| g == group);
+        if !waits || side.decide(group, accept).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

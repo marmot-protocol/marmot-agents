@@ -19,7 +19,7 @@ use marmot_agent::PubKey;
 use marmot_agent::config::Config;
 use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
-use marmot_agent::run::{Core, Prepared, Store, serve, start_harness};
+use marmot_agent::run::{Core, Prepared, Store, say_stopped, serve, start_harness};
 use marmot_agent::socket::Endpoint;
 use marmot_agent::stop::Stop;
 use marmot_agent_acp::Acp;
@@ -214,7 +214,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
             let setup = config.setup().map_err(|e| e.to_string())?;
             match start_harness(stop, "Codex", Codex::start(&codex.program, setup)).await? {
                 Some(driver) => {
-                    let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
+                    let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?;
                     ready();
                     core.run(live, stop.asked()).await
                 }
@@ -232,7 +232,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
             };
             match start_harness(stop, "the ACP agent", starting).await? {
                 Some(driver) => {
-                    let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
+                    let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?;
                     ready();
                     core.run(live, stop.asked()).await
                 }
@@ -241,7 +241,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
         }
         (None, None, Some(setup)) => match start_harness(stop, "Pi", Pi::start(setup)).await? {
             Some(driver) => {
-                let core = Core::new(marmot, driver, config, Store::new(&config.home))?;
+                let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?;
                 ready();
                 core.run(live, stop.asked()).await
             }
@@ -258,13 +258,15 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
                 .map_err(|error| format!("the socket could not be opened ({})", error.kind()))?;
             // A connector can connect from now on: the core is ready, whether or not one has.
             ready();
-            let stop = stop.asked();
+            let (marmot, stop) = (marmot.clone(), stop.asked());
             serve(marmot, config, &config.home, listener, token, since, stop).await
         }
     };
+    // A core that was still there when the stop came has said so by now.
+    let said = say_stopped(marmot, config, Store::new(&config.home), stop.asked()).await;
     stop.shut_down(async move { runtime.shutdown().await })
         .await;
-    ran.map_err(|_said| None)
+    ran.and(said).map_err(|_said| None)
 }
 
 /// Tells the service manager, if there is one, that the store is open and the driver started

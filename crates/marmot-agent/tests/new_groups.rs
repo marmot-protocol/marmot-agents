@@ -40,12 +40,25 @@ impl Mdk {
         });
     }
 
-    /// Of the calls that `which` gives something of, those numbered `fails`, from 0, fail. Gives
-    /// where it notes what `which` gave of each, with the time since now.
+    /// Of the calls that `which` gives something of, those numbered `fails`, from 0, fail. They are
+    /// noted as by [`Mdk::note`].
     fn fail<T: Send + 'static>(
         &self,
         fails: Range<usize>,
         which: fn(&Call) -> Option<T>,
+    ) -> Arc<Mutex<Vec<(T, Duration)>>> {
+        self.note(which, move |n| match fails.contains(&n) {
+            true => Goes::NotNow,
+            false => Goes::Well,
+        })
+    }
+
+    /// Each call that `which` gives something of goes as `how` says of its number, from 0. Gives
+    /// where it notes what `which` gave of each, with the time since now.
+    fn note<T: Send + 'static>(
+        &self,
+        which: fn(&Call) -> Option<T>,
+        how: impl Fn(usize) -> Goes + Send + 'static,
     ) -> Arc<Mutex<Vec<(T, Duration)>>> {
         let start = Instant::now();
         let tries = Arc::new(Mutex::new(Vec::new()));
@@ -56,10 +69,7 @@ impl Mdk {
             };
             let mut noted = noted.lock().unwrap();
             noted.push((what, start.elapsed()));
-            match fails.contains(&(noted.len() - 1)) {
-                true => Goes::NotNow,
-                false => Goes::Well,
-            }
+            how(noted.len() - 1)
         });
         tries
     }
@@ -508,5 +518,66 @@ async fn a_disallowed_invite_retries_decline_with_backoff() {
             (false, Duration::from_millis(300)),
         ]
     );
+    core.stop().await;
+}
+
+// #618. MDK answers no decline while it catches up, and anybody can invite the agent, as often as
+// they like. The chats wait a second at most for all that is declined at a time, and MDK, whose
+// queue is short, is asked for no more than it had time for. All are declined once MDK is free.
+#[tokio::test(start_paused = true)]
+async fn declines_mdk_takes_long_for_hold_the_chats_up_for_a_second_and_are_made_later() {
+    let mdk = Mdk::with(&[owner()]);
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    let strangers: Vec<GroupKey> = (10..30).map(group).collect();
+    for invite in &strangers {
+        mdk.invite(invite, &someone());
+    }
+    let tries = mdk.note(decides, |_| Goes::After(Duration::from_secs(60)));
+    mdk.announce(Live::Groups);
+    core.announce(mdk.store("meanwhile", SINCE + 30));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(core.prompts(), ["meanwhile"]);
+    assert!(mdk.decided(false).is_empty());
+    let asked = tries.lock().unwrap().len();
+    assert!(asked <= 2, "asked {asked} times in two seconds");
+
+    mdk.recovers();
+    core.settle().await;
+    assert_eq!(mdk.decided(false), strangers);
+    core.stop().await;
+}
+
+// #618. MDK has the whole second for them, however long the core took to find out what to decide,
+// as when there are very many.
+#[tokio::test(start_paused = true)]
+async fn an_invitation_is_declined_however_long_it_takes_to_list_them() {
+    let mdk = Mdk::with(&[owner()]);
+    let invite = group(6);
+    mdk.invite(&invite, &someone());
+    mdk.goes(|call| match call {
+        Call::Invitations => Goes::After(Duration::from_secs(2)),
+        Call::Decide(_) => Goes::After(Duration::from_millis(900)),
+        _ => Goes::Well,
+    });
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(mdk.decided(false), [invite]);
+    core.stop().await;
+}
+
+// #618. An acceptance is waited for, however long MDK takes: MDK joins the group also when nobody
+// waits for that any more, and the core would not know. So one try is enough.
+#[tokio::test(start_paused = true)]
+async fn an_acceptance_mdk_takes_long_for_is_waited_for() {
+    let mdk = Mdk::with(&[owner()]);
+    let invite = group(7);
+    mdk.invite(&invite, &owner());
+    mdk.owner_writes(&invite, "after a while", SINCE + 1);
+    let tries = mdk.note(decides, |_| Goes::After(Duration::from_secs(5)));
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(*tries.lock().unwrap(), [(true, Duration::ZERO)]);
+    assert_eq!(core.prompts(), ["after a while"]);
     core.stop().await;
 }

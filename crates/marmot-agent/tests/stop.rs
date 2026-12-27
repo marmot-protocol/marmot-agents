@@ -3,21 +3,24 @@
 //! in time while its relay is silent, and sends what is left when it is started again. A core
 //! stopped after a message arrives hears the chat again when it is started on the same home;
 //! stopped just after one, or just after one, does too, since MDK's fix for its #3602. What arrives
-//! while a start ends before its core runs is answered by a later start.
+//! while a start ends before its core runs is answered by a later start. An agent that has no core
+//! when it is stopped says "Stopped" all the same.
 
 mod common;
 
 use common::connector::send;
+use common::driver::plain;
 use common::{relay, within};
 use marmot_account::AccountHome;
-use marmot_agent::PubKey;
 use marmot_agent::carrier::{EDIT_KIND, ITEM_KIND, read_item};
 use marmot_agent::config::Config;
 use marmot_agent::marmot::{self, Marmot};
+use marmot_agent::run::Store;
 use marmot_agent::socket::{Endpoint, PROTOCOL};
 use marmot_agent::stop::{LIMIT, Stop, leave};
+use marmot_agent::{Conversation, GroupKey, PubKey};
 use marmot_agent_events::State;
-use marmot_agent_events::body::Body;
+use marmot_agent_events::body::{Body, LivenessStatus};
 use marmot_app::{
     AccountSetupRequest, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
 };
@@ -816,4 +819,105 @@ async fn what_arrived_before_the_harness_failed_is_handed_over_once_it_works() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_arrived_before_any_connector_came_is_handed_to_the_first() {
     moved_over_and_first_start(Ends::NoConnector).await;
+}
+
+/// Leaves the home of the agent in `dir` as a core does that was killed when it had just queued
+/// "Running" for `person` in `group`. A core says so once it has run for a minute, which a test
+/// does not wait for.
+fn killed_as_it_said_running(dir: &Path, agent: &str, person: &str, group: &str) {
+    let config = Config::read(&dir.join("settings.toml")).unwrap();
+    let store = Store::new(&config.home);
+    let mut kept = store.load().unwrap();
+    let group = GroupKey(group.to_string());
+    let both = [PubKey(agent.to_string()), PubKey(person.to_string())];
+    let (rights, saved) = (config.rights(), kept.conversation);
+    let mut talk = Conversation::new(both[0].clone(), "script", rights, plain(), saved);
+    talk.members_now(&group, Some(&both));
+    talk.liveness(&group, LivenessStatus::Running, 1000, false);
+    kept.conversation = talk.saved().clone();
+    store.save(&kept).unwrap();
+}
+
+// #542. An agent can be stopped while it has no core to say "Stopped": systemd stops its connector
+// first, and its harness may still be starting. Its owner's chat went on saying "Running" until
+// that was over 15 minutes old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_has_no_core_when_it_is_stopped_says_stopped_too() {
+    storage_sqlite::relax_storage_for_test_process();
+    marmot_agent::marmot::start_sqlite();
+    let relay = relay().await;
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (person_runtime, person, agent) = person_and_agent(dir, &url).await;
+    let home = dir.join("agent");
+    let group = person_runtime
+        .start_direct_conversation(&person, &agent)
+        .await
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    let from_agent = || {
+        let query = AppMessageQuery {
+            group_id_hex: Some(group_hex.clone()),
+            kinds: Some(vec![ITEM_KIND, EDIT_KIND]),
+            limit: Some(500),
+        };
+        let mut rows = person_runtime.messages_with_query(&person, query).unwrap();
+        rows.retain(|m| m.sender == agent);
+        rows
+    };
+    // What the chat was told of the agent, and of which harness, version by version, as an app
+    // goes by them: MDK lists those of one second in any order.
+    let said = || -> Vec<(String, String)> {
+        let mut said: Vec<_> = (from_agent().iter())
+            .filter_map(|m| read_item(m.kind, &m.plaintext, &m.tags))
+            .map(|read| read.item)
+            .filter(|item| matches!(item.event.body(), Body::Notice(n) if n.liveness.is_some()))
+            .collect();
+        said.sort_by_key(|item| item.version);
+        (said.iter().map(|item| item.event.header()))
+            .map(|header| (header.harness.clone(), header.text.clone()))
+            .collect()
+    };
+    let is_said = async |texts: &[&str]| {
+        let texts: Vec<_> = (texts.iter())
+            .map(|text| ("script".to_string(), text.to_string()))
+            .collect();
+        within(60, || (said() == texts).then_some(())).await;
+    };
+
+    // The agent has joined the chat once it shows its session there.
+    let core = start_core(dir);
+    let connector = connect(&home, Prompts::default()).await;
+    within(60, || (!from_agent().is_empty()).then_some(())).await;
+    stop_core(core).await;
+    connector.await.unwrap();
+
+    // Its connector goes first. The core hears the next one out only when the last one's is done.
+    killed_as_it_said_running(dir, &agent, &person, &group_hex);
+    let core = start_core(dir);
+    let connector = greet(&home).await;
+    is_said(&["Running"]).await;
+    drop(connector);
+    let socket = Endpoint::in_home(&home).socket;
+    let mut next = UnixStream::connect(socket).await.unwrap();
+    next.write_all(b"{}\n").await.unwrap();
+    let mut refused = String::new();
+    next.read_to_string(&mut refused).await.unwrap();
+    assert!(refused.contains("open with a hello"), "{refused}");
+    stop_core(core).await;
+    is_said(&["Running", "Stopped"]).await;
+
+    // Its harness still starts.
+    killed_as_it_said_running(dir, &agent, &person, &group_hex);
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let silent = "command = [\"sh\", \"-c\", \"touch starts; exec sleep 300\"]";
+    let harness = format!("[acp]\nname = \"silent\"\n{silent}\ncwd = {work:?}\n");
+    settings(dir, &url, &person, &harness);
+    let core = start_core(dir);
+    within(60, || work.join("starts").exists().then_some(())).await;
+    stop_core(core).await;
+    is_said(&["Running", "Stopped", "Running", "Stopped"]).await;
+    person_runtime.shutdown().await;
 }

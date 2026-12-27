@@ -4,6 +4,7 @@
 //! looks at what the core sent.
 
 use cgka_traits::agent_events::{validate_agent_item_edit_tags, validate_agent_item_tags};
+use futures_util::FutureExt;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, REQUEST_KIND};
 use marmot_agent::config::Config;
 use marmot_agent::files::Outgoing;
@@ -13,6 +14,7 @@ use marmot_agent::marmot::{
 use marmot_agent::{EventKey, GroupKey, Heard, HeardRequest, PubKey, Sending, Token, Where};
 use marmot_agent_events::TurnId;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// The kind of a chat message.
@@ -46,6 +48,8 @@ pub enum Call<'a> {
     PublishName,
     Groups,
     TwoPeople,
+    /// To list the invitations. When MDK cannot, the core sees none.
+    Invitations,
     /// Whether to accept an invitation.
     Decide(bool),
     Stored,
@@ -56,6 +60,8 @@ pub enum Call<'a> {
 /// How a call goes.
 pub enum Goes {
     Well,
+    /// Well, after this long, if the core still waits then.
+    After(Duration),
     /// MDK cannot now, and does nothing.
     NotNow,
     /// MDK never answers. Only for a call that the core waits for.
@@ -95,6 +101,8 @@ struct State {
     chats: Vec<Chat>,
     rows: Vec<Row>,
     sent: Vec<Sent>,
+    /// Each group that MDK replaced, and the one in its place.
+    replaced: Vec<(GroupKey, GroupKey)>,
     /// Each invitation decided, and whether it was accepted.
     decided: Vec<(GroupKey, bool)>,
     /// Where the core that subscribed last hears of things.
@@ -161,6 +169,20 @@ impl Mdk {
             members: [std::slice::from_ref(&self.agent), others].concat(),
             invited_by: None,
         });
+    }
+
+    /// MDK puts `new` in the place of `old` (`ReInit`). All that was in the old one is in the new one
+    /// from now on.
+    pub fn replaces(&self, old: &GroupKey, new: &GroupKey) {
+        let mut state = self.state();
+        let state = &mut *state;
+        let groups = (state.chats.iter_mut().map(|chat| &mut chat.group))
+            .chain(state.rows.iter_mut().map(|row| &mut row.group))
+            .chain(state.sent.iter_mut().map(|sent| &mut sent.group));
+        for group in groups.filter(|group| *group == old) {
+            *group = new.clone();
+        }
+        state.replaced.push((old.clone(), new.clone()));
     }
 
     /// `by` invites the agent to `group`, a chat of the two.
@@ -278,6 +300,10 @@ impl Mdk {
     async fn answers(&self, call: Call<'_>) -> Result<(), NotNow> {
         match self.how(&call) {
             Goes::Well => Ok(()),
+            Goes::After(wait) => {
+                tokio::time::sleep(wait).await;
+                Ok(())
+            }
             Goes::NotNow => Err(NotNow),
             Goes::Never => std::future::pending().await,
         }
@@ -287,6 +313,11 @@ impl Mdk {
     fn can(&self, call: Call) -> Result<(), NotNow> {
         match self.how(&call) {
             Goes::Well => Ok(()),
+            Goes::After(wait) => {
+                // Nothing can wait here, but the first poll moves the paused clock on.
+                let _ = tokio::time::advance(wait).now_or_never();
+                Ok(())
+            }
             Goes::NotNow => Err(NotNow),
             Goes::Never => panic!("the core does not wait for this call"),
         }
@@ -356,6 +387,9 @@ impl Side for Mdk {
     }
 
     fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
+        if self.can(Call::Invitations).is_err() {
+            return Vec::new();
+        }
         (self.state().chats.iter())
             .filter(|chat| chat.invited_by.is_some())
             .map(|chat| (chat.group.clone(), chat.invited_by.clone()))
@@ -386,6 +420,12 @@ impl Side for Mdk {
             .filter(|chat| chat.invited_by.is_none())
             .map(|chat| chat.group.clone())
             .collect())
+    }
+
+    fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
+        let state = self.state();
+        let replaced = state.replaced.iter().find(|(old, _)| old == group);
+        Ok(Some(replaced.map_or(group, |(_, new)| new).clone()))
     }
 
     fn two_people(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
