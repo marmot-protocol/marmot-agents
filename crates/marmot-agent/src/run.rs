@@ -77,6 +77,12 @@ const DECLINE_WITHIN: Duration = Duration::from_secs(1);
 /// The longest a group waits before it asks again after a send MDK has queued.
 const QUEUED_WAIT_MAX: Duration = Duration::from_millis(500);
 
+/// How far apart the first events of two session items of a group go out at least. Apps go by the
+/// chat's newest session item (D-175). MDK orders a chat by the whole second of each event, then by
+/// its `seq`, which begins at 1 with each session, and then by its id, which is random: which of two
+/// in the same second is the newest would be left to chance.
+pub(crate) const SESSIONS_APART: Duration = Duration::from_secs(1);
+
 /// How many files the agent sends are read and uploaded at once (D-145).
 const FILES_AT_ONCE: usize = 2;
 
@@ -1920,7 +1926,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             match self.marmot.lineage_head(&old) {
                 Ok(Some(new)) if new != old => {
-                    if self.rebind_group(&old, &new) {
+                    if self.rebind_group(&old, &new)? {
                         migrated = true;
                     }
                 }
@@ -1936,16 +1942,16 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     /// Moves all core and conversation state from `old` to `new` after a `ReInit` ciphersuite
     /// upgrade.
-    fn rebind_group(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+    fn rebind_group(&mut self, old: &GroupKey, new: &GroupKey) -> Result<bool, Unsaved> {
         if old == new {
-            return false;
+            return Ok(false);
         }
         // MDK may have taken the chat's next send in the old group with the core not told yet. It is
         // noted first, so the item is not taken for one that is still to come in the new group.
         if let Some((token, what)) = self.conversation.next_send(old)
             && let Ok(Outcome::Went(event)) = self.marmot.outcome(new, &token)
         {
-            self.conversation.sent(what.key(), event);
+            self.went(old, &what, event)?;
         }
         self.files.rebind(old, new);
         self.downloads.rebind(old, new);
@@ -1954,7 +1960,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         let queued = self.conversation.next_send(new).is_some();
         self.conversation.progress_mut(new).retry =
             queued.then(|| (Instant::now(), Duration::ZERO));
-        moved
+        Ok(moved)
     }
 
     /// Reads what was stored for each group after its mark: what arrived while the core was down,
@@ -2048,7 +2054,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         // advances the mark past undelivered messages.
         match self.marmot.lineage_head(&group) {
             Ok(Some(head)) if head != group => {
-                if self.rebind_group(&group, &head) {
+                if self.rebind_group(&group, &head)? {
                     self.save()?;
                 }
                 group = head;
@@ -2680,6 +2686,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// notice settled, or sends an edit whose message is gone as a new message. A send is
     /// otherwise never given up while the core runs, so a later version never goes out as if it
     /// were new, and one still queued when the core stops goes out when it starts again (S1, S3).
+    /// The first event of a session item waits until [`SESSIONS_APART`] after the last one's, and
+    /// what is queued behind it waits with it (S17).
     async fn flush(&mut self, group: &GroupKey) -> Result<(), Unsaved> {
         let retry = (self.conversation.progress(group)).and_then(|chat| chat.retry);
         if retry.is_some_and(|(at, _)| at > Instant::now()) {
@@ -2698,9 +2706,6 @@ impl<D: Driver, M: Side> Core<D, M> {
             let Some((token, what)) = self.conversation.next_send(group) else {
                 break;
             };
-            let key = match &what {
-                Sending::Item { key, .. } | Sending::Words { key, .. } => key.clone(),
-            };
             // A send MDK was handed otherwise than the chat is sent now: the agent's full
             // activity, or an item with its native message or without (D-136). It is never
             // handed to MDK again: MDK takes a token it has let go of as a new send, and would
@@ -2713,7 +2718,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             if self.conversation.handed_otherwise(&token.send) {
                 match self.marmot.outcome(group, &token) {
                     Ok(Outcome::Went(event)) => {
-                        self.went(group, &key, event)?;
+                        self.went(group, &what, event)?;
                         continue;
                     }
                     // MDK names the event while it keeps the send: kept, should MDK later let go
@@ -2754,6 +2759,14 @@ impl<D: Driver, M: Side> Core<D, M> {
                 }
             }
             let chat = self.conversation.progress_mut(group);
+            if what.begins_session()
+                && let Some(at) = chat.session_at.map(|at| at + SESSIONS_APART)
+                && at > Instant::now()
+            {
+                // Nothing failed, so the wait after the next failure is as short as any first one.
+                chat.retry = Some((at, Duration::ZERO));
+                return Ok(());
+            }
             if self.bounded && chat.drained >= DRAIN {
                 // More is queued: come back to it in the loop's next turn, after other work.
                 let wait = chat.retry.map_or(Duration::ZERO, |(_, w)| w);
@@ -2767,7 +2780,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.save()?;
             }
             match self.marmot.send(group, &what, &token).await {
-                Ok(event) => self.went(group, &key, event)?,
+                Ok(event) => self.went(group, &what, event)?,
                 Err(failed) => match self.bug_new_token(&token.send, failed) {
                     SendFailed::Refused { gone } => self.give_up(&token.send, gone)?,
                     SendFailed::FirstGone => {
@@ -2827,10 +2840,13 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.save()
     }
 
-    /// The oldest send queued for `group`, of the item named `key`, went out as `event`.
-    fn went(&mut self, group: &GroupKey, key: &str, event: EventKey) -> Result<(), Unsaved> {
+    /// The oldest send queued for `group`, `what`, went out as `event`.
+    fn went(&mut self, group: &GroupKey, what: &Sending, event: EventKey) -> Result<(), Unsaved> {
         self.sends_go_on(group);
-        self.conversation.sent(key, event);
+        if what.begins_session() {
+            self.conversation.progress_mut(group).session_at = Some(Instant::now());
+        }
+        self.conversation.sent(what.key(), event);
         self.save()
     }
 
@@ -3682,7 +3698,7 @@ mod tests {
             core.conversation.progress_mut(&group).downloading = true;
         }
 
-        assert!(core.rebind_group(&old, &new));
+        assert!(core.rebind_group(&old, &new).unwrap());
 
         let uploads: Vec<_> = core.files.waiting.iter().map(|f| &f.group).collect();
         assert_eq!(uploads, [&new, &other]);

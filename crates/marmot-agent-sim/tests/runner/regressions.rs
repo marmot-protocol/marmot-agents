@@ -206,9 +206,11 @@ fn an_approval_is_answered_although_mdks_answer_to_its_send_was_lost() {
         Action::Invite { chat: 0 },
         Action::Store { msg: 0 },
         Action::Hear { msg: 0 },
-        // The session, the turn, and the approval.
+        // The session, which waits for a second after the core's own item (S17), the turn, and the
+        // approval.
         emit,
         emit,
+        Action::Tick { ms: 1_000 },
         Action::Send {
             outcome: Outcome::AmbiguousLanded,
         },

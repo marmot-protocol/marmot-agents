@@ -114,10 +114,14 @@ fn the_fair_part_waits_for_a_late_send_to_land() {
             &[Action::Send {
                 outcome: Outcome::Late { ms: 90_000 },
             }],
-            &[Action::Emit {
-                pick: 0,
-                force: false,
-            }],
+            &[
+                Action::Emit {
+                    pick: 0,
+                    force: false,
+                },
+                // The session's item waits for a second after the core's own (S17).
+                Action::Tick { ms: 1_000 },
+            ],
         )
     };
     let report = run(&schedule);

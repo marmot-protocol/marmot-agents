@@ -677,3 +677,29 @@ fn an_answer_to_a_shown_item_refused_as_unknown_fails_s16() {
     assert_eq!(answered(false, 0, "unknown_item"), None);
     assert_eq!(answered(true, 0, "not_waiting"), None);
 }
+
+// S17: the chat's newest session item is its session's to every app only when no two of them went
+// out in the same second, by one life of the core (#632). An edit of one may.
+#[test]
+fn two_session_items_in_one_second_fail_s17() {
+    let property_when = |later: u64, life: u32| {
+        let mut w = world(1, &[]);
+        let session = |id: &str| {
+            let body = Body::Session(Default::default());
+            item(id, 1, State::Running, body, vec![])
+        };
+        let first = sent(&mut w, 0, &session("core-1"));
+        let mut edit = session("core-1");
+        (edit.version, edit.first) = (2, Some(first.clone()));
+        let out = carrier::item(&edit).expect("fits");
+        let row = w.store_sent(0, out.kind, out.content, out.tags, Some(first));
+        w.keep(row);
+        sent(&mut w, 0, &session("sess-1"));
+        let row = w.rows.last_mut().unwrap();
+        (row.recorded_at, row.life) = (row.recorded_at + later, row.life + life);
+        property(oracle::safety(&w))
+    };
+    assert_eq!(property_when(0, 0).as_deref(), Some("S17"));
+    assert_eq!(property_when(1, 0), None);
+    assert_eq!(property_when(0, 1), None);
+}
