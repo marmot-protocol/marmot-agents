@@ -1,5 +1,5 @@
-//! What a driver has for the core's log (D-228): why its harness did not start, how it went, and
-//! which kinds of message it sends that the driver does not know.
+//! What a driver has for the core's log (D-228): why its harness did not start, how it went, which
+//! kinds of message it sends that the driver does not know, and what was dropped or not accepted.
 //!
 //! The core writes the log, and a driver prints nothing. Printed, each of these is part of a line
 //! of it, in words of ours with codes and kinds of error, and never the harness's own words
@@ -115,6 +115,17 @@ pub enum Note {
     /// The harness sent a kind of message the driver does not know: its name, unless it is one
     /// that is not shown, as [`Unknown`] decides.
     Unknown(Option<String>),
+    /// The core dropped something a connector sent, which it could not read: what that was, and the
+    /// type of the item in it, if the core knows it. Both are words of ours, never what was sent.
+    Dropped {
+        what: &'static str,
+        item: Option<&'static str>,
+    },
+    /// The core dropped this many more, with no note for each.
+    DroppedMore(usize),
+    /// A connection from the harness to the driver's own server, which has the tool for sending
+    /// files, could not be accepted. The driver goes on trying.
+    Unaccepted(io::ErrorKind),
 }
 
 impl fmt::Display for Note {
@@ -127,6 +138,18 @@ impl fmt::Display for Note {
             }
             Self::Unknown(Some(kind)) => write!(f, "{UNKNOWN}: {kind}"),
             Self::Unknown(None) => write!(f, "{UNKNOWN}, which is not named here"),
+            Self::Dropped { what, item } => {
+                write!(f, "the connector sent {what}, so it was dropped")?;
+                item.map_or(Ok(()), |item| write!(f, " (item type {item})"))
+            }
+            Self::DroppedMore(more) => write!(
+                f,
+                "more of what the connector sent was dropped, without a line for each: {more}"
+            ),
+            Self::Unaccepted(kind) => write!(
+                f,
+                "a connection to the tool for sending files could not be accepted ({kind}); trying again"
+            ),
         }
     }
 }

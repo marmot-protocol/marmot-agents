@@ -233,7 +233,7 @@ harness apply to the Rust trait, whose flags are the seven in D-058, not the row
 | An event that settles the request waited on, or a turn of the prompt's chat that names the prompt, came before the drop and the response | Counts the request as taken: the event settles it, once ([D-147](../decisions.md#d-147-a-request-whose-effect-a-connector-showed-before-its-connection-dropped-was-taken)) |
 | An answer or a control was taken and nothing settled it before the drop | Settles it with a notice that it failed ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)) |
 | An event names an unknown turn or session | Accepts it. A harness can produce work outside a turn |
-| A message is not valid | Answers with an error and keeps the connection |
+| The core cannot read a message, such as an event with a field missing | Drops it and keeps the connection. Its log says what kind of thing that was, with the item type if the core knows it, and past 100 at a time only how many more |
 
 A prompt is delivered at most once ([D-037](../decisions.md#d-037-a-prompt-is-delivered-at-most-once)). Running a prompt
 twice is worse than losing one, because the person can see a prompt that was lost and send it again. The rest

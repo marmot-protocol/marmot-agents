@@ -247,6 +247,14 @@ test("each standing choice names what it allows, so two suggestions read differe
   assert.equal(new Set(shown.map(([, label]) => label)).size, shown.length);
 });
 
+// #513. Half an emoji would reach the chat as `�`.
+test("a label with an emoji where it is cut keeps the emoji whole", () => {
+  const cut = (content: string) => labels(new Translator(), "r1", "ls", [rule(content)])[1]?.[1];
+  assert.equal(cut(`${"x".repeat(38)}🙂 *`), `Always allow ${"x".repeat(38)}🙂…`);
+  // As long as a label may be, in characters, so nothing of it is cut.
+  assert.equal(cut("🙂".repeat(40)), `Always allow ${"🙂".repeat(40)}`);
+});
+
 test("identical suggestions collapse to one choice, and the ids still follow the suggestion list", () => {
   const shown = labels(new Translator(), "r1", "ls", [
     rule("ls"),
@@ -256,14 +264,18 @@ test("identical suggestions collapse to one choice, and the ids still follow the
     { type: "removeRules", rules: [{ toolName: "Bash" }], behavior: "allow", destination: "session" },
     { type: "someNewKind" },
     rule("pwd"),
+    rule("cat \ud83d"),
+    rule("cat \ud83e"),
   ]);
-  // Suggestions 2 and 3 repeat suggestion 1; 4 to 6 are not offered. Ids are the suggestion's place + 1,
-  // and Deny is last, as the connector reads them.
+  // Suggestions 2 and 3 repeat suggestion 1; 4 to 6 are not offered. The last two hold different halves of
+  // a character, which read alike once they are replaced (#513). Ids are the suggestion's place + 1, and
+  // Deny is last, as the connector reads them.
   assert.deepEqual(shown, [
     ["c0", "Allow once"],
     ["c1", "Always allow ls"],
     ["c7", "Always allow pwd"],
-    ["c8", "Deny"],
+    ["c8", "Always allow cat \ufffd"],
+    ["c10", "Deny"],
   ]);
 });
 

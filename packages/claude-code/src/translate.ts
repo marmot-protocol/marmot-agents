@@ -314,8 +314,10 @@ const SCOPE_NAMES = 40;
 
 /** A rule or directory as a button shows it, cut short when it is long. */
 function shown(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > SCOPE_NAMES ? `${flat.slice(0, SCOPE_NAMES - 1)}…` : flat;
+  // Cut between whole characters, as a title is. Half of one that was there before is replaced already here, and
+  // not only on the way to the core, so two labels are compared as they will be read (#513).
+  const flat = [...text.toWellFormed().replace(/\s+/g, " ").trim()];
+  return flat.length > SCOPE_NAMES ? `${flat.slice(0, SCOPE_NAMES - 1).join("")}…` : flat.join("");
 }
 
 /** Names up to two things and counts the rest. */

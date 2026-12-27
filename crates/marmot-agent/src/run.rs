@@ -41,7 +41,7 @@ use crate::marmot::{
     FileFailed, Incoming, Live, Marmot, MediaDownloadFailed, Message, NotNow, Outcome, SendFailed,
     Side, Subscribed,
 };
-use crate::socket::SocketDriver;
+use crate::socket::{SocketDriver, accepted};
 use crate::stop::{self, Stop, Stopping};
 use crate::updates::{self, Failed, GitHub, Releases};
 use crate::welcome::Welcome;
@@ -3082,14 +3082,12 @@ async fn serve_on(
     // Each core is told of the stop, and when it was asked for.
     let (tell, asked) = tokio::sync::watch::channel(None);
     let agent = config.name.clone().unwrap_or_else(|| "agent".into());
-    loop {
-        let stream = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(_) => continue,
-            },
-            _ = stop.asked() => return Ok(()),
-        };
+    let say = |why| {
+        eprintln!(
+            "marmot-agent: a connector's connection could not be accepted ({why}); trying again"
+        );
+    };
+    while let Some((stream, _)) = stop.unless_asked(accepted(|| listener.accept(), say)).await {
         // Load and validate state before acknowledging the connector's hello, so a connector
         // never receives welcome (or signals readiness) when the core cannot start (#284).
         // Deliberately ordered before `greet`: if state became unreadable between connectors,
@@ -3125,6 +3123,7 @@ async fn serve_on(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
