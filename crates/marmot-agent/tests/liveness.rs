@@ -107,7 +107,7 @@ impl Mdk {
 /// MDK is busy for each status, which it is handed and does not take.
 fn status_busy(call: &Call) -> Goes {
     match call {
-        Call::Send(Sending::Item { item, .. }) if matches!(item.event.body(), Body::Notice(n) if n.kind == NoticeKind::Status) => {
+        Call::Send(_, Sending::Item { item, .. }) if matches!(item.event.body(), Body::Notice(n) if n.kind == NoticeKind::Status) => {
             Goes::NotNow
         }
         _ => Goes::Well,
@@ -383,7 +383,8 @@ async fn an_agent_with_no_core_says_stopped_in_the_chats_new_group() {
     let core = Running::start(&mdk, state.path(), false);
     tokio::time::sleep(Duration::from_secs(65)).await;
     core.crash().await;
-    mdk.replaces(&chat(), &group(2));
+    mdk.joins(&group(2), &[owner()]);
+    mdk.moves(&chat(), &group(2));
     stopped_with_no_core(&mdk, state.path()).await;
     assert_eq!(mdk.statuses().last().unwrap().4, "Stopped");
     assert_eq!(mdk.sent().last().unwrap().group, group(2));
@@ -669,7 +670,7 @@ async fn turning_the_check_off_stops_one_under_way() {
     );
 
     // The owner turns it off; the next tick reads the `set`.
-    mdk.owner_asks(&chat(), &set_check("off"), 1000);
+    mdk.owner_asks(&chat(), None, &set_check("off"), 1000);
     tokio::time::sleep(Duration::from_secs(11)).await;
     open.send(true).unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -698,7 +699,7 @@ async fn the_update_check_set_in_one_of_the_owners_chats_shows_in_the_others() {
     let core = Running::start(&mdk, state.path(), false);
     tokio::time::sleep(Duration::from_secs(1)).await;
     mdk.joins(&joined, &[owner(), someone()]);
-    mdk.owner_asks(&chat(), &set_check("on"), 1000);
+    mdk.owner_asks(&chat(), None, &set_check("on"), 1000);
     tokio::time::sleep(Duration::from_secs(20)).await;
     core.stop().await;
     let [before, on] = ["default", "on"].map(|value| Some(value.to_string()));
