@@ -6,7 +6,7 @@ out that way, and where to look for more.
 Status: the design is agreed in outline, and every harness in the table below is driven and released, the
 newest stable release being [v0.1.0](https://github.com/marmot-protocol/marmot-agents/releases/tag/v0.1.0)
 ([how to try it](try.md)). Decided points are in [`decisions.md`](decisions.md); everything else is a proposal
-until it lands there. What is built next, up to the swap, is in [`plan.md`](plan.md).
+until it lands there. What is built next is in [`plan.md`](plan.md).
 
 ## What it does
 

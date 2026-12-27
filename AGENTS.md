@@ -7,7 +7,9 @@ duplicate it here.
 
 Connectors that put AI agent harnesses (Claude Code, Codex, Hermes and others) into Marmot group chats.
 
-**Status: every harness is driven; building towards the swap (M4).** The Rust workspace under `crates/` has
+**Status: every harness is driven, and many agents have moved here from MDK's old connectors
+([D-238](docs/decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)).**
+The Rust workspace under `crates/` has
 ten crates, and CI checks them: `marmot-agent-events`, the agent event and its eleven item types;
 `marmot-agent-driver`, the trait a driver implements; the built-in drivers `marmot-agent-codex` (Codex, with
 its subagents shown in the chat that started them, each in a thread of its own,
@@ -80,7 +82,6 @@ the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over w
 | Work on the install scripts | `install/lib.sh`, then the harness's script beside it, after `README.md` ("Installing an agent") |
 | Work on the release | `.github/workflows/release.yml`, `tools/release/package.sh`, `package_connector.sh`, `plan_release.py`, `resolve_release.py`, and `write_manifest.py`; the daily MDK pin bump is `.github/workflows/mdk-rc-bump.yml` and `tools/release/bump_mdk.py` ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)) |
 | Work on moving an install over | `crates/marmot-agent/src/import`, after `docs/move.md` and `docs/reference/current-connectors.md` |
-| Run or change the end-to-end swap test on a test machine | `docs/swap-test.md`, after `docs/move.md` |
 | Change the compiler, the workspace settings or CI | `rust-toolchain.toml`, `Cargo.toml`, `.cargo/config.toml`, `.github/workflows/ci.yml`, `nightly.yml` and `.github/actions/rust` |
 | Plan or add tests, models or proofs | `docs/design/verification.md` |
 | See which jobs are flaky, or fix one | The open "Flaky job tracker" issue, then `docs/design/verification.md` ("Flaky tests") and `tools/ci/flake_report.py` |

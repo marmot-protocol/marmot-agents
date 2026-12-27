@@ -3,7 +3,10 @@
 Status: the working plan from 2026-11-21
 ([D-068](decisions.md#d-068-work-follows-the-plan-and-the-builder-decides-what-is-internal)). The goal, the
 milestones and their order are decided. What is inside each milestone is the current best guess, and changes
-as the work shows what it needs.
+as the work shows what it needs. All four milestones are done
+([D-238](decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)). Under way now are the fixes
+from the code audit of 2026-12-24, in the order of
+[its tracking issue](https://github.com/marmot-protocol/marmot-agents/issues/519).
 
 ## The goal
 
@@ -11,7 +14,7 @@ Replace the agent connectors in MDK with what this repository builds, as soon as
 time in which both run side by side. Prove on the way that the new model works better than today's: one core,
 a driver per harness, and agent activity as durable items that are edited as they change.
 
-## What has to be true for the swap
+## What had to be true for the swap
 
 - **Every harness MDK connects today has a replacement here**: Claude Code, Codex, OpenCode, Pi, Goose, Hermes
   and OpenClaw. Cursor and Antigravity are new
@@ -96,6 +99,9 @@ Known gaps are issues #63, #64 and #68.
 
 ### M4: Ready to swap
 
+Done on 2026-12-27: many agents have moved to the new core, and the project owner counts them as the test on a
+test machine ([D-238](decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)).
+
 Everything on the list above that M1 to M3 did not already do: moving installs over (`marmot-agent import`,
 built: [how](move.md)), installers and releases,
 an agent sending a file ([D-090](decisions.md#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)), sends that
@@ -110,10 +116,7 @@ to D-126, moved into M4 by [D-141](decisions.md#d-141-subagent-threads-are-built
 **Done when** an install of each of today's connectors has moved over, on a test machine, without being
 invited again, and every harness that allows it can send a file.
 
-The test on a test machine is planned in [`swap-test.md`](swap-test.md): today's connector for each harness installed
-on a fresh Linux machine, used through White Noise, moved over, and checked. Written 2026-11-26, not yet run.
-
-Built so far, provisional until the owner accepts what others can see:
+What was built for it, provisional until the owner accepts what others can see:
 
 - **Moving the coding connectors over.** A test (`crates/marmot-agent/tests/import.rs` and `import_coding.rs`)
   moves an install of each of today's coding connectors over: Codex, Claude Code, OpenCode, Pi and Goose. It
@@ -121,7 +124,7 @@ Built so far, provisional until the owner accepts what others can see:
   laid out as MDK's installer lays it out, lets a person invite it and write to it, stops it as systemd does,
   and imports the home. Then the core
   answers the person's next message in the same chat, from the same key, and reads nothing from before as a
-  prompt. It runs on MDK's test relay, not yet on a test machine, and on stand-ins for the harnesses: for
+  prompt. It runs on MDK's test relay and on stand-ins for the harnesses: for
   OpenCode, Goose and Pi the core is `marmot-agent run` on the imported settings with its own driver; for
   Claude Code, a stand-in for its driver connects to the socket; for Codex, a stand-in driver runs in the
   test. See [what is proven](move.md#what-is-proven). The import ends by printing the steps that are left, which the
@@ -208,9 +211,10 @@ These are the project owner's to arrange. This repository does not change MDK.
 | After that | White Noise shows agent items ([Q-20](open-questions.md#q-20-what-do-the-apps-need)) | The apps |
 | At the swap | Delete the old connectors, their installers and their release workflows. Done in MDK on 2026-12-14 (MDK pull request 4329) | MDK |
 
-## Not before the swap
+## After the swap
 
-Each of these is wanted, and none is needed to replace what runs today: more detail levels than two, or a
+Each of these is wanted, and none was needed to replace what ran before. None has a milestone yet: the project
+owner says which comes when. More detail levels than two, or a
 summary line ([Q-11, Q-12](open-questions.md#q-11-what-keeps-sensitive-output-from-spreading)), going back to an
 older session, choosing single people's rights from the chat
 ([Q-10](open-questions.md#q-10-how-are-permissions-changed-from-the-chat)), several identities in one program

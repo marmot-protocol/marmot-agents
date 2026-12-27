@@ -17,9 +17,8 @@ that nobody has to repeat the inventory.
 
 ## Re-checked on 2026-11-26
 
-At MDK commit `bea7b40`, the revision the core used then, in the read-only cargo checkout, for
-[the swap test](../swap-test.md). Read in the code and in `integrations/README.md`; nothing was run. What changed
-since the sections below were written:
+At MDK commit `bea7b40`, the revision the core used then, in the read-only cargo checkout. Read in the code and in
+`integrations/README.md`; nothing was run. What changed since the sections below were written:
 
 - **The QUIC preview stack is gone.** `crates/agent-stream-compose`, `crates/transport-quic-stream` and
   `crates/transport-quic-broker` no longer exist, and `AgentControlRequest` has no `Stream*` requests: 47 types

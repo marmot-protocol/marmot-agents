@@ -369,7 +369,9 @@ again finishes it, taking no copies of its own, and a run made to fail instead p
 had before. Once the move is finished, the copies `backups/before-move` lists are what the gateway had. A
 move killed part way and given up with `--uninstall` is not put back by a later run that fails.
 
-Not proven yet: a move on a real machine, with systemd or launchd and the real harnesses.
+No test moves an install over on a real machine, with systemd or launchd and the real harnesses. The project owner
+has moved many agents, and counts them as that test
+([D-238](decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)).
 
 ## Going back
 
