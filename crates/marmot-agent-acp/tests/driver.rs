@@ -10,7 +10,9 @@ use marmot_agent_driver::{
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, WriteHalf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, WriteHalf,
+};
 
 /// The stand-in's side of the pipe.
 struct Stand {
@@ -1131,6 +1133,67 @@ async fn a_steer_never_answered_ends_the_connection() {
     assert_eq!(steer["method"], "_session/steering");
     stand.reply(&steer, json!({"outcome": "injected"})).await;
     let refused = acp.prompt(prompt_in("c-1", "m-3", None)).await;
+    assert_eq!(refused.unwrap_err(), Refusal::ended());
+}
+
+/// An agent that did not take the steer, and then never ends the turn the driver cancels instead, is
+/// given up as well. But it was sent the message, so the message does not wait for the next driver: it
+/// is refused as failed, and the person told (D-180).
+#[tokio::test(start_paused = true)]
+async fn a_steer_not_taken_in_a_turn_that_never_ends_is_refused_as_failed() {
+    let (mut acp, mut stand) = connected_steering().await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let _first = stand.next().await;
+        let steer = stand.next().await;
+        assert_eq!(steer["method"], "_session/steering");
+        let idle = json!({"outcome": "promptRequired", "reason": "noRunningTurn"});
+        stand.reply(&steer, idle).await;
+        let cancel = stand.next().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    let refused = acp.prompt(prompt_in("c-1", "m-2", None)).await;
+    let told = Refusal::new(Reason::Failed);
+    assert_eq!(refused.unwrap_err(), told, "the message is not kept");
+    let _stand = agent.await.unwrap();
+    let refused = acp.prompt(prompt_in("c-1", "m-3", None)).await;
+    assert_eq!(refused.unwrap_err(), Refusal::ended());
+}
+
+/// An agent that writes without a pause is given up in time as well: that there is always more to
+/// read does not keep the wait going.
+#[tokio::test]
+async fn an_agent_that_never_pauses_does_not_outlast_the_wait() {
+    let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(stand_side);
+    let mut stand = Stand {
+        lines: BufReader::new(read).lines(),
+        out: write,
+    };
+    let agent = tokio::spawn(async move {
+        let hello = stand.next().await;
+        stand.reply(&hello, json!({"protocolVersion": 1})).await;
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let _first = stand.next().await;
+        stand.out.shutdown().await.unwrap();
+        stand
+    });
+    // Once the stand-in has closed its side, there are empty lines without end.
+    let (driver_read, driver_write) = tokio::io::split(driver_side);
+    let output = driver_read.chain(tokio::io::repeat(b'\n'));
+    let mut acp = Acp::connect(output, driver_write, "/work/demo", "standin")
+        .await
+        .unwrap();
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    let _stand = agent.await.unwrap();
+    acp.set_patience(Duration::from_millis(200));
+    let next = acp.prompt(prompt_in("c-1", "m-2", None));
+    let refused = tokio::time::timeout(Duration::from_secs(5), next).await;
+    let refused = refused.expect("the driver gives the agent up");
     assert_eq!(refused.unwrap_err(), Refusal::ended());
 }
 

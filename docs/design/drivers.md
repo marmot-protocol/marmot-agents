@@ -543,12 +543,18 @@ cwd = "/home/me/work"
   half a message on the agent's input. A request returns only once its message is written, and only then
   is it fed to the chat's translator: an answer the agent can no longer read is refused as failed, not
   shown as given (found by the conformance suite's `answer_after_death`, 2026-11-22).
-- **Waiting has a limit.** A session request, the end of a cancelled turn and the end of Goose's own run are
-  each waited for up to a minute, and so is the writing of a request's message. A session request not
-  answered, or a message not written, by then ends the connection: the task that writes ends with it, and
-  nothing the agent says later is read, so a late reply cannot install a session after the prompt failed and
-  a message cut short never reaches the agent (found by the conformance suite's `stops_reading`,
-  2026-11-22).
+- **Waiting has a limit.** The answer to a session request or to a steer, the end of a cancelled turn and the
+  end of Goose's own run are each waited for up to a minute, and so is the writing of a request's message. An
+  agent that has not done it by then has stopped working
+  ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)), and the connection ends: the
+  task that writes ends with it, and nothing the agent says later is read, so a late reply cannot install a
+  session after the prompt failed and a message cut short never reaches the agent (found by the conformance
+  suite's `stops_reading`, 2026-11-22). A message that waited for a cancelled turn to end has not reached the
+  agent, so it waits for the agent started again
+  ([D-180](../decisions.md#d-180-a-prompt-a-driver-refuses-as-having-ended-waits-for-the-next-driver-whenever-the-core-handed-it-on)).
+  Every other one is refused as failed, and its sender told. That includes one the agent did not take as a
+  steer, since it was sent to it, and one that waited for Goose's own run: that run can come back after every
+  restart, so the message could wait without end.
 - **Cursor's `cursor/update_todos`** names its tool call and no session; it goes to the chat whose session
   has that tool call.
 - **Requests nobody is asked about** are answered at once: Cursor's `cursor/update_todos` is taken, anything

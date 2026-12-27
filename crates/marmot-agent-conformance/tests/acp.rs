@@ -3,9 +3,11 @@
 
 use marmot_agent_acp::Acp;
 use marmot_agent_conformance::fake::acp::{self, Flavor};
-use marmot_agent_conformance::fake::{Fake, Progress, Protocol, Replay, Tap};
-use marmot_agent_conformance::{Subject, scenarios};
-use marmot_agent_driver::ChatId;
+use marmot_agent_conformance::fake::{Fake, Heard, Knobs, Progress, Protocol, Replay, Tap};
+use marmot_agent_conformance::run::{turn_ended, waiting};
+use marmot_agent_conformance::{Run, Subject, Violation, scenarios};
+use marmot_agent_driver::{ChatId, Reason, Refusal};
+use marmot_agent_events::{Body, State};
 use std::path::Path;
 use std::time::Duration;
 
@@ -90,9 +92,9 @@ impl Subject for OnFake {
     }
 }
 
-// The scenarios a flavour runs, one test each, with the crash sweep. A flavour that runs only some
-// names those it leaves out; a check that the two lists name every scenario in the suite's one list,
-// once, is made from the same names.
+// The scenarios a flavour runs, one test each, with the crash sweep and an agent that never ends a
+// cancelled turn. A flavour that runs only some names those it leaves out; a check that the two lists
+// name every scenario in the suite's one list, once, is made from the same names.
 macro_rules! conformance {
     ($flavor:ident: run: [$($name:ident),* $(,)?]; left_out: [$($out:ident),* $(,)?]) => {
         #[allow(non_snake_case)]
@@ -109,6 +111,12 @@ macro_rules! conformance {
             #[tokio::test]
             async fn dies_at_every_step() {
                 let found = scenarios::dies_at_every_step(|| subject(Flavor::$flavor)).await;
+                found.unwrap_or_else(|v| panic!("{v}"));
+            }
+
+            #[tokio::test]
+            async fn never_ends_a_cancelled_turn() {
+                let found = super::never_ends_a_cancelled_turn(Flavor::$flavor).await;
                 found.unwrap_or_else(|v| panic!("{v}"));
             }
 
@@ -188,6 +196,82 @@ conformance!(Antigravity:
         context,
     ]
 );
+
+/// An agent that hears no `session/cancel`, and so ends nothing it is told to cancel.
+fn ignores_cancel() -> Knobs {
+    Knobs {
+        never: vec!["session/cancel".into()],
+        ..Knobs::default()
+    }
+}
+
+/// The agent is started again, and hears a cancel now. It takes the message `hello` in the chat's
+/// session and answers it, and has heard no other copy of it.
+async fn answers_once_started_again(mut run: Run<OnFake>) -> Result<(), Violation> {
+    let session = (run.check.session_of(&"c-1".into()).cloned()).expect("the chat's session");
+    run.restart().await?;
+    run.subject.fake().set_knobs(Knobs::default());
+    let message = (run.prompt_in("c-1", "hello", Some(&session)).await?)
+        .expect("the agent started again takes the message");
+    run.wait("L2", "its answer", |e| {
+        turn_ended(e) && e.event.header().state == State::Done && e.prompts.contains(&message)
+    })
+    .await?;
+    run.end().await?;
+    let copies = (run.subject.fake().heard().iter())
+        .filter(|h| matches!(h, Heard::Prompt { text, .. } if text.ends_with("hello")))
+        .count();
+    assert_eq!(copies, 1, "the agent hears the message once");
+    Ok(())
+}
+
+// An agent that never ends the turn it was told to cancel is given up (D-066, #500). Once the message
+// that waits for the turn's end has waited as long as the driver does, the connection ends and what
+// the chat had open closes. The agent has heard nothing of the message, so the driver refuses it as
+// one that has ended, and it waits for the agent started again (D-180). OpenCode takes a message into
+// its running turn, so there a Stop comes first.
+async fn never_ends_a_cancelled_turn(flavor: Flavor) -> Result<(), Violation> {
+    let mut run = Run::start(subject(flavor)).await;
+    let long = run.prompt("c-1", "#sleep").await?;
+    long.expect("the first message is taken");
+    let running = (run.wait("L2", "the turn", |e| e.event.header().turn.is_some())).await?;
+    run.subject.fake().set_knobs(ignores_cancel());
+    if flavor == Flavor::OpenCode {
+        let turn = running.event.header().turn.clone().expect("its turn");
+        let (_, stopping) = run.interrupt("c-1", &turn).await?;
+        stopping.expect("the stop is taken");
+    }
+    let refused = run.prompt("c-1", "hello").await?;
+    let ended = run.drain(Duration::from_millis(60)).await;
+    assert!(ended, "the driver goes on with the agent");
+    assert_eq!(refused, Err(Refusal::ended()), "the message is kept");
+    run.check.harness_stopped(None);
+    run.check.closed_after_stop();
+    run.ok()?;
+    answers_once_started_again(run).await
+}
+
+// Goose takes up by itself the turn a restart cut off, and refuses a prompt until that run ends. One
+// it never ends, though told to cancel it, ends the connection too. That run can come back after every
+// restart, and a message that waited for the next driver could go from one to the next without end:
+// it is refused as failed, so that the person is told and can send it again.
+#[tokio::test]
+async fn a_run_goose_took_up_and_never_ends_ends_the_connection() -> Result<(), Violation> {
+    let mut run = Run::start(subject(Flavor::Goose)).await;
+    let long = run.prompt("c-1", "#sleep").await?;
+    long.expect("the first message is taken");
+    run.wait("L2", "the turn", |e| e.event.header().turn.is_some())
+        .await?;
+    let session = run.check.session_of(&"c-1".into()).cloned();
+    run.restart().await?;
+    run.subject.fake().set_knobs(ignores_cancel());
+    let refused = run.prompt_in("c-1", "hello", session.as_deref()).await?;
+    let ended = run.drain(Duration::from_millis(60)).await;
+    assert!(ended, "the driver goes on with the agent");
+    let told = Err(Refusal::new(Reason::Failed));
+    assert_eq!(refused, told, "the message is not kept");
+    answers_once_started_again(run).await
+}
 
 fn recording(folder: &str, name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -292,10 +376,6 @@ async fn the_file_faults_are_caught() {
 // and the first answered again is refused (S1).
 #[tokio::test]
 async fn two_requests_for_one_tool_call_take_one_answer_each() {
-    use marmot_agent_conformance::Run;
-    use marmot_agent_conformance::fake::Heard;
-    use marmot_agent_conformance::run::{turn_ended, waiting};
-
     for flavor in [
         Flavor::OpenCode,
         Flavor::Goose,
@@ -355,10 +435,6 @@ async fn two_requests_for_one_tool_call_take_one_answer_each() {
 // must end.
 #[tokio::test]
 async fn a_request_the_driver_cannot_show_is_answered() {
-    use marmot_agent_conformance::Run;
-    use marmot_agent_conformance::run::turn_ended;
-    use marmot_agent_events::Body;
-
     for flavor in [
         Flavor::OpenCode,
         Flavor::Goose,

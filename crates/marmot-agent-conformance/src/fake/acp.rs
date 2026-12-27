@@ -7,7 +7,8 @@
 //!   turn with `_session/steering`.
 //! - **Goose** offers only `session/load`, which replays the session, numbers its sessions by day
 //!   and a counter, says in `_meta.goose.activeRunId` when it runs something, and carries on by
-//!   itself, after a load, with a turn a crash cut off, until it is cancelled.
+//!   itself, after a load, with a turn a crash cut off, until it is cancelled. Cut off again, that
+//!   run comes back at the next load.
 //! - **Cursor** offers only `session/load`, gives no name or version, and asks the client to take
 //!   its to-do list (`cursor/update_todos`) naming only the tool call.
 //!
@@ -633,7 +634,7 @@ impl Protocol for Acp {
     fn ended(&mut self) {
         let mut store = self.store.lock().unwrap();
         for (session, turn) in &self.sessions {
-            if turn.is_some() {
+            if turn.is_some() || self.own_runs.contains(session) {
                 store.cut.insert(session.clone());
             }
         }
