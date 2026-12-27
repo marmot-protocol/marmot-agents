@@ -34,6 +34,7 @@ use crate::activity::{self, ACTIVITY, FullActivity, Level};
 use crate::answers::{ANSWERS, Answers};
 use crate::carrier::{self, Asked, Item, SETTLES_MAX, Thread, Unreadable};
 use crate::chat_folder::{FOLDER, FolderRule, LABEL};
+use crate::chats::{Chats, Named, Progress};
 use crate::files::MAX_INBOUND_FILES_PER_MESSAGE;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::{
@@ -281,16 +282,12 @@ fn salt() -> String {
 /// What the core keeps across a restart.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
-    /// The core's id for each group it has seen (D-036).
-    chats: BTreeMap<GroupKey, String>,
+    /// What the core knows of each chat. What a running core finds out of one
+    /// ([`crate::chats::Progress`]) is there too, and is no part of what is kept.
+    #[serde(flatten)]
+    chats: Chats,
     /// The core's id for each person it has seen (D-036).
     people: BTreeMap<PubKey, String>,
-    /// Each chat's session, by the core's chat id (D-065).
-    sessions: BTreeMap<String, SessionId>,
-    /// The folder each chat chose for its sessions, resolved, by the core's chat id (D-101). A
-    /// chat that chose none works in the driver's own folder.
-    #[serde(default)]
-    folders: BTreeMap<String, PathBuf>,
     /// Every item sent and not yet forgotten, by the core's name for it.
     items: BTreeMap<String, Record>,
     /// The order finished items were finished in, oldest first, so the oldest are forgotten.
@@ -322,28 +319,6 @@ pub struct Saved {
     /// again.
     #[serde(default)]
     kind_1201: bool,
-    /// Each chat's session item now, by the core's chat id: the last one that showed a session
-    /// that has not ended, or else the core's own, sent when the agent joined (D-175).
-    #[serde(default)]
-    current: BTreeMap<String, String>,
-    /// Each owner two-person chat's liveness status item key, by the core's chat id (D-197): kept
-    /// across restarts so the core edits the same status item on start, heartbeat, and clean
-    /// shutdown.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    status: BTreeMap<String, String>,
-    /// The members of each group that have sent a session item there: other agents (D-175).
-    #[serde(default)]
-    agents: BTreeMap<GroupKey, BTreeSet<PubKey>>,
-    /// Per-chat overrides for who may prompt and approve, by the core's chat id (D-200).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    chat_rights: BTreeMap<String, ChatRights>,
-    /// Which messages each group the owner chose for answers, by the core's chat id (D-204).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    chat_answers: BTreeMap<String, Answers>,
-    /// How much of the agent's activity the owner set each chat to be sent, by the core's chat
-    /// id; a chat not here is at `default` (D-206).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    activity: BTreeMap<String, Level>,
     /// Whether the owner turned the update check on or off in their two-person chat with the
     /// agent; `None` falls back to the settings file (D-210).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,6 +392,40 @@ impl Saved {
         self.kind_1201 = true;
     }
 
+    /// Moves the chat in `old` to `new`, the group that took its place (`ReInit`), with all that
+    /// names its group. Whether anything did.
+    ///
+    /// It takes the state apart by name. So a new field does not compile until it is said here
+    /// whether a move changes it.
+    fn rebind(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+        let Self {
+            chats,
+            people: _,
+            items,
+            finished: _,
+            forgotten,
+            numbers: _,
+            pending,
+            outbox,
+            next: _,
+            salt: _,
+            kind_1201: _,
+            update_check: _,
+            checked_at: _,
+            newest: _,
+        } = self;
+        let mut moved = chats.rebind(old, new);
+        let groups = (items.values_mut().map(|r| &mut r.group))
+            .chain(forgotten.iter_mut().filter_map(|f| f.group.as_mut()))
+            .chain(pending.values_mut().map(|p| &mut p.group))
+            .chain(outbox.iter_mut().map(|q| &mut q.group));
+        for group in groups.filter(|group| *group == old) {
+            group.clone_from(new);
+            moved = true;
+        }
+        moved
+    }
+
     /// Whether a core from before kind 1201 wrote this with an item, or a notice, it handed to
     /// MDK: MDK keeps that try's token bound to the event in the old shape, so tried again in the
     /// new one it is refused, though it may have gone out. Items queued and never handed to MDK
@@ -437,7 +446,7 @@ impl Saved {
 impl std::fmt::Debug for Saved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Saved")
-            .field("chats", &self.chats.len())
+            .field("chats", &self.chats.ids().count())
             .field("items", &self.items.len())
             .finish_non_exhaustive()
     }
@@ -640,7 +649,8 @@ impl Record {
 /// A value whose every change is seen: each time it is taken to be changed it is given a new
 /// state number, so the same number means it is as it was. Only taken to be changed, as by a
 /// `get_mut` that changes nothing, still counts as a change, which costs a save at most. Its fields
-/// are private to its own module, so nothing in this file changes the value past the number.
+/// are private to its own module, so nothing in this file changes the value past the number, but
+/// for what is not saved of it.
 mod tracked {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -667,6 +677,26 @@ mod tracked {
     fn next_state() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    impl Tracked<super::Saved> {
+        /// What the core has found out of `group`'s chat, to be changed. It is no part of what is
+        /// saved here, so the number stays: a save looks at the read marks themselves.
+        pub(super) fn progress_mut(&mut self, group: &super::GroupKey) -> &mut super::Progress {
+            &mut self.value.chats.entry(group).progress
+        }
+
+        /// The same of every chat, with its group.
+        pub(super) fn each_progress_mut(
+            &mut self,
+        ) -> impl Iterator<Item = (&super::GroupKey, &mut super::Progress)> {
+            (self.value.chats.iter_mut()).map(|(group, chat)| (group, &mut chat.progress))
+        }
+
+        /// Drops the entries of groups that nothing is known of any more.
+        pub(super) fn drop_empty_chats(&mut self) {
+            self.value.chats.drop_empty();
+        }
     }
 
     impl<T> std::ops::Deref for Tracked<T> {
@@ -770,19 +800,9 @@ pub struct Conversation {
     harness: String,
     rights: Rights,
     info: AgentInfo,
-    /// Who is in each group, as MDK last listed its members: what a session item there shows of
-    /// the rights (D-176). Never saved: read again at each start.
-    members: HashMap<GroupKey, Vec<PubKey>>,
     capabilities: Capabilities,
     /// Which chats, besides the owner's two-person chat, are sent the full activity (D-136).
     activity: FullActivity,
-    /// Whether each group is the owner's two-person chat with the agent, as MDK last said: read
-    /// before each send, and from each message heard. Never saved: a group not yet read is sent
-    /// only what every chat is sent (D-136).
-    owners: HashMap<GroupKey, bool>,
-    /// Whether each group is a direct chat, as MDK last said: no name and two accounts. Never
-    /// saved: a group not yet read is taken for a group (D-204).
-    direct: HashMap<GroupKey, bool>,
     /// The rule for a chat's folder, when the driver works in one a chat may move (D-101).
     folders: Option<FolderRule>,
     /// Whether the owner may override who may prompt and approve per chat from the chat (D-200).
@@ -793,9 +813,8 @@ pub struct Conversation {
     update_check: bool,
     /// What runs, which the update check looks for newer releases of (D-210).
     programs: Vec<Program>,
+    /// What is known of each chat is here too, all of it, saved or not ([`crate::chats`]).
     saved: Tracked<Saved>,
-    /// Chats the driver has taken a prompt or a new session for since it started (D-065).
-    taken: HashSet<String>,
     /// The new sessions the driver took and the core settled before they showed, by request,
     /// until each shows or the driver stops: only a running driver can still show one.
     late: HashMap<String, Late>,
@@ -826,23 +845,20 @@ impl Conversation {
         }
         saved.take_up_numbers();
         saved.slim_finished();
+        saved.chats.start_again();
         Self {
             agent,
             harness: harness.into(),
             rights,
             info: AgentInfo::default(),
-            members: HashMap::new(),
             capabilities,
             activity: FullActivity::default(),
-            owners: HashMap::new(),
-            direct: HashMap::new(),
             folders: None,
             allow_chat_rights: true,
             answers: Answers::default(),
             update_check: false,
             programs: Vec::new(),
             saved: Tracked::new(saved),
-            taken: HashSet::new(),
             late: HashMap::new(),
             messages: HashMap::new(),
             seen: HashSet::new(),
@@ -894,13 +910,14 @@ impl Conversation {
     /// the settings: one no longer allowed, or no longer there, is the chat's no more, and nor is
     /// its session there, so the chat's next prompt starts a session in the driver's own folder.
     pub fn with_folders(mut self, rule: FolderRule) -> Self {
-        let chosen = std::mem::take(&mut self.saved.folders);
-        for (chat, folder) in chosen {
+        for chat in self.saved.chats.ids_mut() {
+            let Some(folder) = &chat.folder else {
+                continue;
+            };
             let still = (folder.to_str()).and_then(|f| rule.check(f, rule.default_folder()).ok());
-            if still.as_ref() == Some(&folder) {
-                self.saved.folders.insert(chat, folder);
-            } else {
-                self.saved.sessions.remove(&chat);
+            if still.as_ref() != Some(folder) {
+                chat.folder = None;
+                chat.session = None;
             }
         }
         self.folders = Some(rule);
@@ -910,8 +927,7 @@ impl Conversation {
     /// Every group id this conversation holds state or configuration for, so the core can check
     /// whether MDK replaced any of them via `ReInit`.
     pub fn known_groups(&self) -> Vec<GroupKey> {
-        let mut groups: BTreeSet<GroupKey> = self.saved.chats.keys().cloned().collect();
-        groups.extend(self.saved.agents.keys().cloned());
+        let mut groups: BTreeSet<GroupKey> = self.saved.chats.known().cloned().collect();
         groups.extend(self.activity.listed_groups().iter().cloned());
         groups.extend(self.saved.items.values().map(|r| r.group.clone()));
         groups.extend(self.saved.forgotten.iter().filter_map(|f| f.group.clone()));
@@ -927,85 +943,21 @@ impl Conversation {
         if old == new {
             return false;
         }
-        let mut changed = false;
-        if let Some(chat_id) = self.saved.chats.remove(old) {
-            // Preserve the predecessor's opaque chat_id (and its session, folder, rights, and
-            // settings) unless `new` already has its own distinct session.
-            let replace = match self.saved.chats.get(new) {
-                None => true,
-                Some(existing) => {
-                    existing != &chat_id && !self.saved.sessions.contains_key(existing)
-                }
-            };
-            if replace {
-                self.saved.chats.insert(new.clone(), chat_id);
-            }
-            changed = true;
-        }
-        if let Some(old_agents) = self.saved.agents.remove(old) {
-            self.saved
-                .agents
-                .entry(new.clone())
-                .or_default()
-                .extend(old_agents);
-            changed = true;
-        }
-        for record in self.saved.items.values_mut() {
-            if record.group == *old {
-                record.group = new.clone();
-                changed = true;
-            }
-        }
-        for forgotten in &mut self.saved.forgotten {
-            if forgotten.group.as_ref() == Some(old) {
-                forgotten.group = Some(new.clone());
-                changed = true;
-            }
-        }
-        for pending in self.saved.pending.values_mut() {
-            if pending.group == *old {
-                pending.group = new.clone();
-                changed = true;
-            }
-        }
-        for queued in &mut self.saved.outbox {
-            if queued.group == *old {
-                queued.group = new.clone();
-                changed = true;
-            }
-        }
-        if let Some(members) = self.members.remove(old) {
-            self.members.entry(new.clone()).or_insert(members);
-            changed = true;
-        }
-        if let Some(owner) = self.owners.remove(old) {
-            self.owners.entry(new.clone()).or_insert(owner);
-            changed = true;
-        }
-        if let Some(direct) = self.direct.remove(old) {
-            self.direct.entry(new.clone()).or_insert(direct);
-            changed = true;
-        }
-        if self.activity.rebind(old, new) {
-            changed = true;
-        }
-        changed
+        let moved = self.saved.rebind(old, new);
+        self.activity.rebind(old, new) || moved
     }
 
     /// The folder a chat's sessions work in: the one it chose, or else the driver's own. `None`
     /// when the driver states no folder.
     pub fn chat_folder(&self, chat: &ChatId) -> Option<PathBuf> {
         let rule = self.folders.as_ref()?;
-        Some(
-            (self.saved.folders.get(&chat.0).cloned())
-                .unwrap_or_else(|| rule.default_folder().to_path_buf()),
-        )
+        Some((self.chosen_folder(chat)).unwrap_or_else(|| rule.default_folder().to_path_buf()))
     }
 
     /// The folder a chat chose for its sessions, if it chose one (D-101).
     pub fn chosen_folder(&self, chat: &ChatId) -> Option<PathBuf> {
         self.folders.as_ref()?;
-        self.saved.folders.get(&chat.0).cloned()
+        self.saved.chats.by_id(&chat.0)?.folder.clone()
     }
 
     /// Puts back, for the simulator, the bug that read settles only from items, never from the
@@ -1118,11 +1070,8 @@ impl Conversation {
             text: q.text,
             author: self.person(&q.author, q.author_name),
         });
-        let session = if self.taken.contains(&chat.id.0) {
-            None
-        } else {
-            self.saved.sessions.get(&chat.id.0).cloned()
-        };
+        let taken = (self.progress(&heard.chat.group)).is_some_and(|p| p.taken);
+        let session = (self.session(&chat.id.0)).filter(|_| !taken).cloned();
         let mut chat = chat;
         if let Some(folder) = self.moving_to(&chat.id.0) {
             chat.folder = Some(folder);
@@ -1167,7 +1116,7 @@ impl Conversation {
     pub fn prompted(&mut self, prompt: &Prompt, result: Result<(), Refusal>) -> Vec<Act> {
         match result {
             Ok(()) => {
-                self.taken.insert(prompt.chat.id.0.clone());
+                self.note_taken(&prompt.chat.id.0);
                 Vec::new()
             }
             Err(refusal) => {
@@ -1347,7 +1296,7 @@ impl Conversation {
         let session_of = |target: Option<&AgentEvent>| {
             target
                 .and_then(|t| t.header().session.clone())
-                .or_else(|| self.saved.sessions.get(&chat.id.0).cloned())
+                .or_else(|| self.session(&chat.id.0).cloned())
                 .ok_or(Refusal::new(Reason::NothingToDo))
         };
         Ok(match asked {
@@ -1404,7 +1353,7 @@ impl Conversation {
             Asked::NewSession => {
                 let session = match target {
                     Some(t) => t.header().session.clone(),
-                    None => self.saved.sessions.get(&chat.id.0).cloned(),
+                    None => self.session(&chat.id.0).cloned(),
                 };
                 let chat = chat.clone();
                 control(Action::NewSession { chat, session })
@@ -1416,7 +1365,7 @@ impl Conversation {
                 let folder = rule.check(value, &current)?;
                 let session = match target {
                     Some(t) => t.header().session.clone(),
-                    None => self.saved.sessions.get(&chat.id.0).cloned(),
+                    None => self.session(&chat.id.0).cloned(),
                 };
                 let chat = Chat {
                     folder: Some(folder),
@@ -1459,7 +1408,8 @@ impl Conversation {
                         pending.deadline = Some(now + EFFECT_LIMIT_SECS);
                     }
                     if pending.new_session {
-                        self.taken.insert(pending.chat.clone());
+                        let chat = pending.chat.clone();
+                        self.note_taken(&chat);
                     }
                 }
                 Vec::new()
@@ -1523,18 +1473,18 @@ impl Conversation {
         // A session that has not ended is the chat's now, as the first one is in place of the
         // core's own (D-175).
         if matches!(emitted.event.body(), Body::Session(_)) && header.state != State::Done {
-            self.saved.current.insert(chat.clone(), key.clone());
+            self.named_mut(&chat).current = Some(key.clone());
         }
         if let (Body::Session(_), Some(session)) = (emitted.event.body(), &header.session) {
             if header.state == State::Done {
                 // The session has ended, as a new session ends the one before: it is no longer
                 // the chat's to resume (D-065). One the core closed because something stopped is
                 // closed as cancelled, and stays the chat's.
-                if self.saved.sessions.get(&chat) == Some(session) {
-                    self.saved.sessions.remove(&chat);
+                if self.session(&chat) == Some(session) {
+                    self.named_mut(&chat).session = None;
                 }
             } else {
-                self.saved.sessions.insert(chat.clone(), session.clone());
+                self.named_mut(&chat).session = Some(session.clone());
             }
         }
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
@@ -1757,7 +1707,7 @@ impl Conversation {
     /// Notes, from a message or a request heard in `place`, whether it is the owner's two-person
     /// chat with the agent: a direct chat, of two accounts, that the owner writes in (D-136).
     fn note_place(&mut self, place: &Where, author: &PubKey) {
-        self.direct.insert(place.group.clone(), place.direct);
+        self.progress_mut(&place.group).direct = Some(place.direct);
         let owners = place.direct && *author == self.rights.owner;
         self.set_owners(&place.group, owners);
     }
@@ -1769,13 +1719,13 @@ impl Conversation {
     /// after a restart too: a chat that is not sent the agent's full activity now has what is
     /// queued of it held back, and every item sent without its native message.
     pub fn members_now(&mut self, group: &GroupKey, two: Option<&[PubKey]>) {
-        self.direct.insert(group.clone(), two.is_some());
+        self.progress_mut(group).direct = Some(two.is_some());
         let owners = activity::owners_chat(&self.agent, &self.rights.owner, two);
         self.set_owners(group, owners);
     }
 
     fn set_owners(&mut self, group: &GroupKey, owners: bool) {
-        self.owners.insert(group.clone(), owners);
+        self.progress_mut(group).owners = Some(owners);
         if !owners {
             // The welcome and liveness status go only to the owner's two-person chat, whatever
             // the settings send the agent's full activity to (D-192, D-197). One MDK was handed
@@ -1806,12 +1756,14 @@ impl Conversation {
     /// its chat, as MDK last said, is not the owner's two-person chat (D-192, D-197).
     fn owner_only_misplaced(&self, queued: &Queued) -> bool {
         (welcome(queued) || self.is_status_key(queued.what.key()))
-            && self.owners.get(&queued.group) != Some(&true)
+            && self.owners(&queued.group) != Some(true)
     }
 
     /// Whether `key` is one of the core's own liveness status items (D-197).
     fn is_status_key(&self, key: &str) -> bool {
-        self.saved.status.values().any(|k| k == key)
+        let item = self.saved.items.get(key);
+        let chat = item.and_then(|item| self.saved.chats.by_id(&item.chat));
+        chat.is_some_and(|chat| chat.status.as_deref() == Some(key))
     }
 
     /// Rolls back a status item's version when an unsent update is dropped before MDK takes it,
@@ -1840,14 +1792,13 @@ impl Conversation {
         match self.activity_level(group) {
             Some(level) => Some(level == Level::Full),
             None if self.activity.includes(group) => Some(true),
-            None => self.owners.get(group).copied(),
+            None => self.owners(group),
         }
     }
 
     /// The level the owner set `group`'s chat to, or `None` at `default` (D-206).
     fn activity_level(&self, group: &GroupKey) -> Option<Level> {
-        let chat = self.saved.chats.get(group)?;
-        self.saved.activity.get(chat).copied()
+        self.saved.chats.named(group)?.activity
     }
 
     /// Whether a queued send is the agent's full activity, by the type of its item: one of the
@@ -2253,7 +2204,7 @@ impl Conversation {
             return;
         }
         let chat = (self.saved.items.get(&key).map(|r| r.chat.clone()))
-            .or_else(|| self.saved.chats.get(&queued.group).cloned())
+            .or_else(|| (self.saved.chats.named(&queued.group)).map(|chat| chat.id.clone()))
             .unwrap_or_default();
         let chat = Chat {
             id: ChatId(chat),
@@ -2666,15 +2617,10 @@ impl Conversation {
 
     /// The driver's view of a chat, with the core's id for it (D-036).
     fn chat(&mut self, chat: &Where) -> Chat {
-        let id = self.chat_id(&chat.group);
-        let folder = self
-            .saved
-            .folders
-            .get(&id)
-            .filter(|_| self.folders.is_some());
+        let id = ChatId(self.chat_id(&chat.group));
         Chat {
-            folder: folder.cloned(),
-            id: ChatId(id),
+            folder: self.chosen_folder(&id),
+            id,
             group: !chat.direct,
             name: chat.name.clone(),
         }
@@ -2682,14 +2628,78 @@ impl Conversation {
 
     /// The core's id for a group's chat (D-036).
     fn chat_id(&mut self, group: &GroupKey) -> String {
-        match self.saved.chats.get(group) {
-            Some(id) => id.clone(),
+        match self.saved.chats.named(group) {
+            Some(chat) => chat.id.clone(),
             None => {
                 let id = self.make_lasting_id("c");
-                self.saved.chats.insert(group.clone(), id.clone());
+                self.saved.chats.name(group, id.clone());
                 id
             }
         }
+    }
+
+    /// What belongs to `chat`, an id the core gave a chat, to be changed: a change to save.
+    fn named_mut(&mut self, chat: &str) -> &mut Named {
+        (self.saved.chats.by_id_mut(chat)).expect("an id the core gave")
+    }
+
+    /// The session of the chat the core calls `chat` (D-065).
+    fn session(&self, chat: &str) -> Option<&SessionId> {
+        self.saved.chats.by_id(chat)?.session.as_ref()
+    }
+
+    /// What the core has found out of `group`'s chat as it runs, and still has to do there.
+    pub(crate) fn progress(&self, group: &GroupKey) -> Option<&Progress> {
+        (self.saved.chats.get(group)).map(|chat| &chat.progress)
+    }
+
+    /// The same, to be changed: no change of what [`Self::saved`] keeps.
+    pub(crate) fn progress_mut(&mut self, group: &GroupKey) -> &mut Progress {
+        self.saved.progress_mut(group)
+    }
+
+    /// The same of every chat, with its group.
+    pub(crate) fn each_progress(&self) -> impl Iterator<Item = (&GroupKey, &Progress)> {
+        (self.saved.chats.iter()).map(|(group, chat)| (group, &chat.progress))
+    }
+
+    /// The same of every chat, with its group, to be changed.
+    pub(crate) fn each_progress_mut(&mut self) -> impl Iterator<Item = (&GroupKey, &mut Progress)> {
+        self.saved.each_progress_mut()
+    }
+
+    /// Drops the entries of groups that nothing is known of any more: no change of what
+    /// [`Self::saved`] keeps.
+    pub(crate) fn drop_empty_chats(&mut self) {
+        self.saved.drop_empty_chats();
+    }
+
+    /// The groups whose progress `is` as asked for, in order.
+    pub(crate) fn groups_where(&self, is: impl Fn(&Progress) -> bool) -> Vec<GroupKey> {
+        (self.each_progress())
+            .filter(|(_, chat)| is(chat))
+            .map(|(group, _)| group.clone())
+            .collect()
+    }
+
+    /// Notes that the driver took a prompt or a new session for the chat the core calls `chat`
+    /// (D-065).
+    fn note_taken(&mut self, chat: &str) {
+        if let Some(group) = self.group_of(chat) {
+            self.progress_mut(&group).taken = true;
+        }
+    }
+
+    /// Whether `group` is the owner's two-person chat with the agent, as MDK last said; `None` if
+    /// the core has not read it yet (D-136).
+    fn owners(&self, group: &GroupKey) -> Option<bool> {
+        self.progress(group)?.owners
+    }
+
+    /// Whether `group` is a direct chat, as MDK last said; `None` if the core has not read it yet
+    /// (D-204).
+    fn direct(&self, group: &GroupKey) -> Option<bool> {
+        self.progress(group)?.direct
     }
 
     /// The driver's view of a person, with the core's id for them (D-036).
@@ -2722,20 +2732,16 @@ impl Conversation {
 
     /// The group behind the core's id for a chat.
     pub fn group_of(&self, chat: &str) -> Option<GroupKey> {
-        self.saved
-            .chats
-            .iter()
-            .find(|(_, id)| id.as_str() == chat)
-            .map(|(group, _)| group.clone())
+        self.saved.chats.group_of(chat).cloned()
     }
 
     fn chat_of_session(&self, session: Option<&SessionId>) -> Option<String> {
         let session = session?;
-        self.saved
-            .sessions
-            .iter()
-            .find(|(_, s)| *s == session)
-            .map(|(chat, _)| chat.clone())
+        (self.saved.chats.ids())
+            .filter(|chat| chat.session.as_ref() == Some(session))
+            .map(|chat| &chat.id)
+            .min()
+            .cloned()
     }
 
     /// The item whose first event is `first`: one that went out, or one whose send MDK took and
@@ -2802,10 +2808,9 @@ impl Conversation {
             let Some(folder) = started_in.filter(|_| session && self.folders.is_some()) else {
                 continue;
             };
-            match folder {
-                Some(folder) => self.saved.folders.insert(chat.to_string(), folder),
-                None => self.saved.folders.remove(chat),
-            };
+            if let Some(chat) = self.saved.chats.by_id_mut(chat) {
+                chat.folder = folder;
+            }
         }
     }
 
@@ -2893,7 +2898,7 @@ impl Conversation {
             _ => None,
         });
         let effective = self.effective_rights(group);
-        session.rights = (self.members.get(group))
+        session.rights = (self.progress(group).and_then(|p| p.members.as_ref()))
             .map(|members| effective.shown(members))
             .or(before);
         session
@@ -2921,7 +2926,7 @@ impl Conversation {
         // In every chat, the owner's two-person chat included (D-206).
         (session.settings).push(Level::setting(self.activity_level(group)));
         // For the whole agent: in the owner's two-person chat alone (D-203, D-210).
-        if self.owners.get(group) == Some(&true) {
+        if self.owners(group) == Some(true) {
             (session.settings).push(updates::setting(self.saved.update_check, self.update_check));
         }
         session.label = self.info.label.clone();
@@ -2942,15 +2947,16 @@ impl Conversation {
     /// the chat's current one is edited when what it shows has changed, as when someone who
     /// holds a right joined or left, or the settings changed since it went out, and only then.
     pub fn chat_members(&mut self, group: &GroupKey, members: Vec<PubKey>) -> Vec<Act> {
-        self.members.insert(group.clone(), members);
+        self.progress_mut(group).members = Some(members);
         let chat = self.chat_id(group);
         let Some(key) = self.current_session(&chat) else {
             return self.join(&chat);
         };
         // Kept, so a session of a state from before stays the chat's once it ends. Not written
         // again when it is there: a write is a change to save, and this runs for every chat.
-        if self.saved.current.get(&chat) != Some(&key) {
-            self.saved.current.insert(chat.clone(), key.clone());
+        let noted = (self.saved.chats.named(group)).and_then(|chat| chat.current.as_ref());
+        if noted != Some(&key) {
+            self.named_mut(&chat).current = Some(key.clone());
         }
         let record = &self.saved.items[&key];
         let base = record.held_session.as_ref().unwrap_or(&record.last);
@@ -3054,13 +3060,10 @@ impl Conversation {
                     let invalid = refusal(Reason::Invalid, "Choose default, owner, or everyone.");
                     return self.refuse_now(heard, chat, invalid);
                 };
-                let mut entry = self.saved.chat_rights.get(&id).copied().unwrap_or_default();
+                let rights = &mut self.named_mut(&id).rights;
+                let mut entry = rights.unwrap_or_default();
                 entry.set(right, who);
-                if entry.is_empty() {
-                    self.saved.chat_rights.remove(&id);
-                } else {
-                    self.saved.chat_rights.insert(id.clone(), entry);
-                }
+                *rights = (!entry.is_empty()).then_some(entry);
             }
             CoreSetting::Answers => {
                 let Some(chosen) = Answers::parse_setting(value) else {
@@ -3070,20 +3073,14 @@ impl Conversation {
                     );
                     return self.refuse_now(heard, chat, invalid);
                 };
-                match chosen {
-                    Some(answers) => self.saved.chat_answers.insert(id.clone(), answers),
-                    None => self.saved.chat_answers.remove(&id),
-                };
+                self.named_mut(&id).answers = chosen;
             }
             CoreSetting::Activity => {
                 let Some(level) = Level::parse_setting(value) else {
                     let invalid = refusal(Reason::Invalid, "Choose default, full, or limited.");
                     return self.refuse_now(heard, chat, invalid);
                 };
-                match level {
-                    Some(level) => self.saved.activity.insert(id.clone(), level),
-                    None => self.saved.activity.remove(&id),
-                };
+                self.named_mut(&id).activity = level;
                 // A chat no longer sent the full activity has what of it MDK was never handed
                 // held back now, as when someone joins the owner's two-person chat; one MDK was
                 // handed is asked after when next tried ([`Conversation::handed_otherwise`]). A
@@ -3094,7 +3091,7 @@ impl Conversation {
             }
             CoreSetting::UpdateCheck => {
                 // A setting for the whole agent, shown in the owner's two-person chat alone.
-                if self.owners.get(&heard.chat.group) != Some(&true) {
+                if self.owners(&heard.chat.group) != Some(true) {
                     let elsewhere = refusal(
                         Reason::Invalid,
                         "The update check is set in the owner's own chat with the agent.",
@@ -3122,7 +3119,7 @@ impl Conversation {
         let Some(key) = self.current_session(chat) else {
             return self.join_settling(chat, vec![request_event]);
         };
-        self.saved.current.insert(chat.to_string(), key.clone());
+        self.named_mut(chat).current = Some(key.clone());
         let record = &self.saved.items[&key];
         let base = record.held_session.as_ref().unwrap_or(&record.last);
         let Body::Session(was) = base.body() else {
@@ -3169,7 +3166,7 @@ impl Conversation {
         });
         let event = AgentEvent::new(header, body, None).expect("a session item repeats no secret");
         let key = format!("{chat}/{}", event.header().item.as_str());
-        self.saved.current.insert(chat.to_string(), key.clone());
+        self.named_mut(chat).current = Some(key.clone());
         let acts = self.emitted(Emitted {
             event,
             chat: Some(ChatId(chat.to_string())),
@@ -3211,10 +3208,8 @@ impl Conversation {
 
     /// Whether `group` already has a persisted liveness status item (D-197).
     pub fn has_status(&self, group: &GroupKey) -> bool {
-        self.saved
-            .chats
-            .get(group)
-            .and_then(|chat| self.saved.status.get(chat))
+        (self.saved.chats.named(group))
+            .and_then(|chat| chat.status.as_ref())
             .is_some_and(|key| self.saved.items.contains_key(key))
     }
 
@@ -3271,8 +3266,8 @@ impl Conversation {
     /// Whether `group`'s status item shows other updates than there are now: one to edit (D-210).
     /// No item, none to edit: the first version shows them.
     pub fn status_out_of_date(&self, group: &GroupKey) -> bool {
-        let shown = (self.saved.chats.get(group))
-            .and_then(|chat| self.saved.status.get(chat))
+        let shown = (self.saved.chats.named(group))
+            .and_then(|chat| chat.status.as_ref())
             .and_then(|key| self.saved.items.get(key));
         let Some(record) = shown else {
             return false;
@@ -3305,17 +3300,14 @@ impl Conversation {
     ) -> Vec<Act> {
         // Deliberate second layer behind the caller's check: liveness never leaves the owner's
         // two-person chat.
-        if self.owners.get(group) != Some(&true) {
+        if self.owners(group) != Some(true) {
             return Vec::new();
         }
         let chat = self.chat_id(group);
         let updates = self.updates();
-        let existing = self
-            .saved
-            .status
-            .get(&chat)
-            .filter(|k| self.saved.items.contains_key(*k))
-            .cloned();
+        let existing = (self.saved.chats.named(group))
+            .and_then(|chat| chat.status.clone())
+            .filter(|k| self.saved.items.contains_key(k));
         let (key, item_id) = match existing {
             Some(key) => {
                 if coalesce && self.saved.outbox.iter().any(|q| q.what.key() == key) {
@@ -3386,22 +3378,22 @@ impl Conversation {
                 thread: None,
             }),
         };
-        self.saved.status.insert(chat, key);
+        self.named_mut(&chat).status = Some(key);
         vec![self.queue_as(group, what, None, true)]
     }
 
     /// The chat's session item now: the one the core noted, or, in a state from before it noted
     /// one, the item of the chat's session.
     fn current_session(&self, chat: &str) -> Option<String> {
-        (self.saved.current.get(chat))
-            .filter(|key| self.saved.items.contains_key(*key))
-            .cloned()
+        (self.saved.chats.by_id(chat))
+            .and_then(|chat| chat.current.clone())
+            .filter(|key| self.saved.items.contains_key(key))
             .or_else(|| self.session_item(chat))
     }
 
     /// The item of the chat's session, while it has one to resume.
     fn session_item(&self, chat: &str) -> Option<String> {
-        let session = self.saved.sessions.get(chat)?;
+        let session = self.session(chat)?;
         (self.saved.items.iter())
             .find(|(_, r)| {
                 r.chat == chat
@@ -3415,13 +3407,13 @@ impl Conversation {
     /// is never one (D-175).
     pub fn agent_seen(&mut self, group: &GroupKey, member: &PubKey) {
         if *member != self.agent && *member != self.rights.owner {
-            (self.saved.agents.entry(group.clone()).or_default()).insert(member.clone());
+            (self.saved.chats.entry(group).agents).insert(member.clone());
         }
     }
 
     /// Whether `person` is another agent in `group`: one that sent a session item there (D-175).
     fn is_agent(&self, group: &GroupKey, person: &PubKey) -> bool {
-        (self.saved.agents.get(group)).is_some_and(|agents| agents.contains(person))
+        (self.saved.chats.get(group)).is_some_and(|chat| chat.agents.contains(person))
     }
 
     /// Effective rights for `group`, applying any saved per-chat override when enabled (D-200).
@@ -3429,12 +3421,7 @@ impl Conversation {
         if !self.allow_chat_rights {
             return std::borrow::Cow::Borrowed(&self.rights);
         }
-        let chat = self
-            .saved
-            .chats
-            .get(group)
-            .and_then(|id| self.saved.chat_rights.get(id));
-        match chat {
+        match (self.saved.chats.named(group)).and_then(|chat| chat.rights.as_ref()) {
             Some(over) if !over.is_empty() => {
                 std::borrow::Cow::Owned(self.rights.with_chat(Some(over)))
             }
@@ -3450,41 +3437,37 @@ impl Conversation {
 
     /// The owner's choice of which messages the agent answers in `group`, if any (D-204).
     fn chosen_answers(&self, group: &GroupKey) -> Option<Answers> {
-        let chat = self.saved.chats.get(group)?;
-        self.saved.chat_answers.get(chat).copied()
+        self.saved.chats.named(group)?.answers
     }
 
     /// Whether `group`'s session item shows the `answers` setting: not in a chat MDK marks
     /// direct, where every message is the agent's anyway (D-075, D-204). A named group of two is
     /// a group.
     fn shows_answers(&self, group: &GroupKey) -> bool {
-        self.direct.get(group) != Some(&true)
+        self.direct(group) != Some(true)
     }
 
     /// Saved per-chat overrides for `group`, or empty defaults when none are set.
     fn chat_rights_for(&self, group: &GroupKey) -> ChatRights {
-        self.saved
-            .chats
-            .get(group)
-            .and_then(|id| self.saved.chat_rights.get(id))
-            .copied()
+        (self.saved.chats.named(group))
+            .and_then(|chat| chat.rights)
             .unwrap_or_default()
     }
 
     /// Whether `group` is known to be the owner's two-person direct chat with this agent.
     /// A named group of two (`direct == Some(false)`) is a group, not the owner's direct chat.
     fn is_owners_direct(&self, group: &GroupKey) -> bool {
-        if self.direct.get(group) == Some(&false) {
+        if self.direct(group) == Some(false) {
             return false;
         }
-        if let Some(members) = self.members.get(group) {
+        if let Some(members) = self.progress(group).and_then(|p| p.members.as_ref()) {
             return activity::owners_chat(
                 &self.agent,
                 &self.rights.owner,
                 Some(members.as_slice()),
             );
         }
-        self.owners.get(group).copied().unwrap_or(false)
+        self.owners(group).unwrap_or(false)
     }
 
     /// Whether `person` holds `right` in `group`. Another agent holds one only when the owner
@@ -3549,12 +3532,18 @@ impl Conversation {
         let Some(record) = self.saved.items.get(key) else {
             return true;
         };
+        if record.open() || queued.contains(key) {
+            return false;
+        }
+        let Some(chat) = self.saved.chats.by_id(&record.chat) else {
+            return true;
+        };
         let session = matches!(record.last.body(), Body::Session(_))
             && record.last.header().session.is_some()
-            && self.saved.sessions.get(&record.chat) == record.last.header().session.as_ref();
-        let current = self.saved.current.get(&record.chat).map(String::as_str) == Some(key);
-        let status = self.saved.status.get(&record.chat).map(String::as_str) == Some(key);
-        !record.open() && !session && !current && !status && !queued.contains(key)
+            && chat.session == record.last.header().session;
+        let current = chat.current.as_deref() == Some(key);
+        let status = chat.status.as_deref() == Some(key);
+        !session && !current && !status
     }
 
     /// Closes every open item as interrupted.
@@ -3641,7 +3630,7 @@ impl Conversation {
             .max(1);
         let header = Header {
             harness: self.harness.clone(),
-            session: self.saved.sessions.get(&chat.id.0).cloned(),
+            session: self.session(&chat.id.0).cloned(),
             turn: None,
             subagent: None,
             item: ItemId(self.make_id("core")),

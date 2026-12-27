@@ -2,6 +2,7 @@
 //!
 //! - [`conversation`]: what the core does with each message, answer, control and agent event,
 //!   with no connection to anything, so every rule can be tested alone.
+//! - `chats`: what the core knows of each chat, and how a chat moves to another group.
 //! - [`rights`]: who may prompt and who may approve.
 //! - [`answers`]: which messages in a group the agent answers (D-204).
 //! - [`activity`]: which chats are sent the agent's full activity (D-136).
@@ -23,6 +24,7 @@ pub mod activity;
 pub mod answers;
 pub mod carrier;
 pub mod chat_folder;
+mod chats;
 pub mod config;
 pub mod conversation;
 pub mod files;
