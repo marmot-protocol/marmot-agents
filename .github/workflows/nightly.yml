@@ -114,13 +114,13 @@ jobs:
 
       - uses: ./.github/actions/rust
         with:
-          # CI's simulator cache, read only: the same release build.
-          cache: rust-simulator
+          # CI's simulator cache, read only: the same build.
+          cache: rust-simulator-checked
 
       - uses: ./.github/actions/nextest
 
       - name: Build the simulator's tests
-        run: cargo nextest run --locked --release -p marmot-agent-sim --all-features --test seeds --no-run
+        run: cargo nextest run --locked --cargo-profile simulator -p marmot-agent-sim --all-features --test seeds --no-run
 
       - name: The gate's families on a seed no run has used
         # The run's id is new each night and is the seed: a failure's capsule names it, and
@@ -129,7 +129,7 @@ jobs:
           MARMOT_AGENT_SIM_SEED: ${{ github.run_id }}
         run: |
           echo "Seed ${MARMOT_AGENT_SIM_SEED}, ${MARMOT_AGENT_SIM_RUNS} runs of each family." | tee -a "${GITHUB_STEP_SUMMARY}"
-          timeout --kill-after=30s 75m cargo nextest run --locked --release -p marmot-agent-sim --all-features --test seeds --profile ci
+          timeout --kill-after=30s 75m cargo nextest run --locked --cargo-profile simulator -p marmot-agent-sim --all-features --test seeds --profile ci
 
       - name: Upload JUnit test results
         if: failure()

@@ -307,11 +307,13 @@ CI runs the workspace's tests in two jobs side by side, the core's package (`-p 
 (`--workspace --exclude marmot-agent --exclude marmot-agent-sim`), which together are the command above.
 
 The workspace's tests include the simulator's at a small count of runs. CI's Rust jobs leave them out and run
-them in a job of its own, in release: at the normal count on a pull request, and at 200 in hourly `canary`. For a
+them in a job of its own: at the normal count on a pull request, and at 200 in hourly `canary`. That job builds with
+the profile `simulator` (`Cargo.toml`), which is release with the debug checks of our own crates. One of them stops
+the core when its state changed and a save would miss it, so plain `--release` does not build the simulator. For a
 change to the core's run loop, conversation or Marmot side, run that too:
 
 ```sh
-MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --release -p marmot-agent-sim --all-features
+MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --profile simulator -p marmot-agent-sim --all-features
 ```
 
 Hourly `canary` also runs the move-over tests that need Docker and nothing else, no key and no sign-in: stand-ins

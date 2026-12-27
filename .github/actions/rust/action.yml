@@ -74,7 +74,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        for profile in target/debug target/release; do
+        for profile in target/debug target/simulator; do
           [ -d "${profile}" ] || continue
           for crate in crates/*/; do
             name="$(basename "${crate}")"

@@ -142,9 +142,9 @@ JOB_SPECS: dict[str, JobSpec] = {
     ),
     "Simulator": JobSpec(
         command=(
-            "cargo test --locked --release -p marmot-agent-sim --all-features --no-run && "
+            "cargo test --locked --profile simulator -p marmot-agent-sim --all-features --no-run && "
             "MARMOT_AGENT_SIM_RUNS=200 timeout --kill-after=30s 4m "
-            "cargo test --locked --release -p marmot-agent-sim --all-features"
+            "cargo test --locked --profile simulator -p marmot-agent-sim --all-features"
         ),
         required_bins=("cargo",),
     ),
