@@ -26,7 +26,7 @@ use base64::Engine as _;
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
     Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile,
-    Sessions, Unknown, Unstarted,
+    Sessions, Unknown, Unstarted, mended,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
@@ -324,7 +324,7 @@ impl Acp {
             let Ok(read) = read else {
                 return Err(Unstarted::Silent);
             };
-            let Some(line) = read? else {
+            let Some(line) = read?.map(mended) else {
                 return Err(Unstarted::Ended(None));
             };
             let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
@@ -545,7 +545,7 @@ impl Acp {
                 true
             }
             Read::Line(Ok(Some(line))) => {
-                self.route(&line).await;
+                self.route(&mended(line)).await;
                 true
             }
             Read::Line(Ok(None) | Err(_)) => {

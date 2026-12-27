@@ -107,6 +107,12 @@ macro_rules! conformance {
 marmot_agent_conformance::with_scenarios!(conformance!(subject()));
 
 #[tokio::test]
+async fn half_a_character() {
+    let found = scenarios::half_a_character(subject()).await;
+    found.unwrap_or_else(|v| panic!("{v}"));
+}
+
+#[tokio::test]
 async fn dies_at_every_step() {
     let found = scenarios::dies_at_every_step(subject).await;
     found.unwrap_or_else(|v| panic!("{v}"));

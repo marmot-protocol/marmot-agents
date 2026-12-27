@@ -39,7 +39,7 @@ the same words in every harness: `#ask` (an approval; Pi, which has none, asks a
 `#sleep` (runs until interrupted), `#die` (starts a command, then dies), `#file` (calls the driver's own tool to
 send a file, D-090, with a relative path that carries the prompt's mark, and goes on once told how it went),
 `#context` (reports how full the context window is, where the harness can, then answers in words); anything else is
-answered in words.
+answered in words. With `#half` beside them, what the fake says holds half of an emoji, written as JavaScript writes it.
 
 ## The properties
 
@@ -86,6 +86,7 @@ Every driver runs these, but where the table under "What was run" says otherwise
 | `inbound_attachments` | A prompt with an image, a PDF or both attached, as the driver's `files_in` allows (D-197): what it does not take is refused as not supported, and what it takes reaches the harness with the prompt |
 | `settings` | A setting changed, settled once |
 | `context` | No context fill on the session item while the harness reports none; after `#context`, the session item carries `{used, size}`, where the subject says the driver reports it (`Subject::reports_context`, D-198) |
+| `half_a_character` | The harness's request and its words hold half of an emoji (`#ask #half`), as when it cuts a text there. No text in Rust can hold one, so they arrive, and the request can be answered, only when the driver, or a connector before it sends, puts something in its place. Codex does not run it: it is written in Rust, and cannot write one |
 | `dies_at_every_step` | The harness dies on its n-th frame after start, in a turn that asks for approval, for every n the turn reaches: a run with nothing failing counts them first, and each run must see the harness die before what it left is checked |
 | `replay` | A recording played back through the driver, every approval allowed (the one-time choice, as recorded); every recorded message must be played, and the driver's answer to the harness's own request must be the recorded one, to the same request with the same decision, or nothing more is played. Answered the other way, a recording stops (`a_replay_stops_on_another_answer`, through `replay_refused`): the prompt must be taken and the approval asked, the answer taken and turned away by the replay, and nothing more played, so a run that failed earlier does not pass |
 
@@ -149,10 +150,10 @@ nothing.
 | Driver | Scenarios | Recordings | Deliberate faults caught |
 | --- | --- | --- | --- |
 | Codex | all, `dies_at_every_step` (6) | `simple`, `approval_allowed`, `command` | all 21 that one harness for every chat can show |
-| ACP, OpenCode-shaped | all, `dies_at_every_step` (3) | `simple`, `approval_allowed` | `PromptTwice` and the five for files |
+| ACP, OpenCode-shaped | all, `half_a_character`, `dies_at_every_step` (3) | `simple`, `approval_allowed` | `PromptTwice` and the five for files |
 | ACP, Goose-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `dies_mid_turn`, `restart`, `new_session`, `new_session_unnamed`, `folder`, `send_file`, `dies_at_every_step` (3) | `simple`, `approval_allowed` | the five for files |
 | ACP, Cursor-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `restart`, `send_file`, `dies_at_every_step` (4) | `simple`, `approval_allowed` | the five for files |
-| Pi | all, `dies_at_every_step` (6) | `gate_allowed`, `command` | 13: those that turn on a harness for each chat, `TakeUnhanded`, `SwallowPrompt` and the five for files |
+| Pi | all, `half_a_character`, `dies_at_every_step` (6) | `gate_allowed`, `command` | 13: those that turn on a harness for each chat, `TakeUnhanded`, `SwallowPrompt` and the five for files |
 
 The faults (`src/faults.rs`), each caught as the property it breaks, by the scenario named. Where more than one check
 names the property, the test also requires the words of the check meant for the fault (`Fault::detail`):
@@ -292,7 +293,7 @@ key and no network.
 | Hermes's entry | `python/tests/conformance_harness.py` | The plugin's own `MarmotAdapter` and its reconnecting socket client, with Hermes's `gateway` modules stood in for and what Hermes does played by a script |
 | Claude Code's entry | `packages/claude-code/test/conformance-harness.ts` | The driver's own `run`, with a scripted `query` in place of the SDK's: `init` at each turn, `canUseTool` for an approval, AskUserQuestion for a question, `interrupt()` |
 | OpenClaw's entry | `packages/openclaw/test/conformance-harness.ts`, `test/conformance-sdk.ts` | The plugin as OpenClaw loads it, its account started by `startAccount`, with a scripted channel runtime and plugin SDK: runs, an exec approval through the plugin's approval adapter, `ask_user`, `/stop` |
-| Socket scenarios | `src/socket.rs` | `half_a_character`, `reconnect` and `dropped_after_delivery`, below |
+| Socket scenarios | `src/socket.rs` | `reconnect` and `dropped_after_delivery`, below |
 
 **What the harness reports.** JSON lines on the connector process's standard output, which no connector uses for
 anything else (their logs go to standard error): `{"heard": {...}}` in the `Heard` shapes, and `{"frame": <kind>}`
@@ -332,7 +333,6 @@ OpenClaw.
 
 | Scenario | What happens |
 | --- | --- |
-| `half_a_character` | The harness's words hold half of an emoji (`#half`), as when it cuts a text there. The core cannot read such words, and drops the event, so they arrive only when the connector puts something in its place |
 | `reconnect` | A turn, then an approval waits in another chat, and the connection drops: nothing of the first connection is settled on the next (S1) or shown there again (S13), an answer to the approval asked before is refused (S11), and the first chat's next prompt is answered |
 | `dropped_after_delivery` | The connection drops once the harness has a prompt and the connector has responded, its response held back by the relay; a drop that does not happen there, or finds anything else in flight, fails the scenario (L3). The prompt is taken exactly when an event the core read before the drop showed it (S1, D-147). The connector connects again, and the chat's next prompt is answered, with the first heard once (S4). Then the same for an answer to an approval: whatever the core was told, it reached the harness once (S11), and nothing the old connection was handed is settled on the next (S1) |
 

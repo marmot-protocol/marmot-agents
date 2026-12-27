@@ -24,10 +24,12 @@
 //! This crate needs no async runtime. A driver chooses its own.
 
 mod capabilities;
+mod line;
 mod log;
 mod request;
 
 pub use capabilities::{ApprovalCommand, Capabilities, FilesIn, MidTurn, Position, Sessions};
+pub use line::mended;
 pub use log::{EXIT_WAIT, Exit, Note, STOP_HEARD, Unknown, Unstarted};
 use marmot_agent_events::AgentEvent;
 pub use request::{

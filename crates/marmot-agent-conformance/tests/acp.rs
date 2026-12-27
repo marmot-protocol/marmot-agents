@@ -197,6 +197,13 @@ conformance!(Antigravity:
     ]
 );
 
+// The driver takes in every agent's lines the same way, so one flavour is enough.
+#[tokio::test]
+async fn half_a_character() {
+    let found = scenarios::half_a_character(subject(Flavor::OpenCode)).await;
+    found.unwrap_or_else(|v| panic!("{v}"));
+}
+
 /// An agent that hears no `session/cancel`, and so ends nothing it is told to cancel.
 fn ignores_cancel() -> Knobs {
     Knobs {

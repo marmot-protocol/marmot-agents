@@ -730,6 +730,27 @@ async fn an_agent_that_does_not_start_says_why() {
     assert_eq!(refused, Some(Unstarted::Refused(Some(-32000))));
 }
 
+/// The first line an agent writes can hold half of an emoji as well as any other, and the agent starts.
+#[tokio::test]
+async fn a_greeting_with_half_of_an_emoji_is_read() {
+    let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(stand_side);
+    let mut stand = Stand {
+        lines: BufReader::new(read).lines(),
+        out: write,
+    };
+    let (driver_read, driver_write) = tokio::io::split(driver_side);
+    let greets = async {
+        let id = stand.next().await["id"].clone();
+        let result = r#"{"protocolVersion":1,"agentInfo":{"name":"\ud83d","version":"1.0.0"}}"#;
+        let greeting = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+        stand.send_text(&greeting).await;
+    };
+    let connects = Acp::connect(driver_read, driver_write, "/work/demo", "standin");
+    let (acp, ()) = tokio::join!(connects, greets);
+    assert_eq!(acp.err(), None);
+}
+
 /// Every kind of message the driver does not know is noted for the log once, whichever chats it
 /// comes in, and one that names no chat too (D-228).
 #[tokio::test]
