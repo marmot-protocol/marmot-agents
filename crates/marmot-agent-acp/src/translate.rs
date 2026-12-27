@@ -3,8 +3,8 @@
 //! The translator reads every message on the connection, in both directions, in the order they
 //! went. It needs the client's side too: a turn is the client's `session/prompt`, and the client's
 //! reply to a permission request is how it knows the answer. It does no input or output of its own,
-//! so it is tested by replaying recordings (`fixtures/recordings/acp`), and must produce the events
-//! the prototype produces for each (`expected/` beside them).
+//! so it is tested by replaying recordings (`fixtures/recordings/acp`), each of which must give its
+//! expected events (`expected/` beside them).
 //!
 //! What only ACP brings:
 //!
@@ -1985,8 +1985,7 @@ fn tool_title(kind: ToolKind, state: State) -> String {
 }
 
 /// A file an ACP agent changed, as a unified diff of one hunk with no context: the lines between
-/// the longest common start and end of the old text and the new. ACP sends the whole old and new
-/// text; this gives the same diff in the prototype and here.
+/// the longest common start and end of the old text and the new. ACP sends the whole of both.
 fn changed_lines(old: Option<&str>, new: &str) -> String {
     let a: Vec<&str> = old.map_or_else(Vec::new, |o| o.split('\n').collect());
     let b: Vec<&str> = new.split('\n').collect();
@@ -2027,7 +2026,7 @@ fn native(kind: &str, payload: &str) -> Native {
     }
 }
 
-/// A value the agent left out, written as the prototype writes it.
+/// A value as a part of an id or of a text, `None` when the agent left it out.
 fn show(value: Option<&str>) -> String {
     value.unwrap_or("None").to_string()
 }

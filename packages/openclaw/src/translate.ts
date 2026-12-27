@@ -2,18 +2,16 @@
  * The translation half of the OpenClaw plugin: what OpenClaw hands a channel plugin, turned into Marmot
  * agent events, as the core reads them over the socket (D-034).
  *
- * It is a port of the `OpenClaw` translator in `tools/prototype/translate.py`, and is tested by replaying
- * the recordings in `fixtures/recordings/openclaw` against the events that prototype writes for them
- * (`fixtures/recordings/openclaw/expected`), as D-074 says. Where the two disagree, the recording and
- * the event model (`docs/design/event-model.md`) decide which is wrong. It does no I/O: the plugin writes
- * down each call in both directions as a {@link Line}, exactly as the recorder in `tools/record/openclaw`
- * does, and sends the events it gets back.
+ * It is tested by replaying the recordings in `fixtures/recordings/openclaw`, each of which must give its
+ * expected events (`fixtures/recordings/openclaw/expected`, D-074), by the rules of the event model
+ * (`docs/design/event-model.md`). It does no I/O: the plugin writes down each call in both directions as a
+ * {@link Line}, exactly as the recorder in `tools/record/openclaw` does, and sends the events it gets back.
  *
  * OpenClaw hands a plugin structured callbacks about tools, and two formatted copies of the same
  * activity. Tool items are built from the structured callbacks. The copies are not sent, except where a
  * copy holds something the callbacks lack: a question, and the result of a tool that is not a command.
- * Where a recording does not say which run a call belongs to, the rules go by order, as the prototype's
- * comments say.
+ * Where a recording does not say which run a call belongs to, the rules go by order, as the comments
+ * beside them say.
  */
 
 /** What an agent item is. */
@@ -90,8 +88,7 @@ interface Kept {
   native: Native | null;
 }
 
-// The prototype is Python, and these keep its reading of a message: a missing field and null are both
-// nothing, and an empty string, list or object counts as false.
+// How a field of a message is read: the harness can leave any out, or hold any kind of value in it (D-243).
 
 function isObject(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -105,21 +102,7 @@ function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-function truthy(value: unknown): boolean {
-  if (Array.isArray(value)) return value.length > 0;
-  if (isObject(value)) return Object.keys(value).length > 0;
-  return Boolean(value);
-}
-
-/** The first value that counts as true, or else the last. */
-function or(...values: unknown[]): unknown {
-  for (const value of values.slice(0, -1)) {
-    if (truthy(value)) return value;
-  }
-  return values.at(-1);
-}
-
-/** A value inside a made-up id or a word, as the prototype writes it. */
+/** A value as a part of an id or of a text, `None` when there is none. */
 function word(value: unknown): string {
   return value === null || value === undefined ? "None" : String(value);
 }
@@ -137,20 +120,9 @@ export function chatOf(target: unknown): string {
   return plain(target).trim().replace(/^(marmot:)?((channel|group):)?/i, "");
 }
 
-/** Python's `str.split()`: on runs of white space, with none at either end. */
+/** The words of a text, with the white space around them left out. */
 function words(text: string): string[] {
-  const t = text.trim();
-  return t === "" ? [] : t.split(/\s+/);
-}
-
-/** The same JSON text for the same value, whatever order its keys were set in. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (isObject(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(value ?? null);
+  return text.split(/\s+/).filter(Boolean);
 }
 
 const LEFT_OUT_WHEN_FALSE = new Set(["secret", "approve"]);
@@ -178,7 +150,7 @@ function crateShape(value: unknown, key?: string): unknown {
 
 /** A slash command: always a name and a hint, the hint empty when it takes nothing (D-045). */
 function command(name: unknown, description: unknown = null, hint: unknown = null): Json {
-  return { name: asText(name), description: asText(description), hint: truthy(hint) ? asText(hint) : "" };
+  return { name: asText(name), description: asText(description), hint: asText(hint || "") };
 }
 
 const VERBS = new Map<unknown, [string, string]>([
@@ -286,7 +258,7 @@ const GOES_ON = new Set<unknown>(["compaction", "shutdown", "restart"]);
  */
 export function endsSession(event: unknown): boolean {
   const { reason, sessionKey, nextSessionKey } = object(event);
-  return !GOES_ON.has(reason) && (!truthy(nextSessionKey) || nextSessionKey === sessionKey);
+  return !GOES_ON.has(reason) && (!nextSessionKey || nextSessionKey === sessionKey);
 }
 
 const HOOKS_NOT_SENT = new Map<unknown, string>([
@@ -502,7 +474,7 @@ export class Translator {
     return events;
   }
 
-  /** An id made up from the count of events, as the prototype makes it. */
+  /** An id made up from the count of events. */
   private next(kind: string): string {
     return `${kind}:${this.ids}${this.seq + 1}`;
   }
@@ -544,7 +516,7 @@ export class Translator {
   }
 
   /** A turn ended. Anything still running in it will never report again, so close it. */
-  private closeOpenItems(_reason: string): void {
+  private closeOpenItems(): void {
     for (const [item, e] of [...this.open]) {
       if (e.type === "turn" || e.type === "task" || e.type === "session") continue;
       this.emit(item, e.type, "cancelled", e.title, e.text, e.body, BY_DRIVER, null, [e.session, e.turn]);
@@ -555,7 +527,7 @@ export class Translator {
   private sessionItem(sid: string, settings: Json[], nativeKind: string, native: unknown): void {
     const item = `session:${sid}`;
     const body: Json = { harness_version: this.version, settings, actions: [], commands: this.commandList };
-    const key = canonical(body);
+    const key = JSON.stringify(body);
     if (this.sessions.get(item) === key) return;
     this.sessions.set(item, key);
     const text = settings
@@ -640,9 +612,9 @@ export class Translator {
 
   // -- what the plugin sends, and what its own calls return
 
-  /** Which control a typed command is: counted, as the prototype counts it, and not sent. */
+  /** What a person typed: kept for the run it starts, and counted, by what it is, as not sent. */
   private inbound(m: Json): void {
-    const text = plain(or(m["text"], "")).trim();
+    const text = plain(m["text"] || "").trim();
     this.inboundText.set(m["message_id"] ?? null, text);
     if (text.split(" ")[0] === "/approve") return this.skip("client: answer to an approval, as a slash command");
     this.skip(
@@ -677,14 +649,14 @@ export class Translator {
   }
 
   private callIn(method: string, m: Json): void {
-    const result = object(or(m["result"], {}));
+    const result = object(m["result"]);
     if (method === "routing.resolveAgentRoute") {
       const key = result["sessionKey"];
       this.routeKey = typeof key === "string" ? key : null;
       this.routeSession = this.name(this.routeKey);
       if (this.turn === null) this.session = this.routeSession;
     } else if (method === "inbound.run") {
-      const dropped = truthy(object(or(result["dispatchResult"], {}))["beforeAgentRunBlocked"]);
+      const dropped = object(result["dispatchResult"])["beforeAgentRunBlocked"];
       const ran = this.ran();
       if (ran !== null && (dropped || this.lineRun !== null)) {
         // No reply will answer a command whose run is over, such as one from someone who may not use commands. A replay
@@ -700,7 +672,7 @@ export class Translator {
       if (this.turnRun !== null && this.turnRun === this.lineRun && !this.following) {
         // OpenClaw reports no outcome for a run that was cancelled, such as in its own app, or that failed as a whole.
         const stop = this.commands.find(({ text }) => words(text)[0] === "/stop");
-        if (stop === undefined) return this.closeTurn("cancelled", "result of inbound.run", or(m["error"], m["result"]));
+        if (stop === undefined) return this.closeTurn("cancelled", "result of inbound.run", m["error"] || m["result"]);
         // To a `/stop` it replies next, and that ends the turn, or else the end of that command's own run.
         this.turnRun = stop.run;
       }
@@ -718,7 +690,7 @@ export class Translator {
           "error",
           "failed",
           "OpenClaw refused an answer",
-          or(err["message"], ""),
+          err["message"] || "",
           { request: method },
           `error result of ${method}`,
           m["error"],
@@ -726,7 +698,7 @@ export class Translator {
         return;
       }
       const approval = object(result["approval"]);
-      if (!truthy(result["applied"])) return this.noRule(`${method} result that was not applied`);
+      if (!result["applied"]) return this.noRule(`${method} result that was not applied`);
       return this.approvalResolved(approval["id"], `result of ${method}`, result, approval["decision"]);
     } else if (method === "questionGatewayRuntime.resolveOption") {
       return this.questionAnswered(method, result);
@@ -846,7 +818,7 @@ export class Translator {
         const x = object(c);
         const args = list(x["args"]);
         const arg = object(args.length > 0 ? args[0] : {});
-        const choices = or(arg["resolvedChoices"], arg["choices"]);
+        const choices = list(arg["resolvedChoices"]).length > 0 ? arg["resolvedChoices"] : arg["choices"];
         if (Array.isArray(choices) && args.length === 1) {
           this.options.set(
             x["key"] ?? null,
@@ -856,20 +828,20 @@ export class Translator {
       }
     } else if (method.endsWith(".buildModelsProviderData") && isObject(result)) {
       const models: string[] = [];
-      for (const [provider, ids] of Object.entries(object(or(result["byProvider"], {})))) {
+      for (const [provider, ids] of Object.entries(object(result["byProvider"]))) {
         for (const id of list(ids)) models.push(`${provider}/${word(id)}`);
       }
       this.options.set("model", models);
-      const d = object(or(result["resolvedDefault"], {}));
-      this.defaultModel = truthy(d) ? `${word(d["provider"])}/${word(d["model"])}` : null;
+      const d = result["resolvedDefault"];
+      this.defaultModel = isObject(d) ? `${word(d["provider"])}/${word(d["model"])}` : null;
     } else if (method.endsWith(".getSessionEntryAsync") && isObject(result)) {
       const name = this.name(this.askedKey);
       if (name === null) return this.noRule("a stored session entry for no session");
       // The store has an entry, so there is a session to describe.
       if (!this.known.has(name)) this.known.set(name, new Map());
-      if (truthy(result["providerOverride"]) && truthy(result["modelOverride"])) {
+      if (result["providerOverride"] && result["modelOverride"]) {
         this.put(name, "model", "Model", `${word(result["providerOverride"])}/${word(result["modelOverride"])}`);
-      } else if (result["modelOverrideSource"] === "default" && truthy(this.defaultModel)) {
+      } else if (result["modelOverrideSource"] === "default" && this.defaultModel) {
         // The session's own choice was cleared. The entry does not name the default it falls back
         // to; the model list does, if the plugin asked for it.
         this.put(name, "model", "Model", this.defaultModel);
@@ -892,7 +864,7 @@ export class Translator {
   private modelSelected(native: unknown): void {
     const p = object(native);
     this.model = `${word(p["provider"])}/${word(p["model"])}`;
-    this.think = or(p["thinkLevel"], this.think);
+    this.think = p["thinkLevel"] || this.think;
     this.modelNative = native;
     this.skip("onModelSelected, kept for the turn and the session item");
   }
@@ -900,13 +872,13 @@ export class Translator {
   private openTurn(turn: unknown = null): void {
     // OpenClaw names the model and the thinking level before each run. It says nothing else about a
     // session unless the plugin asks.
-    if (truthy(this.session)) {
-      this.put(this.session!, "model", "Model", this.model);
-      this.put(this.session!, "think", "Thinking", this.think);
-      this.sendSession(this.session!, "onModelSelected", this.modelNative);
+    if (this.session) {
+      this.put(this.session, "model", "Model", this.model);
+      this.put(this.session, "think", "Thinking", this.think);
+      this.sendSession(this.session, "onModelSelected", this.modelNative);
     }
     this.turnN += 1;
-    this.turn = truthy(turn) ? String(turn) : `${word(this.session)}:${this.ids}${this.turnN}`;
+    this.turn = turn ? String(turn) : `${word(this.session)}:${this.ids}${this.turnN}`;
     this.turnRun = this.lineRun;
     this.failedTurn = null;
     this.turnBody = { started_by: "user" };
@@ -916,7 +888,7 @@ export class Translator {
     if (this.turn !== null) return this.noRule("onPreparedAgentRunStart while a turn is open");
     const p = object(native);
     const key = object(p["transcriptStart"])["sessionKey"];
-    if (truthy(key)) this.session = this.name(String(key));
+    if (key) this.session = this.name(String(key));
     const ran = this.ran();
     if (ran !== null) {
       // The message started a run, so it was a directive with a task, or a command the model answers.
@@ -966,7 +938,7 @@ export class Translator {
       this.emit(this.next("reasoning"), "reasoning", "done", "Thinking", this.thinking, {}, BY_DRIVER, null);
     }
     this.thinking = "";
-    this.closeOpenItems(`the turn ended: ${state}`);
+    this.closeOpenItems();
     const title = state === "done" ? "Finished" : state === "failed" ? "Failed" : "Interrupted";
     this.emit(`turn:${this.turn}`, "turn", state, title, text, this.turnBody, nativeKind, native);
     this.failedTurn = state === "failed" ? this.turn : null;
@@ -986,7 +958,7 @@ export class Translator {
     if (this.turn !== null) {
       return this.closeTurn("cancelled", method, p, "The account stopped before the turn finished.");
     }
-    this.closeOpenItems("the account stopped");
+    this.closeOpenItems();
   }
 
   // -- tools
@@ -1008,7 +980,7 @@ export class Translator {
     if (phase === "start") {
       // Starting it over would lose what `onToolStart` said of it, and its end would say neither its kind nor its name.
       if (this.open.has(word(tid))) return this.skip("onItemEvent start of a tool call already shown");
-      this.tools.set(tid, { name: p["name"] ?? null, title: p["title"] ?? null, command: truthy(p["commandBearing"]), mode: "tool" });
+      this.tools.set(tid, { name: p["name"] ?? null, title: p["title"] ?? null, command: Boolean(p["commandBearing"]), mode: "tool" });
       return this.skip("onItemEvent start, kept until onToolStart gives the arguments");
     }
     const t = this.tools.get(tid);
@@ -1020,7 +992,7 @@ export class Translator {
     const state: State | undefined =
       status === "completed" ? "done" : status === "failed" || status === "blocked" ? "failed" : undefined;
     if (state === undefined) return this.noRule(`onItemEvent end [${word(status)}]`);
-    if (t.mode === "question" && truthy(t["question"])) {
+    if (t.mode === "question" && t["question"]) {
       this.tools.set(tid, null);
       const prev = this.open.get(String(t["question"]));
       if (prev === undefined) return this.skip("end of a tool call that is really a question (ask_user)");
@@ -1029,7 +1001,7 @@ export class Translator {
       this.emit(prev.item, "question", "cancelled", prev.title, "Closed with no answer from the chat", prev.body, "onItemEvent [end of ask_user]", p);
       return;
     }
-    if (t.mode === "send" && truthy(t["message"])) {
+    if (t.mode === "send" && t["message"]) {
       this.tools.set(tid, null);
       if (state === "done") return this.skip("end of a tool call that is really a message (message send)");
       const prev = t["message"] as Kept;
@@ -1051,12 +1023,12 @@ export class Translator {
       t = { name: p["name"] ?? null, title: null, command: false, mode: "tool" };
       this.tools.set(tid, t);
     }
-    let name: unknown = or(t.name, p["name"] ?? null);
-    let args = object(or(p["args"], {}));
+    let name = t.name || p["name"];
+    let args = object(p["args"]);
     if (p["name"] === "dispatch_action") {
       // A wrapper: the real tool and its arguments are inside.
-      name = or(args["id"], name);
-      args = object(or(args["args"], {}));
+      name = args["id"] || name;
+      args = object(args["args"]);
     }
     const kind = t.command ? "command" : (TOOL_KINDS.get(name) ?? "other");
     const body: Json = { kind, name: asText(name) ?? "" };
@@ -1069,7 +1041,7 @@ export class Translator {
     t.name = name;
     t["args"] = args;
     t["body"] = body;
-    t["text"] = or(body["command"], body["path"], t.title, name);
+    t["text"] = body["command"] || body["path"] || t.title || name;
     if (name === "ask_user") {
       // A question dressed as a tool call. It becomes a question when it reaches the chat. If OpenClaw
       // rejects the call first, it never does, and is sent as a failed tool.
@@ -1149,7 +1121,7 @@ export class Translator {
   private handleAction(method: string, p: Json): void {
     const action = p["action"];
     const params = object(p["params"]);
-    const key = plain(or(params["idempotencyKey"], ""));
+    const key = plain(params["idempotencyKey"] || "");
     const tid = [...this.tools.keys()].find((i) => key.endsWith(`:${word(i)}`));
     const t = tid === undefined ? undefined : this.tools.get(tid);
     if (!t || !("body" in t)) return this.noRule("actions.handleAction with no tool call");
@@ -1163,7 +1135,7 @@ export class Translator {
   private said(tid: unknown, words: unknown, nativeKind: string, native: Json): void {
     const t = this.tools.get(tid)!;
     const final = object(t["args"])["final"];
-    const body: Json = final === null || final === undefined ? {} : { phase: truthy(final) ? "final" : "commentary" };
+    const body: Json = final === null || final === undefined ? {} : { phase: final ? "final" : "commentary" };
     this.sending.delete(tid);
     t["message"] = this.emit(`message:${word(tid)}`, "message", "done", "Message", words, body, nativeKind, native);
   }
@@ -1180,7 +1152,7 @@ export class Translator {
     if (plain(words).trim() === "") return this.skip(`${nativeKind}: no words, and its files go to the core`);
     const own = this.speaks(p["sessionKey"]);
     const calls = [...this.sending].map((id) => ({ id, args: object(this.tools.get(id)!["args"]) }));
-    const toHere = calls.filter(({ args }) => !truthy(args["target"]) || chatOf(args["target"]) === chatOf(p["to"]));
+    const toHere = calls.filter(({ args }) => !args["target"] || chatOf(args["target"]) === chatOf(p["to"]));
     const naming = (text: string) => toHere.find(({ args }) => plain(args["message"]).trim() === text);
     const call = naming(plain(words).trim()) ?? naming("") ?? toHere[0];
     if (own && call !== undefined) return this.said(call.id, words, nativeKind, p);
@@ -1205,17 +1177,17 @@ export class Translator {
 
   private deliver(method: string, p: unknown): void {
     const pair = list(p);
-    const payload = object(or(pair[0] ?? null, {}));
-    const info = object(or(pair[1] ?? null, {}));
+    const payload = object(pair[0]);
+    const info = object(pair[1]);
     const kind = info["kind"];
     const text = payload["text"];
     if (kind === "tool") {
-      if (truthy(object(payload["channelData"])["askUser"])) return this.questionAsked(payload, p);
+      if (object(payload["channelData"])["askUser"]) return this.questionAsked(payload, p);
       if (this.ending !== null) return this.finishTool(text ?? null, p);
       return this.skip("deliver [tool]: formatted line about a tool that is already an item");
     }
     if (this.ending !== null) this.finishTool();
-    if (truthy(payload["isError"])) {
+    if (payload["isError"]) {
       // OpenClaw refuses a command like this, and that belongs to no turn. A replay cannot tell whose run it is.
       const at = this.lineRun !== null ? this.pendingCommandIndex() : -1;
       const refused = at !== -1 ? this.commands.splice(at, 1)[0]! : null;
@@ -1225,7 +1197,7 @@ export class Translator {
       if (refused !== null) this.answering.set(ev.item, words(refused.text)[0] ?? "");
       return;
     }
-    if (truthy(payload["isStatusNotice"]) && kind !== "final" && !("assistantMessageIndex" in info)) {
+    if (payload["isStatusNotice"] && kind !== "final" && !("assistantMessageIndex" in info)) {
       // OpenClaw's own line about a directive it took out of a message, sent before the run that the
       // rest of the message starts. "/exec security=full ask=off <task>" is answered this way.
       const ran = this.ran();
@@ -1243,8 +1215,8 @@ export class Translator {
     if (kind === "final") {
       const cmdIdx = this.pendingCommandIndex();
       if (cmdIdx !== -1) return this.ownReply(method, text, p, cmdIdx);
-      const hasContent = plain(text).trim() !== "" || truthy(payload["mediaUrl"]) || truthy(payload["mediaUrls"]);
-      if (!truthy(payload["isStatusNotice"]) && hasContent) {
+      const hasContent = plain(text).trim() !== "" || payload["mediaUrl"] || list(payload["mediaUrls"]).length > 0;
+      if (!payload["isStatusNotice"] && hasContent) {
         // Newer OpenClaw builds can omit assistantMessageIndex on a final assistant reply.
         this.ensureTurn();
         this.emit(this.next("message"), "message", "done", "Message", text, { phase: "final" }, `${method} [${word(kind)}]`, p);
@@ -1265,7 +1237,7 @@ export class Translator {
     const command = words(typed)[0] ?? "";
     if (command !== "/stop") {
       // The session's end is no part of the reply: the hook `session_end` says so, if there was one to end.
-      const title = starts && truthy(object(list(p)[0])["isStatusNotice"]) ? "New session" : "Command output";
+      const title = starts && object(list(p)[0])["isStatusNotice"] ? "New session" : "Command output";
       const body: Json = { kind: "command_output" };
       const ev = this.emit(this.next("notice"), "notice", "done", title, text, body, `${method} [final, reply to ${command}]`, p);
       this.answering.set(ev.item, command);
@@ -1300,10 +1272,10 @@ export class Translator {
       const options = list(q["options"]).map((o) => (isObject(o) ? o : { label: o }));
       if (n === 0) values = options.map((o) => ("value" in o ? o["value"] : (o["label"] ?? null)));
       qs.push({
-        id: asText(or(q["id"], `q${n}`)),
+        id: asText(q["id"] || `q${n}`),
         header: asText(q["header"]),
         text: asText(q["question"]) ?? "",
-        multiple: truthy(q["multiSelect"]),
+        multiple: Boolean(q["multiSelect"]),
         allow_text: allowText,
         options: options.map((o, k) => ({
           id: `o${k}`,
@@ -1369,8 +1341,8 @@ export class Translator {
   /** A payload OpenClaw sends outside a reply. In the recordings every one is an approval. */
   private sendPayload(method: string, p: Json): void {
     const payload = object(p["payload"]);
-    const approval = object(object(payload["channelData"])["execApproval"]);
-    if (!truthy(approval)) return this.sent(method, p, payload["text"]);
+    const approval = object(payload["channelData"])["execApproval"];
+    if (!isObject(approval)) return this.sent(method, p, payload["text"]);
     const aid = approval["approvalId"];
     const state = approval["state"];
     if (state === "resolved") return this.approvalResolved(aid, `${method} [execApproval resolved]`, p);
@@ -1389,7 +1361,7 @@ export class Translator {
     const prev = this.open.get(`approval:${word(aid)}`);
     if (prev === undefined) return this.skip(`${nativeKind.split(" [")[0]}: an approval outcome that is already known`);
     // The resolved message does not say which way. The decision is the one the client sent.
-    const chosenDecision = or(decision, this.decisions.get(aid) ?? null);
+    const chosenDecision = decision || this.decisions.get(aid);
     const decisions = this.natives.get(prev.item);
     const chosen = list(prev.body["choices"]).map(object).find((c) => decisions?.has(word(c["id"])) === true && decisions.get(word(c["id"])) === chosenDecision);
     if (chosen === undefined) return this.noRule("an approval resolved, and which way is only in the wording");
@@ -1404,7 +1376,7 @@ export class Translator {
       nativeKind,
       native,
     );
-    if (!allow && truthy(prev.body["subject"])) this.denied.add(prev.body["subject"]);
+    if (!allow && prev.body["subject"]) this.denied.add(prev.body["subject"]);
   }
 
   /**

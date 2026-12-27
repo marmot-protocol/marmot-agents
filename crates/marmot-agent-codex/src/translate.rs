@@ -4,7 +4,7 @@
 //! went. It needs the client's side too: a reply to Codex's approval request is how it knows the
 //! answer, and the request that went before a turn says who started it. It does no input or
 //! output of its own, so it is tested by replaying recordings
-//! (`fixtures/recordings/codex`), and must produce the events the prototype produces for each
+//! (`fixtures/recordings/codex`), each of which must give its expected events
 //! (`fixtures/recordings/codex/expected`).
 //!
 //! The native message of an event is the whole `params` of Codex's message, or the whole `result`
@@ -1088,7 +1088,7 @@ fn less(a: &Option<u64>, b: &Option<u64>) -> u64 {
     a.unwrap_or(0).saturating_sub(b.unwrap_or(0))
 }
 
-/// A value Codex left out, written as the prototype writes it.
+/// A value as a part of an id or of a text, `None` when Codex left it out.
 fn show(value: Option<&str>) -> String {
     value.unwrap_or("None").to_string()
 }

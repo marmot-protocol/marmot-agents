@@ -2,11 +2,10 @@
  * The translation half of the Claude Code driver: what Claude Code says through the Claude Agent SDK,
  * turned into Marmot agent events, as the core reads them over the socket (D-034).
  *
- * It is a port of the `Claude` translator in `tools/prototype/translate.py`, and is tested by replaying
- * the recordings in `fixtures/recordings/claude` against the events that prototype writes for them
- * (`fixtures/recordings/claude/expected`), as D-074 says. Where the two disagree, the recording and the
- * event model (`docs/design/event-model.md`) decide which is wrong. It does no I/O: the transport runs
- * the SDK, hands each message over as a {@link Line}, and sends the events it gets back.
+ * It is tested by replaying the recordings in `fixtures/recordings/claude`, each of which must give its
+ * expected events (`fixtures/recordings/claude/expected`, D-074), by the rules of the event model
+ * (`docs/design/event-model.md`). It does no I/O: the transport runs the SDK, hands each message over as a
+ * {@link Line}, and sends the events it gets back.
  */
 
 /** What an agent item is. */
@@ -78,8 +77,7 @@ interface Kept {
   native: Native | null;
 }
 
-// The prototype is Python, and these keep its reading of a message: a missing field and null are both
-// nothing, and an empty string, list or object counts as false.
+// How a field of a message is read: the harness can leave any out, or hold any kind of value in it (D-243).
 
 function isObject(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -93,21 +91,7 @@ function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-function truthy(value: unknown): boolean {
-  if (Array.isArray(value)) return value.length > 0;
-  if (isObject(value)) return Object.keys(value).length > 0;
-  return Boolean(value);
-}
-
-/** The first value that counts as true, or else the last. */
-function or(...values: unknown[]): unknown {
-  for (const value of values.slice(0, -1)) {
-    if (truthy(value)) return value;
-  }
-  return values.at(-1);
-}
-
-/** A value inside a made-up id or a word, as the prototype writes it. */
+/** A value as a part of an id or of a text, `None` when there is none. */
 function word(value: unknown): string {
   return value === null || value === undefined ? "None" : String(value);
 }
@@ -131,16 +115,6 @@ function asText(value: unknown): unknown {
 
 function own(record: Json, key: unknown): unknown {
   return typeof key === "string" && Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-/** The same JSON text for the same value, whatever order its keys were set in. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (isObject(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(value ?? null);
 }
 
 const LEFT_OUT_WHEN_FALSE = new Set(["secret", "approve"]);
@@ -168,7 +142,7 @@ function crateShape(value: unknown, key?: string): unknown {
 
 /** A slash command: always a name and a hint, the hint empty when it takes nothing (D-045). */
 function command(name: unknown, description: unknown = null, hint: unknown = null): Json {
-  return { name: asText(name), description: asText(description), hint: truthy(hint) ? asText(hint) : "" };
+  return { name: asText(name), description: asText(description), hint: asText(hint || "") };
 }
 
 /**
@@ -185,7 +159,7 @@ function answered(questions: unknown, answers: Json): Json[] {
     const ids = new Map<unknown, unknown>(list(q["options"]).map((o) => [object(o)["label"], object(o)["id"]]));
     let parts: string[];
     if (Array.isArray(given)) parts = given.map(word);
-    else if (ids.has(word(given)) || !truthy(q["multiple"])) parts = [word(given)];
+    else if (ids.has(word(given)) || !q["multiple"]) parts = [word(given)];
     else parts = word(given).split(", ");
     const rest = parts.filter((x) => !ids.has(x));
     out.push({
@@ -202,8 +176,8 @@ function answered(questions: unknown, answers: Json): Json[] {
  * comes with no hunks and its whole content, which becomes one hunk of added lines.
  */
 function fileChange(result: Json, path: unknown): Json {
-  let hunks = list(or(result["structuredPatch"], []));
-  if (hunks.length === 0 && result["type"] === "create" && truthy(result["content"])) {
+  let hunks = list(result["structuredPatch"]);
+  if (hunks.length === 0 && result["type"] === "create" && result["content"]) {
     const lines = word(result["content"]).split("\n");
     if (lines.at(-1) === "") lines.pop();
     hunks = [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: lines.length, lines: lines.map((x) => `+${x}`) }];
@@ -216,7 +190,7 @@ function fileChange(result: Json, path: unknown): Json {
     })
     .join("");
   const change = result["type"] === "create" ? "add" : result["type"] === "update" ? "update" : null;
-  return { path: asText(or(result["filePath"], path)) ?? "", diff, change };
+  return { path: asText(result["filePath"] || path) ?? "", diff, change };
 }
 
 const TOOL_KINDS = new Map<unknown, string>([
@@ -300,16 +274,6 @@ const TASK_TITLES: Record<State, string> = {
   cancelled: "Background task stopped",
 };
 
-/**
- * Translates one chat's Claude Code session. Feed it every message in order; each call returns the
- * events that message made. A message it has no rule for makes no event and is counted in
- * {@link Translator.unknown}; a message left out on purpose is counted in {@link Translator.notSent}.
- *
- * When Claude Code stops, the SDK's `query()` throws, and that makes no event, as in the prototype.
- * The turn's result has usually closed what was open in it, and a background task stays open until
- * Claude Code reports it when the session is resumed (`restart_mid_turn.jsonl`). When it stops in the
- * middle of a turn, the transport calls {@link Translator.stopped}.
- */
 const SCOPE_NAMES = 40;
 
 /** A rule or directory as a button shows it, cut short when it is long. */
@@ -342,7 +306,7 @@ function suggestionLabel(s: Json): string | null {
   if (s["type"] === "addRules" && s["behavior"] === "allow") {
     const rules = list(s["rules"]).map(object).map((r) => {
       const tool = word(r["toolName"]);
-      const content = truthy(r["ruleContent"]) ? word(r["ruleContent"]) : "";
+      const content = word(r["ruleContent"] || "");
       return content === "" ? tool : tool === "Bash" ? content : `${tool}(${content})`;
     });
     if (rules.length === 0) return null;
@@ -380,6 +344,16 @@ function contextTokens(usage: Json): number | null {
   return any ? total : null;
 }
 
+/**
+ * Translates one chat's Claude Code session. Feed it every message in order; each call returns the
+ * events that message made. A message it has no rule for makes no event and is counted in
+ * {@link Translator.unknown}; a message left out on purpose is counted in {@link Translator.notSent}.
+ *
+ * When Claude Code stops, the SDK's `query()` throws, and that makes no event. The turn's result has
+ * usually closed what was open in it, and a background task stays open until Claude Code reports it when
+ * the session is resumed (`restart_mid_turn.jsonl`). When it stops in the middle of a turn, the transport
+ * calls {@link Translator.stopped}.
+ */
 export class Translator {
   /** Messages with no rule, by kind. */
   readonly unknown = new Map<string, number>();
@@ -520,10 +494,10 @@ export class Translator {
           turn: e.turn,
           item: e.item,
           seq: e.seq,
+          type: e.type,
           state: e.state,
           title: e.title,
           text: e.text,
-          type: e.type,
           body: e.body,
           native: e.native,
         }) as AgentEvent,
@@ -541,7 +515,7 @@ export class Translator {
       // A message sent during a turn starts no turn of its own, unless that turn ends before Claude Code
       // starts it, which the connector says with `promptTaken` (D-212).
       if (m["priority"] !== "next" || this.turn === null) this.prompted = true;
-      return this.skip("client: user message" + (truthy(m["priority"]) ? " (steer)" : ""));
+      return this.skip("client: user message" + (m["priority"] ? " (steer)" : ""));
     }
     if (via === "call") {
       if ("error" in m) return this.skip("client library: query() threw at the end of a failed turn");
@@ -570,7 +544,7 @@ export class Translator {
           );
         }
         if (Array.isArray(r["models"])) this.models = r["models"].map((x) => asText(object(x)["value"])).filter((x) => x !== null);
-        if (truthy(r["current_permission_mode"])) this.settings["permission_mode"] = r["current_permission_mode"];
+        if (r["current_permission_mode"]) this.settings["permission_mode"] = r["current_permission_mode"];
         return this.announce(`result of ${word(method)}()`, m);
       }
       return this.skip(out ? `client: ${word(method)}()` : `result of ${word(method)}()`);
@@ -600,7 +574,7 @@ export class Translator {
     if (t === "stream_event" || t === "rate_limit_event" || t === "tool_progress" || t === "command_lifecycle") {
       return this.skip(t === "stream_event" ? "partial text (stream_event)" : t);
     }
-    this.noRule(truthy(st) ? `${word(t)}/${word(st)}` : word(t));
+    this.noRule(st ? `${word(t)}/${word(st)}` : word(t));
   }
 
   // -- events
@@ -670,12 +644,12 @@ export class Translator {
       },
     ];
     const item = `session:${this.sessionKey}`;
-    const body: Json = { harness_version: this.version, settings, actions: [], commands: this.commands.filter((c) => truthy(c["name"])) };
+    const body: Json = { harness_version: this.version, settings, actions: [], commands: this.commands.filter((c) => c["name"]) };
     if (this.title !== null) body["title"] = this.title;
     if (this.contextUsed !== null && this.contextSize !== null) {
       body["context"] = { used: this.contextUsed, size: this.contextSize };
     }
-    const key = canonical(body);
+    const key = JSON.stringify(body);
     if (this.sessions.get(item) === key) return this.skip(`${nativeKind}, nothing new for the session item`);
     this.sessions.set(item, key);
     const text = settings
@@ -725,7 +699,7 @@ export class Translator {
       this.title = null;
     }
     this.titleSession = this.session;
-    this.version = asText(or(m["claude_code_version"], this.version));
+    this.version = asText(m["claude_code_version"] || this.version);
     const prevModel = this.settings["model"];
     const nextModel = m["model"] ?? null;
     if (nextModel !== prevModel) {
@@ -743,7 +717,7 @@ export class Translator {
     this.session = idOrNull(m["session_id"]);
     // Named after the message that opens it, so a turn of a resumed session never takes the id of
     // a turn from before the driver restarted.
-    this.turn = `${word(this.session)}:${truthy(m["uuid"]) ? word(m["uuid"]) : this.turnN}`;
+    this.turn = `${word(this.session)}:${m["uuid"] || this.turnN}`;
     const by = this.prompted ? "user" : "agent";
     this.prompted = false;
     this.emit(`turn:${this.turn}`, "turn", "running", "Working", "", { started_by: by }, nativeKind, m);
@@ -751,14 +725,14 @@ export class Translator {
 
   private result(st: unknown, m: Json): void {
     if (this.session && m["session_id"] && m["session_id"] !== this.session) return this.skip("another session's result");
-    const ok = st === "success" && !truthy(m["is_error"]);
+    const ok = st === "success" && !m["is_error"];
     const interrupted = st === "error_during_execution";
     this.closeOpenItems();
     if (this.turn === null) {
       // A failure before any turn began.
       this.turnN += 1;
       this.session = idOrNull(m["session_id"]);
-      this.turn = `${word(this.session)}:${truthy(m["uuid"]) ? word(m["uuid"]) : this.turnN}`;
+      this.turn = `${word(this.session)}:${m["uuid"] || this.turnN}`;
     }
     const state: State = ok ? "done" : interrupted ? "cancelled" : "failed";
     const title = ok ? "Finished" : interrupted ? "Interrupted" : "Failed";
@@ -770,7 +744,7 @@ export class Translator {
       usage: { input_tokens: nonNegInt(usage["input_tokens"]), output_tokens: nonNegInt(usage["output_tokens"]) },
     };
     const errors = list(m["errors"]).map(word).join("; ");
-    const text = ok ? "" : errors || word(or(m["result"], ""));
+    const text = ok ? "" : errors || word(m["result"] || "");
     // Announce updated context before closing the turn so the core folds it into any held
     // mid-turn edit and flushes a single session edit when the turn closes (D-197).
     const iterations = list(usage["iterations"]);
@@ -820,10 +794,10 @@ export class Translator {
       const bt = b["type"];
       if (bt === "text") {
         // A subagent's message names the item it belongs to.
-        const body: Json = truthy(parent) ? { parent: word(parent) } : {};
+        const body: Json = parent ? { parent: word(parent) } : {};
         this.emit(`${word(m["uuid"])}:${n}`, "message", "done", "Message", b["text"], body, "assistant [text]", m);
       } else if (bt === "thinking") {
-        if (plain(or(b["thinking"], "")).trim() === "") {
+        if (plain(b["thinking"] || "").trim() === "") {
           this.skip("thinking block with no text");
           continue;
         }
@@ -845,7 +819,7 @@ export class Translator {
             this.tools.set(id, { kind: "internal", name });
             const done = entries.length > 0 && entries.every((e) => e["state"] === "done");
             const text = entries.map((e) => `[${e["state"] === "done" ? "x" : " "}] ${word(e["text"])}`).join("\n");
-            const base = truthy(parent) ? `todo:${word(this.turn)}:${word(parent)}` : `todo:${word(this.turn)}`;
+            const base = parent ? `todo:${word(this.turn)}:${word(parent)}` : `todo:${word(this.turn)}`;
             const rev = this.todoRev.get(base) ?? 0;
             const item = rev === 0 ? base : `${base}:${rev}`;
             this.emit(item, "plan", done ? "done" : "running", "Plan", text, { entries }, "assistant [tool_use: TodoWrite]", m);
@@ -857,9 +831,9 @@ export class Translator {
         const body: Json = { kind, name: asText(name) ?? "" };
         if (kind === "command") body["command"] = asText(inp["command"]);
         else if (kind === "edit" || kind === "read") body["path"] = asText(inp["file_path"]);
-        else if (kind === "search") body["query"] = asText(or(inp["query"], inp["pattern"]));
+        else if (kind === "search") body["query"] = asText(inp["query"] || inp["pattern"]);
         else body["input"] = inp;
-        const text = or(body["command"], body["path"], body["query"], inp["description"], name);
+        const text = body["command"] || body["path"] || body["query"] || inp["description"] || name;
         this.tools.set(id, body);
         this.emit(id, "tool", "running", toolTitle(kind, "running"), text, body, `assistant [tool_use: ${word(name)}]`, m);
       } else {
@@ -867,7 +841,7 @@ export class Translator {
       }
     }
     const msg = object(m["message"]);
-    if (!truthy(parent) && msg["model"] !== "<synthetic>") {
+    if (!parent && msg["model"] !== "<synthetic>") {
       const used = contextTokens(object(msg["usage"]));
       if (used !== null) {
         this.contextUsed = used;
@@ -921,7 +895,7 @@ export class Translator {
               .map((x) => plain(x["text"]))
               .join("\n");
       const prev = this.open.get(tid);
-      const state: State = truthy(b["is_error"]) ? "failed" : "done";
+      const state: State = b["is_error"] ? "failed" : "done";
       if (prev === undefined && this.tools.has(tid)) continue; // already closed, for example declined
       body["output"] = out;
       const result = m["tool_use_result"];
@@ -949,7 +923,7 @@ export class Translator {
           id: `q${n}`,
           header: asText(q["header"]),
           text: asText(q["question"]) ?? "",
-          multiple: truthy(q["multiSelect"]),
+          multiple: Boolean(q["multiSelect"]),
           allow_text: true,
           options: list(q["options"]).map((o, k) => ({
             id: `o${k}`,
@@ -972,7 +946,7 @@ export class Translator {
         m,
       );
     }
-    if (tool === "ExitPlanMode" && truthy(inp["plan"])) {
+    if (tool === "ExitPlanMode" && inp["plan"]) {
       this.emit(`plan:${word(subject)}`, "plan", "done", "Plan", inp["plan"], { text: asText(inp["plan"]) }, "canUseTool [ExitPlanMode]", m);
     }
     // Choice ids follow the suggestion's place in the list, whether or not it is offered: the connector
@@ -988,14 +962,14 @@ export class Translator {
     const item = `approval:${word(opts["requestId"])}`;
     this.approvals.set(tool, item);
     this.approvalIds.set(opts["requestId"], item);
-    const text = or(inp["command"], inp["file_path"], opts["description"], tool);
+    const text = inp["command"] || inp["file_path"] || opts["description"] || tool;
     const what = tool === "ExitPlanMode" ? "plan" : "action";
     this.emit(item, "approval", "waiting", `Allow this ${what}?`, text, { subject, choices }, `canUseTool [${word(tool)}]`, m);
   }
 
   private permissionAnswer(m: Json): void {
     // A reply names its request when the driver recorded it; recordings name only the tool.
-    let item = truthy(m["requestId"]) ? this.approvalIds.get(m["requestId"]) : undefined;
+    let item = m["requestId"] ? this.approvalIds.get(m["requestId"]) : undefined;
     if (item === undefined) {
       item = this.approvals.get(m["toolName"]);
       this.approvals.delete(m["toolName"]);
@@ -1023,7 +997,7 @@ export class Translator {
     const choices = list(prev.body["choices"]);
     // The choice the person made, when the driver recorded it, so a standing approval is not shown
     // as a one-off; otherwise allow once, or deny.
-    const chosen = truthy(m["choice"]) ? m["choice"] : allow ? "c0" : object(choices.at(-1))["id"];
+    const chosen = m["choice"] || (allow ? "c0" : object(choices.at(-1))["id"]);
     const picked = choices.map(object).find((c) => c["id"] === chosen);
     const label = picked ? word(picked["label"]) : allow ? "Allow once" : "Deny";
     this.emit(
@@ -1082,7 +1056,7 @@ export class Translator {
           m,
         );
       }
-      if (truthy(m["permissionMode"]) && truthy(this.session)) {
+      if (m["permissionMode"] && this.session) {
         this.settings["permission_mode"] = m["permissionMode"];
         return this.announce("system / status", m);
       }
@@ -1126,15 +1100,15 @@ export class Translator {
       const item = `task:${word(m["task_id"])}`;
       const body: Json = { ...this.open.get(item)?.body };
       const update: Json = {
-        kind: truthy(m["subagent_type"]) ? "subagent" : asText(or(body["kind"], m["task_type"], "background")),
-        subject: idOrNull(or(m["tool_use_id"], body["subject"])),
-        description: asText(or(m["description"], body["description"])),
+        kind: m["subagent_type"] ? "subagent" : asText(body["kind"] || m["task_type"] || "background"),
+        subject: idOrNull(m["tool_use_id"] || body["subject"]),
+        description: asText(m["description"] || body["description"]),
       };
       for (const [k, v] of Object.entries(update)) {
         if (v !== null && v !== undefined) body[k] = v;
       }
       const state: State = st === "task_notification" ? (TASK_ENDS.get(m["status"]) ?? "done") : "running";
-      const text = or(m["summary"], body["description"], "");
+      const text = m["summary"] || body["description"] || "";
       return this.emit(item, "task", state, TASK_TITLES[state], text, body, `system / ${st}`, m);
     }
     this.noRule(`system / ${word(st)}`);

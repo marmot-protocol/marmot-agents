@@ -3,8 +3,8 @@
 //! The translator reads every record on one Pi's standard input and output, in the order they
 //! went, in both directions: what the driver sent says what an extension's question was answered
 //! with, and that the running turn is being aborted. It does no input or output
-//! of its own, so it is tested by replaying the recordings (`fixtures/recordings/pi`), and must
-//! produce the events the prototype produces for each (`fixtures/recordings/pi/expected`).
+//! of its own, so it is tested by replaying the recordings (`fixtures/recordings/pi`), each of
+//! which must give its expected events (`fixtures/recordings/pi/expected`).
 //!
 //! The native message of an event is the whole record, as the exact text that arrived. An event
 //! the driver makes up, such as a tool it closes because Pi never did, carries none. Nothing is
@@ -538,8 +538,7 @@ impl Translator {
         self.starting = false;
         let stamp = match timestamp {
             Value::Null => format!("seq{}", self.made + 1),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+            stamp => text_of(stamp),
         };
         self.turn = Some(format!("{}:{stamp}", show(self.session.as_deref())));
         let started_by = if self.prompted {
@@ -635,7 +634,7 @@ impl Translator {
                 error.to_string()
             }
         });
-        let stamp = stamp(&message["timestamp"]);
+        let stamp = text_of(&message["timestamp"]);
         let blocks = message["content"].as_array().cloned().unwrap_or_default();
         for (n, block) in blocks.iter().enumerate() {
             let item = format!("{stamp}:{n}");
@@ -1087,6 +1086,7 @@ fn model_name(model: &Value) -> String {
     format!("{}/{}", text_of(&model["provider"]), text_of(&model["id"]))
 }
 
+/// A value as a part of an id or of a text, `None` when Pi left it out.
 fn text_of(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -1095,15 +1095,7 @@ fn text_of(value: &Value) -> String {
     }
 }
 
-fn stamp(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Null => "None".into(),
-        other => other.to_string(),
-    }
-}
-
-/// A string that is there and not empty, as the prototype's `or` reads one.
+/// A string that is there and not empty.
 fn given(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
@@ -1150,7 +1142,7 @@ fn setting(id: &str, label: &str, value: Option<String>, options: Option<Vec<Str
     }
 }
 
-/// What a tool item's title says, by its kind and its state, as the prototype writes it.
+/// What a tool item's title says, by its kind and its state.
 fn tool_title(kind: ToolKind, state: State) -> String {
     let (running, done) = match kind {
         ToolKind::Command => ("Running a command", "Ran a command"),

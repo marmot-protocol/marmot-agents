@@ -259,7 +259,7 @@ impl Translator {
             }
             Some("sleep") => {
                 let state = running_or(State::Done);
-                let seconds = round_half_even(it.duration_ms.unwrap_or(0) as f64 / 1000.0);
+                let seconds = (it.duration_ms.unwrap_or(0) as f64 / 1000.0).round_ties_even();
                 let text = format!("Waiting up to {seconds} seconds");
                 let body = Body::Notice(Notice {
                     kind: NoticeKind::Waiting,
@@ -460,15 +460,5 @@ fn tool(kind: ToolKind, name: &str) -> Tool {
         path: None,
         input: None,
         error: None,
-    }
-}
-
-/// Rounds half to even, as the prototype's Python does.
-fn round_half_even(x: f64) -> i64 {
-    let r = x.round();
-    if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 {
-        (r - x.signum()) as i64
-    } else {
-        r as i64
     }
 }
