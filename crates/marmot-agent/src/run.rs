@@ -4605,6 +4605,13 @@ mod tests {
             self.outputs.send(Output::AskAgain(chat)).unwrap();
         }
 
+        /// The driver shows `output`, whose text is `text`, and the core posts it.
+        async fn shows(&self, output: Output, text: &str) {
+            self.outputs.send(output).unwrap();
+            let posted = || self.side.posted_in("g").iter().any(|p| p.contains(text));
+            until(|| posted().then_some(())).await;
+        }
+
         /// The agent asks to send `count` files to `chat`, numbered from `from`.
         fn send_files(&self, chat: &marmot_agent_driver::ChatId, from: usize, count: usize) {
             for n in from..from + count {
@@ -4887,6 +4894,60 @@ mod tests {
             for handed in [vec!["first", "second"], vec![]] {
                 let next = handed_next(&desk.side, &desk.config, desk.state.path()).await;
                 assert_eq!(next, handed, "after {end}");
+            }
+        }
+    }
+
+    // The driver opens a session for a message that waits. A harness need not keep one that never
+    // held a message: Codex does not, and refuses every message that names it (#470). The driver
+    // says that it took a message once it has passed it on, so only a turn shows that the harness
+    // has the session. From then on the next core names it, and not before, however this one ended.
+    // Catches a session saved as the chat's as it shows, as its item changes, as the core closes it
+    // or as the driver takes the message, and one never saved.
+    #[tokio::test]
+    async fn a_session_is_the_chats_to_resume_once_a_turn_shows_in_it() {
+        for (message, then) in [
+            ("waits", ("first", None)),
+            ("is refused", ("second", None)),
+            ("is taken", ("second", None)),
+            ("gets a turn", ("second", Some("s1"))),
+        ] {
+            for crashes in [true, false] {
+                let mut desk = Desked::start();
+                desk.gate.lock().unwrap().shut = vec!["first"];
+                if message == "is refused" {
+                    let refused = Refusal::new(Reason::Failed);
+                    desk.gate.lock().unwrap().refused = [("first", refused)].into();
+                }
+                desk.side.say("first");
+                let chat = desk.asked("first").await;
+                desk.shows(session_shown(&chat, 1, "opened"), "opened")
+                    .await;
+                if message != "waits" {
+                    desk.readies("first").await;
+                    let first = desk.prompted().await;
+                    assert_eq!(first.text, "first");
+                    desk.shows(session_shown(&chat, 2, "changed"), "changed")
+                        .await;
+                    if message == "gets a turn" {
+                        let turn = shown(&chat, "t1", 3, State::Running, vec![first.message]);
+                        desk.shows(turn, "at work").await;
+                    }
+                }
+                if crashes {
+                    desk.running.abort();
+                    assert!(desk.running.await.unwrap_err().is_cancelled());
+                } else {
+                    stopped(desk.stop, desk.running).await;
+                }
+                desk.side.say("second");
+                let store = Store::new(desk.state.path());
+                let (driver, _outputs, mut prompts, _) = hand();
+                let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+                let next = recv_in_time(&mut prompts).await;
+                stopped(stop, running).await;
+                let names = next.session.as_ref().map(|session| session.as_str());
+                assert_eq!((next.text.as_str(), names), then, "it {message}, {crashes}");
             }
         }
     }
@@ -5690,6 +5751,28 @@ mod tests {
             event: marmot_agent_events::AgentEvent::new(header, body, None).unwrap(),
             chat: Some(chat.clone()),
             prompts,
+            settles: Vec::new(),
+        })
+    }
+
+    /// The session `s1` of `chat`, as a driver hands it over: event `seq`, with the words `text`.
+    fn session_shown(chat: &marmot_agent_driver::ChatId, seq: u64, text: &str) -> Output {
+        let header = marmot_agent_events::Header {
+            harness: "test".into(),
+            session: Some("s1".into()),
+            turn: None,
+            subagent: None,
+            item: "s1".into(),
+            seq,
+            state: State::Running,
+            title: "session".into(),
+            text: text.into(),
+        };
+        let body = marmot_agent_events::Body::Session(Default::default());
+        Output::Event(marmot_agent_driver::Emitted {
+            event: marmot_agent_events::AgentEvent::new(header, body, None).unwrap(),
+            chat: Some(chat.clone()),
+            prompts: Vec::new(),
             settles: Vec::new(),
         })
     }

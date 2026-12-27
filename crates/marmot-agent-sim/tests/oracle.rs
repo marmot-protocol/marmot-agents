@@ -135,6 +135,7 @@ fn handed(world: &mut World, msg: usize, chat: &str) {
         chat_taken: false,
         item: None,
         ready: true,
+        kept: true,
     });
 }
 

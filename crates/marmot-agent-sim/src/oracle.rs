@@ -536,7 +536,8 @@ fn s17(world: &World) -> Option<Failure> {
 }
 
 /// S12: a prompt names a session only to resume it: one the chat had, that has not ended, on the
-/// first prompt of a driver's life.
+/// first prompt of a driver's life. And not one that was opened for a message and never had a turn: a
+/// harness need not keep such a one, and then refuses every message that names it (D-244).
 fn s12(world: &World) -> Option<Failure> {
     // Each session item's versions, as the chat saw them, in storage order.
     let sessions: Vec<(String, i64, State)> = (versions(world).into_iter())
@@ -551,6 +552,12 @@ fn s12(world: &World) -> Option<Failure> {
             return Some(fail(
                 "S12",
                 format!("{what} names a session though the driver already took the chat"),
+            ));
+        }
+        if !d.kept {
+            return Some(fail(
+                "S12",
+                format!("{what} names a session that never had a turn"),
             ));
         }
         let had = (h.sessions_started.iter())

@@ -6437,6 +6437,12 @@ has to end first. The message waits in the core, every other chat goes on, and t
   So a chat's messages keep their order, each is given at most once
   ([D-037](#d-037-a-prompt-is-delivered-at-most-once)), and what waited when the core stopped or crashed is handed over
   after the next start. Nothing new is saved for it.
+- **A session that was opened for a message is the chat's to resume once a turn shows in it.** It shows in the chat
+  before the message is handed over, and the driver has taken the message as soon as it has passed it on. If the core or
+  the harness goes down before the turn, the next driver is not told of that session, and opens another. A harness need
+  not keep a session that never held a message: Codex [stores one as its first turn
+  starts](reference/harness-messages.md#when-codex-has-a-new-thread), and refuses every message that names one it does
+  not have ([#470](https://github.com/marmot-protocol/marmot-agents/issues/470)).
 - **A new session, a setting or an action of the harness's own** waits in the same way while the chat's session is being
   opened. An answer and a Stop never wait for the driver, only behind a message that waits in the same chat.
 - **A Stop that names no item waits for its turn.** Sent right behind a message, it is meant for that message, whose

@@ -1219,7 +1219,8 @@ impl Conversation {
             text: q.text,
             author: self.person(&q.author, q.author_name),
         });
-        let session = self.session(&chat.id.0).cloned();
+        // One to resume (D-065), so none that shows and has had no turn yet.
+        let session = (self.saved.chats.named(&heard.chat.group)).and_then(|c| c.session.clone());
         let prompt = Prompt {
             message: MessageId(message),
             text,
@@ -1674,16 +1675,26 @@ impl Conversation {
             self.named_mut(&chat).current = Some(key.clone());
         }
         if let (Body::Session(_), Some(session)) = (emitted.event.body(), &header.session) {
-            if header.state == State::Done {
+            // One opened for a message that still waits for the driver has held none, and a harness
+            // need not keep such a one. So no change of its item makes it the chat's to resume, only
+            // a turn in it, below (D-244).
+            let shows = self.session(&chat) == Some(session);
+            let unused = (self.progress(&group))
+                .and_then(|chat| chat.held.first())
+                .is_some_and(|held| !held.fetching);
+            let named = self.named_mut(&chat);
+            match header.state {
                 // The session has ended, as a new session ends the one before: it is no longer
-                // the chat's to resume (D-065). One the core closed because something stopped is
-                // closed as cancelled, and stays the chat's.
-                if self.session(&chat) == Some(session) {
-                    self.named_mut(&chat).session = None;
-                }
-            } else {
-                self.named_mut(&chat).session = Some(session.clone());
+                // the chat's to resume (D-065).
+                State::Done if named.session.as_ref() == Some(session) => named.session = None,
+                // One the core closed because something stopped stays the chat's, if it was.
+                State::Done | State::Cancelled => {}
+                _ if shows => {}
+                _ => named.session = (!unused).then(|| session.clone()),
             }
+        } else if header.turn.is_some() && self.session(&chat) == header.session.as_ref() {
+            // The harness works in the session that shows, so it has it.
+            self.named_mut(&chat).session = header.session.clone();
         }
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
         let number = self
@@ -2855,9 +2866,15 @@ impl Conversation {
         (self.saved.chats.by_id_mut(chat)).expect("an id the core gave")
     }
 
-    /// The session of the chat the core calls `chat` (D-065).
+    /// The session of the chat the core calls `chat` now: the one to resume (D-065), or else one that
+    /// shows and has had no turn yet (D-244).
     fn session(&self, chat: &str) -> Option<&SessionId> {
-        self.saved.chats.by_id(chat)?.session.as_ref()
+        let named = self.saved.chats.by_id(chat)?;
+        let shows = || {
+            let item = self.saved.items.get(named.current.as_ref()?)?;
+            item.last.header().session.as_ref().filter(|_| item.open())
+        };
+        named.session.as_ref().or_else(shows)
     }
 
     /// What the core has found out of `group`'s chat as it runs, and still has to do there.

@@ -40,25 +40,46 @@ fn world(posted: &[What]) -> World {
     world
 }
 
+fn owner() -> Person {
+    Person {
+        id: PersonId("p-1".into()),
+        name: "Owner".into(),
+    }
+}
+
+fn chat() -> Chat {
+    Chat {
+        id: ChatId("c-1".into()),
+        group: false,
+        name: None,
+        folder: None,
+    }
+}
+
+/// The message `text`, `p` and its number, which names `session`.
+fn prompt(text: &str, session: Option<&str>) -> Prompt {
+    Prompt {
+        message: MessageId("m-1".into()),
+        text: text.into(),
+        chat: chat(),
+        sender: owner(),
+        reply_to: None,
+        attachments: Vec::new(),
+        session: session.map(Into::into),
+        owners_chat: true,
+    }
+}
+
 fn control(request: &str, action: Action) -> Control {
     Control {
         request: RequestId(request.into()),
-        by: Person {
-            id: PersonId("p-1".into()),
-            name: "Owner".into(),
-        },
+        by: owner(),
         action,
     }
 }
 
 fn new_session(request: &str, session: Option<&str>) -> Control {
-    let chat = Chat {
-        id: ChatId("c-1".into()),
-        group: false,
-        name: None,
-        folder: None,
-    };
-    let session = session.map(Into::into);
+    let (chat, session) = (chat(), session.map(Into::into));
     control(request, Action::NewSession { chat, session })
 }
 
@@ -174,20 +195,7 @@ fn a_control_handed_twice_fails_s10() {
 #[test]
 fn what_is_handed_over_before_the_harness_is_ready_fails_s11() {
     paused(async || {
-        let new = new_session("r-1", None);
-        let Action::NewSession { chat, .. } = &new.action else {
-            unreachable!()
-        };
-        let prompt = Prompt {
-            message: MessageId("m-1".into()),
-            text: "p0".into(),
-            chat: chat.clone(),
-            sender: new.by.clone(),
-            reply_to: None,
-            attachments: Vec::new(),
-            session: None,
-            owners_chat: true,
-        };
+        let (prompt, new) = (prompt("p0", None), new_session("r-1", None));
         let stop = Action::Interrupt {
             turn: "t1-1".into(),
             subagent: None,
@@ -203,6 +211,57 @@ fn what_is_handed_over_before_the_harness_is_ready_fails_s11() {
             let _ = hand(&mut w, 0, request);
             let failure = oracle::safety(&w).map(|f| f.property);
             assert_eq!(failure, early.then(|| "S11".to_string()));
+        }
+    });
+}
+
+// The harness opens a session for a message that waits, and shows it. Like Codex, it has forgotten
+// it in its next life when no turn began there. A core that names it then would leave the chat
+// refused for good with a real one (#470), so it fails S12, also when the driver took the message:
+// it can say so of one that the harness stopped on, or put into another session without a word.
+#[test]
+fn naming_a_session_that_never_had_a_turn_fails_s12() {
+    paused(async || {
+        for (went, kept) in [
+            ("waits", false),
+            ("is cut off as the core stops", false),
+            ("is taken as the harness stops", false),
+            ("gets a turn in another session", false),
+            ("gets a turn", true),
+        ] {
+            let message = What::Prompt { approval: false };
+            let mut w = world(&[What::NewSession, message, message]);
+            w.harness.unready.push_back(1_000);
+            let first = prompt("p1", None);
+            assert_eq!(w.ready(Next::Prompt(&first)), Err(Some(1_000)));
+            let opened = w.harness.emissions[0].item.clone();
+            if went != "waits" {
+                w.harness.waiting.clear();
+                if went == "gets a turn in another session" {
+                    w.harness.moves.push_back(Move::Ignore);
+                    let _ = hand(&mut w, 0, Handed::Control(&new_session("r-1", None)));
+                }
+                w.harness.moves.push_back(Move::Slow(200));
+                let life = w.harness.life;
+                let Decision::Later(_, take) = hand(&mut w, 1, Handed::Prompt(&first)) else {
+                    panic!("a slow move holds the message");
+                };
+                if went == "is taken as the harness stops" {
+                    w.driver_stops();
+                }
+                if went != "is cut off as the core stops" {
+                    assert_eq!(w.take(life, Handed::Prompt(&first), take), Ok(()));
+                }
+            }
+            let _events = w.new_life();
+            let next = prompt("p2", opened.strip_prefix("sess-"));
+            let _ = hand(&mut w, 2, Handed::Prompt(&next));
+            let failure = oracle::safety(&w).map(|f| f.property);
+            assert_eq!(
+                failure,
+                (!kept).then(|| "S12".to_string()),
+                "one that {went}"
+            );
         }
     });
 }

@@ -192,6 +192,8 @@ sequenceDiagram
 - **What waits is the core's.** The driver keeps no message that it was not handed, so the next driver gets them when it
   ends. The exception is a message that the next harness could fail on in the same way, as one whose own session was
   being opened: the driver refuses it.
+- **The session that was opened for a message** is the chat's to resume once a turn shows in it. A harness need not keep
+  one that never held a message.
 
 A connector on the socket hands a message on without waiting for its harness, so the core counts it as ready, always.
 

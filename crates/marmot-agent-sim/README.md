@@ -30,7 +30,7 @@ emitted (`src/oracle.rs`).
 | S5 | every step | A chat id stands for one chat; an item, the agent's words (a subagent's are a thread comment, D-122) and a settle reach only their own chat, and an edit of the agent's words edits their own message there |
 | S10 | every step | What reaches the harness from a chat comes in storage order, each message once: a prompt by its text, an answer or a control as the request message the core read last, which it hands on before reading another |
 | S11 | every step | The core's half of it: a message or a control other than a Stop is handed over only while the driver is ready for its chat, since a driver handed one sooner would have to wait itself, and every chat with it (D-244). The drivers' half is the conformance suite's (layer 2) |
-| S12 | every step | A prompt names a session only on a driver's first prompt for the chat, only one the chat had, never one whose end was stored before the prompt reached the harness (by storage order) |
+| S12 | every step | A prompt names a session only on a driver's first prompt for the chat, only one the chat had, never one whose end was stored before the prompt reached the harness (by storage order), nor one that was opened for a message and never had a turn (D-244) |
 | S14 | every step | A subagent's item, which every third scripted turn makes with a command and words, is in its thread or in the main chat: a first event with NIP-22's tags names, as its parent, the first event of its subagent's `task` item in the chat, stored before it, and that item's root as its root; an edit carries the root its first event carries |
 | S15 | every step | In a run of an agent moved over (`moved`), what arrived in its chats by the second its first start was saved in is history (D-111, D-231): it reaches no harness, and nothing the agent sends answers it |
 | S16 | every step | The core never refuses an answer or a Stop as naming an item it does not know (`unknown_item`) when the chat shows that item. The harness here never refuses for that reason. Checked until the agent has sent more than `KEPT` (2,048) events: once more items than that have ended, the core forgets the oldest by design |
@@ -84,7 +84,10 @@ makes raises the family's version.
 
 **What waits for the harness.** A message or a control whose chat the harness is not ready for stays with the core, and
 the other chats go on (D-244). Crashes, stops and the driver's own end come while one waits: it is then traced as
-`Unready(core down, …)`, and the harness of the next life gets the message, or the run fails L1 to L3.
+`Unready(core down, …)`, and the harness of the next life gets the message, or the run fails L1 to L3. For a message it
+opens the chat's session first and shows it, as the real ones do. If no turn begins in that session, the harness has
+forgotten it in its next life (`Forgets`), as Codex has. A session that a person asked for (`/new`) it keeps: there the
+core still names one that Codex would not know (#470).
 
 **Who answers at once.** People see an item a moment before the core learns that it went out (#491, #534). `Send` sets
 what the core's very next send meets. With `Pending`, MDK takes that send and the chat shows it, but for 0.2, 2 or 20 s

@@ -68,7 +68,7 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | S9 | No file outside the allowed folders is ever read or sent | D-090 |
 | S10 | Catch-up delivers every message once, in storage order, with no gaps | D-037 |
 | S11 | A request is handed to the harness before the driver returns, but for a message that waits behind one Codex refused, or behind a new session of OpenClaw's, and dropping a wait never loses or halves anything. Nor does the core hand over a message that would have to wait for the harness first, as for its chat's session: the driver says when it is ready, and the other chats go on | D-066, D-218, D-229, D-244 |
-| S12 | A prompt names a session only to resume it, never an ended one | D-065 |
+| S12 | A prompt names a session only to resume it, never an ended one, nor one that was opened for a message and never had a turn | D-065, D-244 |
 | S13 | Item ids never repeat for a chat, across sessions and restarts | D-059 |
 | S14 | A subagent's item is in its thread, under its `task` item sent before it. It is in the main chat only when that `task` item never went out to that chat, or MDK reports the thread gone. The place a send took is kept for every retry under its token and every later version: an edit never moves it | D-121, D-133, D-142 |
 | S15 | An agent that was in its chats before its core first started never acts on what arrived there before that start | D-111, D-231 |
@@ -412,8 +412,8 @@ MDK's insertion order (version 4 of `live`, 5 of `mixed`, and `Reannounce`): 17,
 2026-12-26: 24,000 runs (8 families, 1,000 runs each, seeds 1 to 3), all passing. After people could answer an item
 that the core does not know yet (`Pending`, S16, and a new version of every family), on 2026-12-27: 90,000 runs (all 9
 families, 5,000 runs each, seeds 2 and 3), all passing. After a message could wait for the harness (`Unready`, S11, and
-a new version of `crash`, `driver` and `mixed`), the same day: 30,000 runs (those 3 families, 5,000 runs each, seeds 2
-and 3), all passing. Not yet: the connector that
+a new version of `crash`, `driver` and `mixed`), the same day: 120,000 runs (those 3 families, 10,000 runs each, seeds
+2712, 4417, 6283 and 9031), all passing. Not yet: the connector that
 drops mid-request and the one that reconnects (left to the conformance suite, which owns the socket), files, and
 the second lane on MDK's real relay.
 
