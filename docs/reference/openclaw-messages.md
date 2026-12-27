@@ -598,6 +598,10 @@ any other error it gives the text up, also when it starts anew, since the text m
   | 80 to 84 seconds | 79 to 95 seconds after it was back, or 9 minutes when only the last try was left |
   | 14 minutes | Not at all |
 
+  The plugin cannot tell it either. OpenClaw's own channels have a call for that, `drainPendingDeliveries` in
+  `openclaw/plugin-sdk/delivery-queue-runtime`. But OpenClaw does not publish it for plugins from outside, and says that
+  nothing published takes its place (`docs/plugins/sdk-subpaths.md`, `docs/plugins/sdk-migration/how-to-migrate.md`).
+  Each time it sends a text also counts as one of the five tries (read).
 - **When the core stays away longer, the text is lost.** After the fifth failure OpenClaw moves it to its failed
   deliveries. Nothing sends it from there, also not when OpenClaw starts anew. `openclaw health` counts it under
   `Delivery queue`.
