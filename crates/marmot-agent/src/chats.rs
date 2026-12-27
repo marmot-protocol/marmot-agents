@@ -1,0 +1,366 @@
+//! What the core knows of each chat, in one place: one map, with an entry for each group.
+//!
+//! The core calls a chat by an id of its own (D-036), which never changes. Its group does change
+//! when MDK gives it a new ciphersuite: a new group then takes the place of the old one (`ReInit`).
+//! Whatever is known of one chat alone therefore belongs in its [`ChatState`], and the move is one
+//! step, [`Chats::rebind`]. Items, requests and sends are kept elsewhere and name their group;
+//! `Saved::rebind` in [`crate::conversation`] takes them along.
+
+use crate::activity::Level;
+use crate::answers::Answers;
+use crate::keys::{GroupKey, PubKey};
+use crate::rights::ChatRights;
+use marmot_agent_events::SessionId;
+use serde::{Deserialize, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+/// What the core knows of a group's chat.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ChatState {
+    /// What belongs to the core's id for the chat; `None` until the core first needs the id. Only
+    /// [`Chats`] sets it, which keeps where each id is.
+    named: Option<Named>,
+    /// The members of the group that have sent a session item there: other agents (D-175).
+    pub(crate) agents: BTreeSet<PubKey>,
+    /// What a running core has found out of the chat, and what it still has to do there.
+    pub(crate) progress: Progress,
+}
+
+/// What belongs to the core's id for a chat, and goes with it to another group.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Named {
+    /// The core's id for the chat (D-036).
+    pub(crate) id: String,
+    /// The chat's session (D-065).
+    pub(crate) session: Option<SessionId>,
+    /// The folder the chat chose for its sessions, resolved (D-101). A chat that chose none works
+    /// in the driver's own folder.
+    pub(crate) folder: Option<PathBuf>,
+    /// The chat's session item now: the last one that showed a session that has not ended, or else
+    /// the core's own, sent when the agent joined (D-175).
+    pub(crate) current: Option<String>,
+    /// The owner's two-person chat's liveness status item key (D-197): kept across restarts so the
+    /// core edits the same status item on start, heartbeat, and clean shutdown.
+    pub(crate) status: Option<String>,
+    /// The chat's overrides for who may prompt and approve (D-200).
+    pub(crate) rights: Option<ChatRights>,
+    /// Which messages the owner chose for answers in the group (D-204).
+    pub(crate) answers: Option<Answers>,
+    /// How much of the agent's activity the owner set the chat to be sent; `None` at `default`
+    /// (D-206).
+    pub(crate) activity: Option<Level>,
+}
+
+/// What a running core has found out of a chat, and what it still has to do there. None of it is
+/// part of the conversation's state: a core that starts finds it out again.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Progress {
+    /// Who is in the group, as MDK last listed its members: what a session item there shows of the
+    /// rights (D-176).
+    pub(crate) members: Option<Vec<PubKey>>,
+    /// Whether the group is the owner's two-person chat with the agent, as MDK last said: read
+    /// before each send, and from each message heard. A group not yet read is sent only what every
+    /// chat is sent (D-136).
+    pub(crate) owners: Option<bool>,
+    /// Whether the group is a direct chat, as MDK last said: no name and two accounts. A group not
+    /// yet read is taken for a group (D-204).
+    pub(crate) direct: Option<bool>,
+    /// Whether the driver has taken a prompt or a new session for the chat since it started
+    /// (D-065).
+    pub(crate) taken: bool,
+}
+
+/// The chats the core knows, by group.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(from = "InFile")]
+pub(crate) struct Chats {
+    by_group: BTreeMap<GroupKey, ChatState>,
+    /// The group of each id in `by_group`, so that finding a chat by its id takes no walk over all
+    /// of them.
+    groups: HashMap<String, GroupKey>,
+    /// What belongs to the ids that lost their group to another id, in a move ([`Chats::rebind`]):
+    /// items can still name them.
+    gave_way: BTreeMap<String, Named>,
+}
+
+impl ChatState {
+    /// Takes in what is known of the chat in `old`, the group that this one took the place of, and
+    /// gives back what belongs to the id that lost its group by it, if one did.
+    ///
+    /// It takes `old` apart by name. So a new field of a chat does not compile until it is said
+    /// here what a move does with it.
+    fn join(&mut self, old: ChatState) -> Option<Named> {
+        let ChatState {
+            named,
+            agents,
+            progress,
+        } = old;
+        let Progress {
+            members,
+            owners,
+            direct,
+            taken,
+        } = progress;
+        self.agents.extend(agents);
+        let own = &mut self.progress;
+        // What the new group has of its own stays.
+        own.members = own.members.take().or(members);
+        own.owners = own.owners.or(owners);
+        own.direct = own.direct.or(direct);
+        // The chat keeps the id it had, and so its session, folder and settings, unless the new
+        // group has a session of its own already.
+        let has_session = (self.named.as_ref()).is_some_and(|n| n.session.is_some());
+        if named.is_none() || has_session {
+            return named;
+        }
+        own.taken = taken;
+        std::mem::replace(&mut self.named, named)
+    }
+}
+
+impl Chats {
+    /// What is known of `group`'s chat.
+    pub(crate) fn get(&self, group: &GroupKey) -> Option<&ChatState> {
+        self.by_group.get(group)
+    }
+
+    /// The same, to be changed: a new entry for a group nothing is known of.
+    pub(crate) fn entry(&mut self, group: &GroupKey) -> &mut ChatState {
+        self.by_group.entry(group.clone()).or_default()
+    }
+
+    /// The groups something is known of, in order: not each that has an entry, as [`Self::entry`]
+    /// makes one for any group.
+    pub(crate) fn known(&self) -> impl Iterator<Item = &GroupKey> {
+        (self.by_group.iter())
+            .filter(|(_, chat)| **chat != ChatState::default())
+            .map(|(group, _)| group)
+    }
+
+    /// What belongs to the id of `group`'s chat, once it has one.
+    pub(crate) fn named(&self, group: &GroupKey) -> Option<&Named> {
+        self.get(group)?.named.as_ref()
+    }
+
+    /// Gives `group`'s chat its id, a new one.
+    pub(crate) fn name(&mut self, group: &GroupKey, id: String) {
+        self.groups.insert(id.clone(), group.clone());
+        self.entry(group).named = Some(Named {
+            id,
+            ..Named::default()
+        });
+    }
+
+    /// The group whose chat the core calls `id`.
+    pub(crate) fn group_of(&self, id: &str) -> Option<&GroupKey> {
+        self.groups.get(id)
+    }
+
+    /// What belongs to each id the core gave a chat, those that lost their group included.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &Named> {
+        (self.by_group.values())
+            .filter_map(|chat| chat.named.as_ref())
+            .chain(self.gave_way.values())
+    }
+
+    /// The same, to be changed.
+    pub(crate) fn ids_mut(&mut self) -> impl Iterator<Item = &mut Named> {
+        (self.by_group.values_mut())
+            .filter_map(|chat| chat.named.as_mut())
+            .chain(self.gave_way.values_mut())
+    }
+
+    /// What belongs to `id`, an id the core gave a chat.
+    pub(crate) fn by_id(&self, id: &str) -> Option<&Named> {
+        match self.groups.get(id) {
+            Some(group) => self.named(group),
+            None => self.gave_way.get(id),
+        }
+    }
+
+    /// The same, to be changed.
+    pub(crate) fn by_id_mut(&mut self, id: &str) -> Option<&mut Named> {
+        match self.groups.get(id) {
+            Some(group) => self.by_group.get_mut(group)?.named.as_mut(),
+            None => self.gave_way.get_mut(id),
+        }
+    }
+
+    /// Moves the chat in `old` to `new`, the group that took its place (`ReInit`). Whether anything
+    /// was known of `old`.
+    pub(crate) fn rebind(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+        let Some(chat) = (self.by_group.remove(old)).filter(|c| *c != ChatState::default()) else {
+            return false;
+        };
+        if let Some(gave_way) = self.entry(new).join(chat) {
+            self.groups.remove(&gave_way.id);
+            self.gave_way.insert(gave_way.id.clone(), gave_way);
+        }
+        if let Some(id) = self.named(new).map(|n| n.id.clone()) {
+            self.groups.insert(id, new.clone());
+        }
+        true
+    }
+
+    /// Forgets what an earlier core found out of the chats as it ran.
+    pub(crate) fn start_again(&mut self) {
+        self.by_group.retain(|_, chat| {
+            chat.progress = Progress::default();
+            *chat != ChatState::default()
+        });
+    }
+}
+
+impl Serialize for Chats {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ToFile::from(self).serialize(serializer)
+    }
+}
+
+/// The chats as the state file has them: a map for each thing kept, by group or by the core's chat
+/// id. This is the form to read; [`ToFile`] is the one to write.
+#[derive(Deserialize)]
+struct InFile {
+    chats: BTreeMap<GroupKey, String>,
+    sessions: BTreeMap<String, SessionId>,
+    #[serde(default)]
+    folders: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    current: BTreeMap<String, String>,
+    #[serde(default)]
+    status: BTreeMap<String, String>,
+    #[serde(default)]
+    agents: BTreeMap<GroupKey, BTreeSet<PubKey>>,
+    #[serde(default)]
+    chat_rights: BTreeMap<String, ChatRights>,
+    #[serde(default)]
+    chat_answers: BTreeMap<String, Answers>,
+    #[serde(default)]
+    activity: BTreeMap<String, Level>,
+}
+
+/// The same, borrowed, since each save writes it.
+#[derive(Default, Serialize)]
+struct ToFile<'a> {
+    #[serde(serialize_with = "as_map")]
+    chats: Pairs<'a, GroupKey, String>,
+    #[serde(serialize_with = "as_map")]
+    sessions: Pairs<'a, String, SessionId>,
+    #[serde(serialize_with = "as_map")]
+    folders: Pairs<'a, String, PathBuf>,
+    #[serde(serialize_with = "as_map")]
+    current: Pairs<'a, String, String>,
+    #[serde(serialize_with = "as_map", skip_serializing_if = "Vec::is_empty")]
+    status: Pairs<'a, String, String>,
+    #[serde(serialize_with = "as_map")]
+    agents: Pairs<'a, GroupKey, BTreeSet<PubKey>>,
+    #[serde(serialize_with = "as_map", skip_serializing_if = "Vec::is_empty")]
+    chat_rights: Pairs<'a, String, ChatRights>,
+    #[serde(serialize_with = "as_map", skip_serializing_if = "Vec::is_empty")]
+    chat_answers: Pairs<'a, String, Answers>,
+    #[serde(serialize_with = "as_map", skip_serializing_if = "Vec::is_empty")]
+    activity: Pairs<'a, String, Level>,
+}
+
+/// What [`as_map`] writes as a map.
+type Pairs<'a, K, V> = Vec<(&'a K, &'a V)>;
+
+fn as_map<K: Serialize, V: Serialize, S: Serializer>(
+    pairs: &Pairs<'_, K, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(pairs.iter().copied())
+}
+
+impl<'a> From<&'a Chats> for ToFile<'a> {
+    fn from(chats: &'a Chats) -> Self {
+        let mut file = Self::default();
+        for (group, chat) in &chats.by_group {
+            let ChatState {
+                named,
+                agents,
+                progress: _,
+            } = chat;
+            file.chats.extend(named.iter().map(|n| (group, &n.id)));
+            if !agents.is_empty() {
+                file.agents.push((group, agents));
+            }
+        }
+        for named in chats.ids() {
+            let Named {
+                id,
+                session,
+                folder,
+                current,
+                status,
+                rights,
+                answers,
+                activity,
+            } = named;
+            file.sessions.extend(session.iter().map(|s| (id, s)));
+            file.folders.extend(folder.iter().map(|f| (id, f)));
+            file.current.extend(current.iter().map(|c| (id, c)));
+            file.status.extend(status.iter().map(|s| (id, s)));
+            file.chat_rights.extend(rights.iter().map(|r| (id, r)));
+            file.chat_answers.extend(answers.iter().map(|a| (id, a)));
+            file.activity.extend(activity.iter().map(|a| (id, a)));
+        }
+        file
+    }
+}
+
+impl From<InFile> for Chats {
+    fn from(file: InFile) -> Self {
+        let InFile {
+            chats,
+            sessions,
+            folders,
+            current,
+            status,
+            agents,
+            chat_rights,
+            chat_answers,
+            activity,
+        } = file;
+        let mut ids: BTreeMap<String, Named> = BTreeMap::new();
+        fn of(ids: &mut BTreeMap<String, Named>, id: String) -> &mut Named {
+            let named = ids.entry(id.clone()).or_default();
+            named.id = id;
+            named
+        }
+        for (id, session) in sessions {
+            of(&mut ids, id).session = Some(session);
+        }
+        for (id, folder) in folders {
+            of(&mut ids, id).folder = Some(folder);
+        }
+        for (id, item) in current {
+            of(&mut ids, id).current = Some(item);
+        }
+        for (id, item) in status {
+            of(&mut ids, id).status = Some(item);
+        }
+        for (id, rights) in chat_rights {
+            of(&mut ids, id).rights = Some(rights);
+        }
+        for (id, answers) in chat_answers {
+            of(&mut ids, id).answers = Some(answers);
+        }
+        for (id, level) in activity {
+            of(&mut ids, id).activity = Some(level);
+        }
+        let mut read = Self::default();
+        for (group, id) in chats {
+            of(&mut ids, id.clone());
+            read.entry(&group).named = ids.remove(&id);
+            read.groups.entry(id).or_insert(group);
+        }
+        for (group, agents) in agents.into_iter().filter(|(_, a)| !a.is_empty()) {
+            read.entry(&group).agents = agents;
+        }
+        // The rest belongs to ids with no group.
+        read.gave_way = ids;
+        read
+    }
+}
