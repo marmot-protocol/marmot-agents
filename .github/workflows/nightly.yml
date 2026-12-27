@@ -658,8 +658,11 @@ jobs:
           upsert_issue() {
             local title="$1" issue_label="$2" color="$3" label_desc="$4" body="$5" footer="$6"
             local number
-            number="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title \
-              --jq "map(select(.title == \"${title}\")) | first | .number // empty")"
+            number="$(gh api --paginate \
+              "repos/${GH_REPO}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              | jq -r --arg title "${title}" \
+                '.[] | select(.pull_request == null and .title == $title) | .number' \
+              | sort -n | awk 'NR == 1')"
             if [ -n "${number}" ]; then
               gh issue comment "${number}" --body "${body}"
               echo "Added to #${number}: ${title}"
