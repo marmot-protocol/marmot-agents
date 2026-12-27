@@ -13,6 +13,8 @@ import random
 
 # How many times each recording is changed.
 RUNS = int(os.environ.get("MARMOT_AGENT_CHANGED_RUNS", "200"))
+if RUNS <= 0:
+    raise ValueError("MARMOT_AGENT_CHANGED_RUNS is no number above 0, so nothing would be checked")
 # What a field is changed to: something of every kind JSON has.
 VALUES = (None, True, 7, -1, 0.5, "", "x", [], ["x"], {}, {"x": "x"})
 # What happens to lines. After the first two, each still says what was recorded, in the order it was.
