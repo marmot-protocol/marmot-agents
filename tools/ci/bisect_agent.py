@@ -42,6 +42,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import flake_report  # noqa: E402
@@ -52,7 +53,7 @@ CANARY_WORKFLOW = "canary.yml"
 CANARY_EVENTS = {"schedule", "workflow_dispatch"}
 CANARY_ISSUE_TITLE = "Canary: full gate failed"
 FLAKE_ISSUE_LABEL = "flaky-tracker"
-FLAKE_ISSUE_AUTHOR = "github-actions[bot]"
+WORKFLOW_ACCOUNT = "github-actions[bot]"  # opens the issues of the workflows
 # How often one commit may fail only on known flaky tests before the agent stops trying (D-217): the
 # first time and three more. So far one further try in three has failed again.
 KNOWN_FLAKE_RUNS = 4
@@ -91,8 +92,10 @@ INFRA_PATTERNS = [
     re.compile(r"API rate limit exceeded|secondary rate limit", re.I),
     re.compile(r"Failed to restore.*cache|Cache service responded with", re.I),
     re.compile(
+        # The status is a number of its own. One in a link or a path is none, such as `/artifacts/17836502675`,
+        # `/issues/503` or `lib.rs:503:12`.
         r"(crates\.io|index\.crates\.io|registry\.npmjs\.org|pypi\.org|ghcr\.io|registry-1\.docker\.io|github\.com)"
-        r".*(timed out|connection reset|could not resolve|TLS|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN)",
+        r".*(timed out|connection reset|could not resolve|TLS|(?<![\w/#:])50[234]\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN)",
         re.I,
     ),
     re.compile(r"error: failed to get `.*` as a dependency.*Spurious network error", re.I),
@@ -426,6 +429,10 @@ class AgentResult:
     details: dict = field(default_factory=dict)
 
 
+class GitHubError(Exception):
+    """A call to GitHub failed. Its text can go on the canary issue, which is public: it names the call and not why."""
+
+
 class GitHubClient:
     """Thin wrapper over `gh` CLI so tests can inject a fake client."""
 
@@ -433,15 +440,19 @@ class GitHubClient:
         self.repo = repo
         self._run = run_fn
 
-    def _gh(self, args: list[str], input_text: Optional[str] = None, check: bool = True) -> subprocess.CompletedProcess:
-        return self._run(
-            ["gh", *args],
-            input=input_text,
-            text=True,
-            capture_output=True,
-            timeout=120,
-            check=check,
-        )
+    def _gh(self, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+        """Run `gh`. A call fails when GitHub refuses it, when it takes too long, and when `gh` cannot be started. It
+        then raises GitHubError or, without `check`, returns a result whose `returncode` is not 0."""
+        try:
+            proc = self._run(["gh", *args], text=True, capture_output=True, timeout=120)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            proc = subprocess.CompletedProcess(args, 1, "", str(exc))
+        if proc.returncode != 0:
+            call = f"`gh {' '.join(args[:4])}` failed"
+            print(f"bisect_agent: warning: {call}: {proc.stderr.strip()}", file=sys.stderr)
+            if check:
+                raise GitHubError(call)
+        return proc
 
     def iter_completed_canary_runs(
         self, per_page: int = 30, max_pages: int = 10, status: str = "completed"
@@ -539,7 +550,12 @@ class GitHubClient:
             return []
 
     def job_log_tail(self, job_id: int, max_chars: int = 16000) -> str:
-        proc = self._gh(["api", f"repos/{self.repo}/actions/jobs/{job_id}/logs"], check=False)
+        args = ["api", f"repos/{self.repo}/actions/jobs/{job_id}/logs"]
+        # From 2.97.0 on, `gh` prints a log with colour codes only with this flag, which older ones do not know.
+        flag = "--allow-escape-sequences"
+        if flag in self._gh(["api", "--help"], check=False).stdout:
+            args.append(flag)
+        proc = self._gh(args, check=False)
         if proc.returncode != 0:
             return ""
         text = proc.stdout or ""
@@ -565,7 +581,7 @@ class GitHubClient:
             issue
             for issue in json.loads(proc.stdout or "[]")
             if "pull_request" not in issue
-            and (issue.get("user") or {}).get("login") == FLAKE_ISSUE_AUTHOR
+            and (issue.get("user") or {}).get("login") == WORKFLOW_ACCOUNT
             and any(label.get("name") == FLAKE_ISSUE_LABEL for label in issue.get("labels") or [])
         ]
         if not trackers:
@@ -673,30 +689,17 @@ class GitHubClient:
             args += ["-f", "force=true"]
         self._gh(args)
 
+    def _canary_issue(self, author: str) -> Optional[int]:
+        """The open canary issue that this account opened, if there is one."""
+        issues = self._gh(["api", f"repos/{self.repo}/issues?state=open&creator={quote(author)}&per_page=100"]).stdout
+        return min((i["number"] for i in json.loads(issues) if i["title"] == CANARY_ISSUE_TITLE), default=None)
+
     def comment_canary_issue(self, body: str) -> None:
-        proc = self._gh(
-            [
-                "issue",
-                "list",
-                "--repo",
-                self.repo,
-                "--state",
-                "open",
-                "--search",
-                f'"{CANARY_ISSUE_TITLE}" in:title',
-                "--json",
-                "number,title",
-                "--limit",
-                "10",
-            ],
-            check=False,
-        )
-        number = None
-        if proc.returncode == 0:
-            for item in json.loads(proc.stdout or "[]"):
-                if item.get("title") == CANARY_ISSUE_TITLE:
-                    number = int(item["number"])
-                    break
+        """Comment on the canary issue, or open one. It is the one that canary.yml or this agent opened, whatever
+        else has its title."""
+        number = self._canary_issue(WORKFLOW_ACCOUNT)
+        if number is None:
+            number = self._canary_issue(json.loads(self._gh(["api", "user"]).stdout)["login"])
         if number is not None:
             self._gh(["issue", "comment", str(number), "--repo", self.repo, "--body", body])
         else:
@@ -735,14 +738,18 @@ def send_marmot_alert(message: str, dry_run: bool, alert_cmd: Optional[str] = No
     cmd = alert_cmd if alert_cmd is not None else os.environ.get("MARMOT_ALERT_CMD", "").strip()
     record = {"sent": False, "dry_run": dry_run, "channel": "command" if cmd else "none", "message": message}
     if cmd and not dry_run:
-        proc = subprocess.run(
-            shlex.split(cmd),
-            input=message,
-            text=True,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                shlex.split(cmd),
+                input=message,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            record["error"] = type(exc).__name__  # not its text, which holds the command (D-071)
+            return record
         record["sent"] = proc.returncode == 0
         record["returncode"] = proc.returncode
     return record
@@ -1182,6 +1189,23 @@ class BisectAgent:
         passes_tip, fails_tip, timeouts_tip, tip_tail = self._reproduce_on_sha(
             run_info.head_sha, spec.command, attempts, stop_on_pass=is_known_flake
         )
+        if fails_tip == attempts:
+            passes_base, *_ = self._reproduce_on_sha(canary_sha, spec.command, 1)
+            if passes_base == 0:
+                return JobClassification(
+                    job=job,
+                    bucket="baseline_broken",
+                    reason=f"baseline canary {canary_sha[:9]} also fails `{job.name}` locally",
+                    spec=spec,
+                    passes_tip=passes_tip,
+                    fails_tip=fails_tip,
+                    tip_tail=tip_tail,
+                )
+            # A job that fails at random does the same, so the new commit is to blame only if it fails once more.
+            attempts += 1
+            passes_tip, fails_again, timeouts_tip, tip_tail = self._reproduce_on_sha(run_info.head_sha, spec.command, 1)
+            fails_tip += fails_again
+
         if passes_tip > 0:
             if is_known_flake:
                 return JobClassification(
@@ -1208,18 +1232,6 @@ class BisectAgent:
                 job=job,
                 bucket="known_flake" if is_known_flake else "infra",
                 reason=f"local reproduction timed out ({timeouts_tip}/{attempts}) on {run_info.head_sha[:9]}",
-                spec=spec,
-                passes_tip=passes_tip,
-                fails_tip=fails_tip,
-                tip_tail=tip_tail,
-            )
-
-        passes_base, fails_base, timeouts_base, _ = self._reproduce_on_sha(canary_sha, spec.command, 1)
-        if timeouts_base > 0 or fails_base > 0 or passes_base == 0:
-            return JobClassification(
-                job=job,
-                bucket="baseline_broken",
-                reason=f"baseline canary {canary_sha[:9]} also fails `{job.name}` locally",
                 spec=spec,
                 passes_tip=passes_tip,
                 fails_tip=fails_tip,
@@ -1316,13 +1328,17 @@ class BisectAgent:
             if self.dry_run:
                 return True, "dry_run_clean_revert_verified", branch, None
 
-            # Fetch existing remote revert branch (if any) so --force-with-lease knows its ref.
-            self._git(["fetch", "origin", branch], cwd=wt, check=False)
-            self._git(["push", "--force-with-lease", "-u", "origin", branch], cwd=wt)
             try:
+                # Fetch existing remote revert branch (if any) so --force-with-lease knows its ref.
+                self._git(["fetch", "origin", branch], cwd=wt, check=False)
+                self._git(["push", "--force-with-lease", "-u", "origin", branch], cwd=wt)
                 pr_url, auto_merge_ok = self.gh.open_revert_pr(branch, pr_title, pr_body)
-            except RuntimeError as exc:
-                return False, f"revert_pr_create_failed: {exc}", branch, None
+            except subprocess.SubprocessError as exc:
+                # Why stays in the log of this host: the canary issue is public.
+                print(f"bisect_agent: warning: could not push {branch}: {exc} {exc.stderr or ''}", file=sys.stderr)
+                return False, "revert_push_failed", branch, None
+            except GitHubError:
+                return False, "revert_pr_create_failed", branch, None
             if not auto_merge_ok:
                 return False, f"revert_auto_merge_failed ({pr_url})", branch, pr_url
             return True, "revert_pr_opened", branch, pr_url
@@ -1375,6 +1391,7 @@ class BisectAgent:
 
     def _enter_meltdown(
         self,
+        note_handled: Callable[[], None],
         reason: str,
         bucket: str,
         run_info: RunInfo,
@@ -1382,29 +1399,31 @@ class BisectAgent:
         failed_job: Optional[str] = None,
         culprit_sha: Optional[str] = None,
         extra: Optional[dict] = None,
-    ) -> tuple[AgentResult, bool]:
-        """Attempt Meltdown activation. Returns `(result, activated)`."""
+    ) -> AgentResult:
+        """Freeze `master`, disarm auto-merge, alert, and comment on the canary issue.
+
+        `note_handled` is called once `master` is frozen and before the rest, so that no later tick does it all again
+        when some of the rest fails. When the freeze itself fails it is not called, and the next tick tries again.
+        """
         ts_status = self.update_tree_state("red", reason, run_info.html_url)
         if ts_status == "failed":
             details = {"reason": reason, "tree_state_error": "failed to update origin/tree-state"}
             if extra:
                 details.update(extra)
-            return (
-                AgentResult(
-                    action="meltdown_failed",
-                    bucket=bucket,
-                    dry_run=self.dry_run,
-                    run_id=run_info.run_id,
-                    head_sha=run_info.head_sha,
-                    canary_sha=canary_sha,
-                    failed_job=failed_job,
-                    culprit_sha=culprit_sha,
-                    tree_state=self._read_tree_state(),
-                    details=details,
-                ),
-                False,
+            return AgentResult(
+                action="meltdown_failed",
+                bucket=bucket,
+                dry_run=self.dry_run,
+                run_id=run_info.run_id,
+                head_sha=run_info.head_sha,
+                canary_sha=canary_sha,
+                failed_job=failed_job,
+                culprit_sha=culprit_sha,
+                tree_state=self._read_tree_state(),
+                details=details,
             )
 
+        note_handled()
         disarm = self._disarm_non_recovery_prs()
         disarm_alert_lines = ""
         if disarm["disarmed"]:
@@ -1438,7 +1457,7 @@ class BisectAgent:
                 disarm_comment_lines += f"- **Failed to disarm auto-merge:** {', '.join(disarm['failed'])}\n"
             if disarm.get("list_error"):
                 disarm_comment_lines += f"- **Auto-merge disarm warning:** {disarm['list_error']}\n"
-            self.gh.comment_canary_issue(
+            comment = (
                 f"### Meltdown Mode Activated (`tree-state` = `red`)\n\n"
                 f"- **Reason:** {reason}\n"
                 f"- **Bucket:** `{bucket}`\n"
@@ -1451,6 +1470,7 @@ class BisectAgent:
                 + "\n`tree-state` is now `red` (enforced on team PRs once the Phase 3 gate is active). "
                 "Label recovery PRs `tree-fix` or `revert`."
             )
+            self._on_github(self.gh.comment_canary_issue, comment)
         details = {
             "reason": reason,
             "tree_state_status": ts_status,
@@ -1459,21 +1479,18 @@ class BisectAgent:
         }
         if extra:
             details.update(extra)
-        return (
-            AgentResult(
-                action="meltdown",
-                bucket=bucket,
-                dry_run=self.dry_run,
-                run_id=run_info.run_id,
-                head_sha=run_info.head_sha,
-                canary_sha=canary_sha,
-                failed_job=failed_job,
-                culprit_sha=culprit_sha,
-                tree_state="red",
-                alert_message=alert_text,
-                details=details,
-            ),
-            True,
+        return AgentResult(
+            action="meltdown",
+            bucket=bucket,
+            dry_run=self.dry_run,
+            run_id=run_info.run_id,
+            head_sha=run_info.head_sha,
+            canary_sha=canary_sha,
+            failed_job=failed_job,
+            culprit_sha=culprit_sha,
+            tree_state="red",
+            alert_message=alert_text,
+            details=details,
         )
 
     def _on_github(self, call: Callable, argument) -> bool:
@@ -1482,8 +1499,7 @@ class BisectAgent:
             return True
         try:
             call(argument)
-        except (subprocess.SubprocessError, OSError) as exc:
-            print(f"bisect_agent: warning: GitHub refused a call: {exc}", file=sys.stderr)
+        except GitHubError:
             return False
         return True
 
@@ -1633,7 +1649,13 @@ class BisectAgent:
                 details={"checks": pr.get("checks"), "mergeable": pr.get("mergeable")},
             )
 
-        res, activated = self._enter_meltdown(
+        def note_handled() -> None:
+            # The run handled last stays the PR's own, so a newer failed canary run remains eligible.
+            state["pending_revert_pr"] = None
+            self._save_state(state)
+
+        return self._enter_meltdown(
+            note_handled,
             reason=reason,
             bucket="deterministic_regression",
             run_info=run_info,
@@ -1642,11 +1664,6 @@ class BisectAgent:
             culprit_sha=culprit,
             extra={"revert_pr_url": pr_url, "revert_status": status},
         )
-        if activated:
-            # The run handled last stays the PR's own, so a newer failed canary run remains eligible.
-            state["pending_revert_pr"] = None
-            self._save_state(state)
-        return res
 
     def _run_once_locked(self) -> AgentResult:
         state = self._load_state()
@@ -1745,6 +1762,9 @@ class BisectAgent:
             state["known_flake_runs"] = 0
         consecutive = prev_count + 1
 
+        def note_handled() -> None:
+            self._record_handled(state, run_info, consecutive, run_info.head_sha)
+
         failed_jobs = self.gh.failed_jobs_for_run(run_info.run_id)
         if not failed_jobs:
             reason = f"canary run {run_info.run_id} failed with no identifiable inner failed job"
@@ -1762,10 +1782,9 @@ class BisectAgent:
                     tree_state=tree_state,
                     details={"reason": reason},
                 )
-            res, activated = self._enter_meltdown(reason=reason, bucket="infra", run_info=run_info, canary_sha=canary_sha)
-            if activated:
-                self._record_handled(state, run_info, consecutive, run_info.head_sha)
-            return res
+            return self._enter_meltdown(
+                note_handled, reason=reason, bucket="infra", run_info=run_info, canary_sha=canary_sha
+            )
 
         # Classify failed jobs, stopping early as soon as a deterministic regression is confirmed
         # so a compile error breaking multiple Rust jobs does not run redundant builds.
@@ -1810,14 +1829,12 @@ class BisectAgent:
                 if retried:
                     # Persist handled state right after the retry so a failed comment cannot trigger another.
                     self._record_handled(state, run_info, consecutive, run_info.head_sha)
-                if retried and not self.dry_run and chosen.bucket == "suspected_race":
-                    try:
-                        self.gh.comment_canary_issue(
-                            f"Bisect agent classified `{chosen.job.name}` on `{run_info.head_sha[:9]}` "
-                            f"as **suspected new race** ({chosen.reason}). {retried}\n\n{self._local_runs_line()}"
-                        )
-                    except RuntimeError as exc:
-                        print(f"bisect_agent: warning: canary issue comment failed: {exc}", file=sys.stderr)
+                if retried and chosen.bucket == "suspected_race":
+                    self._on_github(
+                        self.gh.comment_canary_issue,
+                        f"Bisect agent classified `{chosen.job.name}` on `{run_info.head_sha[:9]}` "
+                        f"as **suspected new race** ({chosen.reason}). {retried}\n\n{self._local_runs_line()}",
+                    )
                 return AgentResult(
                     action="retry_canary" if retried else "retry_canary_failed",
                     bucket=chosen.bucket,
@@ -1829,28 +1846,24 @@ class BisectAgent:
                     tree_state=tree_state,
                     details={"reason": chosen.reason},
                 )
-            res, activated = self._enter_meltdown(
+            return self._enter_meltdown(
+                note_handled,
                 reason=f"{chosen.bucket} in `{chosen.job.name}` failed canary {consecutive} consecutive times ({chosen.reason})",
                 bucket=chosen.bucket,
                 run_info=run_info,
                 canary_sha=canary_sha,
                 failed_job=chosen.job.name,
             )
-            if activated:
-                self._record_handled(state, run_info, consecutive, run_info.head_sha)
-            return res
 
         if chosen.bucket == "baseline_broken":
-            res, activated = self._enter_meltdown(
+            return self._enter_meltdown(
+                note_handled,
                 reason=f"{chosen.reason} (environmental or upstream breakage)",
                 bucket="baseline_broken",
                 run_info=run_info,
                 canary_sha=canary_sha,
                 failed_job=chosen.job.name,
             )
-            if activated:
-                self._record_handled(state, run_info, consecutive, run_info.head_sha)
-            return res
 
         # Bucket 4: Deterministic regression over canary..run_info.head_sha.
         assert chosen.spec is not None
@@ -1872,16 +1885,14 @@ class BisectAgent:
 
         culprit = self._bisect_culprit(canary_sha, run_info.head_sha, chosen.spec.command)
         if not culprit:
-            res, activated = self._enter_meltdown(
+            return self._enter_meltdown(
+                note_handled,
                 reason=f"git bisect over {canary_sha[:9]}..{run_info.head_sha[:9]} could not isolate a single culprit for `{chosen.job.name}`",
                 bucket="deterministic_regression",
                 run_info=run_info,
                 canary_sha=canary_sha,
                 failed_job=chosen.job.name,
             )
-            if activated:
-                self._record_handled(state, run_info, consecutive, run_info.head_sha)
-            return res
 
         existing_pr = self.gh.open_revert_pr_for_sha(culprit)
         if existing_pr:
@@ -1910,7 +1921,8 @@ class BisectAgent:
                     revert_pr_url=pr_url,
                     tree_state=tree_state,
                 )
-            res, activated = self._enter_meltdown(
+            return self._enter_meltdown(
+                note_handled,
                 reason=reason,
                 bucket="deterministic_regression",
                 run_info=run_info,
@@ -1919,9 +1931,6 @@ class BisectAgent:
                 culprit_sha=culprit,
                 extra={"revert_pr_url": pr_url, "revert_status": status},
             )
-            if activated:
-                self._record_handled(state, run_info, consecutive, run_info.head_sha, pending_revert_pr=None)
-            return res
 
         reverted_ok, rev_status, branch, pr_url = self._attempt_clean_revert(
             master_sha=master_sha,
@@ -1931,7 +1940,8 @@ class BisectAgent:
             run_info=run_info,
         )
         if not reverted_ok:
-            res, activated = self._enter_meltdown(
+            return self._enter_meltdown(
+                note_handled,
                 reason=f"could not cleanly auto-revert culprit {culprit[:9]} for `{chosen.job.name}` ({rev_status})",
                 bucket="deterministic_regression",
                 run_info=run_info,
@@ -1940,9 +1950,6 @@ class BisectAgent:
                 culprit_sha=culprit,
                 extra={"revert_status": rev_status},
             )
-            if activated:
-                self._record_handled(state, run_info, consecutive, run_info.head_sha, pending_revert_pr=None)
-            return res
 
         pending_meta = (
             {"url": pr_url, "culprit_sha": culprit, "run_id": run_info.run_id, "job_name": chosen.job.name}
@@ -1978,7 +1985,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="dry-run",
         help="dry-run performs zero remote mutations; live opens revert PRs and updates tree-state",
     )
-    p.add_argument("--repro-attempts", type=int, default=2, help="Local reproduction attempts on tip")
+    p.add_argument("--repro-attempts", type=int, default=2, help="Local reproduction attempts on tip; one more follows a pass on canary")
     p.add_argument("--step-timeout", type=int, default=1200, help="Per-command timeout in seconds")
     p.add_argument("--no-sign", action="store_true", help="Disable git commit -S (for local testing only)")
     p.add_argument(

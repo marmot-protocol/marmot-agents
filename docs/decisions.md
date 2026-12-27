@@ -3981,6 +3981,10 @@ limit. Every other failure is handled as above.
 Replaced in part by [D-223](#d-223-a-canary-failure-that-may-be-random-is-run-again-in-the-same-run): to retry,
 the agent runs the failed jobs of the same run again. It starts a new run only when GitHub refuses that.
 
+Noted 2026-12-27: a failure is a `deterministic_regression` only when the job fails on `tip` once more after it passed on
+`canary`. When it passes that time, it is a `suspected_race`, or a `known_flake`. A job that fails at random can fail
+twice on `tip` and then pass on `canary`, and the agent took that for a real break.
+
 **Why.** Moving team pull requests onto a fast gate (Phase 3) requires an always-on automated safety net
 that isolates deterministic regressions by revert-only bisection, avoids reverting on flakes or infra blips,
 and freezes `master` loudly rather than silently piling commits onto a broken tree (Phase 2 of #222).
@@ -5347,6 +5351,10 @@ tests on the canary issue, and leaves `tree-state` as it is. Every other failure
 Replaced in part by [D-223](#d-223-a-canary-failure-that-may-be-random-is-run-again-in-the-same-run): the agent
 runs the failed jobs of the same run again, instead of starting another run. The limit counts those attempts. A flaky
 test that the tracker does not name yet is then counted without anybody's help.
+
+Noted 2026-12-27: before the agent takes a break for real, the job also has to fail on the new commit once more, after it
+passed on the last good one. The reason is noted at
+[D-168](#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode).
 
 **Why.** A known flaky test says nothing about the commit, and a frozen `master` stops everybody. On 2026-12-25 a
 commit that changed only the agents' skills failed two canary runs, each on another known flaky test. The job also
