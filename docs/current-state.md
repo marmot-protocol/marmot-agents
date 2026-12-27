@@ -524,8 +524,8 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   property tests at 10,000 cases run nightly. cargo-fuzz and Kani are pinned with checksums and share one pinned
   nightly compiler ([D-144](decisions.md#d-144-property-tests-run-on-every-pull-request-kani-in-the-full-gate-and-fuzzing-nightly-on-a-pinned-nightly-compiler), [D-161](decisions.md#d-161-ci-no-longer-runs-on-pushes-to-master), [D-163](decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches), [D-169](decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
 - The translators of Claude Code, OpenClaw and Hermes read their recordings changed at random too, each recording 200
-  times, in the tests of their own packages and so on every pull request. Nothing may fail, and every event must be one
-  the core reads ([D-243](decisions.md#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call)).
+  times, in the tests of their own packages and so on every pull request, and 5,000 times nightly. Nothing may fail, and
+  every event must be one the core reads ([D-243](decisions.md#d-243-the-connectors-translators-are-tested-on-changed-recordings-too-and-no-line-fails-hermess-call)).
 - One issue, "Flaky job tracker", ranks the CI, Canary and Nightly jobs and individual tests that failed and passed
   when they were run again, kept up to date by `.github/workflows/flake-report.yml` from the runs' lists of jobs
   and JUnit XML artifacts uploaded on failure by trusted same-repository runs (`cargo-nextest`, Node 24's junit

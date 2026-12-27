@@ -158,11 +158,14 @@ jobs:
     # The property tests a pull request runs at proptest's normal 256 cases, at 10,000 (D-144):
     # the core's (crates/marmot-agent/tests/properties) and the translators' over changed
     # recordings (crates/marmot-agent-conformance/tests/translators.rs). A failure prints the
-    # case, shrunk, and the seed to keep in the test's proptest-regressions file.
+    # case, shrunk, and the seed to keep in the test's proptest-regressions file. The connectors'
+    # translators read their changed recordings too (D-243), 5,000 of each in place of 200. Those
+    # are the same every night.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       PROPTEST_CASES: "10000"
+      MARMOT_AGENT_CHANGED_RUNS: "5000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -175,6 +178,10 @@ jobs:
           cache: rust-test-core
 
       - uses: ./.github/actions/nextest
+
+      - uses: ./.github/actions/node
+
+      - uses: ./.github/actions/python
 
       - name: Build the property tests
         run: cargo nextest run --locked --all-features -p marmot-agent -p marmot-agent-conformance --test properties --test translators --no-run
@@ -192,6 +199,15 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: The connectors' translators, over 5,000 changes of each recording
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci --prefix packages/claude-code
+          npm ci --prefix packages/openclaw
+          node --test packages/claude-code/test/changed.test.ts packages/openclaw/test/changed.test.ts
+          cd python
+          python3 -m unittest discover -s tests -p test_changed.py
 
   fuzzing:
     name: Fuzzing
