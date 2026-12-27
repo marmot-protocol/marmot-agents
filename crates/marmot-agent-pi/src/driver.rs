@@ -35,7 +35,7 @@ use crate::{Direction, Translator};
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
     Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId,
-    STOP_HEARD, SendFile, Sessions, Unknown, Unstarted,
+    STOP_HEARD, SendFile, Sessions, Unknown, Unstarted, mended,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
@@ -496,7 +496,7 @@ impl Pi {
             // Split on LF only, as Pi's framing asks: tokio's lines do.
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(text)) = lines.next_line().await {
-                if !send(Some(text)) {
+                if !send(Some(mended(text))) {
                     return;
                 }
             }

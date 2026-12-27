@@ -706,7 +706,9 @@ async fn write_loop(
         }
         let written = match write {
             Write::Line(message) => {
-                let line = format!("{message}\n");
+                // `#half` in a prompt that a fake echoes: half of an emoji, as JavaScript writes
+                // one. A `Value` can hold none, so it goes into the line itself.
+                let line = format!("{message}\n").replace("#half", r"\ud83d");
                 write_line(&mut writer, line.as_bytes(), partial).await
             }
             Write::Die => {

@@ -7,8 +7,8 @@
 //
 // The scripted OpenClaw reads the same words in a prompt as every fake of the suite: `#ask` asks to run a
 // command (an exec approval, through the plugin's approval adapter), `#quiz` asks a question (`ask_user`),
-// `#sleep` runs until `/stop`; anything else is answered in words that echo the prompt, with half of an
-// emoji for `#half`.
+// `#sleep` runs until `/stop`; anything else is answered in words that echo the prompt. What it says has half
+// of an emoji for `#half`, as where OpenClaw cuts a text.
 //
 // It tells the suite what it does on standard output, one JSON object a line, which the plugin uses for
 // nothing else (it says what went wrong on standard error), and ends when its standard input closes, as
@@ -105,7 +105,7 @@ async function dispatch(params: Json): Promise<unknown> {
   const dispatcherOptions = object(params["dispatcherOptions"]);
   const on = (name: string, ...args: unknown[]): unknown => (replyOptions[name] as Callback)(...args);
   const deliver = (payload: Json, info: Json): unknown => (dispatcherOptions["deliver"] as Callback)(payload, info);
-  const text = String(ctx["Body"] ?? "");
+  let text = String(ctx["Body"] ?? "");
   const session = String(ctx["SessionKey"] ?? "");
   const chat = String(ctx["Chat"] ?? "");
   const abort = replyOptions["abortSignal"] as AbortSignal | undefined;
@@ -128,6 +128,7 @@ async function dispatch(params: Json): Promise<unknown> {
 
   heard("prompt", { session, text, refused: false });
   frame("inbound.run");
+  text = text.replace("#half", "\ud83d");
   const runId = next("run");
   on("onModelSelected", { provider: "p", model: "m", thinkLevel: "low" });
   on("onPreparedAgentRunStart", { runId, transcriptStart: { sessionKey: session, sessionId: "s-1" } });
@@ -163,7 +164,7 @@ async function dispatch(params: Json): Promise<unknown> {
     else heard("answer", { session, text: value });
     frame(asking ? "resolveApproval" : "resolveQuestion");
   }
-  await deliver({ text: `Done: ${text.replace("#half", "\ud83d")}` }, { kind: "final", assistantMessageIndex: 0 });
+  await deliver({ text: `Done: ${text}` }, { kind: "final", assistantMessageIndex: 0 });
   on("onAgentRunTerminalOutcome", "completed");
   return { admission: "dispatch", dispatched: true };
 }

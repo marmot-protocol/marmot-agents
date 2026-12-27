@@ -6,8 +6,8 @@
 //
 // The scripted Claude Code reads the same words in a prompt as every fake of the suite: `#ask` asks to run
 // a command (`canUseTool`), `#quiz` asks a question (AskUserQuestion), `#sleep` runs until interrupted;
-// anything else is answered in words that echo the prompt, with half of an emoji for `#half`. Each turn
-// opens with `init`, as the SDK's does.
+// anything else is answered in words that echo the prompt. What it says has half of an emoji for `#half`,
+// as where Claude Code cuts a text. Each turn opens with `init`, as the SDK's does.
 //
 // It tells the suite what it does on standard output, one JSON object a line, which the driver uses for
 // nothing else (it says what went wrong on standard error), and ends when its standard input closes, as
@@ -72,7 +72,7 @@ class Scripted implements QueryLike {
         const pathCount = text.split("\n").filter((line) => line.startsWith("[attached file: ")).length;
         heard("prompt", { session, text, refused: false, attachments: imageCount + pathCount });
         frame("prompt");
-        await this.turn(text);
+        await this.turn(text.replace("#half", "\ud83d"));
       }
     })();
   }
@@ -87,7 +87,7 @@ class Scripted implements QueryLike {
       id: `msg-${randomUUID()}`,
       type: "message",
       role: "assistant",
-      content: [{ type: "text", text: `Done: ${text.replace("#half", "\ud83d")}` }],
+      content: [{ type: "text", text: `Done: ${text}` }],
     };
     if (usage !== undefined) message["usage"] = usage;
     this.say({

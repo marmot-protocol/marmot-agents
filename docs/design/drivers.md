@@ -134,6 +134,12 @@ A driver prints nothing: the core writes the log. It asks the driver how the har
 that the Pi of one chat went. The driver answers in kinds, exit codes and signals, and never in the harness's words. A
 connector has no such messages on the socket ([D-228](../decisions.md#d-228-an-agent-that-ends-by-itself-or-does-not-start-says-why-and-ends-with-a-failure)).
 
+A harness written in JavaScript can cut a text in the middle of an emoji, and write half of a character. No text in Rust
+can hold one, so the whole line could not be read: a message would be lost, and a request never answered. So Pi's driver
+and the ACP one put `�` in its place as they read a line (`mended`), before anything else reads it, and the harness's own
+message has it too. Codex is written in Rust, and writes none. A connector does this
+[before it sends](socket-protocol.md#framing).
+
 It is decided ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)). The core waits for
 every request to return
 ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).

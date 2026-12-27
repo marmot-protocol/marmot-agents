@@ -1048,6 +1048,37 @@ pub async fn context<S: Subject>(subject: S) -> Result<(), Violation> {
     run.end().await
 }
 
+/// The harness cuts a text in the middle of an emoji, and writes the half that is left, in its request
+/// and in its words. No text in Rust can hold a half, so without something in its place the line is
+/// lost, and the harness waits for its answer for good (#591, #597). The harness's own message with
+/// each must have it too, `�`, or `?` from Hermes, for the apps to read (D-007). This is not in the
+/// list: Codex, written in Rust, writes no half.
+pub async fn half_a_character<S: Subject>(subject: S) -> Result<(), Violation> {
+    let mut run = Run::start(subject).await;
+    let prompt = taken(run.prompt("c-1", "#ask #half").await?, "the prompt")?;
+    let asked = run.wait("L2", "the harness's request", waiting).await?;
+    taken(run.answer(&asked, true).await?.1, "the answer")?;
+    let words = run
+        .wait("L2", "the harness's words", |e| {
+            matches!(e.event.body(), Body::Message(_))
+        })
+        .await?;
+    run.wait("L2", "the turn's end", ended_turn_of(&prompt))
+        .await?;
+    for said in [asked, words] {
+        let native = said.event.native().map_or("", |n| n.payload.get());
+        let read: serde_json::Value = serde_json::from_str(native).unwrap_or_default();
+        let read = read.to_string();
+        if !read.contains("#ask \u{fffd}") && !read.contains("#ask ?") {
+            return Err(broke(
+                "D-007",
+                "the harness's own message is missing, unreadable, or has nothing in the half's place",
+            ));
+        }
+    }
+    run.end().await
+}
+
 /// The prompt the crash sweep runs: a turn that asks for approval, which is given.
 const SWEPT: &str = "#ask";
 

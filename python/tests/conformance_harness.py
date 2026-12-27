@@ -7,8 +7,8 @@ Hermes behind them in place of the real one. No model and no network.
 Hermes's `gateway` module is replaced by a stand-in that holds what the adapter imports, as in
 `test_adapter.py`, and what Hermes itself does with a message is played by `ScriptedAdapter`: it reads
 the same words in a prompt as every fake of the suite (`#ask` an approval card, `#quiz` a question,
-`#sleep` a turn that runs until `/stop`), and echoes the prompt in its reply, with half of an emoji for
-`#half`.
+`#sleep` a turn that runs until `/stop`), and echoes the prompt in its reply. What it says has half of an
+emoji for `#half`, as where Hermes cuts a text.
 
 It tells the suite what it does on its standard output, one JSON object a line, which the plugin uses for
 nothing else (its log goes to standard error):
@@ -176,6 +176,7 @@ class ScriptedAdapter(MarmotAdapter):
         self.control.frame("handle_message")
         if session in self.turns:
             return  # Hermes steers a running turn with it
+        text = text.replace("#half", "\ud83d")
         script = next((w for w in ("#ask", "#quiz", "#sleep") if w in text), "")
         turn = Turn(event, session, text, script)
         self.turns[session] = turn
@@ -210,8 +211,7 @@ class ScriptedAdapter(MarmotAdapter):
     async def finish(self, turn: Turn, outcome: str = "success") -> None:
         if self.turns.get(turn.session) is turn:
             del self.turns[turn.session]
-        text = turn.text.replace("#half", "\ud83d")
-        await self.send(turn.event.source.chat_id, f"Done: {text}", reply_to=turn.event.message_id,
+        await self.send(turn.event.source.chat_id, f"Done: {turn.text}", reply_to=turn.event.message_id,
                         metadata={"notify": True})
         await self.on_processing_complete(turn.event, outcome)
 
