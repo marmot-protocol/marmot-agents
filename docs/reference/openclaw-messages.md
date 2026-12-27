@@ -1739,13 +1739,18 @@ hook's, and refuses the sends of any other
 ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)). OpenClaw
 documents many shapes of a key, but its plugin SDK exports nothing that reads one. While a turn is open, the plugin
 compares whole keys and does not depend on their shape. If the shapes change, it refuses more than it should, such as a
-scheduled job's result. OpenClaw's record then says that the send failed, and no test here notices.
+scheduled job's result, and OpenClaw's record then says that the send failed. The gateway test
+(`a_fresh_install_works_in_openclaw`) fails when that happens to a job's run or to a webhook's. No test notices it for a
+job's script, or for a hook whose session is `persistent`.
 
 Since 2026-12-27 it also reads `hookExternalContentSource` of a stored session, which says that a run is
 [a webhook's](#which-session-a-send-names) and not that of a job which is gone. The field is in the published type. That
-OpenClaw sets it before the run starts, and for no scheduled job, is not. No test here notices a change. Without the
-field, a webhook's words and tools are refused again. If OpenClaw set it for a scheduled job too, a job from a Marmot
-chat could write in any chat once it is gone. So this has to be read again with each new OpenClaw.
+OpenClaw sets it before the run starts, and for no scheduled job, is not. Without the field, a webhook's words and tools
+are refused again. If OpenClaw set it for a scheduled job too, a job from a Marmot chat could write in any chat once it
+is gone. The same test fails when a webhook's words or tools are refused, when OpenClaw's own record of its session lacks
+the field, and when that of a repeated job's session has it. It reads the record with a published call,
+`listSessionEntriesAsync`, as no command of OpenClaw's shows the field. No test covers a one-time job, or the hooks that
+bring mail. So only these have to be read again with each new OpenClaw.
 
 Also since 2026-12-25, for
 [D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat): the

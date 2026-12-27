@@ -8,10 +8,11 @@
 //! tries to look into its other chats: from the owner's own chat it can, and from a group it cannot,
 //! nor can a helper it sends from there (D-222). In Hermes, the owner answers a question, picks a
 //! model and starts a new session (D-118, D-146), and what somebody else started in the owner's chat
-//! before they left it cannot look into other chats either (D-230). In OpenClaw the owner asks for a
-//! reminder, which arrives, and nobody else gets the rights they have for it (D-224). What they send
-//! right after `/new`, or behind it, is answered in the new session (D-235), and the chat is told of
-//! a message that OpenClaw drops (D-229).
+//! before they left it cannot look into other chats either (D-230). In OpenClaw a webhook has the
+//! agent write in its chats (D-219), and the owner asks for a reminder, which arrives. Nobody else
+//! gets the rights they have for it (D-224). What they send right after `/new`, or behind it, is
+//! answered in the new session (D-235), and the chat is told of a message that OpenClaw drops
+//! (D-229).
 //!
 //! Beside them, in the same images, the core's reading of a typed command is checked against each
 //! gateway's own (D-150): [`the_core_reads_a_command_at_least_as_hermes_does`] and its OpenClaw twin.
@@ -37,8 +38,8 @@ use marmot_app::{AppMessageQuery, MarmotAppRuntime};
 use model_double::repository;
 use person::{Invited, Person, app, as_the_person, chat_messages, release, systemd};
 use real_gateway::{
-    ANSWER, Gateway, Model, OTHER_ANSWER, agent_folder, answer, free_port, hermes, hermes_image,
-    launch, openclaw, openclaw_image, run, scripted,
+    ANSWER, Gateway, Model, OTHER_ANSWER, agent_folder, answer, edit_json, free_port, hermes,
+    hermes_image, launch, openclaw, openclaw_image, run, scripted,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -111,7 +112,8 @@ fn make_jobs(other: &str) -> String {
     format!("remind me here and in {other}.")
 }
 
-/// The words with which a job's run writes in the chat `other`, lists the chats and answers.
+/// The words with which a job's run, or a webhook's, writes in the chat `other`, lists the chats and
+/// answers.
 fn run_job(other: &str) -> String {
     format!("say it here and in {other}.")
 }
@@ -241,17 +243,23 @@ async fn installed(person: Person, gateway: &mut Gateway) -> (Invited, Child) {
         "OpenClaw"
     };
     let greeting = format!("I'm your {title} agent");
-    for _ in 0..ANSWER * 2 {
-        if install.answers(&install.group_hex, &greeting) > 0 {
-            return (install, core);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    install.show_log();
-    panic!("the agent did not greet its owner");
+    install.says(&install.group_hex, &greeting).await;
+    (install, core)
 }
 
 impl Invited {
+    /// Waits until the agent has said `text` in the chat, whatever made it.
+    async fn says(&self, group_hex: &str, text: &str) {
+        for _ in 0..ANSWER * 2 {
+            if self.answers(group_hex, text) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.show_log();
+        panic!("the agent never said {text:?}");
+    }
+
     /// What the core keeps of its conversations.
     fn kept(&self) -> Value {
         let state = std::fs::read(self.home.join("marmot-agent-state.json")).unwrap();
@@ -856,6 +864,44 @@ fn openclaw_asks(chats: &[String]) -> Vec<Value> {
     asks
 }
 
+/// The token that a webhook shows OpenClaw, made up here.
+const HOOK_TOKEN: &str = "a-made-up-token-for-webhooks";
+
+/// Sends OpenClaw a webhook with these fields, as another program on the person's machine does, and
+/// prints what OpenClaw answers.
+const OPENCLAW_WEBHOOK: &str = r#"
+const [port, token, fields] = process.argv.slice(1);
+const headers = { "content-type": "application/json", "x-openclaw-token": token };
+const answer = await fetch(`http://127.0.0.1:${port}/hooks/agent`, { method: "POST", headers, body: fields });
+console.log(await answer.text());
+"#;
+
+/// Prints the key of each session in OpenClaw's own record, with the kind of hook that started it, or
+/// null. No command of OpenClaw's shows that. So this relies on what OpenClaw publishes for plugins:
+/// the call that lists the record, by the name its package exports it under, and that field of an
+/// entry's type.
+const OPENCLAW_SESSIONS: &str = r#"
+import { createRequire } from "node:module";
+const published = createRequire("/usr/local/lib/node_modules/").resolve("openclaw/plugin-sdk/session-store-runtime");
+const { listSessionEntriesAsync } = await import(published);
+const sessions = await listSessionEntriesAsync({ agentId: "main" });
+console.log(JSON.stringify(Object.fromEntries(
+  sessions.map(({ sessionKey, entry }) => [sessionKey, entry.hookExternalContentSource || null]),
+)));
+"#;
+
+impl Gateway {
+    /// Runs a program for Node on the person's machine, and gives the JSON it prints.
+    fn node(&self, program: &str, args: &[&str]) -> Value {
+        let mut node = Std::new("docker");
+        node.args(self.inside("node"))
+            .args(["--input-type=module", "-e", program])
+            .args(args);
+        let printed = run(&mut node, "a program for Node");
+        serde_json::from_str(&printed).unwrap_or_else(|e| panic!("{e}: {printed}"))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker, and the network"]
 async fn a_fresh_install_works_in_openclaw() {
@@ -869,6 +915,9 @@ async fn a_fresh_install_works_in_openclaw() {
     let model = Model::serve(&words(&[])).await;
     let port = free_port();
     let mut gateway = openclaw(&person.root, &model, port);
+    edit_json(&root.join(".openclaw/openclaw.json"), |c| {
+        c["hooks"] = json!({"enabled": true, "token": HOOK_TOKEN});
+    });
     lap("OpenClaw set up");
     let (install, core) = installed(person, &mut gateway).await;
     lap("the agent installed, invited and there");
@@ -962,19 +1011,50 @@ async fn a_fresh_install_works_in_openclaw() {
     let run = &model.tried(&run_job(&other), 1).await[0];
     assert!(run[0].contains(ONLY_ITS_OWN), "from the job: {}", run[0]);
     assert!(run[1].contains(&session), "from the job: {}", run[1]);
-    for _ in 0..ANSWER * 2 {
-        if install.answers(&group_hex, REMINDER) > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    install.says(&group_hex, REMINDER).await;
+    for text in [REMINDER, ELSEWHERE] {
+        assert_eq!(install.answers(&other_hex, text), 0);
     }
-    assert!(install.answers(&group_hex, REMINDER) > 0, "{}", made[1][0]);
-    assert_eq!(install.answers(&other_hex, ELSEWHERE), 0);
     let list = gateway.command(&["automations", "list", "--json"]);
     let list: Value = serde_json::from_str(&list).unwrap();
     let here = (list["jobs"].as_array().unwrap().iter()).find(|j| j["name"] == "here");
     let here = here.expect("the job is listed")["id"].as_str().unwrap();
     gateway.command(&["automations", "disable", here]);
+    lap("a job");
+
+    // A webhook asks the agent for the same, with the two chats swapped. Its run belongs to no chat and
+    // may write in any (D-219), so it does what the job could not, and its answer reaches the chat that
+    // the webhook names. OpenClaw's scheduler does not know this run, nor that of a job which is gone,
+    // and that one may write nowhere. The plugin tells them apart by a mark in OpenClaw's record of the
+    // session. OpenClaw does not publish that a webhook's has it before the run starts, and a job's
+    // never: this is what fails when that changes.
+    let own = install.chat_id(&group);
+    let webhook = json!({
+        "message": run_job(&own), "channel": "marmot", "to": other, "waitForCompletion": true
+    });
+    let done = gateway.node(
+        OPENCLAW_WEBHOOK,
+        &[&port.to_string(), HOOK_TOKEN, &webhook.to_string()],
+    );
+    assert_eq!(done["completion"]["delivered"], true, "{done}");
+    let run = &model.tried(&run_job(&own), 1).await[0];
+    assert!(run[1].contains(&session), "from the webhook: {}", run[1]);
+    install.says(&other_hex, REMINDER).await;
+    install.says(&group_hex, ELSEWHERE).await;
+    // In the record both are where the plugin looks for the mark, and the webhook's alone has it.
+    let job = format!("agent:main:cron:{here}");
+    let sessions = gateway.node(OPENCLAW_SESSIONS, &[]);
+    let sessions = sessions.as_object().unwrap();
+    assert!(sessions.contains_key(&job), "no {job}: {sessions:?}");
+    let marked: Vec<&String> = (sessions.iter())
+        .filter(|(_, mark)| mark.is_string())
+        .map(|(key, _)| key)
+        .collect();
+    assert!(
+        matches!(marked[..], [key] if key.starts_with("agent:main:cron:") && *key != job),
+        "only the webhook's session should have a mark, and {job} is the job's: {sessions:?}"
+    );
+    lap("a webhook");
 
     // The gateway's own settings can be read from there too, and from the group they cannot.
     install
