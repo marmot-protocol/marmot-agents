@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { OWNER } from "../src/scope.ts";
 import { eventMessageProblems, problems } from "./protocol.ts";
+import { PlatformMessageNotDispatchedError } from "./sdk-stub.ts";
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -111,6 +112,17 @@ async function fakeCore(dir: string) {
   return { lines, invalid, state, ask, close: () => (sockets.forEach((s) => s.destroy()), server.close()) };
 }
 
+/**
+ * What a send that fails tells OpenClaw: that nothing has gone, so it may try "again" or "never" need to, or "nothing" of
+ * the kind, as something may have gone. Then OpenClaw doesn't try again either.
+ */
+async function told(send: Promise<Json>): Promise<string> {
+  const error = await send.then(() => assert.fail("it was sent"), (e: unknown) => e);
+  assert.ok(error instanceof Error);
+  if (!(error instanceof PlatformMessageNotDispatchedError)) return "nothing";
+  return error.retryable ? "again" : "never";
+}
+
 /** Waits in real time, also in a test that has set the clock itself. */
 async function until(done: () => boolean): Promise<void> {
   const deadline = performance.now() + 5000;
@@ -140,7 +152,7 @@ test("what OpenClaw sends through the channel goes to the core, a caption before
 
     // The core refuses the file: the caption went first, as the agent's words, and the send fails.
     core.state.answer = "refused";
-    await assert.rejects(media({ to: "marmot:c-1", text: "The chart you asked for", mediaUrl: "/work/chart.png" }));
+    assert.equal(await told(media({ to: "marmot:c-1", text: "The chart you asked for", mediaUrl: "/work/chart.png" })), "nothing");
     const asked = core.lines.findIndex((m) => m["method"] === "send_file");
     const said = core.lines.findIndex((m) => m["method"] === "event" && object(m["params"])["type"] === "message");
     assert.ok(said !== -1 && asked !== -1 && said < asked, "the caption goes before the file");
@@ -164,9 +176,9 @@ test("what OpenClaw sends through the channel goes to the core, a caption before
       [["c-1", "message", "Good morning"], ["c-1", "message", "Good night"]],
     );
 
-    // The core goes while the file is asked for: the send fails.
+    // The core goes while the file is asked for, and may have sent it.
     core.state.answer = "close";
-    await assert.rejects(media({ to: "marmot:c-1", mediaUrl: "/work/late.png" }));
+    assert.equal(await told(media({ to: "marmot:c-1", mediaUrl: "/work/late.png" })), "nothing");
     abort.abort();
     await running;
     assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
@@ -186,6 +198,8 @@ function away(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const abort = new AbortController();
+  // A test that fails would otherwise never end, as the plugin goes on trying to connect.
+  t.after(() => abort.abort());
   /** Starts the account, and gives back whether OpenClaw's call of it is over. */
   const start = () => {
     let over = false;
@@ -462,6 +476,52 @@ test("OpenClaw's scheduler says in which chat a job was made, also after the job
   // A job that runs once is taken away while its run may still go on.
   jobs = [];
   assert.deepEqual([await writes(run, "c-1"), await writes(run, "c-2")], [true, false]);
+});
+
+test("OpenClaw may try again what a job's run sent while the core was away, and that try reaches the core", async (t) => {
+  const { said, dir, abort, start } = away(t);
+  let jobs: Json[] = [{ id: "report" }];
+  loaded().serve({ getCron: () => ({ list: async () => jobs }) });
+  const job = { to: "marmot:c-1", sessionKey: "agent:main:cron:report:run:r-1" };
+  const sends = [
+    () => text({ ...job, text: "Good morning" }),
+    () => media({ ...job, text: "A chart", mediaUrl: "/work/chart.png" }),
+    () => payload({ ...job, payload: { text: "Good night" } }),
+  ];
+  for (const send of sends) assert.equal(await told(send()), "again");
+
+  // OpenClaw may have deleted the job by the time it tries again.
+  jobs = [];
+  const core = await fakeCore(dir);
+  t.after(() => core.close());
+  const over = start();
+  await until(() => said.includes("connected to the core"));
+  for (const send of sends) await send();
+  const words = () => core.lines.filter((m) => m["method"] === "event").map((m) => object(m["params"])["text"]);
+  await until(() => words().length >= 3);
+  assert.deepEqual(words(), ["Good morning", "A chart", "Good night"]);
+  assert.equal(core.lines.filter((m) => m["method"] === "send_file").length, 1);
+  // A refusal is as final with a core as without one.
+  assert.equal(await told(text({ to: "marmot:c-2", sessionKey: chat("c-1"), text: "Good morning" })), "never");
+
+  core.close();
+  await until(() => said.includes("the core closed the socket"));
+  assert.equal(await told(sends[0]!()), "again");
+  abort.abort();
+  await until(over);
+});
+
+test("of what finds no core, only what names its session is tried again, and only if it may go to its chat", async () => {
+  const { serve } = loaded();
+  serve({ getCron: () => ({ list: async () => [{ id: "report", owner: { sessionKey: chat("c-1") } }] }) });
+  const send = (to: string, sessionKey: string) => told(text({ to, sessionKey, text: "Good morning" }));
+  const run = "agent:main:cron:report:run:r-1";
+  assert.deepEqual([await send("c-1", run), await send("c-2", run)], ["again", "never"]);
+  assert.equal(await send("c-1", "agent:main:cron:other:run:r-1"), "again", "who made the job isn't known now, and may be later");
+  assert.deepEqual([await send("c-2", chat("c-1")), await send("c-1", "agent:main:main"), await send("marmot:", "")], ["never", "never", "never"]);
+  for (const from of [chat("c-1"), "agent:main:hook:mail", "agent:main:cron:report"]) assert.equal(await send("c-1", from), "again", from);
+  // The notice of a failed job, an approval and `openclaw message send` name none, and could come twice or too late.
+  assert.equal(await send("c-1", ""), "nothing");
 });
 
 test("each chat has a session of its own, also when OpenClaw is set to put every group into one", async () => {

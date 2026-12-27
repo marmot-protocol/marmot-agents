@@ -1012,6 +1012,12 @@ the translator reads in use what it was tested on:
   A scheduled job's result comes this way, and so does that of a helper that ended after its turn. The text becomes
   the agent's `message`, outside any turn. The send fails when it names no chat or when no core is connected
   ([D-219](../decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn)).
+- **What the agent says by itself while the core restarts can still arrive**, such as the result of a scheduled job or
+  of a helper. The plugin tells OpenClaw that nothing of it has gone, and OpenClaw sends it again, for 10 to 13 minutes
+  ([how often](../reference/openclaw-messages.md#a-send-that-fails)). It arrives once. The plugin keeps nothing back to
+  send later. [Some of it stays lost](../reference/openclaw-messages.md#what-openclaw-does-not-send-again): what names
+  no session, such as the notice that a job failed, or the result of a job that runs a command, as OpenClaw could send
+  it twice, or too late; and what OpenClaw never repeats, such as the older of two texts that wait in one session.
 - **What the agent says in a further turn towards a goal** (`/goal`) comes the same way, just after the turn's outcome.
   OpenClaw also says when it is through with such a turn, and the plugin ends the turn only then
   ([the calls](../reference/openclaw-messages.md#a-turn-that-no-message-started)). So the words are shown in it.

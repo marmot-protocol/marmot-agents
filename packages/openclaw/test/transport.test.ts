@@ -118,6 +118,9 @@ class FakeOpenClaw implements Port {
     if (!(job in this.jobs)) throw new Error("no such job");
     return this.jobs[job]!;
   }
+  forbidden(reason: string): Error {
+    return Object.assign(new Error(reason), { forbidden: true });
+  }
   hasControlCommand(text: string): boolean {
     return text.startsWith("/");
   }
@@ -1517,9 +1520,12 @@ test("media on a tool's delivery is not sent again, and with no core to ask noth
 const JOB = "agent:main:cron:job-1:run:run-1";
 
 /** OpenClaw sends a text to a chat. `sessionKey` names the session it came from, as in 2026.11.5. */
-function say(connector: Connector, to: string, sessionKey: string, text: string): Promise<Json> {
+function say(connector: Connector, to: string, sessionKey: string, text: string): Promise<Json | undefined> {
   return connector.outbound("message.send.text", { to, sessionKey, text }, () => ({ receipt: {} }));
 }
+
+/** How a send fails that may never go to its chat. OpenClaw need not try it again. */
+const REFUSED = { message: /only to the chat/, forbidden: true };
 
 /** What a chat is shown, beside its session: each event's type, turn and text. */
 function shown(events: CoreEvent[], chat: string): unknown[] {
@@ -1734,6 +1740,43 @@ test("the plugin lets go of a tool call once it is over, and of a failed command
   assert.deepEqual(kept, { command: 0, denied: 0, file: 0, message: 0, failed: 0 });
 });
 
+test("the plugin lets go of what a person wrote, whether OpenClaw answers it, drops it or doesn't let it in", async () => {
+  const { openclaw, connector } = setUp();
+  const much = "x".repeat(10_000);
+  const messages: Record<string, (id: string) => Promise<void>> = {
+    answered: async (id) => {
+      await connector.serve("prompt", prompt(id, much));
+      openclaw.last().start(`r-${id}`);
+      openclaw.last().on("onAgentRunTerminalOutcome", "completed");
+      openclaw.last().end(result(true));
+    },
+    command: async (id) => {
+      await connector.serve("prompt", prompt(id, `/think ${much}`));
+      openclaw.last().deliver({ text: "Unrecognized thinking level." }, { kind: "final" });
+      openclaw.last().end(result(true));
+    },
+    dropped: async (id) => {
+      await connector.serve("prompt", prompt(id, `/think ${much}`));
+      openclaw.last().end(result(false));
+    },
+    refused: async (id) => {
+      openclaw.admission = "drop";
+      await refused(connector.serve("prompt", prompt(id, much)), "failed");
+    },
+  };
+  /** How many texts as long as `much` the plugin still holds after 50 messages of each kind. */
+  const kept: Record<string, number> = {};
+  for (const [kind, send] of Object.entries(messages)) {
+    const before = held(connector);
+    for (let n = 0; n < 50; n += 1) await send(`${kind}-${n}`);
+    await settle();
+    // What the fake OpenClaw noted is not the plugin's.
+    for (const notes of [openclaw.runs, openclaw.contexts, openclaw.ingresses]) notes.length = 0;
+    kept[kind] = Math.max(0, Math.floor((held(connector) - before) / much.length));
+  }
+  assert.deepEqual(kept, { answered: 0, command: 0, dropped: 0, refused: 0 });
+});
+
 test("a command that failed shows as declined once OpenClaw says that it was denied, also after other calls", async () => {
   const { openclaw, events, connector } = setUp();
   await connector.serve("prompt", prompt("m-1", "hello"));
@@ -1768,7 +1811,7 @@ test("while no turn is open in it, only a chat's own session, a scheduled job's 
     "agent:main:explicit:s-1", "agent:main:my-project", "agent:main:boot:boot-1", "agent:main:mainland", "agent:main:cron", "main", "new:c-1",
   ];
   for (const from of may) await say(connector, "c-1", from, `From ${from}`);
-  for (const from of mayNot) await assert.rejects(say(connector, "c-1", from, `From ${from}`), /only to the chat/, from);
+  for (const from of mayNot) await assert.rejects(say(connector, "c-1", from, `From ${from}`), REFUSED, from);
   assert.deepEqual(shown(events, "c-1"), may.map((from) => ["message", undefined, `From ${from}`]));
 });
 
@@ -1777,7 +1820,7 @@ test("a scheduled job that was made in a Marmot chat writes in that chat alone",
   const mine = ["agent:main:cron:job-2", "agent:main:cron:job-2:run:run-1", "agent:main:cron:job-2:trigger"];
   for (const from of mine) {
     await say(connector, "c-1", from, `From ${from}`);
-    await assert.rejects(say(connector, "c-2", from, "Good morning"), /only to the chat/, from);
+    await assert.rejects(say(connector, "c-2", from, "Good morning"), REFUSED, from);
   }
   await assert.rejects(say(connector, "c-1", "agent:main:cron:gone:run:run-1", "Good morning"), /no such job/);
   assert.deepEqual(shown(events, "c-1"), mine.map((from) => ["message", undefined, `From ${from}`]));
@@ -1817,24 +1860,37 @@ test("a session that chats share sends only during a turn, and only to the chat 
   openclaw.last().on("onAgentRunTerminalOutcome", "completed");
   await connector.serve("prompt", prompt("m-1", "tell them"));
   openclaw.last().start("r-1");
-  await assert.rejects(say(connector, "c-2", shared, "Dinner at 7"), /only to the chat/);
+  await assert.rejects(say(connector, "c-2", shared, "Dinner at 7"), REFUSED);
   await say(connector, "c-1", shared, "I may not tell them");
   openclaw.last().on("onAgentRunTerminalOutcome", "completed");
   // With no turn open, nothing says which chat the session works for.
-  await assert.rejects(say(connector, "c-2", shared, "Good morning"), /only to the chat/);
+  await assert.rejects(say(connector, "c-2", shared, "Good morning"), REFUSED);
   assert.deepEqual(shown(events, "c-1"), [["turn", "r-1", ""], ["message", "r-1", "I may not tell them"], ["turn", "r-1", ""]]);
   assert.deepEqual(shown(events, "c-2"), [["turn", "r-2", ""], ["turn", "r-2", ""]]);
 });
 
-test("a send that names no chat, or cannot reach the core, fails", async () => {
-  const { events, connector } = setUp();
-  await assert.rejects(say(connector, "marmot:", JOB, "Good morning"));
-  await connector.stopped();
-  await assert.rejects(say(connector, "c-1", JOB, "Good morning"));
+test("a send that names no chat may never go, and one that finds the core gone fails only if a part of it may have gone", async () => {
+  const { openclaw, events, connector } = setUp();
+  await assert.rejects(say(connector, "marmot:", JOB, "Good morning"), { forbidden: true });
+  // The core goes while OpenClaw's scheduler says who made the job.
+  openclaw.jobMaker = async () => {
+    await connector.stopped();
+    return "";
+  };
+  assert.equal(await say(connector, "c-1", JOB, "Good morning"), undefined);
   assert.deepEqual(events, []);
-  // The socket has closed, and the plugin has not been told yet.
-  const closing = setUp([], { send: () => false });
-  await assert.rejects(say(closing.connector, "c-1", JOB, "Good morning"));
+
+  // The end of the agent's tool call waits for its output, and goes to the core with the words. The core goes in between.
+  let left = Infinity;
+  const closing = setUp([], { send: () => left-- > 0 });
+  await closing.connector.serve("prompt", prompt("m-1", "hello"));
+  const run = closing.openclaw.last();
+  run.start("r-1");
+  run.on("onToolStart", { toolCallId: "t-1", name: "exec", phase: "start", args: { command: "ls" } });
+  run.on("onItemEvent", { toolCallId: "t-1", name: "exec", phase: "end", status: "completed" });
+  left = 1;
+  await assert.rejects(say(closing.connector, "c-1", KEY, "Good morning"), /not connected/);
+  assert.equal(left, -1, "the end went, and the words didn't");
 });
 
 test("files OpenClaw sends through the channel, one alone or several in a payload, go to the core after their words", async () => {

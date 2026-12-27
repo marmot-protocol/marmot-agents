@@ -25,7 +25,7 @@ import { homedir } from "node:os";
 import { isAbsolute, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { OPERATOR_SESSION, origin, OWNER } from "./scope.ts";
+import { OWNER, refused } from "./scope.ts";
 import type { AgentEvent, Line } from "./translate.ts";
 import { chatOf, endsSession, Translator } from "./translate.ts";
 import { Refusal, type Capabilities } from "./socket.ts";
@@ -75,6 +75,8 @@ export interface Port {
   sessionEntry(params: { agentId: unknown; sessionKey: unknown }): Promise<unknown>;
   /** The session a scheduled job was made in, or nothing if it was made in none. Throws for a job it does not know. */
   jobMaker(job: string): Promise<string>;
+  /** The error for a send that may never go to its chat, so OpenClaw need not try it again. */
+  forbidden(reason: string): Error;
   /** Whether a message is a command OpenClaw answers itself. */
   hasControlCommand(text: string): boolean;
   /** Whether an agent's session starts anew with a message, such as `/new`. */
@@ -522,11 +524,6 @@ export class Connector {
   private async inbound(chat: Chat, m: Inbound): Promise<void> {
     const { channel, accountId, port } = this.options;
     const kind = "group";
-    this.feed(chat, {
-      dir: "out",
-      via: "inbound",
-      msg: { message_id: m.messageId, chat: chat.id, user: m.sender.id, user_name: m.sender.name, text: m.text },
-    });
     // Every chat is a group to OpenClaw, so each has a session of its own: OpenClaw puts every direct
     // chat in one session otherwise.
     const peer = { kind, id: chat.id } as const;
@@ -701,6 +698,11 @@ export class Connector {
     const starts = port.startsSession(m.text, text(route["agentId"]));
     // The connection closed while the message was on its way: it does not run.
     if (this.closed) throw new Refusal("failed", "The connection to the core closed.");
+    this.feed(chat, {
+      dir: "out",
+      via: "inbound",
+      msg: { message_id: m.messageId, chat: chat.id, user: m.sender.id, user_name: m.sender.name, text: m.text },
+    });
     this.feed(chat, { dir: "out", via: "call", msg: { method: "inbound.run", params: { messageId: m.messageId, startsSession: starts } } }, from);
     if (m.vouch) this.vouch(m.vouch, +1);
     const running = port.run({
@@ -1139,29 +1141,21 @@ export class Connector {
    * What OpenClaw sends to a chat through the channel's own send calls, not as a reply: a scheduled job's
    * result, say, or what the agent says with its message tool. Its words go first, as the agent's, then its
    * files to the core. Resolves with the receipt only once the words have gone and the core has sent the
-   * files. Throws when the send names no chat or may not go to this one, when there is no core, or when a
-   * file cannot be sent, so OpenClaw counts the send as failed.
+   * files. Resolves with nothing when the core went before anything had gone to it. Throws when the send names
+   * no chat or may not go to this one, or when only a part of it may have gone, such as its words without a
+   * file, so OpenClaw counts the send as failed.
    */
-  async outbound(method: string, params: unknown, receipt: () => Json): Promise<Json> {
+  async outbound(method: string, params: unknown, receipt: () => Json): Promise<Json | undefined> {
     const p = object(params);
     const to = chatOf(p["to"]);
-    if (to === "") throw new Error("marmot: a send to no chat");
-    // An agent acts only in the chat its session belongs to (D-042). That is the one whose turn is open in the
-    // session, as several chats may share it, or else the one that the session's key names. A scheduled job that was
-    // made in a Marmot chat writes in that one (D-224). Every other job, a hook and a send that names no session may
-    // reach any chat. Every other session is refused, such as the agent's main one, or one of a kind this plugin does
-    // not know (D-219).
     const key = text(p["sessionKey"]);
     const speaking = [...this.chats.values()].filter((c) => c.translator.speaks(key)).map((c) => c.id);
-    const own = key.replace(/^agent:[^:]+:/, "") === `${this.options.channel}:group:${to}`.toLowerCase();
     const { port } = this.options;
-    const operators = async () => {
-      const from = await origin(key, { entry: (session) => port.sessionEntry(session), maker: (job) => port.jobMaker(job) });
-      return from.chat === undefined || from.chat === to;
-    };
-    const allowed = speaking.length > 0 ? speaking.includes(to) : own || key === "" || (OPERATOR_SESSION.test(key) && (await operators()));
-    if (!allowed) throw new Error("marmot: an agent may send only to the chat its session belongs to");
+    const reason = await refused(key, to, speaking, { entry: (session) => port.sessionEntry(session), maker: (job) => port.jobMaker(job) });
+    if (reason !== null) throw port.forbidden(reason);
+    if (this.closed) return undefined;
     const chat = this.chat(to);
+    // One send can make two events. If one of them cannot go, the other may have gone.
     if (!this.feed(chat, { dir: "in", via: "hook", msg: { method, params: jsonable(params) } })) {
       throw new Error("marmot: not connected to the core");
     }

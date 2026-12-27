@@ -80,7 +80,7 @@ const MARMOT_SESSION = /^agent:[^:]+:marmot:group:(c-[^:]+)/;
  * 2026.11.5 makes. The agent's main session is not among them, although a job or a heartbeat can run in it: other
  * messengers' direct chats share it by default, so what it sends may come from any of them (D-219).
  */
-export const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
+const OPERATOR_SESSION = /^agent:[^:]+:(?:cron|hook):.+$/;
 
 /** A job's own part of its session's key: a run's ends in the run, and a script's in `trigger`. */
 const JOB_SESSION = /^agent:[^:]+:cron:(.+?)(?::run:.+|:trigger)?$/;
@@ -120,7 +120,7 @@ function sessionKey(params: Json): string {
  * made this scheduled job. Neither key says: a helper's stored entry names the session that started it, and OpenClaw's
  * scheduler the one that made a job. `operator` says whether a job or a hook lies on the way.
  */
-export async function origin(key: string, sessions: Sessions): Promise<{ chat: string | undefined; operator: boolean }> {
+async function origin(key: string, sessions: Sessions): Promise<{ chat: string | undefined; operator: boolean }> {
   const seen = new Set<string>();
   let operator = false;
   for (let at = key; !seen.has(at); ) {
@@ -137,6 +137,24 @@ export async function origin(key: string, sessions: Sessions): Promise<{ chat: s
     }
   }
   return { chat: undefined, operator };
+}
+
+/**
+ * Why what a session sends may not go to a chat, or null if it may. An agent acts only in the chat its session belongs to
+ * (D-042). That is the one whose turn is open in the session (`speaking`), as several chats may share it, or else the one
+ * that the session's key names. A scheduled job that was made in a Marmot chat writes in that one (D-224). Every other
+ * job, a hook and a send that names no session may reach any chat. Every other session is refused, such as the agent's
+ * main one, or one of a kind this plugin does not know (D-219).
+ */
+export async function refused(key: string, to: string, speaking: string[], sessions: Sessions): Promise<string | null> {
+  if (to === "") return "marmot: a send to no chat";
+  const own = key.replace(/^agent:[^:]+:/, "") === `marmot:group:${to}`.toLowerCase();
+  const operators = async () => {
+    const from = await origin(key, sessions);
+    return from.chat === undefined || from.chat === to;
+  };
+  const allowed = speaking.length > 0 ? speaking.includes(to) : own || key === "" || (OPERATOR_SESSION.test(key) && (await operators()));
+  return allowed ? null : "marmot: an agent may send only to the chat its session belongs to";
 }
 
 /** The texts a tool was given, each with the last part of its field's name. */

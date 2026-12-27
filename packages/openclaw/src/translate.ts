@@ -370,7 +370,7 @@ export class Translator {
   private asking: unknown = null;
   /** Calls of the agent's message tool in the open turn whose words have not come yet, oldest first. */
   private readonly sending = new Set<unknown>();
-  /** Message id -> what the person sent. */
+  /** Message id -> what the person sent, until OpenClaw is handed it. */
   private readonly inboundText = new Map<unknown, string>();
   /** Slash commands handed to OpenClaw and not yet answered, tagged with their run when known. */
   private readonly commands: PendingCommand[] = [];
@@ -633,6 +633,7 @@ export class Translator {
       const params = object(m["params"]);
       const messageId = params["messageId"] ?? null;
       const text = this.inboundText.get(messageId) ?? "";
+      this.inboundText.delete(messageId);
       this.lastRun = text;
       // The plugin says what OpenClaw takes as a new session, such as `/NEW`. A recording does not.
       const starts = params["startsSession"] === true || ["/new", "/reset"].includes(words(text)[0] ?? "");
@@ -657,12 +658,9 @@ export class Translator {
       if (this.turn === null) this.session = this.routeSession;
     } else if (method === "inbound.run") {
       const dropped = object(result["dispatchResult"])["beforeAgentRunBlocked"];
-      const ran = this.ran();
-      if (ran !== null && (dropped || this.lineRun !== null)) {
-        // No reply will answer a command whose run is over, such as one from someone who may not use commands. A replay
-        // cannot tell whose run it is, but for one that OpenClaw dropped.
-        this.removeCommand(ran);
-      }
+      // No reply will answer a command whose run is over, such as one from someone who may not use commands. A replay
+      // cannot tell whose run it is, but for one that OpenClaw dropped.
+      if (dropped || this.lineRun !== null) this.takeCommand();
       this.lastRun = null;
       if (dropped) return this.skip("result of inbound.run: OpenClaw dropped the message and sent nothing");
       if (this.driverTurn) {
@@ -712,19 +710,12 @@ export class Translator {
   }
 
   /**
-   * The text of the message whose run this line belongs to: the run the plugin named, or in a replay,
-   * the message last handed to `inbound.run` while that call has not returned.
+   * Takes the command whose run this line belongs to, if there is one, from those that wait for an answer. The plugin
+   * names the run. In a replay it is that of the message last handed to `inbound.run`, while that call has not returned.
    */
-  private ran(): string | null {
-    return this.lineRun !== null ? (this.inboundText.get(this.lineRun) ?? null) : this.lastRun;
-  }
-
-  private removeCommand(text: string): void {
-    const at =
-      this.lineRun !== null
-        ? this.commands.findIndex((c) => c.run === this.lineRun)
-        : this.commands.findIndex((c) => c.text === text);
-    if (at !== -1) this.commands.splice(at, 1);
+  private takeCommand(): PendingCommand | undefined {
+    const at = this.commands.findIndex((c) => (this.lineRun !== null ? c.run === this.lineRun : c.text === this.lastRun));
+    return at === -1 ? undefined : this.commands.splice(at, 1)[0];
   }
 
   /**
@@ -889,12 +880,9 @@ export class Translator {
     const p = object(native);
     const key = object(p["transcriptStart"])["sessionKey"];
     if (key) this.session = this.name(String(key));
-    const ran = this.ran();
-    if (ran !== null) {
-      // The message started a run, so it was a directive with a task, or a command the model answers.
-      // OpenClaw sends no reply of its own for it.
-      this.removeCommand(ran);
-    }
+    // The message started a run, so it was a directive with a task, or a command the model answers.
+    // OpenClaw sends no reply of its own for it.
+    this.takeCommand();
     this.openTurn(p["runId"]);
     this.emit(`turn:${this.turn}`, "turn", "running", "Working", "", this.turnBody, method, native);
   }
@@ -914,7 +902,7 @@ export class Translator {
       if (state !== "failed") return this.noRule("onAgentRunTerminalOutcome with no turn open");
       // The run failed before OpenClaw reported it as started. If a command started it, what comes next is no answer to
       // that. A replay cannot tell whose run it is.
-      if (this.lineRun !== null) this.removeCommand("");
+      if (this.lineRun !== null) this.takeCommand();
       this.openTurn();
     } else if (this.following) {
       this.outcome = { state, nativeKind: method, native: p };
@@ -1200,10 +1188,9 @@ export class Translator {
     if (payload["isStatusNotice"] && kind !== "final" && !("assistantMessageIndex" in info)) {
       // OpenClaw's own line about a directive it took out of a message, sent before the run that the
       // rest of the message starts. "/exec security=full ask=off <task>" is answered this way.
-      const ran = this.ran();
-      if (ran !== null) this.removeCommand(ran);
+      const command = this.takeCommand();
       const ev = this.emit(this.next("notice"), "notice", "done", "Directive taken", text, { kind: "command_output" }, `${method} [${word(kind)}, isStatusNotice]`, p);
-      if (ran !== null && ran.startsWith("/")) this.answering.set(ev.item, words(ran)[0]!);
+      if (command?.text.startsWith("/")) this.answering.set(ev.item, words(command.text)[0]!);
       return;
     }
     if ("assistantMessageIndex" in info) {
