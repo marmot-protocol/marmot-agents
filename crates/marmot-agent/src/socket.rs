@@ -56,6 +56,9 @@ pub const HELLO_WITHIN: Duration = Duration::from_secs(10);
 /// request to its harness, not when the harness is done (D-058).
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
+/// The folder of the socket in an agent's home. It holds nothing else.
+pub const FOLDER: &str = "socket";
+
 /// Where a connector finds the core: the socket, and the token it must give.
 pub struct Endpoint {
     /// The socket, in a folder only the owner can open.
@@ -68,7 +71,7 @@ impl Endpoint {
     /// The socket and the token for an agent whose home is `home`.
     pub fn in_home(home: &Path) -> Self {
         Self {
-            socket: home.join("socket").join("marmot-agent.sock"),
+            socket: home.join(FOLDER).join("marmot-agent.sock"),
             token_file: home.join("connector.token"),
         }
     }

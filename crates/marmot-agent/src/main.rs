@@ -9,6 +9,10 @@
 //! marmot-agent key <hex or npub>      print a public key in hex, or fail (for the install scripts)
 //! marmot-agent version                print which core this is, and how new the stores are that it
 //!                                     opens, by which the install scripts compare two (D-226)
+//! marmot-agent home copy <home> <copy>
+//! marmot-agent home restore <copy> <home>
+//!                                     copy an agent's account home to a new folder, and put it back,
+//!                                     with the agent stopped (for the install scripts, D-245)
 //! marmot-agent import <old home> [--harness <name>] [--owner <key>] [--cwd <folder>]
 //!                     [--settings <file>] [--leave-running <service>]... [--dry-run]
 //!                                     take over one of today's connector installs (D-089)
@@ -19,6 +23,7 @@
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
 use marmot_agent::config::Config;
+use marmot_agent::home;
 use marmot_agent::import::{self, Options, Places};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::run::{Core, Prepared, Store, say_stopped, serve, start_harness};
@@ -53,6 +58,9 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => fail(&why),
         };
+    }
+    if command == "home" {
+        return home(&args[2..]);
     }
     let mut config = match Config::read(Path::new(path)) {
         Ok(config) => config,
@@ -108,6 +116,9 @@ fn usage() -> ExitCode {
         "usage: marmot-agent init|run|groups <settings.toml>, or marmot-agent key <hex or npub>"
     );
     eprintln!("       marmot-agent version");
+    // By these the install scripts are to tell a core that has the commands from an older one (D-245).
+    eprintln!("       marmot-agent home copy <home> <copy>");
+    eprintln!("       marmot-agent home restore <copy> <home>");
     eprintln!(
         "       marmot-agent import <old home> [--harness <name>] [--owner <key>] \
          [--cwd <folder>] [--settings <file>] [--leave-running <service>]... [--dry-run]"
@@ -130,6 +141,31 @@ fn version() -> ExitCode {
         }
         Err(why) => fail(why),
     }
+}
+
+/// Copies an agent's account home, or puts a copy back (D-245). Ends with 1 if it failed and the home is whole,
+/// and with 3 if the home may hold parts of both.
+fn home(args: &[String]) -> ExitCode {
+    let [what, from, to] = args else {
+        return usage();
+    };
+    let (Ok(from), Ok(to)) = (std::path::absolute(from), std::path::absolute(to)) else {
+        return fail("the paths could not be read");
+    };
+    let done = match what.as_str() {
+        "copy" => home::copy(&from, &to, home::WAIT),
+        "restore" => home::restore(&from, &to, home::WAIT),
+        _ => return usage(),
+    };
+    let Err(why) = done else {
+        return ExitCode::SUCCESS;
+    };
+    let failed = fail(&why.to_string());
+    // If that cannot be told, it may.
+    if what == "restore" && home::in_parts(&to).unwrap_or(true) {
+        return ExitCode::from(3);
+    }
+    failed
 }
 
 /// Makes the agent's identity in its home: keys, relay lists and a key package, so it can be

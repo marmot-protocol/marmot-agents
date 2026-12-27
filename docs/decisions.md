@@ -3726,6 +3726,11 @@ The `init` guard ("No `init` on a home in use") is replaced by
 for holding other files. D-173 also says what a put back under way, or one that fails part way, keeps from
 starting. The rest stands.
 
+Once the latest stable release can copy a home and put it back, the core does both, not the scripts
+([D-245](#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)). From then on the copy is
+compared with the home and on disk before it counts, and the home is no longer emptied before the copy is in it. Where no
+core was there before, and the new one is too old to make a copy, the home goes without one. The rest stands.
+
 ## D-160 The coding installers take an install moved over, and run it as a service
 
 **Decision.** An install of today's connector for Codex, Claude Code, OpenCode, Pi or Goose moves over the way a
@@ -6502,6 +6507,87 @@ driver whose harness is slow at something has to start it when it is asked, and 
 Decided 2026-12-27. The project owner accepted [#466](https://github.com/marmot-protocol/marmot-agents/issues/466) on
 2026-12-24: only the chat waits that a session is opened for. The builder chose this way to do it, how long a Stop
 waits, and who is told when a harness ends.
+
+## D-245 The install scripts leave copying a home and checking keys to `marmot-agent`
+
+**Decision.** The install scripts do some things in shell that the core does in Rust as well. Two of them become
+commands of `marmot-agent`. Once the latest stable release has a command, the scripts use it, and their own version goes
+([#504](https://github.com/marmot-protocol/marmot-agents/issues/504)):
+
+| Command | What it is for | Who has it |
+| --- | --- | --- |
+| `home copy <home> <copy>` and `home restore <copy> <home>` | Copying an agent's account home before an update, and putting it back if the update fails ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)) | The core. The scripts use them once the latest stable release has them |
+| `key`, which then prints an npub too | Checking the owner's key, and showing the agent's | Next. The core learns it first, and the scripts use it once the latest stable release has it |
+
+- **They are made for the install scripts.** People see them, because `marmot-agent` names them when it says how it is
+  used. But what they take and how they end may change with any release.
+- **A script counts on a command only once the latest stable release has it, or where it can do without.** By default
+  the scripts install that release, and people are told to run the newest scripts ([`INSTALL.md`](../INSTALL.md)). So
+  a script is often newer than the core that it installs. People also still move over from the old connectors that way
+  ([D-238](#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)), and that has to go on working.
+
+How the commands work:
+
+- **A copy gets its name only once it is whole.** `home copy` refuses a name that is taken. It waits up to a minute for
+  MDK's lock on the home. Then it copies the home, compares the copy with it byte for byte, and has it on disk before it
+  counts. One that was killed leaves a hidden folder beside it, which has a name of its own and does not stop the next
+  one. Nothing clears that away: outside of the home, the commands delete only what the same run made.
+- **The home keeps what it holds until all of the copy is in it.** `home restore` first makes the copy ready in a
+  folder inside the home, compared and on disk. From there on it only renames, and what the home held is deleted last.
+  So a disk without room for the copy, or a file that cannot be read, leaves the home as it was. If it is stopped later,
+  the next run finishes it, and does not need the copy for that. Renames take next to no room. But a folder may have to
+  grow for the names, and a disk that is full to the last block can refuse that. Then it ends with 3, nothing is lost,
+  and the next run finishes it once there is room. A home that still holds the same as the copy is left alone, which
+  takes no room. Another time on a file does not count, as times only tell which logs and left-over files are old.
+- **How `home restore` ends tells whether the home is whole.** With 0, the copy is back and on disk. With 1, it failed,
+  but the home is whole: as it was before, or as the copy if only clearing up failed or an earlier run had begun to put
+  it back. With 3, the home may hold parts of both.
+- **The core opens no home in parts.** What is still aside in it would be missed, or made anew: `init` would give the
+  agent another identity. So `run`, `init` and `groups` refuse such a home until `home restore` has finished it, and so
+  does `home copy`.
+- **What failed is said with the name of the file it was about,** because nobody can fix it otherwise. It goes to the
+  terminal of the person who installs, as the words of `cp` do.
+
+How the scripts call them, once they do:
+
+- **They call the core that they are about to install,** before it is in place. One that somebody asks for with
+  `--version` or `--allow-downgrade` may be too old to have the command. Then the core that is installed already is
+  the newer of the two, and does it. If neither has the command, the run stops before it has changed anything. It says
+  to install a newer core, or to install the older one with the install script of its own release.
+- **Where no core was installed before, the home goes without a copy if the new core cannot make one.** That is so when
+  a machine's first install failed and is tried again. Nothing is lost by it: if the run fails, the new core is taken
+  out again, so no older one comes back that could not open the home. Only an agent that is being moved over from an
+  old connector still stops, because that connector has to be able to go on with the home.
+- **The copy is part of the record of the update,** which the scripts delete whole in the end. So what a killed
+  `home copy` left there goes with it.
+- **If `home restore` ends with 1, the new core stays too,** as it can open the home, and the old one may not. If it ends
+  with 3 or was killed, the agent does not start until a run of the installer has finished it
+  ([D-173](#d-173-marmot-agent-init-refuses-a-home-with-an-identity-before-it-opens-its-store-and-no-core-starts-on-a-home-being-put-back)).
+  A core from before these commands does not refuse the home by itself. So the scripts keep a mark from before they call
+  `home restore` until it ends with 0 or 1.
+
+Two others were planned, and stay in shell:
+
+- **Stopping an agent's services.** An uninstall has only the installed core to ask, and that one can be older than the
+  script. The core's own way to stop services is part of the import, and goes with it once that is removed
+  ([#518](https://github.com/marmot-protocol/marmot-agents/issues/518)).
+- **Reading and changing the settings.** The scripts change only lines that still look as they or the import wrote them,
+  and leave the rest to the person. The one part that really reads the file serves only installs that were moved over,
+  and goes with the import too. The rest is about 50 lines, too few for a command that every older core lacks.
+
+**Why.** In shell, nobody compares the copy with the home or makes sure that it is on disk. To put it back, the home is
+emptied first, so a disk that is full at that moment leaves the agent without its account until somebody makes room and
+runs the installer again. And what is written twice does not stay the same: the fix of
+[#486](https://github.com/marmot-protocol/marmot-agents/issues/486) reached only one of the two versions.
+
+**The cost.** Until a stable release has a command, both versions are there and have to be kept right. And if a new core
+has changed the home, putting the copy back needs room for one more copy of it for a moment. Without that room, the home
+stays as it is, and so do the new core and the copy, until the installer runs again.
+
+Decided 2026-12-27. The project owner gave the go-ahead on 2026-12-26 to build
+[#504](https://github.com/marmot-protocol/marmot-agents/issues/504), which proposes the commands and their names. The
+builder chose the rest, such as what stays in shell, when a script may count on a command, which core is called, when a
+run stops or goes on without a copy, and how a home is put back.
 
 ## D-246 The core keeps its state in a database and writes only what changed
 

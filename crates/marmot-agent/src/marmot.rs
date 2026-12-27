@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::conversation::{Heard, HeardQuote, HeardRequest, IncomingFile, Sending, Token, Where};
 use crate::files::{Folders, Outgoing};
 use crate::groups::Listed;
+use crate::home;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use cgka_traits::GroupId;
 use cgka_traits::engine::GroupEvent;
@@ -43,8 +44,20 @@ const QUOTE_MAX_FILE_CHARS: usize = 200;
 /// Opens the account home the settings name: its accounts, and MDK's app and runtime on it.
 /// This is what first opens the store, which MDK upgrades forward only. MDK holds the home for as
 /// long as the app or a runtime made from it lives, so a second core on the same home is refused
-/// here, and the two never write over each other's state, which lives in the same home.
+/// here, and the two never write over each other's state, which lives in the same home. One that a
+/// restore left in parts is refused as well: what is still aside in it would be missed or made anew
+/// (D-245).
 pub fn open(config: &Config) -> Result<(AccountHome, MarmotApp, MarmotAppRuntime), String> {
+    let whole = || match home::in_parts(&config.home) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!("the account home {}", home::IN_PARTS)),
+        Err(error) => Err(format!(
+            "the account home could not be opened ({})",
+            error.kind()
+        )),
+    };
+    // First, as MDK tidies the home once it has its lock.
+    whole()?;
     start_sqlite();
     let home = AccountHome::open(&config.home);
     let base = if config.white_noise {
@@ -66,6 +79,8 @@ pub fn open(config: &Config) -> Result<(AccountHome, MarmotApp, MarmotAppRuntime
         }
         error => format!("the account home could not be opened ({})", kind(&error)),
     })?;
+    // And once more with that lock, as a restore may have been at work until then.
+    whole()?;
     let runtime = MarmotAppRuntime::new(app.clone());
     Ok((home, app, runtime))
 }
