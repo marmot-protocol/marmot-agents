@@ -274,6 +274,9 @@ An answer or a control can arrive long after it was sent, for example when the a
   ended does nothing. A late answer to an expired approval does nothing.
 - **One that points at nothing is dropped if it is old.** A "new session" sent an hour ago should not act when
   the machine comes back. The limit is five minutes. That is a first value with no evidence behind it.
+- **An "interrupt" that points at nothing can come too early.** Sent right behind a message, it is for that message, whose
+  turn may not show yet. It waits for that turn, for 20 seconds at most
+  ([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)).
 - **Each event acts at most once.** The agent remembers the ids it has resolved.
 
 ## Checked against the recordings

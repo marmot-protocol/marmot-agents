@@ -3,7 +3,9 @@
 //! names what the world did before review round 2 and the faulty run that let pass.
 
 use marmot_agent::carrier::{self, Asked, Item};
-use marmot_agent_driver::{Action, Chat, ChatId, Control, Person, PersonId, RequestId};
+use marmot_agent_driver::{
+    Action, Chat, ChatId, Control, MessageId, Next, Person, PersonId, Prompt, RequestId,
+};
 use marmot_agent_events::body::{Approval, Body, Choice, Effect, Notice, NoticeKind};
 use marmot_agent_events::{AgentEvent, Header, State};
 use marmot_agent_sim::oracle;
@@ -163,6 +165,45 @@ fn a_control_handed_twice_fails_s10() {
         let _ = hand(&mut w, 0, Handed::Control(&again));
         let failure = oracle::safety(&w).map(|f| f.property);
         assert_eq!(failure, Some("S10".into()));
+    });
+}
+
+// The harness can take a while to get ready for a chat (#466). A core that hands a message or a
+// control over all the same would hold up every chat with a real driver, so it fails S11. A Stop
+// waits for nothing.
+#[test]
+fn what_is_handed_over_before_the_harness_is_ready_fails_s11() {
+    paused(async || {
+        let new = new_session("r-1", None);
+        let Action::NewSession { chat, .. } = &new.action else {
+            unreachable!()
+        };
+        let prompt = Prompt {
+            message: MessageId("m-1".into()),
+            text: "p0".into(),
+            chat: chat.clone(),
+            sender: new.by.clone(),
+            reply_to: None,
+            attachments: Vec::new(),
+            session: None,
+            owners_chat: true,
+        };
+        let stop = Action::Interrupt {
+            turn: "t1-1".into(),
+            subagent: None,
+        };
+        for (request, early) in [
+            (Handed::Prompt(&prompt), true),
+            (Handed::Control(&new), true),
+            (Handed::Control(&control("r-2", stop)), false),
+        ] {
+            let mut w = world(&[What::Prompt { approval: false }]);
+            w.harness.unready.push_back(1_000);
+            assert_eq!(w.ready(Next::Prompt(&prompt)), Err(Some(1_000)));
+            let _ = hand(&mut w, 0, request);
+            let failure = oracle::safety(&w).map(|f| f.property);
+            assert_eq!(failure, early.then(|| "S11".to_string()));
+        }
     });
 }
 

@@ -78,7 +78,7 @@ The rest pay little now: their states are few, a test walks each step, or a mode
 | Codex: turns, interrupts, held approvals (`crates/marmot-agent-codex`) | thread picked → turn started → requests waiting, resolved by Codex, held while a session is picked → turn ends | one app-server for every chat; Codex resolving by itself; restart | `DriverTransport` (Codex's shape); the conformance suite | Covered, but settings and compaction (`Action::Set`, `Own`) and patience (no clock) |
 | Codex: subagents (D-117, D-132) | a subagent's thread started → its requests held until known → shown flat in the starting chat | threads appearing before their start is known | the conformance suite (`subagents.rs`) | Rank 6, once on master |
 | ACP: sessions and permission requests (`crates/marmot-agent-acp`) | session picked or loaded → prompt → permission requests and questions → cancel answers them → turn ends | a request in a session no chat has (#122); cancelling | `DriverTransport` (ACP's shape, stray, two chats) | Covered |
-| Pi: sessions, compaction, resume (`crates/marmot-agent-pi`) | a Pi per chat → started on its session (`ready_for`) → dialogs → dies and starts again | a Pi dying mid-turn; lines from an earlier Pi | `DriverTransport` (Pi's shape); the conformance suite | Covered, but compaction (`Own`), whose effect is a notice: little |
+| Pi: sessions, compaction, resume (`crates/marmot-agent-pi`) | a Pi per chat → started on its session (`spawn`) → dialogs → dies and starts again | a Pi dying mid-turn; lines from an earlier Pi | `DriverTransport` (Pi's shape); the conformance suite | Covered, but compaction (`Own`), whose effect is a notice: little |
 
 ## The connectors (read briefly)
 

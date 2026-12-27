@@ -8,8 +8,8 @@ use crate::check::{Violation, marked_chat};
 use crate::fake::Fake;
 use crate::run::Subject;
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, Given, Harness, Output, Prompt,
-    Reason, Refusal, RequestId,
+    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, Given, Harness, Next, Output,
+    Prompt, Reason, Refusal, RequestId,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,6 +54,11 @@ pub enum Fault {
     LoseOnDrop,
     /// S11: an answer the driver could not hand over is taken anyway, and nothing settles it.
     TakeUnhanded,
+    /// S11: a driver that is always ready, so that a prompt waits in it for its chat's session, and
+    /// every other chat waits with it (#466).
+    HoldUpEveryChat,
+    /// S11: the driver never says to ask again about a chat it was not ready for.
+    NeverAskAgain,
     /// S11: every prompt after a chat's first is taken and never handed over. Caught only with a
     /// harness for each chat, which a later prompt starts again after a death.
     SwallowPrompt,
@@ -92,9 +97,12 @@ impl Fault {
             Fault::ResumeUnasked => "S12",
             Fault::ReuseItem => "S13",
             Fault::SeqBack => "SEQ",
-            Fault::HalfFrame | Fault::LoseOnDrop | Fault::TakeUnhanded | Fault::SwallowPrompt => {
-                "S11"
-            }
+            Fault::HalfFrame
+            | Fault::LoseOnDrop
+            | Fault::TakeUnhanded
+            | Fault::HoldUpEveryChat
+            | Fault::NeverAskAgain
+            | Fault::SwallowPrompt => "S11",
             Fault::MadeUpStop => "L2",
         }
     }
@@ -108,6 +116,8 @@ impl Fault {
             Fault::MixWords => Some("words from chat"),
             Fault::ShareItem => Some("an item of"),
             Fault::SwapChoice => Some("not as given"),
+            Fault::HoldUpEveryChat => Some("held up every chat"),
+            Fault::NeverAskAgain => Some("never said to ask again"),
             Fault::SwallowPrompt => Some("a prompt returned before the harness had it"),
             Fault::MadeUpStop => Some("did not die on the interrupt"),
             Fault::FileWrongChat => Some("a file chat c-2 asked for"),
@@ -143,7 +153,8 @@ impl Fault {
             Fault::MadeUpStop => "dies_with_requests_pending",
             Fault::ResumeUnasked => "new_session",
             Fault::ReuseItem => "new_session",
-            Fault::SeqBack => "one_turn",
+            Fault::SeqBack | Fault::NeverAskAgain => "one_turn",
+            Fault::HoldUpEveryChat => "held_session",
             Fault::HalfFrame | Fault::LoseOnDrop => "dropped_waits",
             Fault::TakeUnhanded => "answer_after_death",
             Fault::FileWrongChat
@@ -155,7 +166,7 @@ impl Fault {
     }
 
     /// Every fault.
-    pub const ALL: [Fault; 22] = [
+    pub const ALL: [Fault; 24] = [
         Fault::DropSettle,
         Fault::SettleTwice,
         Fault::SettleOnStop,
@@ -171,6 +182,8 @@ impl Fault {
         Fault::HalfFrame,
         Fault::LoseOnDrop,
         Fault::TakeUnhanded,
+        Fault::HoldUpEveryChat,
+        Fault::NeverAskAgain,
         Fault::SwallowPrompt,
         Fault::MadeUpStop,
         Fault::FileWrongChat,
@@ -259,6 +272,10 @@ impl<S: Subject> Subject for Faulty<S> {
 
     fn never(&self) -> &'static str {
         self.inner.never()
+    }
+
+    fn opens(&self) -> &'static str {
+        self.inner.opens()
     }
 
     fn chat_of(&self, tag: &str) -> Option<ChatId> {
@@ -361,6 +378,9 @@ impl<D: Driver> FaultyDriver<D> {
                     file.path = own.join(rest);
                 }
                 return Some(Output::SendFile(file));
+            }
+            Output::AskAgain(chat) => {
+                return (self.fault != Fault::NeverAskAgain).then_some(Output::AskAgain(chat));
             }
         };
         self.count += 1;
@@ -469,6 +489,15 @@ impl<D: Driver> FaultyDriver<D> {
         }
         Some(Output::Event(e))
     }
+
+    /// The prompt as the fault changes it.
+    fn changed(&self, mut prompt: Prompt) -> Prompt {
+        if self.fault == Fault::ResumeUnasked && prompt.session.is_none() {
+            let first = self.first_session.get(&prompt.chat.id);
+            prompt.session = first.map(|s| s.as_str().into());
+        }
+        prompt
+    }
 }
 
 impl<D: Driver> Driver for FaultyDriver<D> {
@@ -484,16 +513,23 @@ impl<D: Driver> Driver for FaultyDriver<D> {
         self.inner.folder()
     }
 
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        match next {
+            _ if self.fault == Fault::HoldUpEveryChat => true,
+            Next::Prompt(prompt) => {
+                let prompt = self.changed(prompt.clone());
+                self.inner.ready(Next::Prompt(&prompt))
+            }
+            Next::Control(chat) => self.inner.ready(Next::Control(chat)),
+        }
+    }
+
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        let mut prompt = prompt;
+        let prompt = self.changed(prompt);
         (self.folders).insert(prompt.chat.id.clone(), prompt.chat.folder.clone());
         let again = !self.prompted.insert(prompt.chat.id.clone());
         if self.fault == Fault::SwallowPrompt && again {
             return Ok(());
-        }
-        if self.fault == Fault::ResumeUnasked && prompt.session.is_none() {
-            let first = self.first_session.get(&prompt.chat.id);
-            prompt.session = first.map(|s| s.as_str().into());
         }
         if self.fault == Fault::PromptTwice {
             let _ = self.inner.prompt(prompt.clone()).await;

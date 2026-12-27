@@ -16,7 +16,8 @@ use std::fmt;
 pub enum Family {
     /// No faults: people post, the driver works, time passes.
     Calm,
-    /// Crashes between any two effects, failed saves, clean stops.
+    /// Crashes between any two effects, failed saves, clean stops, also while a message waits for a
+    /// harness that is not ready for its chat.
     Crash,
     /// Sends MDK is busy for, whose outcome is not known, that it refuses, that it takes and
     /// drops before they go out, or that it still has queued while the chat shows them.
@@ -24,7 +25,7 @@ pub enum Family {
     /// A live stream that lags, live messages that come late, and reads of what arrived that fail
     /// for a moment.
     Live,
-    /// A driver that refuses, is slow, hangs, never settles, or stops.
+    /// A driver that refuses, is slow, is not ready for a chat, hangs, never settles, or stops.
     Driver,
     /// All of the above, less often each.
     Mixed,
@@ -102,12 +103,14 @@ impl Family {
     /// `sends` and 2 of the others: a Stop can name an item ([`What::Interrupt`]), a send meets the
     /// outcome armed last, and in `sends`, `mixed` and `late` MDK can say that it still has a send
     /// queued which the chat shows ([`Outcome::Pending`]), and a person answers such an item at
-    /// once.
+    /// once. Version 7 of `mixed`, 4 of `driver` and 3 of `crash`: the harness can take a while to
+    /// get ready for a chat ([`Action::Unready`]).
     pub fn version(self) -> u32 {
         match self {
-            Family::Mixed => 6,
+            Family::Mixed => 7,
             Family::Live => 5,
-            Family::Driver | Family::Sends => 3,
+            Family::Driver => 4,
+            Family::Crash | Family::Sends => 3,
             _ => 2,
         }
     }
@@ -133,6 +136,7 @@ impl Family {
                 save: 2,
                 stop: 1,
                 crash_after_send: 2,
+                unready: 3,
                 ..none
             },
             Family::Sends => Mix {
@@ -156,6 +160,7 @@ impl Family {
             Family::Driver => Mix {
                 refuse: 3,
                 slow: 3,
+                unready: 4,
                 hang: 1,
                 ignore: 3,
                 driver_stops: 1,
@@ -177,6 +182,7 @@ impl Family {
                 read: 1,
                 refuse: 1,
                 slow: 1,
+                unready: 2,
                 hang: 1,
                 ignore: 1,
                 driver_stops: 1,
@@ -399,6 +405,12 @@ pub enum Action {
         /// How long it takes.
         ms: u64,
     },
+    /// The harness is not ready for the chat of the next message or control the driver is asked about,
+    /// and gets ready within `ms` (`Unready`): what it was asked about waits meanwhile (D-244).
+    Unready {
+        /// How long it takes.
+        ms: u64,
+    },
     /// The next request the driver gets is never answered.
     Hang,
     /// The next request the driver gets is taken and its effect never shown.
@@ -606,6 +618,7 @@ struct Mix {
     reannounce: u32,
     refuse: u32,
     slow: u32,
+    unready: u32,
     hang: u32,
     ignore: u32,
     driver_stops: u32,
@@ -800,6 +813,7 @@ pub fn generate(name: &RunName) -> Schedule {
                 mix.reannounce
             },
             mix.pending,
+            mix.unready,
             2, // a restart, which does nothing while the core runs
         ];
         let mut down = |rng: &mut Rng| restart_in = Some(rng.below(4) as u32);
@@ -942,6 +956,9 @@ pub fn generate(name: &RunName) -> Schedule {
                 };
                 answered_at_once(&mut rng, chats, outcome, &mut messages, &mut steps);
             }
+            22 => steps.push(Action::Unready {
+                ms: rng.pick(&[200, 5_000, 40_000]),
+            }),
             _ => steps.push(Action::Restart),
         }
     }

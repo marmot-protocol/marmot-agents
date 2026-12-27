@@ -21,7 +21,7 @@ mod replay;
 
 pub use replay::{Progress, Replay};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +43,8 @@ pub struct Knobs {
     /// unanswered, for as long as they are listed here. Taken off the list, a held frame is heard
     /// and answered then, late, as a harness that was stuck would.
     pub never: Vec<String>,
+    /// Requests of these methods (or Pi types) are refused, unheard.
+    pub refuse: Vec<String>,
     /// The harness stops reading its input, and keeps it open, until this is cleared. The driver's
     /// writes stop once the pipe is full.
     pub deaf: bool,
@@ -258,6 +260,17 @@ impl Protocol for Box<dyn Protocol> {
 
     fn woken(&mut self, out: &mut Outbox, heard: &mut Vec<Heard>) {
         (**self).woken(out, heard);
+    }
+}
+
+/// What a harness answers to a request it refuses, in JSON-RPC or as Pi does.
+fn refusal(frame: &Value) -> Value {
+    let id = &frame["id"];
+    if frame["method"].is_string() {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "refused"}})
+    } else {
+        json!({"type": "response", "id": id, "command": frame["type"], "success": false,
+               "error": "refused"})
     }
 }
 
@@ -646,7 +659,11 @@ fn hear<P: Protocol>(
 ) -> bool {
     let mut out = Outbox::default();
     let mut heard = Vec::new();
-    protocol.hear(frame, &mut out, &mut heard);
+    if knobs.refuse.contains(&key(frame)) {
+        out.reply(refusal(frame));
+    } else {
+        protocol.hear(frame, &mut out, &mut heard);
+    }
     fake.shared().heard.extend(heard);
     dispatch(out, knobs, tx, replies)
 }

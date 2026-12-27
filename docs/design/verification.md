@@ -67,7 +67,7 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | S8 | No log, debug output or recording holds message text, model output, keys, identifiers or paths | D-071 |
 | S9 | No file outside the allowed folders is ever read or sent | D-090 |
 | S10 | Catch-up delivers every message once, in storage order, with no gaps | D-037 |
-| S11 | A request is handed to the harness before the driver returns, but for a message that waits behind one Codex refused, or behind a new session of OpenClaw's, and dropping a wait never loses or halves anything | D-066, D-218, D-229 |
+| S11 | A request is handed to the harness before the driver returns, but for a message that waits behind one Codex refused, or behind a new session of OpenClaw's, and dropping a wait never loses or halves anything. Nor does the core hand over a message that would have to wait for the harness first, as for its chat's session: the driver says when it is ready, and the other chats go on | D-066, D-218, D-229, D-244 |
 | S12 | A prompt names a session only to resume it, never an ended one | D-065 |
 | S13 | Item ids never repeat for a chat, across sessions and restarts | D-059 |
 | S14 | A subagent's item is in its thread, under its `task` item sent before it. It is in the main chat only when that `task` item never went out to that chat, or MDK reports the thread gone. The place a send took is kept for every retry under its token and every later version: an edit never moves it | D-121, D-133, D-142 |
@@ -354,7 +354,7 @@ serve two chats at once, and replay a recording.
 Codex, ACP (OpenCode-, Goose- and Cursor-shaped) and Pi run 17 scenarios on fakes of their harnesses (Goose and
 Cursor the ones where they differ), a death at each frame an approval's turn writes, and seven recordings replayed
 through the transport, which play on only after the recorded answer. The checker names each failure by its
-property: S1, S2, S5, S11, S12, S13, and S4 and `seq` for drivers besides. Twenty-two deliberate faults, put in by a
+property: S1, S2, S5, S11, S12, S13, and S4 and `seq` for drivers besides. Twenty-four deliberate faults, put in by a
 wrapper driver, are each caught as the property they break, by the check meant for them. One scenario, `send_file`,
 covers the file tool of every built-in driver (Codex, Pi and the three ACP shapes, with the ACP driver's listener on, as it is by default,
 [D-110](../decisions.md#d-110-an-acp-agent-gets-the-file-tool-from-a-loopback-mcp-server-on-by-default)), with five faults of its own. It found five driver
@@ -362,7 +362,10 @@ bugs, each fixed after its scenario failed: the ACP driver took, and showed as g
 answer the agent could no longer read; the Codex driver waited for ever on a Codex that never answered; and the ACP,
 Codex and Pi drivers waited for ever on a harness that stopped reading its input. Each of the last four held up
 every chat. Pi's driver now stops only the stuck chat's Pi, and the suite checks that another chat's Pi serves on
-meanwhile. Bounded result: one or two chats, up to two sessions each, one restart.
+meanwhile. Since 2026-12-27 the harness also holds back, or refuses, the request that opens a chat's session: the other
+chats must go on meanwhile, and the messages that waited reach the harness in their order, or are refused, each once
+([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)). All three drivers failed that before.
+Bounded result: one or two chats, up to two sessions each, one restart.
 
 **Built**, phase two (2026-11-24), in the suite's README: the shipped Claude Code, Hermes and OpenClaw connectors
 over the core's real socket (`crates/marmot-agent/tests/conformance_socket.rs`), each with a scripted harness inside
@@ -375,12 +378,12 @@ and the OpenClaw plugin settled an interrupt with a turn end it made up. It runs
 ### 3. A deterministic simulator
 
 A new crate, `marmot-agent-sim`, that runs the real core with a fake Marmot side and scripted drivers, on a virtual
-clock, from a seed. It owns S1 to S4, S10, S16, S17, L1 to L3 for the core.
+clock, from a seed. It owns S1 to S4, S10, S16, S17, L1 to L3 for the core, and the core's half of S11.
 
 - **Faults it injects:** a crash between any two effects, a failed save, a send that fails (busy, then
   ambiguous), a send that MDK still has queued while the chat shows it, a read of what arrived that fails for a
   moment, a live message that arrives before it is stored or out of order, a lagging event stream, a driver that
-  hangs, a socket that drops mid-request, a connector that reconnects.
+  hangs, one that is not ready for a chat for a while, a socket that drops mid-request, a connector that reconnects.
 - **Oracles:** the safety properties checked after every step; at the end, with faults stopped, the liveness ones.
 - **Reproducible:** a run is named by its seed. A failure writes the schedule to a file that replays it exactly,
   as MDK's failure capsules do, and the simulator shrinks it to a short schedule.
@@ -390,8 +393,8 @@ clock, from a seed. It owns S1 to S4, S10, S16, S17, L1 to L3 for the core.
 
 **Built** (2026-11-22): [`crates/marmot-agent-sim`](../../crates/marmot-agent-sim/README.md). The seam is
 `marmot::Side`, which the real `Marmot` implements; the clock is tokio's, paused in a run; the run loop looks at
-what it waits for in turn rather than at random, so a schedule replays exactly. It checks S1, S3, S4, S5, S10,
-S12 and S14 to S17 after every step (every third scripted turn starts a subagent, which runs a command and speaks in its thread), and L1, L2, L3 and S2 at the end within 900 s of virtual time, from what the simulated MDK
+what it waits for in turn rather than at random, so a schedule replays exactly. It checks S1, S3, S4, S5, S10
+to S12 and S14 to S17 after every step (every third scripted turn starts a subagent, which runs a command and speaks in its thread), and L1, L2, L3 and S2 at the end within 900 s of virtual time, from what the simulated MDK
 stored and what the harness saw. Its MDK refuses an item that MDK's own reading of an item refuses
 (`cgka_traits::agent_events`, at the revision the core depends on), and S3 fails on any such send. Runs are named `family/vVERSION/SEED/INDEX`; a failure leaves a capsule that
 replays exactly, shrunk greedily. Eight families form the gate and run on every pull request. One more shows
@@ -408,7 +411,9 @@ MDK's insertion order (version 4 of `live`, 5 of `mixed`, and `Reannounce`): 17,
 `disorder`, 200 runs each at seed 0 and 1,000 each at seeds 1 and 2), all passing. After `moved` joined the gate, on
 2026-12-26: 24,000 runs (8 families, 1,000 runs each, seeds 1 to 3), all passing. After people could answer an item
 that the core does not know yet (`Pending`, S16, and a new version of every family), on 2026-12-27: 90,000 runs (all 9
-families, 5,000 runs each, seeds 2 and 3), all passing. Not yet: the connector that
+families, 5,000 runs each, seeds 2 and 3), all passing. After a message could wait for the harness (`Unready`, S11, and
+a new version of `crash`, `driver` and `mixed`), the same day: 30,000 runs (those 3 families, 5,000 runs each, seeds 2
+and 3), all passing. Not yet: the connector that
 drops mid-request and the one that reconnects (left to the conformance suite, which owns the socket), files, and
 the second lane on MDK's real relay.
 

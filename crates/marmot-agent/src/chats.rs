@@ -12,6 +12,7 @@ use crate::answers::Answers;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::ChatRights;
 use crate::run::Again;
+use marmot_agent_driver::{MessageId, Prompt};
 use marmot_agent_events::SessionId;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -84,6 +85,8 @@ pub(crate) struct Progress {
     /// Whether the driver has taken a prompt or a new session for the chat since it started
     /// (D-065).
     pub(crate) taken: bool,
+    /// The last message the driver took for the chat, and when, until the turn it started shows.
+    pub(crate) starting: Option<(MessageId, Instant)>,
     /// For an owner's two-person chat this core is tracking liveness for, when its next heartbeat
     /// is due on the core's monotonic clock (D-197).
     pub(crate) next_heartbeat: Option<Instant>,
@@ -94,9 +97,10 @@ pub(crate) struct Progress {
     /// Nothing more of it is read until then, so what comes after the message that could not be
     /// read never goes ahead of it.
     pub(crate) unread: Option<Again>,
-    /// Whether an attachment of the group's is being downloaded, or waits to be: one prompt's at a
-    /// time, and the group's mark does not advance until that prompt is handed over (D-197).
-    pub(crate) downloading: bool,
+    /// The prompts that wait to be handed over, in the order their messages were stored. Nothing
+    /// more is read in the group while one waits, so there are two only when both the old and the
+    /// new group of a chat that moved had one ([`Chats::rebind`]).
+    pub(crate) held: Vec<Held>,
     /// For a pending invitation whose last decision failed: when to try again, and how long it
     /// waited last.
     pub(crate) invite: Option<Again>,
@@ -109,6 +113,24 @@ pub(crate) struct Progress {
     /// When the core learned that the first event of the group's last session item went out: that of
     /// the next one goes out some time after it ([`crate::run::SESSIONS_APART`]).
     pub(crate) session_at: Option<Instant>,
+}
+
+/// A prompt that waits to be handed over: for its files (D-197), or for the driver, which has to
+/// open the chat's session first or to end a turn there (D-244). The group's read mark stays before
+/// its message until then, so a core that stops meanwhile leaves it to the next.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Held {
+    /// The place of its message in storage order.
+    pub(crate) order: i64,
+    /// Its message.
+    pub(crate) event: EventKey,
+    /// The prompt, with the files that are there. Who it is for is looked up again as it is handed
+    /// over ([`crate::conversation::Conversation::prompt_now`]).
+    pub(crate) prompt: Prompt,
+    /// Whether its files are still to be downloaded.
+    pub(crate) fetching: bool,
+    /// What the chat is told of its files, if one could not be passed on.
+    pub(crate) failure: Option<&'static str>,
 }
 
 /// The chats the core knows, by group: in order, so the core goes over them the same way every
@@ -145,10 +167,11 @@ impl ChatState {
             owners,
             direct,
             taken,
+            starting,
             next_heartbeat,
             behind,
             unread,
-            downloading,
+            held,
             invite,
             retry,
             queued,
@@ -164,9 +187,11 @@ impl ChatState {
         own.next_heartbeat = own.next_heartbeat.into_iter().chain(next_heartbeat).min();
         // What either group handled, the chat has. The old group's came first.
         own.seen = seen.into_iter().chain(own.seen.drain(..)).collect();
-        own.behind |= behind;
-        own.downloading |= downloading;
         own.queued |= queued;
+        // The driver may know what waits by an id that loses its group here: it is asked again.
+        own.held.extend(held);
+        own.held.sort_by_key(|held| held.order);
+        own.behind |= behind || !own.held.is_empty();
         // What the new group has of its own stays.
         own.members = own.members.take().or(members);
         own.owners = own.owners.or(owners);
@@ -185,7 +210,7 @@ impl ChatState {
         if named.is_none() || has_session {
             return named;
         }
-        own.taken = taken;
+        (own.taken, own.starting) = (taken, starting);
         std::mem::replace(&mut self.named, named)
     }
 }
@@ -457,6 +482,35 @@ mod tests {
     use super::*;
     use crate::rights::ChatWho;
 
+    /// A prompt that waits, whose message was stored as number `n`.
+    fn held(n: u8) -> Held {
+        let person = marmot_agent_driver::Person {
+            id: marmot_agent_driver::PersonId("u-1".into()),
+            name: "Owner".into(),
+        };
+        Held {
+            order: n.into(),
+            event: EventKey(format!("event-{n}")),
+            prompt: Prompt {
+                message: MessageId(format!("m-{n}")),
+                text: "hello".into(),
+                chat: marmot_agent_driver::Chat {
+                    id: marmot_agent_driver::ChatId(format!("c-{n}")),
+                    group: false,
+                    name: None,
+                    folder: None,
+                },
+                sender: person,
+                reply_to: None,
+                attachments: Vec::new(),
+                session: None,
+                owners_chat: false,
+            },
+            fetching: n == 1,
+            failure: None,
+        }
+    }
+
     /// A chat of which everything is known, each thing with another value for another `n`. It names
     /// every field, so a new one is filled here too before the tests compile.
     fn full(n: u8, start: Instant) -> ChatState {
@@ -485,10 +539,11 @@ mod tests {
                 owners: Some(n == 1),
                 direct: Some(n == 1),
                 taken: true,
+                starting: Some((MessageId(format!("m-{n}")), at)),
                 next_heartbeat: Some(at),
                 behind: true,
                 unread: Some(Again { at: Some(at), wait }),
-                downloading: true,
+                held: vec![held(n)],
                 invite: Some(Again { at: None, wait }),
                 retry: Some((at, wait)),
                 queued: true,
@@ -552,6 +607,7 @@ mod tests {
             both.progress.next_heartbeat = full(1, start).progress.next_heartbeat;
             both.progress.session_at = full(2, start).progress.session_at;
             both.progress.behind = true;
+            both.progress.held = vec![held(1), held(2)];
 
             // A new group with a session of its own keeps its id, and what belongs to that.
             let (chat, gave_way) = moved(old.clone(), new.clone());
@@ -562,6 +618,7 @@ mod tests {
             new.named.as_mut().unwrap().session = None;
             both.named.clone_from(&old.named);
             both.progress.taken = true;
+            both.progress.starting.clone_from(&old.progress.starting);
             let (chat, gave_way) = moved(old, new.clone());
             assert!(chat == both);
             assert!(gave_way == [new.named.unwrap()]);

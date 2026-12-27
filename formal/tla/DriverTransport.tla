@@ -321,8 +321,9 @@ NewSession(r, c, named) ==
     /\ UNCHANGED <<harnessVars, fromH, up, dSess, dTurn, dAsk, names, early, cancelling,
                    cSess, hadSess, seenItems, seenTurns, histVars>>
 
-\* A prompt for a chat with no session first picks one (Codex's and ACP's `pick`, Pi's
-\* `ready_for`): a new one, or the one the core saved, after the driver started again.
+\* A prompt for a chat with no session first picks one (Codex's and ACP's `pick`, Pi's `spawn`): a
+\* new one, or the one the core saved, after the driver started again. The prompt waits in the core
+\* meanwhile, and the other chat goes on (D-244).
 Pick(c) ==
     /\ up /\ alive[P(c)] /\ dSess[c] = 0 /\ picking[c] = "none" /\ prompts < MaxPrompts
     /\ toH' = [toH EXCEPT ![P(c)] =
@@ -539,7 +540,7 @@ Restart ==
     /\ UNCHANGED <<hTurn, hProc, hCreator, nextSess, hAsk, heard, deaths, edits, prompts,
                    fromH, coreVars, histVars>>
 
-\* Pi's `ready_for` starts a new Pi for a chat whose Pi stopped, on the chat's session.
+\* Pi's `spawn` starts a new Pi for a chat whose Pi stopped, on the chat's session.
 Spawn(c) ==
     /\ PerChat /\ up /\ ~alive[c] /\ fromH[c] = <<>>
     /\ alive' = [alive EXCEPT ![c] = TRUE]

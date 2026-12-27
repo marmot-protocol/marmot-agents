@@ -8,6 +8,7 @@ Status: draft. [Getting a session title](#getting-a-session-title) is decided
 libraries ([D-006](../decisions.md#d-006-prefer-official-interfaces-and-libraries)), and so are the trait and
 the capability flags ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), and so is how
 the Codex driver splits its work ([D-060](../decisions.md#d-060-a-codex-translator-follows-one-thread-and-the-transport-routes)),
+that opening a session delays only its own chat ([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)),
 and how it shows Codex's subagents ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them),
 in threads since [D-142](../decisions.md#d-142-how-subagent-threads-are-built)).
 So is how drivers are tested
@@ -108,10 +109,11 @@ message in the commentary phase, which is how Hermes shows it on every platform 
 
 Every Rust driver implements one trait. A first version exists as code, in
 [`crates/marmot-agent-driver`](../../crates/marmot-agent-driver). It has the operations of
-[the socket's driver section](socket-protocol.md#the-driver-section) and no others, because a program on the
-socket does the same job as messages:
+[the socket's driver section](socket-protocol.md#the-driver-section), because a program on the socket does the same job
+as messages, and one more, the second:
 
 - say what the harness is, and what it can do (capabilities);
+- say whether it is ready for what comes next in a chat ([getting a chat ready](#getting-a-chat-ready));
 - take a prompt;
 - take an answer to a waiting request;
 - take a control: interrupt, new session, change a setting, or one of the harness's own actions;
@@ -119,13 +121,14 @@ socket does the same job as messages:
   ([sending a file](#sending-a-file)).
 
 Three things a driver does are not operations of their own. A prompt goes to its chat's session, and names
-one only to resume it, so opening and resuming one happen when a prompt arrives
+one only to resume it, so a driver opens or resumes one when the core has a prompt for the chat
 ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)). A message sent during a turn is a prompt like any other, so there
 is no "steer". And "new session" is a control.
 
 What the drivers in Rust do alike, apart from input and output, is in the same crate and written once: a prompt's words,
-with the sender's name in a group and the quote in a reply (`Prompt::words`); and each event's number, the items still
-open, and closing those that a turn leaves behind (`Items`).
+with the sender's name in a group and the quote in a reply (`Prompt::words`); each event's number, the items still
+open, and closing those that a turn leaves behind (`Items`); and the chats that wait for the harness, and until when
+(`Waits`).
 
 A driver also says when each output it hands back reached it (`arrived`): one that reads its harness while a
 request waits, and holds what it read, says when it read it. It hands its outputs back in the order they reached
@@ -151,6 +154,45 @@ message has it too. Codex is written in Rust, and writes none. A connector does 
 It is decided ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)). The core waits for
 every request to return
 ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).
+
+### Getting a chat ready
+
+While a request waits for the harness, every chat of the agent waits with it. So what takes a harness a while is done
+before the request ([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)). The core asks the
+driver whether it is ready for a chat's next message. The driver answers at once, and starts what is missing:
+
+```mermaid
+sequenceDiagram
+    participant C as Core
+    participant D as Driver
+    participant H as Harness
+    C->>D: ready for this message in chat A?
+    D->>H: open a session
+    D-->>C: not yet
+    Note over C: the message waits, and chat A with it
+    C->>D: a message, an approval or a Stop in chat B
+    H-->>D: the session is open
+    D-->>C: ask again about chat A
+    C->>D: ready for this message in chat A?
+    D-->>C: yes
+    C->>D: the message
+    D->>H: the message
+```
+
+- **What a message can wait for.** With an ACP agent, the chat's session, the end of a turn that the message restarts,
+  or the end of a run of Goose's own. With Codex, the chat's session, or its answer to what was sent before. With Pi, the
+  chat's own Pi, which has to start.
+- **A new session, a setting or an action of the harness's own** waits while the chat's session is being opened, and
+  starts nothing itself. The core does not ask about an answer or a Stop.
+- **The harness has a minute for each step.** The driver watches the time as it reads (`next_event`), since nobody waits
+  for a request. When the time is over, the harness counts as broken.
+- **When the chat cannot be made ready**, the driver says that it is, and refuses the message once it is handed it. The
+  chat is told as for any message that is refused.
+- **What waits is the core's.** The driver keeps no message that it was not handed, so the next driver gets them when it
+  ends. The exception is a message that the next harness could fail on in the same way, as one whose own session was
+  being opened: the driver refuses it.
+
+A connector on the socket hands a message on without waiting for its harness, so the core counts it as ready, always.
 
 ## Getting a session title
 
@@ -419,9 +461,10 @@ subagent's thread, since every translator of a chat counts from 0. When the chat
 subagents are interrupted; their open items close then, and when Codex stops. One that a Stop is waiting for
 is followed until Codex says whether it stopped, which settles the Stop, and its items close then
 ([D-132](../decisions.md#d-132-a-stop-waiting-for-a-subagent-is-settled-by-codex-after-a-new-session)). Every session it starts gets the driver's `send_file` tool
-([sending a file](#sending-a-file)); a call becomes a `tool` item, of kind `other`, like any tool. A
-request waits for Codex at most a minute in all, to read what the driver writes, to pick a session, or for a
-request before it; a Codex that has not read or answered by then has stopped working, and the connection ends,
+([sending a file](#sending-a-file)); a call becomes a `tool` item, of kind `other`, like any tool. Codex has a
+minute to open a chat's session, or to answer what was sent there before, and only that chat waits
+([getting a chat ready](#getting-a-chat-ready)). It has a minute to read what the driver writes for a request, too. A
+Codex that has not read or answered by then has stopped working, and the connection ends,
 so nothing it says later is read and a message cut short is never finished
 ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts); found by the conformance suite's
 `never_answers` and `stops_reading`, 2026-11-22).
@@ -538,8 +581,9 @@ cwd = "/home/me/work"
   agent offers it and `session/load` otherwise; what `session/load` replays is not sent again. Goose, after taking up a
   session, carries on by itself with the turn a crash cut off, says so in `_meta.goose.activeRunId`, and
   refuses a prompt until it clears it; before every prompt, the driver cancels such a run, answers what it
-  asks meanwhile as cancelled, and holds the prompt until Goose clears it, since a restart closes the turn
-  ([D-070](../decisions.md#d-070-a-restart-closes-the-turn-as-interrupted)). Other agents are not waited for. The prompt
+  asks meanwhile as cancelled, and the prompt waits until Goose clears it, since a restart closes the turn
+  ([D-070](../decisions.md#d-070-a-restart-closes-the-turn-as-interrupted)). Other agents are not waited for. Only the
+  prompt's own chat waits for any of this ([getting a chat ready](#getting-a-chat-ready)). The prompt
   is written as for Codex ([D-062](../decisions.md#d-062-what-codex-reads-for-a-chat-message)), as text only.
   A turn is named after the session and the prompt's request id; request ids start from the time, so a turn
   never takes the name of one from before a restart.
@@ -547,8 +591,8 @@ cwd = "/home/me/work"
   the values of the options chosen, and typed text in the question's free-text field.
 - **Interrupt** answers the requests still waiting as cancelled, as ACP asks, then sends `session/cancel`;
   until the turn ends, a request the agent makes is answered as cancelled at once. A message sent during a
-  turn does the same, waits up to a minute for the turn to end, then prompts (`restart`); to an agent that
-  announces steering it is sent with `_session/steering` and the turn goes on (`fold`); to Antigravity 1.5.28
+  turn cancels it in the same way, waits up to a minute for it to end, and is then sent as a prompt (`restart`); to an
+  agent that announces steering it is sent with `_session/steering` and the turn goes on (`fold`); to Antigravity 1.5.28
   or later it is sent as a second `session/prompt`, without waiting for the reply, and the turn goes on under
   the new request (D-213). It goes the first way only if the agent did not take it, if it is a slash command,
   if the turn is being stopped, or, for Antigravity, if a permission or question is open (it refuses a prompt
@@ -561,17 +605,17 @@ cwd = "/home/me/work"
   is it fed to the chat's translator: an answer the agent can no longer read is refused as failed, not
   shown as given (found by the conformance suite's `answer_after_death`, 2026-11-22).
 - **Waiting has a limit.** The answer to a session request or to a steer, the end of a cancelled turn and the
-  end of Goose's own run are each waited for up to a minute, and so is the writing of a request's message. An
-  agent that has not done it by then has stopped working
+  end of Goose's own run are each waited for up to a minute, and so is the writing of a request's message. Only a steer
+  and the writing hold up the agent's other chats. An agent that has not done it by then has stopped working
   ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)), and the connection ends: the
   task that writes ends with it, and nothing the agent says later is read, so a late reply cannot install a
   session after the prompt failed and a message cut short never reaches the agent (found by the conformance
   suite's `stops_reading`, 2026-11-22). A message that waited for a cancelled turn to end has not reached the
   agent, so it waits for the agent started again
-  ([D-180](../decisions.md#d-180-a-prompt-a-driver-refuses-as-having-ended-waits-for-the-next-driver-whenever-the-core-handed-it-on)).
-  Every other one is refused as failed, and its sender told. That includes one the agent did not take as a
-  steer, since it was sent to it, and one that waited for Goose's own run: that run can come back after every
-  restart, so the message could wait without end.
+  ([D-180](../decisions.md#d-180-a-prompt-a-driver-refuses-as-having-ended-waits-for-the-next-driver-whenever-the-core-handed-it-on)),
+  and so does one in a chat that still had time. Refused as failed, and its sender told, is one whose own time was over
+  while it waited for its session or for Goose's own run: the agent could fail on it after every restart, so the message
+  could wait without end. So is one the agent did not take as a steer, since it was sent to it.
 - **Cursor's `cursor/update_todos`** names its tool call and no session; it goes to the chat whose session
   has that tool call.
 - **Requests nobody is asked about** are answered at once: Cursor's `cursor/update_todos` is taken, anything
@@ -596,8 +640,9 @@ cwd = "/home/me/work"
   OpenCode, Goose or Antigravity, which always name it, it is refused. A call naming a session no chat has (such as one of OpenCode's subagents), another
   chat's session, or a session in a shape the driver cannot read, is refused, never guessed. A relative path
   is made whole from the chat's folder, which changes only once the agent has opened a session in the new
-  one. While a file waits for the core's word, a prompt to that chat that would restart its turn is refused
-  as busy: the turn waits on the tool's result, which the core can give only once the prompt returns. When
+  one. While a file waits for the core's word, the turn waits on the tool's result, and a message that restarts the turn
+  waits for both. But one that the agent was offered for that turn and did not take is refused as busy: the core waits for
+  that request, so it could not give its word on the file. When
   the driver stops, a call in flight is answered as not sent, and a connection still sending its request is
   closed within two seconds. An agent that takes no MCP server over HTTP is
   given none, and has no tool. Goose in its container cannot reach the loopback address, so its
@@ -678,7 +723,8 @@ args = []                            # for pi.sh: ["<model key file>", "<Pi's st
   `pi-held-sessions` in the account home. The prompt is refused, and the chat is told the history is gone
   ([D-174](../decisions.md#d-174-the-pi-driver-remembers-across-a-restart-which-sessions-held-a-message)). Before the first prompt the driver
   asks for the state, the models, the thinking levels and the commands, which the session item shows, and
-  once, at start, for `pi --version`. Pi 1.6.0 reads nothing until its extensions' start-up handlers have
+  once, at start, for `pi --version`. Only the chat whose Pi starts waits for that
+  ([getting a chat ready](#getting-a-chat-ready)). Pi 1.6.0 reads nothing until its extensions' start-up handlers have
   finished, so a question one asks then could never be answered: the driver treats it as a failed start, as
   it does a Pi that has not answered within a minute or comes up in another session, and stops that Pi.
 - **As the person's own `pi`, by default.** The installer expects Pi on `PATH`, set up with a model provider,

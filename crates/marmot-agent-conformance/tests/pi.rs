@@ -62,6 +62,10 @@ impl Subject for OnFake {
         "prompt"
     }
 
+    fn opens(&self) -> &'static str {
+        "get_state"
+    }
+
     fn reorders(&self) -> bool {
         false
     }
@@ -119,7 +123,8 @@ async fn dies_at_every_step() {
 }
 
 // The faults that touch what differs with a harness for each chat: settling when one chat's Pi
-// stops, closing what it left, and keeping chats apart, files included.
+// stops, closing what it left, waiting for one that starts, and keeping chats apart, files
+// included.
 #[tokio::test]
 async fn faults_are_caught() {
     use marmot_agent_conformance::faults::{self, Fault};
@@ -132,6 +137,8 @@ async fn faults_are_caught() {
         Fault::ReuseItem,
         Fault::ResumeUnasked,
         Fault::TakeUnhanded,
+        Fault::HoldUpEveryChat,
+        Fault::NeverAskAgain,
         Fault::SwallowPrompt,
         Fault::FileWrongChat,
         Fault::FileToWrongChat,

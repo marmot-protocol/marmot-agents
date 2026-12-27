@@ -1,16 +1,16 @@
 //! Driving a driver as the core does, with the checker watching every step.
 //!
-//! [`Run`] holds one driver on a fake harness. It makes the requests the core makes, waits for each
-//! to return (it never drops one, D-066), takes events from `next_event`, and hands everything to
-//! the [`Checker`]. In `dropping` mode it waits for events as a core busy with other work does: it
-//! polls `next_event` once and drops the future, again and again, so a future is dropped at every
-//! point where the driver waits.
+//! [`Run`] holds one driver on a fake harness. It makes the requests the core makes, asking first
+//! whether the driver is ready for them (D-244), waits for each to return (it never drops one,
+//! D-066), takes events from `next_event`, and hands everything to the [`Checker`]. In `dropping`
+//! mode it waits for events as a core busy with other work does: it polls `next_event` once and
+//! drops the future, again and again, so a future is dropped at every point where the driver waits.
 
 use crate::check::{Checker, Violation, broke, mark};
 use crate::fake::{Fake, Heard};
 use marmot_agent_driver::{
-    Action, Answer, Attachment, Chat, ChatId, Control, Driver, Emitted, Given, MessageId, Output,
-    Person, Prompt, Refusal, Reply, RequestId, SendFile,
+    Action, Answer, Attachment, Chat, ChatId, Control, Driver, Emitted, Given, MessageId, Next,
+    Output, Person, Prompt, Refusal, Reply, RequestId, SendFile,
 };
 use marmot_agent_events::ItemId;
 use marmot_agent_events::body::Effect;
@@ -44,6 +44,11 @@ pub trait Subject: Send {
 
     /// The request the harness can be made never to answer, to see that the driver still returns.
     fn never(&self) -> &'static str;
+
+    /// The request with which the driver opens a chat's session.
+    fn opens(&self) -> &'static str {
+        self.never()
+    }
 
     /// The chat a harness process served, by the tag it was started with. Only a driver with a
     /// harness for each chat tags them.
@@ -92,6 +97,13 @@ pub trait Subject: Send {
     }
 }
 
+/// A prompt the driver was not handed yet.
+struct Held {
+    prompt: Prompt,
+    /// Whether the driver was asked about it.
+    asked: bool,
+}
+
 /// One run of a scenario: a driver, its fake harness, and the checker.
 pub struct Run<S: Subject> {
     /// What is under test.
@@ -117,6 +129,11 @@ pub struct Run<S: Subject> {
     /// The prompts each turn item named first, by chat and item: the core keeps what a turn's
     /// first event says it responds to, and a connector on the socket names them only there.
     turn_prompts: std::collections::HashMap<(String, String), Vec<MessageId>>,
+    /// The prompts that wait until the driver is ready for their chat, oldest first, as they do in
+    /// the core and in the chats themselves (D-244).
+    held: Vec<Held>,
+    /// What became of each prompt that waited and was handed over.
+    outcomes: std::collections::HashMap<MessageId, Result<(), Refusal>>,
     next_message: u64,
     next_request: u64,
 }
@@ -163,6 +180,8 @@ impl<S: Subject> Run<S> {
             files: Default::default(),
             folders: Default::default(),
             turn_prompts: Default::default(),
+            held: Default::default(),
+            outcomes: Default::default(),
             next_message: 0,
             next_request: 0,
         }
@@ -200,7 +219,7 @@ impl<S: Subject> Run<S> {
         returned: Result<Result<(), Refusal>, tokio::time::error::Elapsed>,
     ) -> Result<Result<(), Refusal>, Violation> {
         let patience = self.patience;
-        if returned.is_err() {
+        if !matches!(returned, Ok(Ok(()))) {
             self.half_lines()?;
         }
         returned.map_err(|_| {
@@ -211,7 +230,8 @@ impl<S: Subject> Run<S> {
     }
 
     /// A half line on the harness's input swallows the message after it, and a wait for what
-    /// follows from that message runs out: the half line is the fault, and is reported first.
+    /// follows from that message runs out, here or in the driver: the half line is the fault, and
+    /// is reported first.
     fn half_lines(&mut self) -> Result<(), Violation> {
         let malformed = self.fake().malformed();
         self.check.half_lines(&malformed);
@@ -295,15 +315,29 @@ impl<S: Subject> Run<S> {
         session: Option<&str>,
         attachments: Vec<Attachment>,
     ) -> Result<Result<MessageId, Refusal>, Violation> {
+        let message = (self.send_with(chat_id, words, session, attachments)).await?;
+        self.outcome(&message).await
+    }
+
+    /// Sends a prompt from `chat` as [`Run::prompt`] does, and goes on without it when the driver
+    /// is not ready for the chat (D-244): it is handed over as the driver's outputs are taken.
+    /// [`Run::outcome`] waits for that.
+    pub async fn send(&mut self, chat_id: &str, words: &str) -> Result<MessageId, Violation> {
+        self.send_with(chat_id, words, None, Vec::new()).await
+    }
+
+    async fn send_with(
+        &mut self,
+        chat_id: &str,
+        words: &str,
+        session: Option<&str>,
+        attachments: Vec<Attachment>,
+    ) -> Result<MessageId, Violation> {
         self.next_message += 1;
         let message = MessageId(format!("m-{}", self.next_message));
-        let text = format!("{} {} {words}", mark(chat_id), message.0);
-        let chat_id_owned = ChatId::from(chat_id);
-        let (heard, malformed) = (self.fake().heard(), self.fake().malformed());
-        (self.check).prompting(&message, &chat_id_owned, session, &heard, &malformed);
         let prompt = Prompt {
             message: message.clone(),
-            text,
+            text: format!("{} {} {words}", mark(chat_id), message.0),
             chat: chat(chat_id, self.folders.get(chat_id)),
             sender: person(),
             reply_to: None,
@@ -311,21 +345,72 @@ impl<S: Subject> Run<S> {
             session: session.map(SessionId::from),
             owners_chat: false,
         };
-        self.notice_deaths();
+        self.held.push(Held {
+            prompt,
+            asked: false,
+        });
+        self.hand_on(&ChatId::from(chat_id)).await?;
+        Ok(message)
+    }
+
+    /// What became of a prompt that was sent: whether the driver took it or refused it, once it
+    /// was handed it. One it was not handed before it ended waits for the next driver (D-139).
+    pub async fn outcome(
+        &mut self,
+        message: &MessageId,
+    ) -> Result<Result<MessageId, Refusal>, Violation> {
+        let deadline = tokio::time::Instant::now() + self.patience;
+        loop {
+            if let Some(result) = self.outcomes.remove(message) {
+                return Ok(result.map(|()| message.clone()));
+            }
+            let held = (self.held.iter()).find(|h| h.prompt.message == *message);
+            let held = held.expect("a prompt that was sent waits, or was handed over");
+            let chat = held.prompt.chat.id.clone();
+            if !self.asks_again(&chat, "a prompt", deadline).await? {
+                self.held.retain(|h| h.prompt.message != *message);
+                return Ok(Err(Refusal::ended()));
+            }
+        }
+    }
+
+    /// Hands over what waits in `chat`, oldest first, for as long as the driver is ready for it.
+    async fn hand_on(&mut self, chat: &ChatId) -> Result<(), Violation> {
+        while let Some(at) = (self.held.iter()).position(|h| h.prompt.chat.id == *chat) {
+            if !std::mem::replace(&mut self.held[at].asked, true) {
+                let (heard, malformed) = (self.fake().heard(), self.fake().malformed());
+                let prompt = &self.held[at].prompt;
+                let session = prompt.session.as_ref().map(|s| s.as_str());
+                (self.check).prompting(&prompt.message, chat, session, &heard, &malformed);
+            }
+            self.notice_deaths();
+            if !(self.driver).ready(Next::Prompt(&self.held[at].prompt)) {
+                break;
+            }
+            let prompt = self.held.remove(at).prompt;
+            let message = prompt.message.clone();
+            let result = self.hand_over(prompt).await?;
+            self.outcomes.insert(message, result);
+        }
+        Ok(())
+    }
+
+    /// Hands a prompt to the driver, and checks that the harness has one it took (S11).
+    async fn hand_over(&mut self, prompt: Prompt) -> Result<Result<(), Refusal>, Violation> {
+        let (message, chat) = (prompt.message.clone(), prompt.chat.id.clone());
         let frames = self.fake().frames();
         let mark = self.fake().mark();
         let returned = tokio::time::timeout(self.patience, self.driver.prompt(prompt)).await;
         let result = self.returned("a prompt", returned)?;
         if result.is_ok() {
             if !self.subject.shared_harness() {
-                self.check.harness_back(&chat_id_owned); // a chat's harness starts again
+                self.check.harness_back(&chat); // a chat's harness starts again
             }
             let token = format!(" {} ", message.0);
             let loose = self.subject.loose() || self.loose;
             // A replay cannot say what it read: that it read more is then all there is to check.
             // Nor can a harness that died reading what was written for this prompt. A death
             // before, or of another chat's harness, shows nothing of this prompt.
-            let chat = chat_id_owned.clone();
             self.handed("a prompt", move |run, heard| {
                 let read = run.fake().frames() > frames;
                 (read && loose)
@@ -336,7 +421,32 @@ impl<S: Subject> Run<S> {
             })
             .await?;
         }
-        Ok(result.map(|()| message))
+        Ok(result)
+    }
+
+    /// Takes what the driver hands over until it says to ask again about `chat`, before `deadline`.
+    /// False when it ended first.
+    async fn asks_again(
+        &mut self,
+        chat: &ChatId,
+        what: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, Violation> {
+        loop {
+            match self.next(deadline).await {
+                Ok(Some(Output::AskAgain(again))) if again == *chat => {
+                    self.ok()?;
+                    return Ok(true);
+                }
+                Ok(Some(_)) => self.ok()?,
+                Ok(None) => return Ok(false),
+                Err(_) => {
+                    self.half_lines()?;
+                    let detail = format!("the driver never said to ask again about {what}");
+                    return Err(self.lost("S11", detail));
+                }
+            }
+        }
     }
 
     fn request_id(&mut self) -> RequestId {
@@ -433,7 +543,8 @@ impl<S: Subject> Run<S> {
         count_answers(&self.fake().heard())
     }
 
-    /// Sends a control for `chat`.
+    /// Sends a control for `chat`: a Stop at once, and any other once the driver is ready for it
+    /// (D-244).
     pub async fn control(
         &mut self,
         chat_id: &str,
@@ -441,6 +552,14 @@ impl<S: Subject> Run<S> {
     ) -> Result<(RequestId, Result<(), Refusal>), Violation> {
         let request = self.request_id();
         let chat = ChatId::from(chat_id);
+        let deadline = tokio::time::Instant::now() + self.patience;
+        while !matches!(action, Action::Interrupt { .. })
+            && !self.driver.ready(Next::Control(&chat))
+        {
+            if !self.asks_again(&chat, "a control", deadline).await? {
+                return Ok((request, Err(Refusal::ended())));
+            }
+        }
         self.check.requesting(&request, Some(&chat));
         let control = Control {
             request: request.clone(),
@@ -535,9 +654,23 @@ impl<S: Subject> Run<S> {
         self.control(chat_id, action).await
     }
 
-    /// The driver's next output, or `None` once it has ended, as the core takes it: waiting, or,
-    /// when dropping, polling once and dropping the wait until one comes.
-    pub async fn next(&mut self) -> Option<Output> {
+    /// The driver's next output before `deadline`, or `None` once it has ended. When it says to ask
+    /// again about a chat, that is done first, as the core does, and in its own time: a request is
+    /// never dropped (D-066).
+    pub async fn next(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Output>, tokio::time::error::Elapsed> {
+        let output = tokio::time::timeout_at(deadline, self.output()).await?;
+        if let Some(Output::AskAgain(chat)) = &output {
+            drop(self.hand_on(chat).await); // what goes wrong is in the checker too
+        }
+        Ok(output)
+    }
+
+    /// The driver's next output, as the core takes it: waiting, or, when dropping, polling once and
+    /// dropping the wait until one comes.
+    async fn output(&mut self) -> Option<Output> {
         let output = if self.dropping {
             loop {
                 if let Some(output) = poll_once(self.driver.next_event()).await {
@@ -554,7 +687,7 @@ impl<S: Subject> Run<S> {
         match &output {
             Some(Output::Event(e)) => self.seen.push(e.clone()),
             Some(Output::SendFile(file)) => self.files.push_back(file.clone()),
-            None => {}
+            Some(Output::AskAgain(_)) | None => {}
         }
         output
     }
@@ -590,8 +723,7 @@ impl<S: Subject> Run<S> {
             if let Some(file) = self.files.pop_front() {
                 return Ok(file);
             }
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(left, self.next()).await {
+            match self.next(deadline).await {
                 Ok(Some(_)) => self.ok()?,
                 Ok(None) => return Err(self.lost(why, format!("the driver ended before {what}"))),
                 Err(_) => return Err(self.lost(why, format!("{what} never came"))),
@@ -645,8 +777,7 @@ impl<S: Subject> Run<S> {
     ) -> Result<Emitted, Violation> {
         let deadline = tokio::time::Instant::now() + self.patience;
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let next = tokio::time::timeout(left, self.next()).await;
+            let next = self.next(deadline).await;
             self.ok()?;
             let output = match next {
                 Ok(Some(output)) => output,
@@ -677,7 +808,7 @@ impl<S: Subject> Run<S> {
     /// whether it ended.
     pub async fn drain(&mut self, quiet: Duration) -> bool {
         loop {
-            match tokio::time::timeout(quiet, self.next()).await {
+            match self.next(tokio::time::Instant::now() + quiet).await {
                 Ok(Some(_)) => {}
                 Ok(None) => return true,
                 Err(_) => return false,
@@ -706,6 +837,7 @@ impl<S: Subject> Run<S> {
         self.checkpoint().await?;
         self.check.restarted();
         self.seen.clear();
+        self.held.clear();
         let new = self.subject.start().await;
         drop(std::mem::replace(&mut self.driver, new));
         // The old harness sees its input close, and ends, before anything reaches the new one.

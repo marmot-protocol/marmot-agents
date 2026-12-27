@@ -22,7 +22,7 @@ delivery. Attachments handed to a prompt and the context window's fill are cover
 | Part | Where | What it does |
 | --- | --- | --- |
 | `Subject` | `src/run.rs`, one per driver in `tests/` | Starts a driver on a fake harness; says whether one harness serves every chat |
-| `Run` | `src/run.rs` | Makes the core's requests, waits for each to return (never drops one, D-066), takes events, and in `dropping` mode polls `next_event` once and drops it, again and again |
+| `Run` | `src/run.rs` | Makes the core's requests, asking first whether the driver is ready (D-244), waits for each to return (never drops one, D-066), takes events, and in `dropping` mode polls `next_event` once and drops it, again and again |
 | `Checker` | `src/check.rs` | The properties, checked on every request, every output, and what the harness heard |
 | Scenarios | `src/scenarios.rs` | What every driver is put through |
 | Fake engine | `src/fake.rs` | Runs a fake harness on a pipe, with faults (`Knobs`), and records what it heard (`Heard`) |
@@ -52,7 +52,7 @@ Checked here for drivers; each id is the plan's, so a search finds the property,
 | S2 | after a stop | Every item of the chats whose harness stopped is closed, but the session's own item: a session outlives its harness (Pi's driver takes it up in a new Pi), and when a driver ends the core closes what is left (D-034) |
 | S4 | at each checkpoint | Once the harness has taken a prompt, no copy of it reaches the harness; a copy it refuses, as when the session is busy, reached it all the same and counts. A prompt the harness refused, it does not have, so that one may reach it again (D-037) |
 | S5 | every step | Every event names its chat; a session, a turn and an item id stay with the chat they were first seen in; every chat mark in an event's text is its own chat's, and a turn names only its own chat's prompts; a request is settled only in its own chat; an answer reaches the harness in its own chat's session, with what was chosen (allowed or not, or the option's words); a file the agent asks to send is handed over for the chat whose harness asked, every mark in its path that chat's, and how it went reaches the harness in that chat's session, as the core gave it |
-| S11 | every request, and at each checkpoint | A request returns within the suite's patience, and when it has returned the harness has it, with the driver not polled again: a prompt or an answer taken was heard, or the chat's own harness read something after it was given and then died (a death before, or of another chat's harness, shows nothing); no line the harness reads is half a message; with waits dropped at every point, nothing is lost; an answer the harness can no longer read is not taken; a request refused never reaches the harness later. A message that waits in the driver behind one the harness refused (D-218) is reported all the same: no scenario sends one |
+| S11 | every request, and at each checkpoint | A request returns within the suite's patience, and when it has returned the harness has it, with the driver not polled again: a prompt or an answer taken was heard, or the chat's own harness read something after it was given and then died (a death before, or of another chat's harness, shows nothing); no line the harness reads is half a message; with waits dropped at every point, nothing is lost; an answer the harness can no longer read is not taken; a request refused never reaches the harness later. A driver that is not ready for a message says so at once, and says when to ask again (D-244). A message that waits in the driver behind one the harness refused (D-218) is reported all the same: no scenario sends one |
 | S12 | before each prompt, and at each checkpoint | The harness takes up a session again only when the chat's last prompt named it, or when it was the chat's current session as that prompt was made (Pi restarting a chat's Pi), not a session an earlier prompt named, nor the session the resume itself made current; a named session is taken up; a prompt naming none stays in the chat's session |
 | S13 | every step | An item id, once closed, is not used again in its chat, and an id from before a restart is not used after it (a session's own item returns with its session); an item keeps its session |
 | SEQ | every step | `seq` rises within a session (D-059, point 4). Not in the plan's table |
@@ -79,11 +79,13 @@ Every driver runs these, but where the table under "What was run" says otherwise
 | `never_answers` | The harness never answers the request a prompt waits on (Codex `thread/start`, ACP `session/new`, Pi `prompt`); then it answers, late, and nothing may follow from it in a chat whose prompt was refused |
 | `stops_reading` | The harness stops reading its input and keeps it open while a prompt longer than any pipe is written; the prompt must return, and if refused must never reach the harness once it reads again. With a harness for each chat (Pi), only chat 1's stops reading: chat 2's must serve a prompt while chat 1's is stuck, without being started again, and chat 1's next prompt must be taken by a new one |
 | `late_replies` | Every reply comes half a second late (for Pi, everything slow): a prompt in a new chat, which waits more than once, is still taken |
+| `held_session` | The harness holds its reply to the request that opens chat 1's session, and two messages wait for it. Meanwhile chat 2's messages, the answer to its approval and a Stop are handled (#466). Once the harness has replied, the two reach it in their order, each once (D-244) |
+| `refused_session` | The harness refuses to open chat 1's session, which two messages wait for: each is refused as failed, so the chat is told of each, and neither reaches the harness. Once the harness opens sessions again, the chat's next message is taken (D-244) |
 | `restart` | A turn, a restart, a prompt naming the chat's session, a prompt naming none; then a restart in the middle of a turn |
 | `new_session` | A prompt naming the chat's session; a new session, settled by the new session; the next prompt goes to it, and not to the session named before; another chat naming the old one is refused |
 | `new_session_unnamed` | A setting changed and a new session asked for at once, naming no session, as the core does before it has seen the chat's (it names the one it saved), with the harness slow: the setting's edit of the current session comes after; only the new session may settle the request. A driver may refuse it |
 | `folder` | A chat moves the harness to another folder (D-101): a chat that chose none opens its session in the driver's own folder; a new session naming another folder is taken, settled by the new session, which opens there, and the next prompt goes to it; a chat with no session yet moves and its first session opens there; a third chat stays in the driver's folder; after a restart the moved session is taken up in its folder. Checked against the folder the fake heard (`cwd` on Codex's and ACP's session requests, the folder Pi's relay was started in), and reported as D-101 |
-| `send_file` | The agent sends a file with the driver's own tool (D-090): each request must name the chat whose harness asked, with its relative path made whole from that chat's folder (D-101), and how it went must reach that harness, and only it, as the tool's result. Two chats open sessions in the driver's folder, chat 2's last, so an agent that keeps one tool server for a folder's sessions (OpenCode) reaches the driver through chat 2's and only the call names chat 1's session; chat 1's file is sent. While it waits for the core's word, chat 1 prompts again: the prompt must return within a second, taken or refused, since the core cannot give the word until it does (S11; an agent awaiting its tool ends a cancelled turn only once the call comes back, and so does the fake). Then chat 2 moves to another folder, and two files are asked for at once, chat 2's there and chat 1's, both waiting, answered the other way round: chat 1's sent, chat 2's refused, and the core's words must reach chat 2's new session. Checked against what the fake heard as its tool's result, which must come without the driver being polled again. A driver that gives its harness no such tool (`Subject::sends_files`, false by default) must hand over no file; every built-in driver gives one |
+| `send_file` | The agent sends a file with the driver's own tool (D-090): each request must name the chat whose harness asked, with its relative path made whole from that chat's folder (D-101), and how it went must reach that harness, and only it, as the tool's result. Two chats open sessions in the driver's folder, chat 2's last, so an agent that keeps one tool server for a folder's sessions (OpenCode) reaches the driver through chat 2's and only the call names chat 1's session; chat 1's file is sent. While it waits for the core's word, chat 1 prompts again: the driver must take the prompt within a second, or say as soon that it is not ready for it, since the core cannot give the word until it does (S11; an agent awaiting its tool ends a cancelled turn only once the call comes back, and so does the fake). It must take it in the end (D-244). Then chat 2 moves to another folder, and two files are asked for at once, chat 2's there and chat 1's, both waiting, answered the other way round: chat 1's sent, chat 2's refused, and the core's words must reach chat 2's new session. Checked against what the fake heard as its tool's result, which must come without the driver being polled again. A driver that gives its harness no such tool (`Subject::sends_files`, false by default) must hand over no file; every built-in driver gives one |
 | `inbound_attachments` | A prompt with an image, a PDF or both attached, as the driver's `files_in` allows (D-197): what it does not take is refused as not supported, and what it takes reaches the harness with the prompt |
 | `settings` | A setting changed, settled once |
 | `context` | No context fill on the session item while the harness reports none; after `#context`, the session item carries `{used, size}`, where the subject says the driver reports it (`Subject::reports_context`, D-198) |
@@ -131,7 +133,7 @@ with the same checks.
 
 The faults, set as `Knobs` and changeable between steps: frames written in pieces; replies late; replies after the
 notifications that follow from them and every other reply held back so a later one overtakes it; everything slow;
-requests of a kind held unanswered, and answered once taken off the list; a harness that stops reading its input,
+requests of a kind held unanswered, and answered once taken off the list; requests of a kind refused; a harness that stops reading its input,
 keeping it open, until told to read again, every process or only the one with a given tag; death on the n-th frame, or when killed, in the middle of a frame when writing in
 pieces. A killed harness blocked writing to a driver that stopped reading is cut off after a moment, as a killed process
 is; one that dies by its own script writes what it said first. Each line read and each death is logged with the process
@@ -150,11 +152,11 @@ nothing.
 
 | Driver | Scenarios | Recordings | Deliberate faults caught |
 | --- | --- | --- | --- |
-| Codex | all, `dies_at_every_step` (6) | `simple`, `approval_allowed`, `command` | all 21 that one harness for every chat can show |
+| Codex | all, `dies_at_every_step` (6) | `simple`, `approval_allowed`, `command` | all 23 that one harness for every chat can show |
 | ACP, OpenCode-shaped | all, `half_a_character`, `dies_at_every_step` (3) | `simple`, `approval_allowed` | `PromptTwice` and the five for files |
-| ACP, Goose-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `dies_mid_turn`, `restart`, `new_session`, `new_session_unnamed`, `folder`, `send_file`, `dies_at_every_step` (3) | `simple`, `approval_allowed` | the five for files |
-| ACP, Cursor-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `restart`, `send_file`, `dies_at_every_step` (4) | `simple`, `approval_allowed` | the five for files |
-| Pi | all, `half_a_character`, `dies_at_every_step` (6) | `gate_allowed`, `command` | 13: those that turn on a harness for each chat, `TakeUnhanded`, `SwallowPrompt` and the five for files |
+| ACP, Goose-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `dies_mid_turn`, `held_session`, `restart`, `new_session`, `new_session_unnamed`, `folder`, `send_file`, `dies_at_every_step` (3) | `simple`, `approval_allowed` | the five for files |
+| ACP, Cursor-shaped | `two_chats`, `answered_once`, `answer_after_death`, `answer_after_interrupt`, `held_session`, `restart`, `send_file`, `dies_at_every_step` (4) | `simple`, `approval_allowed` | the five for files |
+| Pi | all, `half_a_character`, `dies_at_every_step` (6) | `gate_allowed`, `command` | 15: those that turn on a harness for each chat, `TakeUnhanded`, `HoldUpEveryChat`, `NeverAskAgain`, `SwallowPrompt` and the five for files |
 
 The faults (`src/faults.rs`), each caught as the property it breaks, by the scenario named. Where more than one check
 names the property, the test also requires the words of the check meant for the fault (`Fault::detail`):
@@ -176,6 +178,8 @@ names the property, the test also requires the words of the check meant for the 
 | `HalfFrame`: a dropped wait leaves half a message on the harness's input | S11 | `dropped_waits` |
 | `LoseOnDrop`: a dropped wait loses the event in hand | S11 | `dropped_waits` |
 | `TakeUnhanded`: an answer the driver could not hand over is taken anyway, and never settled | S11 | `answer_after_death` |
+| `HoldUpEveryChat`: a driver that is always ready, so a prompt waits in it for its chat's session, and every other chat with it | S11 | `held_session` |
+| `NeverAskAgain`: the driver never says to ask again about a chat it was not ready for | S11 | `one_turn` |
 | `SwallowPrompt`: a chat's later prompts taken and never handed over (Pi only: a later prompt follows a death only there) | S11 | `dies_mid_turn` |
 | `MadeUpStop`: an interrupt refused without reaching the harness, the turn shown stopped all the same | L2: nothing was checked | `dies_with_requests_pending` |
 | `FileWrongChat`: a file chat 2's harness asked to send handed over as chat 1's | S5 | `send_file` |
@@ -188,7 +192,7 @@ names the property, the test also requires the words of the check meant for the 
 alone (S5, OpenCode-shaped, where the token is the last chat's), by the session it names alone (L2, Cursor-shaped, which
 names none: the file never comes), and a relative path made whole from the driver's folder instead of the chat's (D-101).
 
-Eleven driver bugs were found, each fixed after its scenario failed:
+Twelve driver bugs were found, each fixed after its scenario failed:
 
 - **The ACP driver took an answer the agent could no longer read** (`answer_after_death`). A request's message went to
   the writer task's queue and the request returned at once, then fed the translator, so an answer to an agent that had
@@ -237,12 +241,16 @@ Eleven driver bugs were found, each fixed after its scenario failed:
   issue #500). Every later message in that chat waited a minute and failed, and a new session was refused as busy.
   Now the connection ends, as it does when the agent does not answer. A message that waited for the turn's end waits
   for the agent started again; one that waited for a run of Goose's own is refused as failed.
+- **Every built-in driver held up every chat while it opened a session for one** (`held_session`, and
+  `a_late_end_holds_up_only_its_chat` in `tests/acp.rs`, 2026-12-27; found by reading the source, issue #466). It waited
+  for the harness inside the request for a message, for the end of a cancelled turn too, and the core waits for every
+  request (D-066). Now the core asks first whether the driver is ready, and only the message's own chat waits (D-244).
 
 Not covered yet, and why:
 
 - **Codex's greeting** (`Codex::connect`) still waits for `initialize` with no limit. It runs before the core's loop, at
   start. Not changed here.
-- **Pi's start** waits up to `STARTUP_LIMIT` (60 s, fixed), so a Pi that never answers `get_state` is not run: too slow.
+- **A Pi that never comes up.** The Pi driver's own test covers it (`a_pi_that_never_comes_up_is_given_up`).
 - **The harness's own actions** (compacting), but for a message sent while Codex compacts and what becomes of it
   when Codex dies (`tests/codex.rs`), and **group chats**. That Pi ends every compaction it
   starts with `compaction_end`, failed or not, before it responds, is read in `fixtures/recordings/pi/compact.jsonl`

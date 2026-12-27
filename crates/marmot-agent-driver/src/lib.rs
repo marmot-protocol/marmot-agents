@@ -10,6 +10,7 @@
 //! | On the socket | Here |
 //! | --- | --- |
 //! | the hello: the harness and its capabilities | [`Driver::harness`], [`Driver::capabilities`] |
+//! | nothing: a connector is always ready | [`Driver::ready`], and [`Output::AskAgain`] |
 //! | the request `prompt` | [`Driver::prompt`] |
 //! | the request `answer` | [`Driver::answer`] |
 //! | the request `control` | [`Driver::control`] |
@@ -22,7 +23,8 @@
 //! says how these values are written on the socket; that is for the socket to define.
 //!
 //! Beside the trait stands what every driver built into the core does alike: a prompt's words
-//! ([`Prompt::words`]), and an event's number and the items still open ([`Items`]).
+//! ([`Prompt::words`]), an event's number and the items still open ([`Items`]), what was read and
+//! is not handed over yet ([`Ready`]), and the chats that wait for the harness ([`Waits`]).
 //!
 //! This crate needs no async runtime. A driver chooses its own.
 
@@ -31,6 +33,7 @@ mod items;
 mod line;
 mod log;
 mod request;
+mod waits;
 
 pub use capabilities::{ApprovalCommand, Capabilities, FilesIn, MidTurn, Position, Sessions};
 pub use items::{Items, show, tool_title};
@@ -46,6 +49,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Instant;
+pub use waits::{Wait, Waits};
 
 /// A harness's name and version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +111,8 @@ impl fmt::Debug for Emitted {
     }
 }
 
-/// What a driver hands the core next: an agent event, or a file the agent asks to send.
+/// What a driver hands the core next: an agent event, a file the agent asks to send, or a chat
+/// that need wait no longer.
 // An event is by far the more common, so it is not boxed to make the rarer request smaller.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
@@ -118,6 +123,9 @@ pub enum Output {
     /// folder the settings allow, sends it as an encrypted attachment tagged with the chat's
     /// running turn, and tells the driver how it went through [`Driver::file_sent`].
     SendFile(SendFile),
+    /// The driver said that it was not ready for what the core has for this chat
+    /// ([`Driver::ready`]), and is now, or knows that it will not be. The core asks again.
+    AskAgain(ChatId),
 }
 
 impl Output {
@@ -125,7 +133,7 @@ impl Output {
     pub fn into_event(self) -> Option<Emitted> {
         match self {
             Self::Event(emitted) => Some(emitted),
-            Self::SendFile(_) => None,
+            Self::SendFile(_) | Self::AskAgain(_) => None,
         }
     }
 }
@@ -159,6 +167,26 @@ impl fmt::Debug for SendFile {
     }
 }
 
+/// What the core has for a chat, as it asks the driver whether it is ready for it
+/// ([`Driver::ready`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Next<'a> {
+    /// A message.
+    Prompt(&'a Prompt),
+    /// A control for this chat, other than a Stop.
+    Control(&'a ChatId),
+}
+
+impl Next<'_> {
+    /// The chat it is for.
+    pub fn chat(&self) -> &ChatId {
+        match self {
+            Self::Prompt(prompt) => &prompt.chat.id,
+            Self::Control(chat) => chat,
+        }
+    }
+}
+
 /// One harness, driven for one agent.
 ///
 /// A request returns as soon as the driver has taken it or refused it. Taking it means the driver
@@ -174,6 +202,11 @@ impl fmt::Debug for SendFile {
 /// never lost. A request that waits for the harness keeps reading from it meanwhile, and holds
 /// back the events it reads for the next call of [`next_event`]. The future from a request is
 /// never dropped with the driver kept: the caller waits for it to return, or drops both (D-066).
+///
+/// So while a request waits, every chat of the agent waits with it. Something that takes the
+/// harness a while and that a request needs first, such as a session for its chat, a driver
+/// therefore does before it is handed the request: the core asks it whether it is [`ready`]
+/// (D-244).
 ///
 /// The smallest driver has a harness that never does anything. It shows the two things every
 /// driver shares: the requests are `async fn`, and a driver with nothing to report waits. It does
@@ -230,6 +263,7 @@ impl fmt::Debug for SendFile {
 /// ```
 ///
 /// [`next_event`]: Driver::next_event
+/// [`ready`]: Driver::ready
 pub trait Driver: Send {
     /// What the harness is.
     fn harness(&self) -> Harness;
@@ -252,6 +286,31 @@ pub trait Driver: Send {
         None
     }
 
+    /// Whether the driver can take `next` now without waiting for the harness. The core asks right
+    /// before it hands over a message or a control, and does so at once on a yes. An answer and a
+    /// Stop never wait, so the core does not ask about them.
+    ///
+    /// On a no to a message the driver starts what is missing: it opens the chat's session, or
+    /// cancels the turn that has to end first. A control starts nothing, and only waits for what is
+    /// under way. The core keeps what it has, and all that comes after it in the chat, and goes on
+    /// with the other chats. Once it is worth asking again the driver gives [`Output::AskAgain`]
+    /// for the chat from [`next_event`](Driver::next_event). The core may ask sooner. The answer is
+    /// no until then and nothing is started twice, so what the driver gave before, such as the end
+    /// of the turn that was in the way, is always read first. The core may hand over something else
+    /// than it asked about, or nothing, as when it stops.
+    ///
+    /// Nobody waits for a request meanwhile, so the driver gives the harness only so long, and
+    /// watches the time in [`next_event`](Driver::next_event). When the chat cannot be made ready,
+    /// it says yes the next time, and refuses the message once it is handed it, so that the chat is
+    /// told. A message it was never handed belongs to the next driver when this one ends (D-139).
+    ///
+    /// `true`, the default, for a driver whose requests do not wait for its harness. A caller that
+    /// does not ask gets what a request always gives: the driver then waits itself.
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        let _ = next;
+        true
+    }
+
     /// Pass a message to the harness. During a turn the harness does with it what it does
     /// natively, which [`Capabilities::mid_turn`] names (D-040). A driver may take a message to
     /// hand over later when it has to go after one the harness refused, and then tells the chat if
@@ -264,8 +323,9 @@ pub trait Driver: Send {
     /// Carry out a control.
     fn control(&mut self, control: Control) -> impl Future<Output = Result<(), Refusal>> + Send;
 
-    /// The next event, or the next file the agent asks to send, in the order the driver
-    /// produced them. It waits while there is nothing to report, however long that is.
+    /// The next event, the next file the agent asks to send, or the next chat to ask about again,
+    /// in the order the driver produced them. It waits while there is nothing to report, however
+    /// long that is.
     ///
     /// `None` means the harness has gone and no more will come. A driver that sees its harness
     /// stop closes what it can first. When a driver ends, for any reason, the core closes the
