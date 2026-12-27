@@ -3,13 +3,14 @@
 // recordings in fixtures/recordings/openclaw hold. Every value here is made up.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { homedir } from "node:os";
-import { CAPABILITIES, Connector, type ConnectorOptions, type CoreEvent, type Port, type RunInput } from "../src/connector.ts";
+import { CAPABILITIES, Connector, type ConnectorOptions, type Port, type RunInput } from "../src/connector.ts";
+import type { CoreEvent } from "../src/event.ts";
 import { OWNER } from "../src/scope.ts";
 import { fitEvent } from "../src/fit.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal } from "../src/socket.ts";
@@ -1148,17 +1149,6 @@ test("an event still too large without its native message is cut to fit, keeping
   assert.ok(fitted.event.text.startsWith("aaa") && fitted.event.text.endsWith("zzz") && fitted.event.text.includes("cut to fit"));
   // The event given is left as it was.
   assert.equal(event.text, huge);
-});
-
-test("the socket client is the Claude Code driver's, with its opening comment left out", () => {
-  // Each package stands alone, so the client is copied, not shared (packages/openclaw/src/socket.ts). Both
-  // connectors send the core requests of their own, to send a file (D-090), so the copies are the same.
-  const code = (path: string) => {
-    const file = readFileSync(new URL(path, import.meta.url), "utf8");
-    return file.slice(file.indexOf("*/"));
-  };
-  assert.equal(code("../src/socket.ts"), code("../../claude-code/src/socket.ts"));
-  assert.ok(readFileSync(new URL("../src/socket.ts", import.meta.url), "utf8").includes("request(method"));
 });
 
 test("a live payload reaches the core whole: no entry and no level is left out", async () => {

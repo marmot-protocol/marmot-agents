@@ -166,6 +166,10 @@ MARMOT_AGENT_CHANGED_RUNS=2000 node --test test/changed.test.ts   # for a change
 
 A changed recording that fails is named by its recording and a number, which make the same case again.
 
+Each package is installed on its own, so what the two share is in each of them, the same file in both:
+`packages/openclaw/test/shared.test.ts` has the list. After a change to one of these files, copy it over the other and
+run the checks of both packages. The tests of `packages/openclaw` fail when two copies differ.
+
 ## The Hermes plugin
 
 For any change under `python/`, with Python 3.14 (CI uses the release named in `python/.python-version` and

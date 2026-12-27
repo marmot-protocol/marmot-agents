@@ -2,7 +2,7 @@
  * The connector's side of the core's local socket (`docs/design/socket-protocol.md`, "The messages, as
  * built"): JSON-RPC 2.0 over a Unix socket, one message per line, no line over 4 MB either way (D-033).
  *
- * Copied from `packages/claude-code/src/socket.ts`; keep the two the same.
+ * The packages `claude-code` and `openclaw` each have this file, the same in both, as each is installed on its own.
  *
  * The connector opens with a hello. Then the core sends `prompt`, `answer` and `control` requests, which
  * the connector answers with `{}` once it has handed them to the harness, or with a refusal; and the
