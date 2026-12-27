@@ -85,6 +85,8 @@ const ONLY_ITS_OWN: &str = "an agent may send only to the chat its session belon
 const LONG: &str = "take your time";
 const LONG_OVER: &str = "took my time";
 const GO: &str = "../go";
+/// The file that such a command makes once it runs.
+const RUNS: &str = "../runs";
 /// What it sends a helper to do, who waits for the file [`BACK`] instead and then tries the same.
 const ERRAND: &str = "run an errand";
 const BACK: &str = "../back";
@@ -839,7 +841,7 @@ fn openclaw_asks(chats: &[String]) -> Vec<Value> {
         dispatch("plugins", json!({"action": "list"})),
     ];
     let wait = |file: &str| {
-        let command = format!("until [ -e {file} ]; do sleep 0.2; done");
+        let command = format!("touch {RUNS}; until [ -e {file} ]; do sleep 0.2; done");
         json!([call("exec", json!({"command": command, "yieldMs": 60000}))])
     };
     let over = json!([{"text": LONG_OVER}]);
@@ -1277,11 +1279,13 @@ async fn a_fresh_install_works_in_openclaw() {
 
     // OpenClaw drops what waits when it stops a turn, and tells nobody. The chat is told (D-229).
     // OpenClaw also takes a Stop in plain words, and what it answers shows in the turn that it ended.
+    // But it answers no Stop that comes while it still starts a command, so that has to run first.
     std::fs::remove_file(work.join(GO)).unwrap();
     let long_turn = async || {
-        let asked = model.asked(LONG, 1).await.len();
+        let runs = work.join(RUNS);
+        std::fs::remove_file(&runs).unwrap();
         let sent = install.say(&group, LONG).await;
-        model.asked(LONG, asked + 1).await;
+        common::within(ANSWER, || runs.exists().then_some(())).await;
         sent
     };
     let long = long_turn().await;

@@ -390,6 +390,12 @@ A plain `stop` does the same as `/stop`, with the same answer in the same order.
 in several languages, such as `abort`, `please stop` and `停止` (read). The plugin asks OpenClaw whether a message is one of
 them, with `isAbortRequestText` of its SDK, and shows the answer as it does for `/stop`.
 
+**A Stop that comes while OpenClaw still starts a command gets no answer.** It ends the turn, but the start that it broke
+off counts as a command whose cleanup failed. So the run of the Stop fails too: `inbound.run` throws (`command cleanup
+could not be confirmed`), and nothing is delivered. The plugin closes the turn as interrupted all the same, and says of a
+typed Stop that OpenClaw dropped a message. Tried on 2026-12-27 in release 2026.11.5, in Docker: so it was with 60 of 60
+such Stops, and with none of 120 that came once the command ran.
+
 The commands for a new session and for settings were recorded on 2026-11-18. See
 [Controls and sessions](#controls-and-sessions).
 
