@@ -32,6 +32,14 @@ TAG_PREFIXES: tuple[tuple[str, str], ...] = (
     ("v", "marmot-agent"),
 )
 
+STABLE_STEPS = """{tag} is not built from canary. A stable release has a branch of its own (D-202, D-239):
+1. Cut {branch} at the release candidate you chose, unless it is there already.
+2. On that branch, move MDK to its production release. The version of {track} there has to be {version}.
+3. Each push to that branch starts the full gate. Wait until it has passed on the last commit. To see whether it has:
+     python3 tools/release/full_gate.py --repo marmot-protocol/marmot-agents --commit FULL_SHA --ref {branch}
+4. Sign a tag on that commit and push it, which builds the release:
+     git tag -s {tag} FULL_SHA && git push origin {tag}"""
+
 
 def parse_release_tag(tag: str) -> tuple[str, str]:
     for prefix, track in TAG_PREFIXES:
@@ -131,11 +139,8 @@ def resolve_dispatch(
         )
 
     if channel == "stable":
-        raise ValueError(
-            f"Stable tags require a signed git tag under the Release tags ruleset. "
-            f"Bump {track} to {next_version} if needed, then run: "
-            f"git tag -s {next_tag} {commit} && git push origin {next_tag}"
-        )
+        branch = "release/" + next_tag.rpartition(".")[0]
+        raise ValueError(STABLE_STEPS.format(tag=next_tag, branch=branch, track=track, version=next_version))
 
     manifest_version = tracks[track]["version"]
     if not _manifest_matches_version(manifest_version, next_version, prerelease=True):

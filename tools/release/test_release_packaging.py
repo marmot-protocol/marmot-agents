@@ -257,10 +257,26 @@ class ResolveReleaseTests(unittest.TestCase):
             # Non-dry-run RC refuses to ship 0.1.0 artifacts under a 0.1.1-rc.1 tag.
             with self.assertRaisesRegex(ValueError, "manifest is still at 0.1.0"):
                 rr.resolve_dispatch(repo, ref="HEAD", track="hermes", channel="rc", dry_run=False)
+        finally:
+            tmp.cleanup()
 
-            # Stable dispatch always refuses unsigned tag creation and prints git tag -s command.
-            with self.assertRaisesRegex(ValueError, "git tag -s hermes-v0.1.1"):
-                rr.resolve_dispatch(repo, ref="HEAD", track="hermes", channel="stable", dry_run=False)
+    def test_dispatch_stable_builds_nothing_and_gives_the_steps_on_a_release_branch(self) -> None:
+        # The commit it plans from is on MDK's release candidate, so it must not end up under a stable tag (D-202).
+        tmp, repo = make_git_repo("0.2.0")
+        try:
+            planned_from = git(repo, "rev-parse", "HEAD")
+            for track, tag, branch in (
+                ("marmot-agent", "v0.2.0", "release/v0.2"),
+                ("hermes", "hermes-v0.2.0", "release/hermes-v0.2"),
+            ):
+                with self.subTest(track):
+                    with self.assertRaises(ValueError) as refused:
+                        rr.resolve_dispatch(repo, ref="HEAD", track=track, channel="stable", dry_run=False)
+                    steps = str(refused.exception)
+                    self.assertRegex(
+                        steps, rf"(?s)Cut {branch} at .+ MDK .+/full_gate\.py .+ --ref {branch}\n.+git tag -s {tag} FULL_SHA "
+                    )
+                    self.assertNotIn(planned_from, steps)
         finally:
             tmp.cleanup()
 
