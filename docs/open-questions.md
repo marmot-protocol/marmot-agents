@@ -14,7 +14,7 @@ and eleven rules for drivers. The drivers and channel plugins apply it to 192 re
 over. It is still a proposal. To settle: whether these are the right types and fields, and the exact
 tags. How an event is carried is decided ([D-022](decisions.md#d-022-the-agents-words-are-ordinary-chat-messages)
 to [D-026](decisions.md#d-026-an-agent-item-is-at-most-64-kb)). A to-do list
-that changes during a turn has not been seen in a recording.
+that changes during a turn is in one recording only, Cursor's `plan`.
 
 An eleventh type, `session`, was added on 2026-11-18
 ([D-030](decisions.md#d-030-a-session-is-an-item-the-eleventh-type)). Every driver produces it. What it raised is decided

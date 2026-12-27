@@ -569,7 +569,7 @@ again after any new recording, and read the result before committing.
 
 ## Not recorded yet
 
-- A to-do list that changes during a turn
+- A to-do list from Codex or Claude Code, or one sent as ACP's own `plan`
 - A rate limit, an expired sign-in, and a harness crash
 - Claude Code stopped while it is in the middle of writing a reply
 - A file attachment other than an image
