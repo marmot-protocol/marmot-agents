@@ -17,7 +17,7 @@ team PRs run a fast static gate in CI and rely on local verification + hourly `c
 | Fast Team PR | Same-repo PR into `master` by a `write`/`maintain`/`admin` collaborator without `ci:full`; ~45–60 seconds, zero Rust compile | Verified PR commit signatures, `tree-state` check (fails closed when `red` unless labeled `tree-fix` or `revert`), hard-enforced D-162 commit trailers, `Rust format` (`cargo fmt --all --check`), `ShellCheck`, `Recordings`, `TypeScript`, `Python`, `Documents`, and `CI passed` |
 | External / fork PR (or `ci:full` label) | PRs into `master` from forks, non-collaborators or read-only members, or any PR labeled `ci:full`; under 10 minutes (`ci:full` runs the full gate) | All Rust Clippy, workspace tests, conformance, simulator, install scripts, and the TLA+ models when they changed ([D-240](decisions.md#d-240-the-tla-models-are-checked-when-they-change-and-every-night)); external PRs are merged only by a collaborator with write access after reviewing the head commit |
 | Release branches | A PR whose target is not `master`, and every push to `release/*` ([D-239](decisions.md#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate)) | Full gate whatever changed, because canary tests only `master`. `release.yml` builds a stable tag, of any track, only when a full gate passed on exactly its commit: this push's, one started by hand, or a `canary` run. So tag once the branch's own run has passed |
-| Hourly `canary` | Hourly on `master` (`.github/workflows/canary.yml`), skipping when `master == canary`; aim under 30 minutes ([D-161](decisions.md#d-161-ci-no-longer-runs-on-pushes-to-master), [D-163](decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches), [D-168](decisions.md#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) | Full gate whatever changed, simulator at `MARMOT_AGENT_SIM_RUNS=200`, Docker move-over tests, Kani proofs, the TLA+ models when they changed since the commit `canary` is at ([D-240](decisions.md#d-240-the-tla-models-are-checked-when-they-change-and-every-night)), and `master` cache refresh; fast-forwards `canary` on green, or watched by the revert-only bisect agent |
+| Hourly `canary` | Hourly on `master` (`.github/workflows/canary.yml`), skipping when `master == canary`; aim under 30 minutes ([D-161](decisions.md#d-161-ci-no-longer-runs-on-pushes-to-master), [D-163](decisions.md#d-163-hourly-canary-runs-the-full-gate-on-master-and-refreshes-build-caches), [D-168](decisions.md#d-168-always-on-revert-only-bisect-agent-watches-hourly-canary-and-activates-meltdown-mode)) | Full gate whatever changed, simulator at `MARMOT_AGENT_SIM_RUNS=200`, Docker gateway tests, Kani proofs, the TLA+ models when they changed since the commit `canary` is at ([D-240](decisions.md#d-240-the-tla-models-are-checked-when-they-change-and-every-night)), and `master` cache refresh; fast-forwards `canary` on green, or watched by the revert-only bisect agent |
 | Nightly | Once a night on the verified `canary` branch (`.github/workflows/nightly.yml`, [D-164](decisions.md#d-164-nightly-verification-runs-against-the-verified-canary-branch)), and by hand | The simulator on a new seed with many runs, the property tests at `PROPTEST_CASES=10000` and the connectors' changed recordings at `MARMOT_AGENT_CHANGED_RUNS=5000`, five minutes of each fuzz target, TLC on every model and on larger bounds, a coverage report, a 64th of the core's mutants, and `check_cassettes.py`'s report on the model double's cassettes; a failed job opens an issue; once the night's checks pass, it asks `release.yml` for a release candidate of each track, built from that commit ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)) |
 
 The job `CI passed` needs every other job of `ci.yml` and is the one check `master` requires. It checks the run's
@@ -75,15 +75,23 @@ MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --profile simulator -p marmot-agen
 A failure prints the path of a capsule, and CI keeps the capsules as the run's `simulator-capsules` artifact;
 `crates/marmot-agent-sim/README.md` says how to replay one.
 
-### The import or the install scripts
+### A gateway plugin, the install scripts or the import
 
-Hourly `canary` also runs the move-over tests that need Docker and nothing else, no key and no sign-in: stand-ins
-for today's Hermes and OpenClaw installs moved over, with a scripted model. Run them for a change to the import or
-the install scripts:
+Hourly `canary` also runs a real Hermes and a real OpenClaw, each in the repository's image of it, on a scripted
+model. That needs Docker and the network, and no key or sign-in. There are two sets of tests:
+
+- `gateways` installs an agent in each as a newcomer does, with our script, and then checks what the plugin, the
+  core and the gateway do together. Run it for a change to a plugin (`packages/openclaw`, `python/marmot_hermes`),
+  to what the core does with one, or to the install scripts.
+- `import_gateways` moves an old install of each over. Run it for a change to the import or the install scripts.
 
 ```sh
-cargo test --locked --all-features -p marmot-agent --test import_gateways -- --ignored --nocapture --test-threads=1
+cargo test --locked --all-features -p marmot-agent --test gateways -- --ignored --nocapture
+cargo test --locked --all-features -p marmot-agent --test import_gateways -- --ignored --nocapture
 ```
+
+Each takes some minutes, and some hundreds of megabytes in the temporary folder. Set `TMPDIR` to another one where
+that is too small, with a path of at most 24 characters. In CI both run in the job `Move-over tests (Docker)`.
 
 ### A connector, the core's socket or the conformance suite
 
@@ -97,8 +105,8 @@ the suite:
 cargo test --locked --all-features -p marmot-agent --test conformance_socket -- --ignored
 ```
 
-Apart from these and [the move-over tests](#the-import-or-the-install-scripts), CI runs no ignored test. Nearly all the
-others need a model key or a signed-in harness.
+Apart from these and [the ones in the real gateways](#a-gateway-plugin-the-install-scripts-or-the-import), CI runs no
+ignored test. Nearly all the others need a model key or a signed-in harness.
 
 ### A socket message
 

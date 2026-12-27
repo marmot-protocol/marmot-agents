@@ -3,7 +3,7 @@ name: Canary
 # Hourly full-gate verification of master (D-163, #222): skips immediately when master has not
 # moved past the protected `canary` branch (or when two attempts on the same SHA already failed,
 # without force=true); otherwise runs the full ci.yml gate (including the simulator at 200 runs,
-# Docker move-over tests, Kani proofs, and the TLA+ models if they changed since the commit `canary`
+# Docker gateway tests, Kani proofs, and the TLA+ models if they changed since the commit `canary`
 # is at, D-240), refreshes master's Rust build caches once per batch, and fast-forwards `canary` to
 # the exact verified SHA. On failure, opens or comments on one tracking issue so a red master is
 # never silent.

@@ -6,6 +6,7 @@
 
 mod common;
 mod old_connector;
+mod person;
 
 use common::{Echo, eventually, within};
 use marmot_account::AccountHome;
@@ -15,10 +16,8 @@ use marmot_agent::import::{self, Connector, Options};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::rights::Who;
 use marmot_agent::run::{Core, Store};
-use old_connector::{
-    Invited, Noted, as_the_person, chat_messages, follow, invited, places, release, service,
-    stand_in, systemd, write_allowlist,
-};
+use old_connector::{Noted, follow, invited, places, write_allowlist};
+use person::{Invited, as_the_person, chat_messages, release, service, stand_in, systemd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

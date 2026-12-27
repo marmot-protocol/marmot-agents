@@ -25,6 +25,7 @@
 
 mod common;
 mod old_connector;
+mod person;
 
 use common::connector::{self, Heard, Script};
 use common::within;
@@ -34,9 +35,9 @@ use marmot_agent::import::{self, Connector, Options};
 use marmot_agent::rights::Who;
 use marmot_agent::socket::PROTOCOL;
 use old_connector::{
-    BEFORE, CLAUDE, GOOSE, Invited, Noted, OPENCODE, PI, Terminal, as_the_person, chat_messages,
-    follow, installed, invited, places, release, script, service, systemd,
+    BEFORE, CLAUDE, GOOSE, Noted, OPENCODE, PI, Terminal, follow, installed, invited, places,
 };
+use person::{Invited, as_the_person, chat_messages, release, script, service, systemd};
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -97,8 +98,8 @@ fn stand_in(root: &Path, connector: Connector) -> PathBuf {
 /// and for Claude Code also Node, npm and its sign-in.
 fn machine(root: &Path) {
     systemd(root);
-    old_connector::stand_in(root, "node", "echo 24");
-    old_connector::stand_in(root, "npm", "exit 0");
+    person::stand_in(root, "node", "echo 24");
+    person::stand_in(root, "npm", "exit 0");
     std::fs::create_dir_all(root.join(".claude")).unwrap();
     std::fs::write(root.join(".claude/.credentials.json"), "{}").unwrap();
 }

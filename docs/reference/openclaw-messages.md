@@ -667,9 +667,9 @@ was before:
 Seen on 2026-12-25 and 2026-12-26 in release 2026.11.5, in Docker on a scripted model, with the plugin as
 [D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat)
 and [D-224](../decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)
-have it. The move-over test looks from a group and from the owner's own two-person chat with `sessions_list`,
-`sessions_search` and `sessions_history`, itself and through a helper (`an_openclaw_install_moves_over` in
-`crates/marmot-agent/tests/import_gateways.rs`). Since 2026-12-26 it does so with `session.groupScope: main`, and also
+have it. The gateway test looks from a group and from the owner's own two-person chat with `sessions_list`,
+`sessions_search` and `sessions_history`, itself and through a helper (`a_fresh_install_works_in_openclaw` in
+`crates/marmot-agent/tests/gateways.rs`). Since 2026-12-26 it does so with `session.groupScope: main`, and also
 asks for scheduled jobs and for a setting of the gateway from both. The rest was tried by hand. "Read" marks what comes
 from the release's code or documentation and was not tried.
 
@@ -1751,7 +1751,7 @@ Also since 2026-12-25, for
 [D-222](../decisions.md#d-222-an-agent-on-openclaw-or-hermes-looks-up-its-other-chats-only-in-the-owners-own-two-person-chat): the
 names and the parameters of OpenClaw's own tools, the shape of a Marmot chat's session key, and the fields `spawnedBy`
 and `parentSessionKey` of a stored session. The hook, the call that reads a stored session and `groupScope` of
-`routing.resolveAgentRoute` are published. The move-over test (`an_openclaw_install_moves_over`) fails when
+`routing.resolveAgentRoute` are published. The gateway test (`a_fresh_install_works_in_openclaw`) fails when
 `sessions_list`, `sessions_search`, `sessions_history`, what says where a helper comes from or what gives each chat a
 session of its own changes. No test notices when another tool in the table gets a new name, or when OpenClaw adds one
 that reaches other chats. So the table has to be read again with each new OpenClaw.
@@ -1761,15 +1761,15 @@ Since 2026-12-26, for
 
 | What | Read for | What fails when it changes |
 | --- | --- | --- |
-| `owner.sessionKey` of a job, in what the scheduler's `list` gives. `getCron` is published for a plugin's service, and this field is missing from its type | The chat a job was made in | The move-over test: a job's own answer no longer reaches its chat |
-| The session keys of a job's run (`agent:<agent>:cron:<job>:run:<run>`) and of its script (`…:trigger`) | Which job sends or calls a tool | The move-over test, for a run. Nothing for a script: if its key changes, its sends are refused, or, where the key still reads as a job's, fail as those of a job nobody knows |
-| The form of a job in a call of `automations` | Whether it names another chat | The move-over test, for `delivery.to`. Nothing for the others, such as a new way to name a session |
+| `owner.sessionKey` of a job, in what the scheduler's `list` gives. `getCron` is published for a plugin's service, and this field is missing from its type | The chat a job was made in | The gateway test: a job's own answer no longer reaches its chat |
+| The session keys of a job's run (`agent:<agent>:cron:<job>:run:<run>`) and of its script (`…:trigger`) | Which job sends or calls a tool | The gateway test, for a run. Nothing for a script: if its key changes, its sends are refused, or, where the key still reads as a job's, fail as those of a job nobody knows |
+| The form of a job in a call of `automations` | Whether it names another chat | The gateway test, for `delivery.to`. Nothing for the others, such as a new way to name a session |
 | `scope: "conversation"` of an intent | That it waits in its own chat alone | Nothing |
-| `unset: <path>` in what `openclaw config get` prints for a setting that is not set | The installer | The move-over test: a first install stops |
-| That a message waits while a turn runs, when the plugin gives no `turnAdoptionLifecycle` | That nobody's words join a turn that has the owner's rights | The move-over test: somebody else's words during the owner's turn must get a turn without the rights |
-| That the first run which `onPreparedAgentRunStart` names for a message is its answer, and is named before the answer's first tool call. The callback and the hook's `runId` are published, and this is not | Which calls have the owner's reach | The move-over test: the owner's own look into another chat is refused |
-| `goal.status` of a stored session, and that OpenClaw names a goal to the agent only while it is `active`. The field is in the published type, and OpenClaw's page on goals says the rest | Whether an answer to the owner has the owner's reach | The move-over test: the answer to the owner is no longer refused while somebody else's goal is active |
-| The names of the fifteen tools that OpenClaw keeps to its owner | The plugin's table, which refuses them to all but the answers to the owner | The move-over test, for `gateway`, `automations` and `plugins`. Nothing for the others, or for one that OpenClaw adds |
+| `unset: <path>` in what `openclaw config get` prints for a setting that is not set | The installer | The gateway test: a first install stops |
+| That a message waits while a turn runs, when the plugin gives no `turnAdoptionLifecycle` | That nobody's words join a turn that has the owner's rights | The gateway test: somebody else's words during the owner's turn must get a turn without the rights |
+| That the first run which `onPreparedAgentRunStart` names for a message is its answer, and is named before the answer's first tool call. The callback and the hook's `runId` are published, and this is not | Which calls have the owner's reach | The gateway test: the owner's own look into another chat is refused |
+| `goal.status` of a stored session, and that OpenClaw names a goal to the agent only while it is `active`. The field is in the published type, and OpenClaw's page on goals says the rest | Whether an answer to the owner has the owner's reach | The gateway test: the answer to the owner is no longer refused while somebody else's goal is active |
+| The names of the fifteen tools that OpenClaw keeps to its owner | The plugin's table, which refuses them to all but the answers to the owner | The gateway test, for `gateway`, `automations` and `plugins`. Nothing for the others, or for one that OpenClaw adds |
 
 Since 2026-12-26, for
 [D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one), also
@@ -1777,15 +1777,15 @@ Since 2026-12-26, for
 
 | What | Read for | What fails when it changes |
 | --- | --- | --- |
-| How OpenClaw reads a message that starts a new session. The setting that names the words is documented | From when on the plugin holds back what is sent | The move-over test, for `/new`. Nothing for the rest: OpenClaw then drops what follows such a message, and the chat is told |
-| That OpenClaw has dropped what waits by the time the run of that message ends | When the plugin hands on what it held | The move-over test: what was sent after `/new` is not answered |
-| That a run was dropped when it ends without `deliver`, `onPreparedAgentRunStart`, `onAgentRunTerminalOutcome` and `deferredToActiveRun`. All four are published, and that this means so is not | Telling the chat of a lost message | The move-over test: the chat is not told of a message that a Stop dropped |
+| How OpenClaw reads a message that starts a new session. The setting that names the words is documented | From when on the plugin holds back what is sent | The gateway test, for `/new`. Nothing for the rest: OpenClaw then drops what follows such a message, and the chat is told |
+| That OpenClaw has dropped what waits by the time the run of that message ends | When the plugin hands on what it held | The gateway test: what was sent after `/new` is not answered |
+| That a run was dropped when it ends without `deliver`, `onPreparedAgentRunStart`, `onAgentRunTerminalOutcome` and `deferredToActiveRun`. All four are published, and that this means so is not | Telling the chat of a lost message | The gateway test: the chat is not told of a message that a Stop dropped |
 
 Since 2026-12-26, for [D-235](../decisions.md#d-235-the-chat-shows-a-new-openclaw-session-whoever-started-it) and what
 came with it, also:
 
 | What | Read for | What fails when it changes |
 | --- | --- | --- |
-| That `session_end` comes before anything of the new session, and while the run of the command that starts one goes on. The hook and its reasons are documented | When the chat shows the new session, and that the app's New session is done | The move-over test, for `/new` alone and with a message. Nothing for the other ways to end a session |
+| That `session_end` comes before anything of the new session, and while the run of the command that starts one goes on. The hook and its reasons are documented | When the chat shows the new session, and that the app's New session is done | The gateway test, for `/new` alone and with a message. Nothing for the other ways to end a session |
 | That `inbound.run` returns with no `onAgentRunTerminalOutcome` before it when a run was cancelled | Closing a turn that somebody stopped from outside the chat | Nothing: the turn stays open, and the next answer shows in it |
-| That the agent's words in [a turn that no message started](#a-turn-that-no-message-started) come between its outcome and `onQueuedFollowupSettled`. The two calls around the turn are in the published type | Showing the words in their turn | The move-over test: the words are outside the turn |
+| That the agent's words in [a turn that no message started](#a-turn-that-no-message-started) come between its outcome and `onQueuedFollowupSettled`. The two calls around the turn are in the published type | Showing the words in their turn | The gateway test: the words are outside the turn |
