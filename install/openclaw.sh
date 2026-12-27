@@ -317,12 +317,17 @@ harness_connect() {
 # Takes the old plugin's channel out, puts our plugin in, and points its channel at this agent's home,
 # given as JSON. Fails at the first of these that fails.
 put_plugin_in() {
+    local left
     # The old plugin's channel has settings ours does not take (its socket, account and who may write).
     # OpenClaw checks the whole of its settings against the installed plugin's schema before it reads or
     # changes any, so once ours is in, it would refuse to do anything: take them out first, while the old
-    # plugin still accepts what is left. The copy kept before has them.
+    # plugin still accepts what is left. The copy kept before has them. A gateway that runs loads the old plugin
+    # again on that, and where it is too old for this OpenClaw the command fails although they are out.
     if [ -n "$OLD_PLUGIN" ] && [ -n "$(oc_get channels.marmot)" ]; then
-        act "$OPENCLAW" config unset channels.marmot || return 1
+        if ! act "$OPENCLAW" config unset channels.marmot; then
+            left=$(oc_read channels.marmot) && [ -z "$left" ] || return 1
+            say "the old plugin's settings are out all the same, so this goes on"
+        fi
     fi
     say "adding the Marmot plugin to your OpenClaw"
     act "$OPENCLAW" plugins install --force --accept-capabilities "$MA_LIB/packages/openclaw/marmot-agent-openclaw.tgz" ||
