@@ -9,11 +9,12 @@ sessions, and how each message relates to the proposed [event model](../design/e
 
 | Source | What it is | How it was used |
 | --- | --- | --- |
-| [`fixtures/recordings`](../../fixtures/recordings/README.md) | 58 scripted sessions, 29 with Codex and 29 with Claude Code, recorded on 2026-11-17 and 2026-11-18 (Codex's `send_file` on 2026-11-21), and six more Codex sessions with subagents, recorded on 2026-11-20 | Read in full. Every claim on this page about order and behaviour comes from these, and every claim about fields, except where a section says a field was read in a schema |
+| [`fixtures/recordings`](../../fixtures/recordings/README.md) | 58 scripted sessions, 29 with Codex and 29 with Claude Code, recorded on 2026-11-17 and 2026-11-18 (Codex's `send_file` on 2026-11-21), and six more Codex sessions with subagents, recorded on 2026-11-20. Codex's four that resume a session (`resume`, `resume_with_settings`, `send_file`, `restart_mid_turn`) were made again on 2026-12-27, with codex-cli 0.171.0 | Read in full. Every claim on this page about order and behaviour comes from these, and every claim about fields, except where a section says a field was read in a schema |
 | [`data/claude-sdk-message-structures.txt`](data/claude-sdk-message-structures.txt) | The structure of 176,652 Claude Agent SDK messages from four days of real use on one developer's machine | Counts and field names only. No content was read or kept |
 | Codex's generated protocol schema | `codex app-server generate-json-schema`, codex-cli 0.169.0 | The list of methods |
 | Codex's generated protocol schema, again | The same, codex-cli 0.171.0, read on 2026-11-23 | The fields for subagents that no recording holds, in [what 0.171.0's schema adds](#subagents) |
 | Codex 0.180.0 on the [model double](../../tools/model_double/README.md) | Asked by hand on 2026-12-25, with a scripted model. No recording was kept | [What Codex answers when it refuses a message](#a-message-codex-refuses), and nothing else |
+| Codex 0.171.0 and 0.180.0, their schemas and both on the model double | Read and asked by hand on 2026-12-27, with a scripted model. No recording was kept | [The turns a resume sends back](#the-turns-a-resume-sends-back), and nothing else |
 | [`fixtures/recordings/acp/opencode`](../../fixtures/recordings/README.md#acp-opencode) | 13 scripted sessions with OpenCode 2.3.2 over ACP, recorded on 2026-11-21 (`steer` on 2026-11-27) | Read in full, for the [ACP section](#acp-opencode) only |
 | [`fixtures/recordings/acp/goose`](../../fixtures/recordings/README.md#acp-goose) | The 12 of 2026-11-21 with Goose 1.59.2, in a container, and `restart_mid_turn`, recorded on 2026-11-21 | Read in full, for the [Goose section](#acp-goose) only |
 | [`fixtures/recordings/acp/cursor`](../../fixtures/recordings/README.md#acp-cursor) | 11 of them with the Cursor Agent CLI 2026.11.19, recorded on 2026-11-21 | Read in full, for the [Cursor section](#acp-cursor) only |
@@ -47,7 +48,7 @@ notifications and a few requests of its own to answer.
 
 ### What appeared in the recordings
 
-1,750 messages in 24 sessions.
+1,750 messages in the 24 sessions of 2026-11-17, with codex-cli 0.169.0.
 
 | Group | Messages | Share |
 | --- | --- | --- |
@@ -79,14 +80,16 @@ Everything the agent does is an **item** with a stable `id`. It arrives as `item
 
 ### A tool the client gives the session
 
-Recorded on 2026-11-21 in `send_file`, with codex-cli 0.169.0. `thread/start` takes `dynamicTools`, a list of
-`{type: "function", name, description, inputSchema}`; the field is experimental, so the client must ask for
-`experimentalApi` in `initialize`, as the driver already does. When the model calls the tool, Codex sends
-`item/started` with a `dynamicToolCall` item, then the request `item/tool/call` (`threadId`, `turnId`, `callId`,
-`tool`, `arguments`), and waits. The client answers `{contentItems: [{type: "inputText", text}], success}`, and
-`item/completed` follows with that answer in the item and `status` `failed` when `success` was false.
+Recorded in `send_file`, on 2026-11-21 with codex-cli 0.169.0 and again on 2026-12-27 with 0.171.0, which did the
+same. `thread/start` takes `dynamicTools`, a list of `{type: "function", name, description, inputSchema}`; the
+field is experimental, so the client must ask for `experimentalApi` in `initialize`, as the driver already does.
+When the model calls the tool, Codex sends `item/started` with a `dynamicToolCall` item, then the request
+`item/tool/call` (`threadId`, `turnId`, `callId`, `tool`, `arguments`), and waits. The client answers
+`{contentItems: [{type: "inputText", text}], success}`, and `item/completed` follows with that answer in the item
+and `status` `failed` when `success` was false.
 
-- The model gave a path relative to the working folder (`notes.txt`) and, asked to, an absolute one outside it.
+- In the recording of 2026-11-21 the model gave the file's path relative to the working folder (`notes.txt`), and in
+  the one of 2026-12-27 as an absolute path. Asked to, it also gave the path of a file outside the folder.
 - After the app server was restarted, `thread/resume` took no `dynamicTools` and the resumed session still had
   the tool: the model called it again. Codex keeps a session's tools with the session.
 - No approval was asked for a call, with the approval policy `never`. Under `untrusted` none was asked either:
@@ -148,7 +151,7 @@ From `approval_allowed`, bookkeeping left out:
 | Interrupt | `turn/interrupt` returned at once, and `turn/completed` arrived with status `interrupted`. **The running command never got an `item/completed`.** |
 | Steer | `turn/steer` returned at once. The new message appeared as a `userMessage` item inside the same turn, and the agent took it into account before finishing. Codex can also [refuse it](#a-message-codex-refuses) |
 | Second turn | `turn/start` on the same thread |
-| Resume | After the app server was restarted, `thread/resume` with the thread id; the next turn remembered the earlier one |
+| Resume | After the app server was restarted, `thread/resume` with the thread id; the next turn remembered the earlier one. The reply can hold [every earlier turn](#the-turns-a-resume-sends-back) |
 | Compact | `thread/compact/start` ran as **a turn of its own**, with one `contextCompaction` item and no user message |
 | List models | `model/list` returned eight models, each with a display name, a description and the reasoning efforts it supports |
 | Switch model | `model` on the next `turn/start`; the thread's settings then showed the new model |
@@ -178,10 +181,35 @@ item is never completed.
 
 **A resumed thread does not keep its sandbox.** In `resume` and `restart_mid_turn` the thread was started with
 a sandbox limited to the project, and `thread/resume` was sent without one. The thread came back with full
-access, which is the default set in the Codex configuration of the recording machine. In
-`resume_with_settings` the same settings were sent with the resume, and they held.
+access, which is the default set in the Codex configuration they were recorded with. In
+`resume_with_settings` the same settings were sent with the resume, and they held. 0.171.0 did the same as 0.169.0.
 
 The model list had ten models on 2026-11-18 and eight the day before.
+
+#### The turns a resume sends back
+
+`thread/resume` answers with the thread, its settings and every turn it has had, with the messages, the commands
+and their output. With `excludeTurns: true` in the request, the list of turns is empty and the rest of the reply is
+the same. The driver asks for that, because nobody here reads the turns, and they grow with the chat:
+
+| Turns in the thread | The reply with them | Without |
+| --- | --- | --- |
+| 1 | 6 KB | 2 KB |
+| 3 | 15 KB | 2 KB |
+| 30 | 131 KB | 2 KB |
+| 300 | 1,294 KB | 2 KB |
+
+Measured with codex-cli 0.171.0. Each turn had a prompt, a short message, one command with 2.4 KB of output and an
+answer of 465 characters. 0.180.0 sent about 2% more, tried with 1, 30 and 300 turns.
+
+- **The model still knows the whole chat.** In the turn after a resume without the turns, the request to the model
+  held every earlier prompt and the output of every command.
+- **Codex asks clients to send the field.** Without it, 0.169.0, 0.171.0 and 0.180.0 each sent a
+  `deprecationNotice` after the resume: "Full-history hydration is deprecated for paginated threads". A client that
+  wants the turns is told to page through them with `thread/turns/list` and `thread/items/list`.
+- **It is not experimental.** The schemas of 0.171.0 and 0.180.0 list it without `--experimental`.
+- The first recordings of the four scenarios that resume a session were made without the field. Those of 2026-12-27
+  were made with it, so they hold neither the turns nor the notice.
 
 ### An approval nobody answers
 
@@ -193,10 +221,12 @@ resolved.
 ### Killed in the middle of a turn
 
 In `restart_mid_turn` the app server was killed while a command was running, and a new one was started.
-`thread/resume` returned the thread as idle, with the earlier turn marked `interrupted`. That turn's history held
-the user's message and the agent's first message. **The command that was running was not in it.** Nothing was
-run again. Asked what had happened, the agent said the command had been running when it was stopped and that it
-could not tell whether it finished.
+`thread/resume` returned the thread as idle. Nothing was run again. Asked what had happened, the agent said the
+command had been running when it was stopped and that it could not tell whether it finished.
+
+The recording of 2026-11-17, with codex-cli 0.169.0, also had [the turns](#the-turns-a-resume-sends-back) in the
+reply. The earlier one was marked `interrupted` and held the user's message and the agent's first message. **The
+command that was running was not in it.** The recording of 2026-12-27, with 0.171.0, does not show this any more.
 
 ### Failures
 
@@ -913,7 +943,7 @@ A change is an edit of the session item and never a notice: nobody set it, but i
 | Steering | Stays inside the running turn | Ends the turn and starts another |
 | Interrupt | The turn completes as `interrupted`; open items are left open | The turn ends with an error result |
 | An approval nobody answers | Waits, with no limit seen in six minutes | Waits, with no limit seen in six minutes |
-| Stopped mid-turn, then resumed | The turn shows as `interrupted`; the running command is gone from its history | A stopped background task is reported; nothing is rerun |
+| Stopped mid-turn, then resumed | Nothing is rerun. In the history, when asked for (0.169.0), the turn shows as `interrupted` and the running command is gone | A stopped background task is reported; nothing is rerun |
 | Work after the turn ends | Not seen | Yes: background tasks and subagents |
 | Compaction | A turn of its own, started by the client | Part of the turn that ran `/compact` |
 | End of turn | `turn/completed` with a status | `result`; failure is in `is_error`, not the subtype |

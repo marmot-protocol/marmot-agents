@@ -228,6 +228,10 @@ say so there: what a harness does instead is the useful part.
   because each has to keep its thread: `resume`, `restart_mid_turn`, `resume_with_settings`, `send_file`, which
   resumes its thread after a restart, and the six `subagent` scenarios, since a subagent cannot start from a
   thread Codex does not keep.
+- To record another release of Codex, put it first on the `PATH`. To keep your own Codex instructions, skills and
+  settings out of a recording, set `HOME` to a throwaway folder whose `.codex` holds a link to your `auth.json` and a
+  `config.toml` with the model and the default approval policy and sandbox, and give the scrubber that folder as
+  `/home/user` too. The four recordings of 2026-12-27 were made this way.
 - The subagent recordings are kept in their own folder, `fixtures/recordings/codex/subagents`. The scrubber reads
   a raw folder named after the harness, so record them into a separate raw folder, scrub it into a staging
   folder, and move the scrubbed files from `<staging>/codex/` into `fixtures/recordings/codex/subagents/`.

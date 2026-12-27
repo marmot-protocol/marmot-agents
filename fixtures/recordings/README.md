@@ -12,9 +12,9 @@ What the recordings show, and what it means for the design, is written up in
 | | Codex | Claude Code |
 | --- | --- | --- |
 | Interface | `codex app-server`, JSON-RPC over stdio | Claude Agent SDK, `query()` |
-| Version | codex-cli 0.169.0 | `@anthropic-ai/claude-agent-sdk` 0.3.321, Claude Code 2.1.321 |
+| Version | codex-cli 0.169.0; 0.171.0 for the four [made again](#scenarios) | `@anthropic-ai/claude-agent-sdk` 0.3.321, Claude Code 2.1.321 |
 | Model | `gpt-6.1-sol`, low effort | `claude-haiku-5-5` |
-| Recorded on | 2026-11-17 | 2026-11-17 |
+| Recorded on | 2026-11-17; those four on 2026-12-27 | 2026-11-17 |
 | Recorder | [`tools/record/record_codex.py`](../../tools/record/record_codex.py) | [`tools/record/claude/record_claude.ts`](../../tools/record/claude/record_claude.ts) |
 
 Every session ran in a throwaway copy of [`tools/record/demo`](../../tools/record/demo): three small files.
@@ -66,6 +66,12 @@ The six rows before the last were recorded on 2026-11-18, to check the three sha
 item. `send_file` was recorded on 2026-11-21 with codex-cli 0.169.0, for the tool the Codex driver gives every
 session ([D-090](../../docs/decisions.md#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)).
 
+Codex's `resume`, `resume_with_settings`, `send_file` and `restart_mid_turn` were made again on 2026-12-27, with
+codex-cli 0.171.0, the release CI installs. They take the thread up as the driver does now, with `excludeTurns`, so
+the reply no longer holds [the earlier turns](../../docs/reference/harness-messages.md#the-turns-a-resume-sends-back).
+Codex ran in a throwaway home folder with only the sign-in and the settings of the first recordings, so nothing of
+the recording machine's own instructions or skills is in them.
+
 Things that did not go as scripted, and are useful for that reason:
 
 - **Codex `question`.** In its default mode Codex did not use a question request. It sent an ordinary message
@@ -90,8 +96,9 @@ Things that did not go as scripted, and are useful for that reason:
 - **Codex `compact`.** Compaction runs as a turn of its own.
 - **`approval_unanswered`.** Neither harness gave up. Both waited the full six minutes for an answer, in
   silence, until the recorder interrupted the turn.
-- **Codex `restart_mid_turn`.** After the app server was killed, resuming the thread showed the earlier turn as
-  interrupted, and the running command was missing from its history.
+- **Codex `restart_mid_turn`.** After the app server was killed, nothing was run again, and the agent could not tell
+  whether the command had finished. The first recording, of 2026-11-17, also had the earlier turn in the reply to the
+  resume: it was marked as interrupted, and the running command was missing from it.
 - **Claude `restart_mid_turn`.** The stop arrived just after the turn had finished and handed the command to the
   background. So the recording shows a background task cut short, not a reply cut short. On resume, Claude Code
   first reported the stopped task and an empty turn, and then answered.

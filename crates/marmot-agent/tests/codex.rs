@@ -108,10 +108,21 @@ async fn codex_end_to_end() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn codex_on_the_model_double() {
-    let double = Double::scripted(&script()).await;
+    let double = Double::scripted_keeping_bodies(&script()).await;
     end_to_end(&Model::double(&double)).await;
     let asked = double.all_answered().await;
     println!("the model double answered {asked} requests");
+    // The script answers the question after the crash whatever the model was sent, so look at what
+    // it was sent: the driver asks Codex for the session without its turns, and the model needs them.
+    let bodies = double.bodies().await;
+    let question = bodies
+        .iter()
+        .find(|body| body.contains("Which shell command did you run last?"))
+        .expect("the question after the crash");
+    assert!(
+        question.contains("`echo ran >> runs.txt && sleep 20`"),
+        "the model is sent the turn before the crash"
+    );
 }
 
 async fn end_to_end(model: &Model) {
