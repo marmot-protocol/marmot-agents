@@ -2665,9 +2665,17 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.driver.prompt(prompt).await
     }
 
-    /// Sends what is queued for every group whose turn to try has come.
+    /// Sends what is queued for every group whose turn to try has come. A group with nothing queued
+    /// waits for no try any more: what it waited with can have been dropped since, as when someone
+    /// joined the chat, and the loop would wake for that try without end.
     async fn flush_all(&mut self) -> Result<(), Unsaved> {
-        for group in self.conversation.queued_groups() {
+        let groups = self.conversation.queued_groups();
+        for (group, chat) in self.conversation.each_progress_mut() {
+            if !groups.contains(group) {
+                (chat.retry, chat.queued) = (None, false);
+            }
+        }
+        for group in groups {
             self.flush(&group).await?;
         }
         Ok(())

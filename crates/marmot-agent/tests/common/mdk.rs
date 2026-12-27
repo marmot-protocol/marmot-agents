@@ -59,6 +59,9 @@ pub enum Call<'a> {
     Stored,
     /// To take a send to a group that it has not taken yet.
     Send(&'a GroupKey, &'a Sending),
+    /// To say what comes live, which the core asks again and again as its loop goes round. It
+    /// always goes well.
+    Next,
 }
 
 /// How a call goes.
@@ -365,6 +368,7 @@ impl Side for Mdk {
     }
 
     async fn next(&self, events: &mut Self::Events) -> Live {
+        self.how(&Call::Next);
         match events.recv().await {
             Some(live) => live,
             None => std::future::pending().await,
