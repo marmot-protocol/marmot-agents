@@ -49,6 +49,8 @@ pub struct Row {
     pub event: EventKey,
     /// Whether the agent sent it.
     pub from_agent: bool,
+    /// The driver's life it was made in, which is the core's too.
+    pub life: u32,
     /// Its kind.
     pub kind: u64,
     /// Its content.
@@ -673,6 +675,7 @@ impl World {
             chat,
             event: m.event.clone(),
             from_agent: false,
+            life: self.harness.life,
             kind: if m.posted.is_request() {
                 REQUEST_KIND
             } else {
@@ -828,6 +831,7 @@ impl World {
             chat,
             event: self.new_event(),
             from_agent: true,
+            life: self.harness.life,
             kind,
             content,
             tags,

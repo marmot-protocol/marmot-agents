@@ -37,6 +37,7 @@ struct Version<'a> {
     state: State,
     seq: u64,
     turn: bool,
+    session: bool,
     started_by: Option<EventKey>,
     settles: Vec<EventKey>,
     notice: Option<String>,
@@ -56,6 +57,7 @@ fn versions(world: &World) -> Vec<Version<'_>> {
                 state: header.state,
                 seq: header.seq,
                 turn: matches!(read.item.event.body(), Body::Turn(_)),
+                session: matches!(read.item.event.body(), Body::Session(_)),
                 started_by: read.item.started_by.clone(),
                 settles: read.item.settles.clone(),
                 notice: match read.item.event.body() {
@@ -98,7 +100,7 @@ fn msg_of(world: &World, event: &EventKey) -> Option<usize> {
 }
 
 /// The safety properties, after a step: S1 (at most once, and by the right event), S3, S4, S5,
-/// S10, S12, S14, S15 and S16. The first that fails.
+/// S10, S12, S14, S15, S16 and S17. The first that fails.
 pub fn safety(world: &World) -> Option<Failure> {
     s1(world)
         .or_else(|| s3(world))
@@ -109,6 +111,7 @@ pub fn safety(world: &World) -> Option<Failure> {
         .or_else(|| s14(world))
         .or_else(|| s15(world))
         .or_else(|| s16(world))
+        .or_else(|| s17(world))
 }
 
 /// The earliest the core's `no_effect` net may settle a request after the harness took it, in
@@ -493,6 +496,28 @@ fn s16(world: &World) -> Option<Failure> {
                 "S16",
                 format!("m{msg} names {id}, which c{chat} shows and the core did not know"),
             ))
+        })
+    })
+}
+
+/// S17: no two session items of a chat went out in the same second, which leaves it to chance which
+/// of them apps find the newest (D-175, #632). Only of those that one life of the core sent, since
+/// a restart takes no time here.
+fn s17(world: &World) -> Option<Failure> {
+    let mut last: BTreeMap<usize, &Row> = BTreeMap::new();
+    let versions = versions(world);
+    let mut firsts = versions.iter().filter(|v| v.session && v.first.is_none());
+    firsts.find_map(|v| {
+        let before = last.insert(v.row.chat, v.row)?;
+        let tie = before.life == v.row.life && before.recorded_at == v.row.recorded_at;
+        tie.then(|| {
+            fail(
+                "S17",
+                format!(
+                    "{} went out in c{} in the second of the one before",
+                    v.id, v.row.chat
+                ),
+            )
         })
     })
 }

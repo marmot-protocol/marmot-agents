@@ -73,6 +73,7 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | S14 | A subagent's item is in its thread, under its `task` item sent before it. It is in the main chat only when that `task` item never went out to that chat, or MDK reports the thread gone. The place a send took is kept for every retry under its token and every later version: an edit never moves it | D-121, D-133, D-142 |
 | S15 | An agent that was in its chats before its core first started never acts on what arrived there before that start | D-111, D-231 |
 | S16 | The core never refuses an answer or a Stop as naming an item it does not know when the chat shows that item, unless it forgot the item by design: of those that ended it keeps the last 2,048 | D-028 |
+| S17 | The newest session item of a chat is its current session's, or the core's own before the first session: no two of them go out in the same second, within which MDK's order is left to chance, unless the core was started again in between | D-175 |
 
 **Liveness** (eventually happens, if the network, MDK and the harness keep working):
 
@@ -374,7 +375,7 @@ and the OpenClaw plugin settled an interrupt with a turn end it made up. It runs
 ### 3. A deterministic simulator
 
 A new crate, `marmot-agent-sim`, that runs the real core with a fake Marmot side and scripted drivers, on a virtual
-clock, from a seed. It owns S1 to S4, S10, S16, L1 to L3 for the core.
+clock, from a seed. It owns S1 to S4, S10, S16, S17, L1 to L3 for the core.
 
 - **Faults it injects:** a crash between any two effects, a failed save, a send that fails (busy, then
   ambiguous), a send that MDK still has queued while the chat shows it, a read of what arrived that fails for a
@@ -390,7 +391,7 @@ clock, from a seed. It owns S1 to S4, S10, S16, L1 to L3 for the core.
 **Built** (2026-11-22): [`crates/marmot-agent-sim`](../../crates/marmot-agent-sim/README.md). The seam is
 `marmot::Side`, which the real `Marmot` implements; the clock is tokio's, paused in a run; the run loop looks at
 what it waits for in turn rather than at random, so a schedule replays exactly. It checks S1, S3, S4, S5, S10,
-S12 and S14 to S16 after every step (every third scripted turn starts a subagent, which runs a command and speaks in its thread), and L1, L2, L3 and S2 at the end within 900 s of virtual time, from what the simulated MDK
+S12 and S14 to S17 after every step (every third scripted turn starts a subagent, which runs a command and speaks in its thread), and L1, L2, L3 and S2 at the end within 900 s of virtual time, from what the simulated MDK
 stored and what the harness saw. Its MDK refuses an item that MDK's own reading of an item refuses
 (`cgka_traits::agent_events`, at the revision the core depends on), and S3 fails on any such send. Runs are named `family/vVERSION/SEED/INDEX`; a failure leaves a capsule that
 replays exactly, shrunk greedily. Eight families form the gate and run on every pull request. One more shows

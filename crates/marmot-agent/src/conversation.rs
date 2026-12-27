@@ -595,6 +595,12 @@ impl Sending {
             Self::Item { key, .. } | Self::Words { key, .. } => key,
         }
     }
+
+    /// Whether this is the first event of a session item.
+    pub(crate) fn begins_session(&self) -> bool {
+        matches!(self, Self::Item { item, .. }
+            if item.first.is_none() && matches!(item.event.body(), Body::Session(_)))
+    }
 }
 
 /// A new session the core settled for want of an effect before it showed (D-087): one that shows

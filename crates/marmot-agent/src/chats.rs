@@ -106,6 +106,9 @@ pub(crate) struct Progress {
     pub(crate) queued: bool,
     /// How many sends the group made in this turn of the core's loop.
     pub(crate) drained: usize,
+    /// When the core learned that the first event of the group's last session item went out: that of
+    /// the next one goes out some time after it ([`crate::run::SESSIONS_APART`]).
+    pub(crate) session_at: Option<Instant>,
 }
 
 /// The chats the core knows, by group: in order, so the core goes over them the same way every
@@ -150,6 +153,7 @@ impl ChatState {
             retry,
             queued,
             drained,
+            session_at,
         } = progress;
         self.agents.extend(agents);
         let own = &mut self.progress;
@@ -173,6 +177,8 @@ impl ChatState {
         if own.drained == 0 {
             own.drained = drained;
         }
+        // Of two times that something waits for, the later holds.
+        own.session_at = own.session_at.max(session_at);
         // The chat keeps the id it had, and so its session, folder and settings, unless the new
         // group has a session of its own already.
         let has_session = (self.named.as_ref()).is_some_and(|n| n.session.is_some());
@@ -487,6 +493,7 @@ mod tests {
                 retry: Some((at, wait)),
                 queued: true,
                 drained: n.into(),
+                session_at: Some(at),
             },
         }
     }
@@ -543,6 +550,7 @@ mod tests {
             both.progress.history = Some(1);
             both.progress.seen = seen.into();
             both.progress.next_heartbeat = full(1, start).progress.next_heartbeat;
+            both.progress.session_at = full(2, start).progress.session_at;
             both.progress.behind = true;
 
             // A new group with a session of its own keeps its id, and what belongs to that.

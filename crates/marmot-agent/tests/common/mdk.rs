@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// The kind of a chat message.
 const CHAT: u64 = 9;
@@ -58,6 +59,9 @@ pub enum Call<'a> {
     Stored,
     /// To take a send to a group that it has not taken yet.
     Send(&'a GroupKey, &'a Sending),
+    /// To say what comes live, which the core asks again and again as its loop goes round. It
+    /// always goes well.
+    Next,
 }
 
 /// How a call goes.
@@ -71,6 +75,9 @@ pub enum Goes {
     Never,
     /// MDK takes it, and its answer is lost. Only for a send.
     Lost,
+    /// MDK takes it, and says that it has it queued: it went, once it is asked again. Only for a
+    /// send.
+    Queued,
 }
 
 /// Something the agent sent.
@@ -79,6 +86,8 @@ pub struct Sent {
     /// The group it was sent in. One that took its place since shows it before its own.
     pub group: GroupKey,
     pub event: EventKey,
+    /// When MDK took it, which is the event's time. MDK keeps only the whole second of it.
+    pub at: Instant,
     /// As the core handed it over, but an edit names the event that its token stands for.
     pub what: Sending,
     token: Token,
@@ -328,7 +337,7 @@ impl Mdk {
             }
             Goes::NotNow => Err(NotNow),
             Goes::Never => std::future::pending().await,
-            Goes::Lost => panic!("only a send's answer can be lost"),
+            Goes::Lost | Goes::Queued => panic!("only a send can go so"),
         }
     }
 
@@ -342,7 +351,7 @@ impl Mdk {
                 Ok(())
             }
             Goes::NotNow => Err(NotNow),
-            Goes::Never | Goes::Lost => panic!("the core does not wait for this call"),
+            _ => panic!("the core does not wait for this call"),
         }
     }
 
@@ -359,6 +368,7 @@ impl Side for Mdk {
     }
 
     async fn next(&self, events: &mut Self::Events) -> Live {
+        self.how(&Call::Next);
         match events.recv().await {
             Some(live) => live,
             None => std::future::pending().await,
@@ -493,16 +503,13 @@ impl Side for Mdk {
                 _ => Err(refused),
             };
         }
-        let lost = match self.how(&Call::Send(group, what)) {
-            Goes::Well => false,
-            Goes::After(wait) => {
-                tokio::time::sleep(wait).await;
-                false
-            }
+        let how = self.how(&Call::Send(group, what));
+        match how {
+            Goes::After(wait) => tokio::time::sleep(wait).await,
             Goes::NotNow => return Err(SendFailed::Busy),
             Goes::Never => std::future::pending().await,
-            Goes::Lost => true,
-        };
+            Goes::Well | Goes::Lost | Goes::Queued => {}
+        }
         let mut state = self.state();
         if state.joined(group).is_none() {
             return Err(refused);
@@ -522,14 +529,16 @@ impl Side for Mdk {
         state.sent.push(Sent {
             group: group.clone(),
             event: event.clone(),
+            at: Instant::now(),
             what,
             token: token.clone(),
             bytes,
             gone: false,
         });
-        match lost {
-            true => Err(SendFailed::Unknown),
-            false => Ok(event),
+        match how {
+            Goes::Lost => Err(SendFailed::Unknown),
+            Goes::Queued => Err(SendFailed::Pending(event)),
+            _ => Ok(event),
         }
     }
 

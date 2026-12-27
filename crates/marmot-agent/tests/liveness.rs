@@ -20,6 +20,7 @@ use common::Running;
 use common::driver::{Scripted, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND};
+use marmot_agent::marmot::Live;
 use marmot_agent::run::{Core, Store, say_stopped};
 use marmot_agent::stop::LIMIT;
 use marmot_agent::updates::{Failed, Release, Releases};
@@ -478,6 +479,44 @@ async fn a_status_update_is_dropped_if_someone_joins_the_owners_chat() {
         mdk.statuses().is_empty(),
         "status dropped once chat is no longer the owner's two-person chat"
     );
+}
+
+// Contract (D-197): the core rests once an update that waited to be tried again is dropped, as
+// someone joined the chat: nothing is left to try there. Catches a core whose loop still wakes for
+// that try, which is due from then on: it goes round without end, and keeps a processor busy, until
+// something else is queued for the chat. Its turns are counted, as the clock stands still meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_core_rests_after_an_update_that_waited_is_dropped() {
+    let mdk = Mdk::with(&[owner()]);
+    let state = tempfile::tempdir().unwrap();
+    let core = Running::start(&mdk, state.path(), false);
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    let [asked, turns] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+    let (asks, turn) = (asked.clone(), turns.clone());
+    mdk.goes(move |call| match call {
+        // MDK says once more who is in the chat, as the update is queued, and then cannot.
+        Call::TwoPeople(_) if asks.fetch_add(1, SeqCst) > 0 => Goes::NotNow,
+        Call::Next => {
+            turn.fetch_add(1, SeqCst);
+            Goes::Well
+        }
+        _ => Goes::Well,
+    });
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    assert_eq!(asked.load(SeqCst), 2, "the update waits for its next try");
+    // Before that, the owner writes with someone else in the chat.
+    mdk.joins(&chat(), &[owner(), someone()]);
+    mdk.announce(Live::Message(mdk.owner_writes(&chat(), "hello", 1000)));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    turns.store(0, SeqCst);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(turns.load(SeqCst) < 10, "the core's loop goes round");
+    core.stop().await;
+    assert!(mdk.statuses().is_empty());
 }
 
 // ------------------------------------------------------------------ the update check (D-210)

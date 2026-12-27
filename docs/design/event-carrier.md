@@ -185,6 +185,12 @@ it.
 Without it, order is undefined. `created_at` counts whole seconds, and an agent often produces several items in
 one second. MDK would then fall back to ordering by event id, which is effectively random.
 
+Between two sessions the number says nothing, since each counts from 1. So does the session item that the core sends a
+chat before any session ([D-175](../decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)).
+So the core sends the first event of a session item at least a second after that of the one before it in the chat, and
+the newest is the current session's. The core does not keep that time over a restart: an agent that stops and starts
+again within the same second can still send two in it.
+
 ## The size limit is 64 KB
 
 Tool output is the part that can be large. These are sizes from four days of one developer's real use of Claude
