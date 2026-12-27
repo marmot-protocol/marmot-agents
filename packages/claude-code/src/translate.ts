@@ -529,22 +529,18 @@ export class Translator {
         (method === "supportedCommands" || method === "supportedModels") &&
         "response" in m
       ) {
-        // The client asked, which it can do before any prompt is sent.
+        // The client asked, which it can do before any prompt is sent. `initializationResult()` is not
+        // among them, because its reply can name the signed-in account.
         const response = m["response"];
-        const r = object(
-          method === "supportedCommands"
-            ? { commands: response }
-            : method === "supportedModels"
-              ? { models: response }
-              : response,
-        );
-        if (Array.isArray(r["commands"])) {
-          this.commands = r["commands"].map((c) =>
-            command(object(c)["name"], object(c)["description"], object(c)["argumentHint"]),
-          );
+        if (Array.isArray(response)) {
+          if (method === "supportedCommands") {
+            this.commands = response.map((c) =>
+              command(object(c)["name"], object(c)["description"], object(c)["argumentHint"]),
+            );
+          } else {
+            this.models = response.map((x) => asText(object(x)["value"])).filter((x) => x !== null);
+          }
         }
-        if (Array.isArray(r["models"])) this.models = r["models"].map((x) => asText(object(x)["value"])).filter((x) => x !== null);
-        if (r["current_permission_mode"]) this.settings["permission_mode"] = r["current_permission_mode"];
         return this.announce(`result of ${word(method)}()`, m);
       }
       return this.skip(out ? `client: ${word(method)}()` : `result of ${word(method)}()`);
