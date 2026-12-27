@@ -341,6 +341,35 @@ fn the_agents_own_message_and_a_repeat_do_nothing() {
     );
 }
 
+// MDK makes an event's id from who sent it, when, and what it says. None of these names the chat, so
+// what somebody sends to two chats in one second has one id in both. Each chat acts on it, once, also
+// when it comes again after MDK has replaced the chat's group (#541).
+#[test]
+fn the_same_event_in_two_chats_acts_once_in_each() {
+    let mut talk = conversation(Saved::default());
+    let deliver = |talk: &mut Conversation, group: &str| {
+        let chat = Where {
+            group: GroupKey::from(group),
+            ..direct()
+        };
+        let mut acts = talk.heard(heard(chat.clone(), "e1", OWNER, "hello"));
+        acts.extend(talk.asked(request(chat, "r1", OWNER, None, Asked::NewSession)));
+        acts
+    };
+    for group in ["g-one", "g-two"] {
+        let acts = deliver(&mut talk, group);
+        assert!(
+            matches!(acts.as_slice(), [Act::Prompt(_), Act::Control(_)]),
+            "{group}: {acts:?}"
+        );
+    }
+    assert!(talk.rebind_group(&GroupKey::from("g-two"), &GroupKey::from("g-new")));
+    for group in ["g-one", "g-new"] {
+        let acts = deliver(&mut talk, group);
+        assert!(acts.is_empty(), "{group}: {acts:?}");
+    }
+}
+
 // ------------------------------------------------------------------------------------ rights
 
 // Someone without the right to prompt is told so, in a notice about their message (D-010).

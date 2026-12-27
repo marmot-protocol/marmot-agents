@@ -6,12 +6,12 @@ mod common;
 
 use common::{Echo, World, eventually};
 use marmot_agent::groups::Listed;
-use marmot_agent::marmot::Fault;
+use marmot_agent::marmot::{Fault, Marmot};
 use marmot_agent::run::Store;
 use marmot_agent::{FullActivity, GroupKey, PubKey};
 use marmot_agent_events::State;
 use marmot_agent_events::body::Body;
-use marmot_app::MarmotAppEvent;
+use marmot_app::{AppError, MarmotAppEvent};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1378,6 +1378,60 @@ async fn an_edit_without_an_edits_token_is_mdks_plain_edit() {
     world.runtime.shutdown().await;
 }
 
+/// Waits until the account of `marmot` is invited to `group`.
+async fn invited(marmot: &Marmot, group: &GroupKey) {
+    eventually(|| {
+        let waiting = marmot.invitations();
+        waiting.iter().any(|(g, _)| g == group).then_some(())
+    })
+    .await;
+}
+
+/// The account of `marmot` accepts its invitation to `group`, asking MDK again while it is busy, as
+/// the core does.
+async fn accept(marmot: &Marmot, group: &GroupKey) {
+    invited(marmot, group).await;
+    for _ in 0..300 {
+        match marmot.decide(group, true).await {
+            Err(AppError::AccountWorkerBusy) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+            }
+            decided => return decided.unwrap(),
+        }
+    }
+    panic!("MDK was busy for 30 seconds");
+}
+
+// The core's loop waits while MDK decides on an invitation. So when MDK is too busy for one, as
+// while the account catches up, the core hears so at once, and goes on with the other chats. It
+// asks again later, and the agent joins once MDK is free (#515).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_mdk_is_busy_for_is_put_off_and_accepted_later() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let group = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    let invite = GroupKey(hex::encode(group.as_slice()));
+    invited(&world.marmot, &invite).await;
+    let faults = &world.marmot.faults;
+    faults.push(Fault::InviteBusy);
+    faults.push(Fault::InviteBusy);
+    let decided = world.marmot.decide(&invite, true).await;
+    assert!(
+        matches!(decided, Err(AppError::AccountWorkerBusy)),
+        "{decided:?}"
+    );
+    assert!(!faults.is_empty(), "MDK is asked once");
+    let core = world.start(Echo::new(Arc::default()));
+    world.joined(&group).await;
+    assert!(faults.is_empty(), "MDK was busy for the core too");
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
 // An invitation from someone who may not add the agent is declined: the agent never joins the
 // group, and the invitation waits no more (D-010).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2186,13 +2240,7 @@ async fn a_joined_group_is_sent_its_rights_and_another_agent_is_not_prompted_by(
         tried_at: None,
     };
     let group = GroupKey(hex.clone());
-    eventually(|| {
-        (theirs.invitations().iter())
-            .any(|(g, _)| *g == group)
-            .then_some(())
-    })
-    .await;
-    theirs.decide(&group, true).await.unwrap();
+    accept(&theirs, &group).await;
     let mut sent = None;
     for _ in 0..3000 {
         match theirs.send(&group, &item, &token).await {
@@ -2242,27 +2290,13 @@ async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown(
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
 
-    let wait_invite = |group: &GroupKey| {
-        let group = group.clone();
-        let marmot = world.marmot.clone();
-        async move {
-            eventually(|| {
-                (marmot.invitations().iter())
-                    .any(|(g, _)| *g == group)
-                    .then_some(())
-            })
-            .await;
-        }
-    };
-
     let direct_id = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
         .await
         .unwrap();
     let direct = GroupKey(hex::encode(direct_id.as_slice()));
-    wait_invite(&direct).await;
-    world.marmot.decide(&direct, true).await.unwrap();
+    accept(&world.marmot, &direct).await;
 
     let named_id = world
         .runtime
@@ -2277,8 +2311,7 @@ async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown(
         .operation
         .expect("named group is created");
     let named = GroupKey(hex::encode(named_id.as_slice()));
-    wait_invite(&named).await;
-    world.marmot.decide(&named, true).await.unwrap();
+    accept(&world.marmot, &named).await;
 
     let pending_id = world
         .runtime
@@ -2293,7 +2326,7 @@ async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown(
         .operation
         .expect("pending group is created");
     let pending = GroupKey(hex::encode(pending_id.as_slice()));
-    wait_invite(&pending).await;
+    invited(&world.marmot, &pending).await;
     assert!(
         world
             .marmot
@@ -2431,26 +2464,14 @@ async fn an_existing_chat_recognizes_a_peer_agent_from_stored_history() {
     let group = GroupKey(hex.clone());
 
     // Both accounts accept the group before the receiving core has ever started (empty state dir).
-    eventually(|| {
-        (world.marmot.invitations().iter())
-            .any(|(g, _)| *g == group)
-            .then_some(())
-    })
-    .await;
-    world.marmot.decide(&group, true).await.unwrap();
+    accept(&world.marmot, &group).await;
 
     let theirs = marmot_agent::marmot::Marmot {
         label: other.clone(),
         agent: PubKey(other.clone()),
         ..world.marmot.clone()
     };
-    eventually(|| {
-        (theirs.invitations().iter())
-            .any(|(g, _)| *g == group)
-            .then_some(())
-    })
-    .await;
-    theirs.decide(&group, true).await.unwrap();
+    accept(&theirs, &group).await;
 
     let header = Header {
         harness: "codex".into(),
