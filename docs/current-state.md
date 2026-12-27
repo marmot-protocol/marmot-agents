@@ -469,11 +469,13 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   Before it puts another core in place, an upgrade stops the agent and copies its account home into its own
   record, under MDK's lock, and puts it back with the old core, leaving the agent stopped and printing how to
   start it; the copy goes when the upgrade ends, and a run with another core puts a killed upgrade that holds
-  one back first. A copy that cannot go back leaves the new core in place. The scripts do the copying in shell. The core
-  has commands made for it, `marmot-agent home copy` and `home restore`, which the scripts use once the latest stable
-  release has them: a copy counts once it is compared with the home and on disk, and the home keeps what it holds until
-  all of the copy is in it. A script counts on a command of the core only once that release has it, or where it can do
-  without ([D-245](decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)).
+  one back first. A copy that cannot go back leaves the new core in place. The core does the copying, with commands made
+  for the install scripts (`marmot-agent home copy` and `home restore`): a copy counts once it is compared with the home
+  and on disk, and the home keeps what it holds until all of the copy is in it. If neither the core offered nor the
+  one installed can make a copy, the install stops with nothing changed. Where no core was installed before, the home
+  goes without a copy instead, unless the agent is being moved over. A script counts on a command of the core only once
+  the latest stable release has it, or where it can do without
+  ([D-245](decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)).
   `marmot-agent init` refuses a home that holds an identity before it opens the store, and the agent's start
   refuses a home while it is being put back ([D-173](decisions.md#d-173-marmot-agent-init-refuses-a-home-with-an-identity-before-it-opens-its-store-and-no-core-starts-on-a-home-being-put-back)).
   An upgrade that started the agent and ended cannot be undone: the old core cannot open the store the new one

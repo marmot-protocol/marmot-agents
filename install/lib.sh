@@ -1076,7 +1076,7 @@ upgrade_end() {
         upgrade_retire
     fi
     MA_UPGRADING=0
-    [ "$DRY_RUN" -eq 1 ] || rm -rf "$MA_DATA/.upgrade.done.$$"
+    [ "$DRY_RUN" -eq 1 ] || remove_copies "$MA_DATA/.upgrade.done.$$"
 }
 
 # A change to a gateway's plugin moved into an upgrade's record as the upgrade ended, by a run stopped
@@ -1091,7 +1091,13 @@ change_restore() {
 # Takes the record of an upgrade out of its place in one step, under a name a later run removes
 # (install_core) should this one be stopped before it has: a record half removed is never read.
 upgrade_retire() {
-    rm -rf "$MA_DATA/.upgrade.done.$$" && mv "$MA_UPGRADE" "$MA_DATA/.upgrade.done.$$"
+    remove_copies "$MA_DATA/.upgrade.done.$$" && mv "$MA_UPGRADE" "$MA_DATA/.upgrade.done.$$"
+}
+
+# Removes a folder that may hold a copy of an account home. If the home has folders that nobody may write to, the
+# copy has them too, and nothing can be removed from them as they are.
+remove_copies() {
+    [ ! -d "$1" ] || { chmod -R u+rwX "$1" && rm -rf "$1"; }
 }
 
 # Puts back each plugin change the upgrade's record lists whose record is still there, the last first, as
@@ -1149,19 +1155,19 @@ upgrade_put_back() {
 $records
 EOF
     # A store that could not go back is left as the new core made it, and so is the rest: the core and
-    # support files, the plugin changes and the image, with the record, for a run once nothing holds the
-    # home. Put back, the older core would be left with a store it cannot open.
+    # support files, the plugin changes and the image, with the record, for a run once it can. Put back, the
+    # older core would be left with a store it cannot open.
     if [ "$ok" -eq 1 ]; then
         if [ -n "$why" ]; then
             printf 'error: %s\n' "$who stopped part way through installing marmot-agent, and an account home it \
 kept a copy of could not be put back (above), so the core and support files are left as they are, \
-and what that run found is in $MA_UPGRADE. Run this again once nothing holds the agent's account home" >&2
+and what that run found is in $MA_UPGRADE. Run this again once that is fixed" >&2
             return 1
         fi
         printf 'error: %s\n' "the install did not finish, and an account home could not be put back as it was before \
 it (above), so the marmot-agent core and support files are left as they are, and those installed \
-before it are in $MA_UPGRADE. Run this again once nothing holds the agent's account home: it finishes the \
-install, or puts them back should it fail" >&2
+before it are in $MA_UPGRADE. Run this again once that is fixed: it finishes the install, or puts them back \
+should it fail" >&2
         return 0
     fi
     plugins=$(upgrade_put_back_changes) || ok=1
@@ -1195,7 +1201,7 @@ install, or puts them back should it fail" >&2
     hints=$(store_hints "$put")
     if [ -n "$why" ]; then
         if [ "$ok" -eq 0 ] && upgrade_retire; then
-            rm -rf "$MA_DATA/.upgrade.done.$$"
+            remove_copies "$MA_DATA/.upgrade.done.$$"
             say "$who stopped part way through installing marmot-agent; this put back the core and support files that run found"
             [ -z "$hints" ] || say "$hints"
             return 0
@@ -1210,7 +1216,7 @@ are in $MA_UPGRADE" >&2
 this account starts with"
     fi
     if [ "$ok" -eq 0 ] && upgrade_retire; then
-        rm -rf "$MA_DATA/.upgrade.done.$$"
+        remove_copies "$MA_DATA/.upgrade.done.$$"
         printf 'error: %s\n' "the install did not finish, so this $did" >&2
         [ -z "$hints" ] || say "$hints" >&2
     else
@@ -1229,17 +1235,17 @@ install, or puts them back should it fail" >&2
 # with a home, keeps a copy of the home before the new core is in place, and puts it back with the core
 # should the upgrade be put back. The agent's services are stopped first, and stay stopped until
 # start_services starts them on the new core, so no core of this agent's runs in between; put back, they
-# stay stopped until the owner starts them, as the installer says how to (services_hint). The copy is
-# taken while this run holds MDK's own lock on the home, so none has it open: the whole home as it was at
-# one moment, MDK's databases with their -wal and -shm files, its keys and records, and the core's own
-# state, but for the folder of the socket, which holds only the socket the core makes again as it starts.
+# stay stopped until the owner starts them, as the installer says how to (services_hint). The core copies
+# the home and puts it back (`marmot-agent home copy` and `home restore`, D-245). It holds MDK's own lock on
+# the home meanwhile, so none has it open: the copy is the whole home as it was at one moment, MDK's
+# databases with their -wal and -shm files, its keys and records, and the core's own state, but for the
+# folder of the socket, which holds only the socket the core makes again as it starts.
 # It is kept in the upgrade's record, in $MA_UPGRADE/stores/NAME: `where` names the home and the agent's
-# services, `core` the checksum of the core it is kept for, and home/ is the copy, made under home.new and
-# renamed once whole. Each file keeps its mode, and every folder made for it is the owner's alone. It goes
-# with the record, as the upgrade ends or is put back, and nothing of it is printed. Only this agent's home
-# is copied: another agent whose core restarts while the new one is in place, before the upgrade ends,
-# moves its store forward uncopied; and with --no-start none is, so a core of this agent's that its service
-# manager starts again meanwhile moves it forward uncopied too (D-159).
+# services, `core` the checksum of the core it is kept for, and home/ is the copy, which has that name only
+# once it is whole. It goes with the record, as the upgrade ends or is put back, and nothing of it is
+# printed. Only this agent's home is copied: another agent whose core restarts while the new one is in
+# place, before the upgrade ends, moves its store forward uncopied; and with --no-start none is, so a core
+# of this agent's that its service manager starts again meanwhile moves it forward uncopied too (D-159).
 #
 # An agent that has no service yet, as before its first install, gets a record too, marked `new`, and a copy
 # only if it has a home, as after a first install that failed. Whatever puts the upgrade back then takes the
@@ -1274,13 +1280,25 @@ service_new() {
 # Whether this run, about to put the new core in place, keeps the agent's store first: an upgrade that
 # starts the agent, for an agent with a home, and a core that is not the one there before, or an agent
 # moved over that no install has started yet (first_start), whatever core was there. A copy a run before
-# this one made is taken over with the upgrade.
+# this one made is taken over with the upgrade. With no core there before, as when a first install is tried
+# again, only the new core could put a copy back. If it has no command for that, the home goes without one:
+# whatever puts this run back takes the new core out again, so no older one comes back that could not open the
+# store (D-245).
 store_wanted() {
-    [ "${MA_UPGRADING:-0}" -eq 1 ] && [ "$NO_SERVICE" -eq 0 ] && [ "$NO_START" -eq 0 ] || return 1
+    local there=$MA_CORE new=$MA_STAGE/.core/marmot-agent
+    [ "$NO_SERVICE" -eq 0 ] && [ "$NO_START" -eq 0 ] || return 1
     [ ! -d "$MA_UPGRADE/stores/$NAME/home" ] || return 0
     [ -d "$MA_HOME" ] || return 1
     ! first_start || return 0
-    ! { [ -f "$MA_UPGRADE/marmot-agent" ] && cmp -s "$MA_UPGRADE/marmot-agent" "$MA_STAGE/.core/marmot-agent"; }
+    [ ! -d "$MA_UPGRADE" ] || there=$MA_UPGRADE/marmot-agent
+    if [ -f "$there" ]; then ! cmp -s "$there" "$new"; else core_has "$new" "home copy"; fi
+}
+
+# Whether the record of an upgrade under way holds a copy of an account home, which goes back if it fails.
+stores_kept() {
+    local home
+    for home in "$MA_UPGRADE"/stores/*/home; do [ ! -d "$home" ] || return 0; done
+    return 1
 }
 
 # Whether the agent was moved over from today's connector and no install has started it since: its home
@@ -1310,10 +1328,9 @@ store_note() {
         die "the record of the agent's account home could not be written in $MA_UPGRADE"
 }
 
-# Before the new core is put in place: the agent's services stopped, and the copy of its home made,
-# once, under MDK's lock.
+# Before the new core is put in place: the agent's services stopped, and the copy of its home made, once.
 store_keep() {
-    local record="$MA_UPGRADE/stores/$NAME" services
+    local record="$MA_UPGRADE/stores/$NAME" services core part
     services=$(agent_services)
     store_note
     # The launchers first: one an older release wrote would start the core on the home while its copy is
@@ -1326,15 +1343,11 @@ was not copied: run this again where systemctl --user works, as in a login sessi
         die "the agent's services did not stop, so its account home was not copied: stop them, then run this again"
     }
     [ ! -d "$record/home" ] || return 0
-    lease_home "$MA_HOME" ||
-        die "the agent's core still has its account home $MA_HOME open after its service was stopped: stop it, then run this again"
-    rm -rf "$record/home.new"
-    if ! { printf '%s\n' "$MA_CORE_SUM" >"$record/core" && copy_home "$MA_HOME" "$record/home.new" &&
-        mv "$record/home.new" "$record/home"; }; then
-        exec 8>&-
+    # What a copy that was killed left takes the room that this one may need. The core leaves it to us (D-245).
+    for part in "$record"/.home.partial-*; do remove_copies "$part"; done
+    { printf '%s\n' "$MA_CORE_SUM" >"$record/core" && core=$(core_with "home copy") &&
+        act "$core" home copy "$MA_HOME" "$record/home"; } ||
         die "copying the agent's account home into $record failed (above)"
-    fi
-    exec 8>&-
     say "kept a copy of the agent's account home, until it is started on the new core"
 }
 
@@ -1479,57 +1492,12 @@ $1
 EOF
 }
 
-# Waits, for up to a minute, for MDK's own lock on an account home, which a core holds for as long as it
-# has the home open, and holds it on descriptor 8 until this run closes that: then no core has the home
-# open, and none can open it meanwhile. Taken as MDK takes it, with flock on the file (fs-private), which
-# is made, private, should it not be there. Fails if a core still holds it.
-lease_home() {
-    local lock="$1/.marmot-runtime.lock"
-    [ ! -L "$lock" ] || return 1
-    if [ ! -e "$lock" ]; then (umask 077 && : >>"$lock") || return 1; fi
-    exec 8>>"$lock" || return 1
-    if program_path flock >/dev/null; then
-        flock -w 60 8 9>&- && return 0
-    elif program_path perl >/dev/null; then
-        perl -MFcntl=:flock -e 'open(my $f, ">&=", 8) or exit 2;
-            for (1 .. 600) { exit 0 if flock($f, LOCK_EX | LOCK_NB); select(undef, undef, undef, 0.1) } exit 1' \
-            9>&- && return 0
-    fi
-    exec 8>&-
-    return 1
-}
-
-# The entries of a folder, each ended by a NUL, as a name may hold a newline, but for MDK's lock and the
-# folder of the socket.
-home_entries() {
-    local entry
-    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-        [ -e "$entry" ] || [ -L "$entry" ] || continue
-        case ${entry##*/} in .marmot-runtime.lock | socket) continue ;; esac
-        printf '%s\0' "$entry"
-    done
-}
-
-# Copies an account home into a folder, the owner's alone, each file with its mode and times, but for
-# MDK's lock and the folder of the socket; the folder is made unless it is there.
-copy_home() {
-    local from=$1 to=$2 entry
-    (
-        umask 077
-        [ -d "$to" ] || mkdir "$to" || exit 1
-        while IFS= read -r -d '' entry; do
-            cp -pR "$entry" "$to/" || exit 1
-        done < <(home_entries "$from")
-        chmod "$(file_mode "$from")" "$to"
-    )
-}
-
-# Puts a copy of an account home back into the home, in place, under MDK's lock: what the home holds is
-# removed, but for that lock, and the copy put in. The home and its lock stay where they are, so a core
-# that waits for the lock finds the home whole. A restore under way is marked in the record, and finished
-# by whatever reads the record next (upgrade_begin, upgrade_put_back), before anything else.
+# Puts a copy of an account home back into the home. While the core does so it is marked in the record, by
+# which the agent's start refuses the home. The mark stays if the home may hold parts of both, which is so if the
+# core ended with 3 or was killed: whatever reads the record next (upgrade_begin, upgrade_put_back) finishes that
+# before anything else. With 1 it failed too, but the home is whole, and the new core, which stays, can open it.
 store_put_back() {
-    local record=$1 home entry ok=0
+    local record=$1 home core
     home=$(sed -n 1p "$record/where") && [ -n "$home" ] || return 1
     # A new agent's service that does not stop holds up nothing, unless a home is to be put back.
     # shellcheck disable=SC2046 # one service a line, without spaces
@@ -1544,25 +1512,18 @@ store_put_back() {
     # shellcheck disable=SC2046 # one service a line, without spaces
     [ ! -f "$record/moved" ] || services_disable $(sed 1d "$record/where")
     [ -d "$record/home" ] || return 0
-    (umask 077 && mkdir -p "$home") || return 1
-    if ! lease_home "$home"; then
-        printf 'error: %s\n' "something still holds the account home $home open, so it could not be put back as it was before the upgrade" >&2
+    core=$(core_with "home restore") || return 1
+    : >"$record/restoring" || return 1
+    if act "$core" home restore "$record/home" "$home"; then
+        rm -f "$record/restoring" && say "put back the account home $home as it was before the upgrade"
+    elif [ $? -eq 1 ]; then
+        rm -f "$record/restoring"
+        printf 'error: %s\n' "the account home $home could not be put back as it was before the upgrade (above)" >&2
+        return 1
+    else
+        printf 'error: %s\n' "the account home $home could not be put back whole (above), and is left incomplete: fix what failed, then run the installer again before you start the agent" >&2
         return 1
     fi
-    if : >"$record/restoring"; then
-        while IFS= read -r -d '' entry; do
-            rm -rf "$entry" || ok=1
-        done < <(home_entries "$home")
-        [ "$ok" -eq 1 ] || copy_home "$record/home" "$home" || ok=1
-        [ "$ok" -eq 1 ] || rm -f "$record/restoring" || ok=1
-        # Left part removed or part copied, and marked, so that the agent's start refuses it.
-        [ "$ok" -eq 0 ] || printf 'error: %s\n' "the account home $home could not be put back whole (above), and is left incomplete: fix what failed, then run the installer again before you start the agent" >&2
-    else
-        ok=1
-    fi
-    exec 8>&-
-    [ "$ok" -eq 1 ] || say "put back the account home $home as it was before the upgrade"
-    return "$ok"
 }
 
 # Finishes each restore of a home a run before this one was killed making, before this run uses the
@@ -1915,6 +1876,25 @@ core_says() {
     esac
 }
 
+# Whether a core has a command, such as "home copy": what it says of how it is used names it. A script counts on a
+# command only once the latest stable release has it, or where it can do without (D-245).
+core_has() {
+    local said
+    said=$("$1" 2>&1 </dev/null 9>&-) || true
+    case $said in *"marmot-agent $2 "*) ;; *) return 1 ;; esac
+}
+
+# The core that has a command: the one this run staged or, should that be an older one without it, the one
+# installed, or the one an upgrade under way keeps.
+core_with() {
+    local core
+    for core in "$MA_STAGE/.core/marmot-agent" "$MA_CORE" "$MA_UPGRADE/marmot-agent"; do
+        if core_has "$core" "$1"; then printf '%s' "$core" && return 0; fi
+    done
+    printf 'error: %s\n' "neither the marmot-agent offered nor the one installed has the command \"$1\"" >&2
+    return 1
+}
+
 # Stops the run, which has changed nothing yet, if the core it staged is older than the one there, or may be, unless
 # --allow-downgrade says to go on (D-226). Every agent on this account runs the one core, and an account's stores
 # only go forward. Older is a core that opens only an older store of any kind, or does not say while the other
@@ -2045,6 +2025,11 @@ install_core() {
     [ "$(sha256_of "$MA_STAGE/.core/marmot-agent")" = "$MA_CORE_SUM" ] ||
         die "$binary changed while it was being installed: run this again"
     refuse_older
+    if store_wanted || stores_kept; then
+        core_with "home copy" >/dev/null || die "nothing was installed: this installer needs that command to keep a \
+copy of the agent's account home. Install a newer marmot-agent (--channel staging has the newest), or install that \
+older one with the install/$HARNESS.sh in its own release"
+    fi
     # An upgrade a run before this one left under way is finished by this one, or put back should this
     # one fail before it is.
     if [ -d "$MA_UPGRADE" ]; then upgrade_begin; fi
@@ -2052,7 +2037,7 @@ install_core() {
     # folder named after a process that is gone.
     for stage in "$MA_DATA"/lib.new.* "$MA_DATA"/.upgrade.done.*; do
         [ -d "$stage" ] || continue
-        kill -0 "${stage##*.}" 2>/dev/null || rm -rf "$stage"
+        kill -0 "${stage##*.}" 2>/dev/null || remove_copies "$stage"
     done
     # shellcheck disable=SC2046 # one part per word
     copy_support "$tree" "$MA_STAGE" $(lib_parts)

@@ -13,7 +13,6 @@ tools/release/package.sh. The OpenClaw installer reads JSON with node, so its te
 the PATH the tests run with, and are skipped without one.
 """
 
-import fcntl
 import hashlib
 import json
 import os
@@ -68,16 +67,66 @@ SYSTEM_PATH = "/usr/bin:/bin"
 MODEL = ["--model-url", "https://models.example/v1", "--model", "some/model"]
 
 
-def fake_core(version="", stores="", says="") -> str:
+# What a core that has the commands does with an account home (D-245), for the scripts: each step is one a run can be
+# stopped at, as at the scripts' own (STOPPED). A name that is taken gets no copy, and what a copy that was stopped left
+# does not stop the next. Unlike the core's own, a restore empties the home first, so one that is stopped leaves a home
+# that no core may start on; the next one finishes it. FAKE_HOME names one that fails, and how it ends: "copy 1" and
+# "restore 1" with the home whole, and "restore 3" part way. With "copy killed" the whole run is killed as it copies.
+FAKE_HOMES = r"""
+step() {
+    [ -n "${STOP_COUNT:-}" ] || return 0
+    read -r n <"$STOP_COUNT"; n=$((n + 1)); echo "$n" >"$STOP_COUNT"
+    [ "$n" != "$STOP_AT" ] || kill -s "$STOP_SIGNAL" 0
+}
+fails() { [ "${FAKE_HOME:-}" != "$1" ] || { echo "failing, as asked" >&2; exit "${1#* }"; }; }
+each() {
+    in=$1; shift
+    find "$in" -mindepth 1 -maxdepth 1 ! -name .marmot-runtime.lock ! -name socket ! -name .marmot-agent-restore -exec "$@"
+}
+case "$1 $2" in
+    "home copy")
+        fails "copy 1"
+        new=$(dirname "$4")/.$(basename "$4").partial-$$
+        [ ! -e "$4" ] && mkdir -m 700 "$new" || exit 1
+        [ "${FAKE_HOME:-}" != "copy killed" ] || kill -s KILL 0
+        step
+        each "$3" cp -pR {} "$new" \;
+        step
+        mv "$new" "$4"
+        step ;;
+    "home restore")
+        # What tells a home in parts, for as long as it is.
+        parts=$4/.marmot-agent-restore
+        [ -e "$parts" ] || fails "restore 1"
+        : >"$parts"
+        step
+        chmod -R u+rwX "$4"
+        each "$4" rm -rf {} +
+        step
+        fails "restore 3"
+        each "$3" cp -pR {} "$4" \;
+        rm "$parts"
+        fails "restore 1"
+        step ;;
+esac
+"""
+
+
+def fake_core(version="", stores="", says="", homes=False) -> str:
     """A stand-in marmot-agent. Asked for its version, it says which it is and the stores it opens (D-226), for
     which it needs a temporary folder. One given a version alone fails at the stores, as on a full disk. One given
-    neither is from before that command: it says how it is used. `says` is what it does instead, in shell."""
+    neither is from before that command: it says how it is used. `says` is what it does instead, in shell. One with
+    `homes` also has the commands that copy an account home and put it back, and names them in how it is used."""
+    usage = "echo 'usage: marmot-agent init|run|groups <settings.toml>' >&2; "
+    if homes:
+        usage += "echo '       marmot-agent home copy <home> <copy>' >&2; "
+        usage += "echo '       marmot-agent home restore <copy> <home>' >&2; "
     stores = f"[ -w \"${{TMPDIR:-/tmp}}\" ] && echo 'stores {stores}'" if stores else "false"
-    says = says or (f"echo 'marmot-agent {version}'; {stores}; exit" if version
-                    else "echo 'usage: marmot-agent init|run|groups <settings.toml>' >&2; exit 2")
+    says = says or (f"echo 'marmot-agent {version}'; {stores}; exit" if version else f"{usage}exit 2")
     return f"""#!/bin/sh
 case $1 in
     version) {says} ;;
+    "") {usage}exit 2 ;;
     key)
         case $2 in
             {NPUB}) echo {NPUB_HEX} ;;
@@ -91,11 +140,11 @@ case $1 in
     init) home=$(sed -n 's/^home = "\\(.*\\)"$/\\1/p' "$2"); mkdir -p "$home"; echo {AGENT_KEY} ;;
     run) echo "with MODEL_BASE_URL=${{MODEL_BASE_URL:-}}" >> "$FAKE_LOG" ;;
 esac
-"""
+{FAKE_HOMES if homes else ""}"""
 
 
-FAKE_CORE = fake_core("0.2.0-rc.12 (commit 11111111, MDK 22222222)", "268 9 7")
-# An older core, which the upgrade tests install first.
+FAKE_CORE = fake_core("0.2.0-rc.12 (commit 11111111, MDK 22222222)", "268 9 7", homes=True)
+# An older core, which the upgrade tests install first. It cannot copy an account home.
 OLDER_CORE = fake_core("0.2.0-rc.11 (commit 33333333, MDK 44444444)", "268 8 7") + "# an older core\n"
 # A service that starts says it is ready as its launcher asks it to (MARMOT_AGENT_READY_FILE, D-178), unless
 # FAKE_NOT_READY names its launcher: "start", the core's, or "connector". A systemctl that succeeds is a core
@@ -2200,6 +2249,21 @@ class Moved(unittest.TestCase):
             with self.subTest(harness=harness):
                 self.assertIn(f'            Self::{self.CONNECTORS[harness]} => "{title}",\n', source)
 
+    def test_a_move_with_a_core_that_cannot_copy_the_old_home_changes_nothing(self):
+        """D-245: an agent moved over, on a machine with no core yet, with one from before `home copy`. Should it fail,
+        today's connector goes on with the old home, which the new core moves forward. So the run stops before it has
+        changed anything, and says what can make the copy."""
+        m = Machine(self)
+        m.write(m.core, OLDER_CORE)
+        self.moved(m, "codex")
+        before = Older.everything(m)
+        refused = m.run("codex", *self.args(m, "codex"), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        (m.data / "install.lock").unlink(missing_ok=True)  # Every run leaves it, empty.
+        self.assertEqual(Older.everything(m), before, refused.stderr)
+        self.assertIn('neither the marmot-agent offered nor the one installed has the command "home copy"\n'
+                      "error: nothing was installed: ", refused.stderr)
+
     def test_each_coding_harness_takes_an_install_moved_over(self):
         for harness in self.SECTIONS:
             with self.subTest(harness=harness):
@@ -2726,10 +2790,43 @@ class Upgrade(unittest.TestCase):
                                       "stopped", failed.stderr)
                     self.assertEqual((agent / "public-key").read_text().strip(), AGENT_KEY)
                     self.assertTrue((agent / "home").is_dir())
-                m.run(self.HARNESS, *self.args(m), env=env)
+                out = m.run(self.HARNESS, *self.args(m), env=env).stdout
+                self.assertIn("kept a copy of the agent's account home", out)
                 self.assertEqual(m.services(), self.SECOND[system])
                 self.assertEqual([c for c in m.calls() if c.startswith("marmot-agent init")],
                                  [f"marmot-agent init {agent}/settings.toml"], "one identity, made once")
+
+    def test_a_first_install_goes_on_with_a_core_that_cannot_copy_a_home(self):
+        """D-245: a machine's first install failed, or was killed with its core in place, and left the agent's home.
+        The next run has a core from before `home copy`: the same one, or an older one than the first's. The home goes
+        without a copy, as no older core comes back that could not open it, and nothing is said of it. The run finishes
+        the install or, should it fail, leaves no core and no service, as the first does: never a copy that no core is
+        left to put back."""
+        for first, killed in ((OLDER_CORE, False), (OLDER_CORE, True), (FAKE_CORE, False), (FAKE_CORE, True)):
+            with self.subTest(newer=first == FAKE_CORE, killed=killed):
+                m = Machine(self)
+                m.write(m.core, first)
+                pause = m.dir / "pause"
+                run = m.start(self.HARNESS, *self.args(m), env={"FAKE_PAUSE": "systemctl --user restart",
+                                                               "FAKE_PAUSE_AT": str(pause)})
+                self.addCleanup(run.kill)
+                m.until(pause.with_name("pause.reached").exists, lambda: run.poll() is not None)
+                os.killpg(run.pid, signal.SIGKILL if killed else signal.SIGTERM)
+                run.wait()
+                self.assertTrue((m.data / "agents/second/home").is_dir(), m.output(run))
+                self.assertEqual(self.snapshot(m)["core"], first if killed else None, m.output(run))
+                m.write(m.core, OLDER_CORE)
+                args = [*self.args(m), *(["--allow-downgrade"] if first == FAKE_CORE else [])]
+                m.save_state("stopped")
+                failed = m.run(self.HARNESS, *args, env={"FAKE_FAIL": "systemctl --user restart"}, check=False)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual((self.snapshot(m), m.services(), self.leftovers(m)), ({"core": None}, [], []),
+                                 failed.stderr)
+                m.restore_state("stopped")
+                done = m.run(self.HARNESS, *args)
+                self.assertEqual((self.snapshot(m)["core"], m.services(), self.leftovers(m)),
+                                 (OLDER_CORE, self.SECOND["Linux"], []))
+                self.assertNotIn("home copy", failed.stderr + done.stderr)
 
     def test_another_harness_puts_back_an_upgrade_it_cannot_finish(self):
         """A run of another harness, which has none of Claude Code's files to put in, finds an upgrade a
@@ -3338,12 +3435,13 @@ if args[:2] == ["--user", "restart"]:
         m.run(self.HARNESS, *self.store_args(m))
         self.assertIn("\nType=notify\n", units[0].read_text())
 
-    def test_a_service_that_does_not_stop_stops_the_upgrade_before_the_copy(self):
+    def test_an_upgrade_that_cannot_copy_the_home_puts_nothing_new_in(self):
         """An upgrade whose agent's services are still running, or waiting to start again, once they were
-        stopped, or that cannot reach systemd to ask, copies nothing and puts nothing new in: the older core
-        and its store stay as they were."""
+        stopped, that cannot reach systemd to ask, or whose copy fails: the older core and its store stay as they
+        were."""
         for env, said in (({"FAKE_ACTIVE": "activating"}, "the agent's services did not stop"),
-                          ({"FAKE_FAIL": "systemctl"}, "systemd could not say whether the agent's services stopped")):
+                          ({"FAKE_FAIL": "systemctl"}, "systemd could not say whether the agent's services stopped"),
+                          ({"FAKE_HOME": "copy 1"}, "failing, as asked\nerror: copying the agent's account home into")):
             with self.subTest(env=env):
                 m = Machine(self)
                 self.older_store(m)
@@ -3355,7 +3453,7 @@ if args[:2] == ["--user", "restart"]:
                 self.assertEqual(self.shared_generations(m), {"core": "older", "install files": "older"})
                 self.assertEqual(self.store_of(m), "older")
                 self.assertFalse((m.data / "upgrade/stores/first/home").exists(), "nothing was copied")
-                # Once the services stop, the next run finishes the upgrade, and the store goes forward.
+                # Once nothing stops it, the next run finishes the upgrade, and the store goes forward.
                 m.run(self.HARNESS, *self.store_args(m))
                 self.assertEqual(self.shared_generations(m), {"core": "new", "install files": "new"})
                 self.assertEqual(self.store_of(m), "new")
@@ -3363,8 +3461,8 @@ if args[:2] == ["--user", "restart"]:
 
     def test_a_successful_upgrade_removes_the_copy(self):
         """While the upgrade is under way, the copy of the store is in the upgrade's record alone, the
-        owner's alone, each file with its mode, and nothing of it is printed; once the upgrade is done it is
-        gone. Installed again with the same core, nothing is copied."""
+        owner's alone, and nothing of it is printed; once the upgrade is done it is gone. Installed again with
+        the same core, nothing is copied."""
         m = Machine(self)
         self.older_store(m)
         home = m.data / self.STORE
@@ -3375,17 +3473,11 @@ if args[:2] == ["--user", "restart"]:
         m.until(lambda: pause.with_name("pause.reached").exists(), lambda: run.poll() is not None)
         self.assertTrue(pause.with_name("pause.reached").exists(), m.output(run))
         record = m.data / "upgrade/stores/first"
-        copy = record / "home"
         self.assertEqual(mode(record), 0o700)
         self.assertEqual(mode(record.parent), 0o700)
         self.assertEqual((record / "where").read_text().splitlines()[0], str(home))
-        expected = {str(p.relative_to(home)): (mode(p), p.read_text() if p.is_file() else None)
-                    for p in home.rglob("*")
-                    if not p.is_relative_to(home / "socket") and p.name != ".marmot-runtime.lock"}
-        found = {str(p.relative_to(copy)): (mode(p), p.read_text() if p.is_file() else None) for p in copy.rglob("*")}
-        self.assertEqual(found, expected, "the whole home but MDK's lock and the socket's folder, each file with its mode")
-        self.assertEqual(mode(copy), mode(home))
-        self.assertEqual(found["accounts/agent/session.sqlite"][1], "older\n", "taken before the new core started")
+        self.assertEqual((record / "home/accounts/agent/session.sqlite").read_text(), "older\n",
+                         "taken before the new core started")
         pause.touch()
         self.assertEqual(run.wait(timeout=120), 0, m.output(run))
         self.assertNotIn("not a real secret", m.output(run))
@@ -3457,35 +3549,56 @@ if args[:2] == ["--user", "restart"]:
         pause.touch()
         self.assertEqual(run.wait(timeout=120), 0, m.output(run))
 
-    def test_a_home_that_cannot_be_copied_back_whole_says_so(self):
-        """#217: a put back whose copy fails part way leaves the home incomplete, and marked: the error says
-        to fix what failed and run the installer again before starting the agent, and that run finishes it."""
+    def test_a_home_that_cannot_be_put_back_whole_says_so(self):
+        """#217: a put back that fails part way leaves the home incomplete, and marked: the error says to fix what
+        failed and run the installer again before starting the agent. It stays so after a run that fails part way too.
+        Once a run has put the home together the agent may start again, even if that run fails after that (D-245)."""
         m = Machine(self)
         self.older_store(m)
         home = m.data / self.STORE
-        cp = shutil.which("cp", path=SYSTEM_PATH)
-        m.write(m.bin / "cp", f'#!/bin/sh\nfor last; do :; done\n[ "$last" != "{home}/" ] || exit 1\nexec {cp} "$@"\n')
-        failed = m.run(self.HARNESS, *self.store_args(m), env={"FAKE_FAIL": "systemctl --user restart"}, check=False)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn(f"the account home {home} could not be put back whole (above), and is left incomplete: fix "
-                      "what failed, then run the installer again before you start the agent", failed.stderr)
-        self.assertTrue((m.data / "upgrade/stores/first/restoring").is_file())
-        (m.bin / "cp").unlink()
+        whole = f"the account home {home} could not be put back as it was before the upgrade (above)"
+        parts = (f"the account home {home} could not be put back whole (above), and is left incomplete: fix what failed, "
+                 "then run the installer again before you start the agent")
+        for how, says, marked in (("restore 3", parts, True), ("restore 3", parts, True), ("restore 1", whole, False)):
+            failed = m.run(self.HARNESS, *self.store_args(m), check=False,
+                           env={"FAKE_FAIL": "systemctl --user restart", "FAKE_HOME": how})
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(says, failed.stderr)
+            self.assertEqual((m.data / "upgrade/stores/first/restoring").is_file(), marked, failed.stderr)
+        self.assertEqual((self.store_of(m), self.shared_generations(m)["core"]), ("older", "new"), failed.stderr)
         m.run(self.HARNESS, *self.store_args(m))
         self.assertEqual(self.store_of(m), "new")
         self.no_copy(m)
 
-    def test_a_name_with_a_newline_is_copied_and_put_back(self):
-        """#217: an entry of the account home whose name holds a newline is copied and put back whole, as
-        any other."""
+    def test_a_folder_in_the_home_that_nobody_may_write_to_stops_no_install(self):
+        """The copy of a home has such a folder as well, and nothing can be removed from it as it is. The copy goes
+        all the same, with an upgrade that fails and with one that does not, or it would stop every later run."""
         m = Machine(self)
         self.older_store(m)
-        odd = m.data / self.STORE / "line\nbreak"
-        odd.write_text("kept\n")
+        shut = m.data / self.STORE / "shut"
+        shut.mkdir()
+        (shut / "file").write_text("kept\n")
+        shut.chmod(0o500)
+        self.addCleanup(shut.chmod, 0o700)
         failed = m.run(self.HARNESS, *self.store_args(m), env={"FAKE_FAIL": "systemctl --user restart"}, check=False)
         self.assertIn("put back the account home", failed.stdout, failed.stderr)
-        self.assertEqual(odd.read_text(), "kept\n")
-        self.assertEqual(self.store_of(m), "older")
+        self.assertEqual(self.store_of(m), "older", failed.stderr)
+        self.no_copy(m)
+        m.run(self.HARNESS, *self.store_args(m))
+        self.assertEqual(self.store_of(m), "new")
+        self.no_copy(m)
+        self.assertEqual(mode(shut), 0o500)
+
+    def test_what_a_killed_copy_left_is_gone_before_the_next(self):
+        """A copy of the home that is killed leaves what it had made, under a name of its own. That may be as large as
+        the home, so a disk with room for one copy would have none for the next, unless that goes first."""
+        m = Machine(self)
+        self.older_store(m)
+        for _ in range(2):
+            m.run(self.HARNESS, *self.store_args(m), env={"FAKE_HOME": "copy killed"}, stop=("KILL", 0), check=False)
+            self.assertEqual(len(list((m.data / "upgrade/stores/first").glob(".home.partial-*"))), 1)
+        m.run(self.HARNESS, *self.store_args(m))
+        self.assertEqual(self.store_of(m), "new")
         self.no_copy(m)
 
     def test_a_kill_while_the_store_goes_back_is_finished_by_the_next_run(self):
@@ -3580,42 +3693,90 @@ if args[:2] == ["--user", "restart"]:
                 self.no_copy(m)
                 self.assertIn("with another marmot-agent core", ran.stdout)
 
-    @unittest.skipUnless(shutil.which("flock", path=SYSTEM_PATH), "holds MDK's lock with flock")
-    def test_a_store_that_cannot_go_back_keeps_the_new_core(self):
-        """An upgrade that fails after the new core opened the store, while something else holds MDK's lock on
-        the agent's home: the store cannot go back, so neither do the core and the support files, which are
-        left new beside the new store, never the older core beside it. The record is kept, and the error says
-        to run the installer again once nothing holds the home; that run, the lock let go, finishes the
-        upgrade. The wait for the lock is cut from a minute to a second."""
+    def test_a_run_that_finishes_an_upgrade_copies_a_home_that_was_not_copied(self):
+        """An upgrade with --no-start copies no home. Killed with the new core in place, it is finished by a run that
+        starts the agent. That run copies the home first, though it installs the core that is there already: the store
+        is still the older core's. So when it fails, the older core and its store are both back."""
         m = Machine(self)
         self.older_store(m)
-        m.write(m.bin / "flock", '#!/bin/sh\nif [ "$1" = -w ] && [ "$2" = 60 ]; then shift 2; set -- -w 1 "$@"; fi\n'
-                f'exec {shutil.which("flock", path=SYSTEM_PATH)} "$@"\n')
         pause = m.dir / "pause"
-        run = m.start(self.HARNESS, *self.store_args(m),
-                      env={"FAKE_PAUSE": "systemctl --user restart", "FAKE_PAUSE_AT": str(pause),
-                           "FAKE_FAIL": "systemctl --user restart"})
-        self.addCleanup(run.kill)
-        m.until(lambda: pause.with_name("pause.reached").exists(), lambda: run.poll() is not None)
-        self.assertTrue(pause.with_name("pause.reached").exists(), m.output(run))
-        held = os.open(m.data / self.STORE / ".marmot-runtime.lock", os.O_WRONLY | os.O_APPEND)
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            pause.touch()
-            self.assertNotEqual(run.wait(timeout=120), 0)
-            out = m.output(run)
-            self.assertIn("failing, as asked", out)
-            self.assertEqual(self.shared_generations(m), {"core": "new", "install files": "new"}, out)
-            self.assertEqual(self.store_of(m), "new", out)
-            self.assertTrue((m.data / "upgrade/stores/first/home").is_dir(), "the record and its copy are kept")
-            self.assertIn("Run this again once nothing holds the agent's account home", out)
-            self.assertNotIn("put back the account home", out)
-        finally:
-            os.close(held)
+        killed = m.start(self.HARNESS, *self.store_args(m), "--no-start",
+                         env={"FAKE_PAUSE": "systemctl --user daemon-reload", "FAKE_PAUSE_AT": str(pause)})
+        self.addCleanup(killed.kill)
+        m.until(pause.with_name("pause.reached").exists, lambda: killed.poll() is not None)
+        os.killpg(killed.pid, signal.SIGKILL)
+        killed.wait()
+        self.assertEqual(self.shared_generations(m)["core"], "new", m.output(killed))
+        failed = m.run(self.HARNESS, *self.store_args(m), env={"FAKE_FAIL": "systemctl --user restart"}, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual((self.shared_generations(m)["core"], self.store_of(m)), ("older", "older"), failed.stderr)
+        self.no_copy(m)
+
+    def test_a_store_that_cannot_go_back_keeps_the_new_core(self):
+        """An upgrade that fails after the new core opened the store, which cannot go back, as on a full disk or
+        while something holds the home open: neither do the core and the support files, which are left new beside
+        the new store, never the older core beside it. The core may start on that store, which nothing changed. The
+        record is kept, and the error says to run the installer again; that run finishes the upgrade."""
+        m = Machine(self)
+        self.older_store(m)
+        failed = m.run(self.HARNESS, *self.store_args(m), check=False,
+                       env={"FAKE_FAIL": "systemctl --user restart", "FAKE_HOME": "restore 1"})
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.shared_generations(m), {"core": "new", "install files": "new"}, failed.stderr)
+        self.assertEqual(self.store_of(m), "new", failed.stderr)
+        record = m.data / "upgrade/stores/first"
+        self.assertEqual(((record / "home").is_dir(), (record / "restoring").exists()), (True, False),
+                         "the record and its copy are kept, and the home is not marked")
+        self.assertIn(f"the account home {m.data / self.STORE} could not be put back as it was before the upgrade "
+                      "(above)", failed.stderr)
+        self.assertIn("Run this again once that is fixed", failed.stderr)
+        self.assertNotIn("put back the account home", failed.stdout)
         m.run(self.HARNESS, *self.store_args(m))
         self.assertEqual(self.shared_generations(m), {"core": "new", "install files": "new"})
         self.assertEqual(self.store_of(m), "new")
         self.no_copy(m)
+
+    def test_the_core_there_copies_the_home_for_an_older_one_that_cannot(self):
+        """D-245: an older core that --allow-downgrade lets in cannot copy the home. The newer one it replaces does,
+        and puts it back, from the upgrade's record by then, when the install fails."""
+        m = Machine(self)
+        self.older_store(m)
+        m.run(self.HARNESS, *self.store_args(m))
+        before = Older.everything(m)[0]
+        m.log.write_text("")
+        args = m.args(self.HARNESS, "--binary", str(m.dir / "older-core"), "--name", "first", "--allow-downgrade")
+        failed = m.run(self.HARNESS, *args, env={"FAKE_FAIL": "systemctl --user enable"}, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual([c.split()[1:3] for c in m.calls() if c.startswith("marmot-agent home")],
+                         [["home", "copy"], ["home", "restore"]], failed.stderr)
+        self.assertEqual(Older.everything(m)[0], before, failed.stderr)
+
+    def test_a_run_whose_cores_cannot_copy_a_home_changes_nothing(self):
+        """D-245: neither the core offered nor the one there can copy the agent's home, nor put back the copy that a
+        run before this one left. The run stops before it changes anything, and says which installer can. A run that
+        has no home to copy, and none to put back, needs neither."""
+        m = Machine(self)
+        self.older_store(m)
+        core, other = m.home / ".local/bin/marmot-agent", m.dir / "other-core"
+        m.write(other, OLDER_CORE + "# another\n")
+        args = m.args(self.HARNESS, "--binary", str(other), "--name", "first")
+        for left in (False, True):
+            with self.subTest(left=left):
+                if left:
+                    # A copy that could not go back, in the record of an upgrade between two such cores.
+                    m.run(self.HARNESS, *self.store_args(m), check=False,
+                          env={"FAKE_FAIL": "systemctl --user restart", "FAKE_HOME": "restore 1"})
+                    m.write(core, OLDER_CORE)
+                before = Older.everything(m)
+                refused = m.run(self.HARNESS, *args, *(["--no-start"] if left else []), check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(Older.everything(m), before, refused.stderr)
+                self.assertIn('neither the marmot-agent offered nor the one installed has the command "home copy"\n'
+                              "error: nothing was installed: ", refused.stderr)
+                self.assertIn(f"with the install/{self.HARNESS}.sh in its own release", refused.stderr)
+            if not left:
+                m.run(self.HARNESS, *args, "--no-start")
+                self.assertEqual(core.read_text(), other.read_text())
 
     def test_the_start_command_on_macos_is_quoted(self):
         """How to start an agent left stopped, on macOS: each plist's path one word, a home with spaces too."""
@@ -3710,7 +3871,7 @@ class Older(unittest.TestCase):
         """--binary again, after an upgrade of codex to a core newer still was killed, with all it had started, as
         by a power cut, with that one in place."""
         newest, pause = m.dir / "newest", m.dir / "pause"
-        m.write(newest, fake_core("0.3.0-rc.1 (commit 55555555, MDK 66666666)", "270 9 8"))
+        m.write(newest, fake_core("0.3.0-rc.1 (commit 55555555, MDK 66666666)", "270 9 8", homes=True))
         run = m.start(harness, *m.args(harness, "--binary", str(newest)),
                       env={"FAKE_PAUSE": "systemctl --user restart", "FAKE_PAUSE_AT": str(pause)})
         self.addCleanup(run.kill)
@@ -4766,12 +4927,13 @@ class PutBack(unittest.TestCase):
             (record / "home/store").write_text("older")
             (tmp / "home/store").write_text("newer")
             (tmp / "units/marmot-agent-new.service").write_text("")
+            Machine.write(tmp / "marmot-agent", FAKE_CORE)
             ran = self.lib(
                 'systemctl() { case "$*" in *" show "*) echo "$STATE" ;; esac; }\n'
                 'for STATE in deactivating deactivating inactive; do\n'
                 '    store_put_back "$RECORD" >/dev/null; echo "$? $(cat "$HOME_DIR/store") $(ls "$MA_SYSTEMD_DIR")"\n'
-                'done', OS="Linux", RECORD=str(record), HOME_DIR=str(tmp / "home"),
-                MA_SYSTEMD_DIR=str(tmp / "units"))
+                'done', OS="Linux", RECORD=str(record), HOME_DIR=str(tmp / "home"), MA_CORE=str(tmp / "marmot-agent"),
+                FAKE_LOG=str(tmp / "calls.log"), MA_SYSTEMD_DIR=str(tmp / "units"))
             self.assertEqual(ran.stdout.splitlines(), ["1 newer marmot-agent-new.service"] * 2 + ["0 older "], ran.stderr)
 
     def test_a_change_names_this_gateway_only_when_its_path_is_the_same(self):

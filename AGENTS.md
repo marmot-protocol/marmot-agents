@@ -80,7 +80,7 @@ the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over w
 | Work on the Hermes plugin's translation | `python/marmot_hermes/translate.py`, after `fixtures/recordings/hermes` and its `expected/` events |
 | Work on the Hermes plugin's transport | `python/marmot_hermes/connector.py` and `adapter.py`, after `docs/design/drivers.md` and `docs/reference/hermes-messages.md` |
 | Work on the core | `crates/marmot-agent`, after `docs/plan.md` and `docs/design/architecture.md` |
-| Work on the install scripts | `install/lib.sh`, then the harness's script beside it, after `README.md` ("Installing an agent") |
+| Work on the install scripts | `install/lib.sh`, then the harness's script beside it, after `README.md` ("Installing an agent"); what they leave to the core is `crates/marmot-agent/src/home.rs` ([D-245](docs/decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)) |
 | Work on the release | `.github/workflows/release.yml`, `tools/release/package.sh`, `package_connector.sh`, `plan_release.py`, `resolve_release.py`, `full_gate.py`, and `write_manifest.py`; the daily MDK pin bump is `.github/workflows/mdk-rc-bump.yml` and `tools/release/bump_mdk.py` ([D-202](docs/decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch), [D-239](docs/decisions.md#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate)) |
 | Work on moving an install over | `crates/marmot-agent/src/import`, after `docs/move.md` and `docs/reference/current-connectors.md` |
 | Change the compiler, the workspace settings or CI | `rust-toolchain.toml`, `Cargo.toml`, `.cargo/config.toml`, `.github/workflows/ci.yml`, `nightly.yml` and `.github/actions/rust` |

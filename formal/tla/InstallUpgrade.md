@@ -94,9 +94,11 @@ call `image_commit` and `change_begin` alike).
   It is one more thing that goes with the record, as Pi's image tag does; `install/test_install.py` stops such an
   upgrade at every step and checks the settled outcome: once nothing is left under way, after the stopped run or
   the runs that follow a kill, the store is the core's (`Upgrade`, `test_every_step_keeps_the_store_with_its_core`).
-  It does not check the live home at each step: a kill as the store goes back leaves it part put back until the
-  next run finishes that (`test_a_kill_while_the_store_goes_back_is_finished_by_the_next_run`), and the agent's
-  start refuses it meanwhile. Not modelled as of 2026-11-26.
+  It does not check the live home at each step. The core puts the store back (`marmot-agent home restore`,
+  [D-245](../../docs/decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)):
+  a kill before it has all of the copy in the home leaves the home as it was, and one after that may leave it part
+  put back until the next run finishes that (`test_a_kill_while_the_store_goes_back_is_finished_by_the_next_run`).
+  The agent's start refuses it meanwhile, either way. Not modelled as of 2026-12-27.
 - **Versions.** Every install installs the same new release; three releases would not change which steps run.
 
 ## Trusted assumptions
