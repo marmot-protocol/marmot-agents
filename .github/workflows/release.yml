@@ -16,6 +16,9 @@ name: Release
 # tested, and a track with nothing new since its last release candidate cuts nothing (D-202). Stable tags (`v*`, `claude-code-v*`, `openclaw-v*`, `hermes-v*` excluding `*-rc.*`) are
 # protected by the `Release tags` ruleset and must be pushed as signed tags.
 #
+# A stable tag, of any track, is built only when a full gate passed on exactly the commit it names
+# (D-239). A push to a release branch starts one there; tools/release/full_gate.py looks for it.
+#
 # Rules for this file, as for ci.yml: every action is pinned to a commit, the only secret is the
 # job's own token, no job sets RUSTFLAGS, and only the final `publish` job (which checks out and
 # runs no repository code) holds `contents: write`.
@@ -55,7 +58,7 @@ on:
         type: boolean
         default: true
       existing_tag:
-        description: Optional already-pushed signed release tag to build and publish (requires dry_run=false)
+        description: Optional already-pushed signed release tag on canary, or stable one on a release branch, to build and publish (requires dry_run=false)
         type: string
         default: ""
       commit:
@@ -79,6 +82,10 @@ jobs:
     name: Plan and verify release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      # To list the runs on a stable tag's commit. Read only.
+      actions: read
     outputs:
       track: ${{ steps.resolve.outputs.track }}
       version: ${{ steps.resolve.outputs.version }}
@@ -136,8 +143,12 @@ jobs:
             fi
             tag_sha="$(git rev-parse "refs/tags/${INPUT_EXISTING_TAG}^{commit}")"
             if ! git merge-base --is-ancestor "${tag_sha}" "${canary_sha}"; then
-              echo "::error::existing_tag ${INPUT_EXISTING_TAG} (${tag_sha}) is not an ancestor of canary (${canary_sha})."
-              exit 1
+              # A stable tag may be on a release branch instead. A version with a `-` is a candidate's (D-202).
+              release_branches="$(git for-each-ref --contains "${tag_sha}" 'refs/remotes/origin/release/*')"
+              if [ -z "${release_branches}" ] || [[ "${INPUT_EXISTING_TAG#*v}" == *-* ]]; then
+                echo "::error::existing_tag ${INPUT_EXISTING_TAG} (${tag_sha}) is neither on canary (${canary_sha}) nor a stable tag on a release branch."
+                exit 1
+              fi
             fi
             git checkout --detach "${tag_sha}"
             python3 tools/release/resolve_release.py \
@@ -175,6 +186,19 @@ jobs:
             args+=(--dry-run)
           fi
           python3 "${args[@]}"
+
+      - name: A full gate passed on the stable tag's commit
+        # A release candidate needs none of its own: it is cut from canary (D-202).
+        if: steps.resolve.outputs.should_build == 'true' && steps.resolve.outputs.prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # The step above leaves an `existing_tag` checked out, which can be older than this script.
+          git checkout --quiet --detach "${GITHUB_SHA}"
+          python3 tools/release/full_gate.py --repo "${GITHUB_REPOSITORY}" --commit "${COMMIT}" --ref "${TAG}"
 
       - name: Upload release notes
         if: steps.resolve.outputs.should_build == 'true'

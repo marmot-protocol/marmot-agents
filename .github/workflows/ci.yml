@@ -1,16 +1,19 @@
 name: CI
 
-# Four lanes across three tiers (D-169, replacing D-130). The same commands are in AGENTS.md under
+# Five lanes across three tiers (D-169, replacing D-130). The same commands are in AGENTS.md under
 # "Verification"; keep the two in step.
 #
-# - Fast Team PR gate (same-repo branch by a write/maintain/admin collaborator without `ci:full`,
-#   ~45-60s, zero Rust compile): verified PR commit signatures, `tree-state` check (fails closed
-#   when `red` unless labeled `tree-fix` or `revert`), hard-enforced D-162 commit trailers,
+# - Fast Team PR gate (same-repo PR into `master` by a write/maintain/admin collaborator without
+#   `ci:full`, ~45-60s, zero Rust compile): verified PR commit signatures, `tree-state` check (fails
+#   closed when `red` unless labeled `tree-fix` or `revert`), hard-enforced D-162 commit trailers,
 #   `cargo fmt --all --check`, ShellCheck, Recordings, TypeScript, Python, and Documents.
-# - External / fork PR gate (or a Team PR labeled `ci:full`): full Rust Clippy, workspace tests
-#   with conformance + property + fuzz-seed checks, Simulator, socket conformance, Install scripts,
-#   and TLA+ models (trailers remain advisory on external PRs; GitHub already ensures only
+# - External / fork PR into `master` (or a Team PR labeled `ci:full`): full Rust Clippy, workspace
+#   tests with conformance + property + fuzz-seed checks, Simulator, socket conformance, Install
+#   scripts, and TLA+ models (trailers remain advisory on external PRs; GitHub already ensures only
 #   collaborators with write access can merge external PRs).
+# - Release branches (D-239): a PR whose target is not `master`, and a push to a `release/*` branch,
+#   run the full gate, because canary tests only `master`. Before release.yml builds a stable tag, it
+#   looks for a full gate that passed on exactly the tag's commit.
 # - Hourly canary (`canary.yml`, D-163, #222) calls this workflow via `workflow_call` with
 #   `tier: full` and `save_caches: true` whenever `master` moves past `canary`: it runs the full
 #   gate (simulator at 200 runs, Docker move-over tests, Kani proofs, and all TLA+ models),
@@ -32,6 +35,10 @@ name: CI
 # would replace the ban on unsafe code in .cargo/config.toml.
 on:
   pull_request:
+  push:
+    # The commit that a merge leaves on a release branch: no pull request's run tested exactly that one.
+    branches:
+      - "release/*"
   workflow_call:
     inputs:
       tier:
@@ -61,8 +68,9 @@ permissions:
 
 concurrency:
   # Inside workflow_call, github.event_name is the caller's event (schedule or workflow_dispatch),
-  # so key on inputs.job_prefix rather than github.event_name.
-  group: ci-${{ inputs.job_prefix != '' && format('call-{0}', github.run_id) || github.ref }}
+  # so key on inputs.job_prefix rather than github.event_name. A push is keyed on its commit: of the
+  # runs that wait in one group GitHub keeps only the newest, and a stable tag needs its commit's own.
+  group: ci-${{ inputs.job_prefix != '' && format('call-{0}', github.run_id) || github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -202,6 +210,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           TIER: ${{ inputs.tier }}
+          TARGET: ${{ github.base_ref }}
           IS_TEAM_PR: ${{ steps.trust.outputs.is_team_pr }}
           HAS_CI_FULL: ${{ steps.trust.outputs.has_ci_full }}
         run: |
@@ -212,7 +221,8 @@ jobs:
           if [ -n "${TIER}" ]; then
             [ "${TIER}" = full ] && full=true
           elif [ "${EVENT}" = pull_request ]; then
-            if [ "${HAS_CI_FULL}" = true ]; then
+            # Canary tests what lands on `master`, and nothing on another branch.
+            if [ "${HAS_CI_FULL}" = true ] || [ "${TARGET}" != master ]; then
               full=true
             elif [ "${IS_TEAM_PR}" = true ]; then
               fast=true
@@ -969,8 +979,8 @@ jobs:
           retention-days: 14
 
       - name: Every job the tier expects ran and passed
-        # `[fast]`: fast Team PR gate only. `[slow]`: non-fast runs (external PR, ci:full, dispatch,
-        # canary). `[full]`: full gate only. `[models]`: when TLA+ models run.
+        # `[fast]`: fast Team PR gate only. `[slow]`: non-fast runs (external PR, ci:full, release
+        # branch, dispatch, canary). `[full]`: full gate only. `[models]`: when TLA+ models run.
         env:
           GH_TOKEN: ${{ github.token }}
           FAST: ${{ needs.changes.outputs.fast }}
