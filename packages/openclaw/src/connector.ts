@@ -26,7 +26,7 @@ import { isAbsolute, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { AgentEvent, CoreEvent } from "./event.ts";
-import { object, text, type Json } from "./fields.ts";
+import { list, object, text, type Json } from "./fields.ts";
 import { OWNER, refused } from "./scope.ts";
 import { chatOf, endsSession, Translator, type Line } from "./translate.ts";
 import { Refusal, type Capabilities } from "./socket.ts";
@@ -280,12 +280,29 @@ interface Asking {
 const NO_TAP = "Nobody can tap an answer to a question here. If you need one, ask for it in plain words in your reply.";
 const ONE_CHOICE = "This chat takes one question at a time, and one choice as the answer. Ask one such question, or ask in plain words in your reply.";
 
+/**
+ * The reactions that came with a prompt as OpenClaw takes what a channel knows beside a message, or nothing when there
+ * are none (D-237). It is no part of the message's text, so OpenClaw reads no command in it, and it shows the agent as
+ * JSON who reacted to what.
+ */
+function reactionContext(reactions: unknown): Json | null {
+  const payload = list(reactions).map(object).map((r) => ({
+    sender: text(object(r["by"])["name"]),
+    emoji: text(r["emoji"]),
+    message: text(r["text"]),
+  }));
+  if (payload.length === 0) return null;
+  return { label: "Emoji reactions to your earlier messages", source: "marmot", type: "reactions", payload };
+}
+
 /** One message on its way to OpenClaw. */
 interface Inbound {
   messageId: string;
   text: string;
   sender: { id: string; name: string };
   replyTo: Json | null;
+  /** The reactions that came with it, as the agent reads them beside its text (D-237). */
+  reactions: Json | null;
   attachments?: InboundAttachment[];
   /** A person's message, which a turn responds to; not a control typed by the plugin. */
   prompt: boolean;
@@ -526,6 +543,7 @@ export class Connector {
       text: said,
       sender: { id, name: text(sender["name"]) },
       replyTo: params["reply_to"] === undefined || params["reply_to"] === null ? null : object(params["reply_to"]),
+      reactions: reactionContext(params["reactions"]),
       attachments,
       prompt: true,
       vouch: approves ? id : null,
@@ -671,18 +689,17 @@ export class Connector {
         commands: { authorized: object(ingress["commandAccess"])["authorized"] === true },
         mentions: { canDetectMention: true, wasMentioned: true, requireMention: false },
       },
-      ...(m.replyTo !== null
-        ? {
-            supplemental: {
-              quote: {
-                id: text(m.replyTo["message"]),
-                body: text(m.replyTo["text"]),
-                sender: text(object(m.replyTo["author"])["name"]),
-                isQuote: true,
-              },
-            },
-          }
-        : {}),
+      supplemental: {
+        ...(m.replyTo !== null && {
+          quote: {
+            id: text(m.replyTo["message"]),
+            body: text(m.replyTo["text"]),
+            sender: text(object(m.replyTo["author"])["name"]),
+            isQuote: true,
+          },
+        }),
+        ...(m.reactions !== null && { channelStructuredContext: [m.reactions] }),
+      },
     };
     const ctx = await this.call(chat, "inbound.buildContext", contextParams, () => port.context(contextParams, ingress));
 
@@ -1041,6 +1058,7 @@ export class Connector {
         text: command,
         sender,
         replyTo: null,
+        reactions: null,
         prompt: false,
         vouch: null,
         after,

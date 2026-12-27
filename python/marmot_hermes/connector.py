@@ -30,7 +30,7 @@ import tempfile
 from pathlib import Path
 
 from .core import Refusal
-from .translate import CONFIRM_CHOICES, CONFIRM_LOOK, OPEN, VERSION, Translator, names_session, obj, text_of
+from .translate import CONFIRM_CHOICES, CONFIRM_LOOK, OPEN, VERSION, Translator, list_of, names_session, obj, text_of
 
 log = logging.getLogger("marmot_hermes")
 
@@ -58,6 +58,20 @@ EXPIRY_SECONDS = 301.0
 # The session stays paused until someone sends `/discard`, which drops the lost turn without running it
 # again, or `/reset` (read in Hermes's source, `gateway/session_ingress.py`).
 LOST_TURN = "⏸️ This conversation is paused: a previous turn did not finish when Hermes restarted"
+
+
+def reaction_lines(reactions) -> str:
+    """The reactions that came with a prompt, a line for each, or nothing when there are none (D-237).
+    Everything in a line is on that line, so no name, emoji or text can pass for another."""
+    def one_line(value) -> str:
+        return " ".join(text_of(value).split())
+
+    def line(r: dict) -> str:
+        about = one_line(r.get("text"))  # none for one that is files alone
+        said = f"{one_line(obj(r.get('by')).get('name'))} reacted {one_line(r.get('emoji'))} to your message"
+        return f"[{said}: {about}]" if about else f"[{said}]"
+
+    return "\n".join(line(obj(r)) for r in list_of(reactions))
 
 
 def unsettle(waiting: dict[str, list[str]], key: str, request: str) -> None:
@@ -423,7 +437,8 @@ class Connector:
         raise Refusal("not_supported")
 
     async def type(self, chat: dict, sender: dict, text: str, message_id: str | None = None,
-                   reply_to: dict | None = None, attachments: list[dict] | None = None) -> str:
+                   reply_to: dict | None = None, attachments: list[dict] | None = None,
+                   context: str = "") -> str:
         """Hands Hermes a message, as typed by `sender` in `chat`, and records it first."""
         if message_id is None:
             self.typed_n += 1
@@ -436,7 +451,7 @@ class Connector:
         if reply_to:
             line["reply_to"] = reply_to.get("message")
         self.record({"dir": "out", "via": "inbound", "msg": line}, chat_id)
-        await self.hermes.inject(chat, sender, message_id, text, reply_to, attachments=attachments)
+        await self.hermes.inject(chat, sender, message_id, text, reply_to, attachments=attachments, context=context)
         return message_id
 
     async def prompt(self, params: dict) -> None:
@@ -457,7 +472,7 @@ class Connector:
         self.prompted.add(message)
         reply = params.get("reply_to")
         await self.type(chat, sender, text_of(params.get("text")), message, obj(reply) if reply else None,
-                        attachments=attachments)
+                        attachments=attachments, context=reaction_lines(params.get("reactions")))
 
     def is_owner(self, chat: str, person: str | None) -> bool:
         """Whether `chat` is now the owner's own two-person chat with the agent, as the core last said, and `person`

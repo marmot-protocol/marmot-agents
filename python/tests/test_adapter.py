@@ -71,6 +71,7 @@ def stand_in_for_gateway():
         message_id: str | None = None
         timestamp: object = None
         user_id: str | None = None  # the sender, where it is not the source's
+        channel_context: str | None = None  # what Hermes puts before the text for the model
 
         def absorb_turn_input(self, other):
             # Hermes's own: the turn takes in another message too, and from somebody else it loses its sender.
@@ -1369,6 +1370,26 @@ class InboundAttachments(unittest.IsolatedAsyncioTestCase):
                     attachments=[{"path": str(Path(folder) / "gone.png"), "name": "gone.png", "media_type": "image/png"}],
                 )
             self.assertEqual(ctx.exception.reason, "failed")
+
+
+class Context(unittest.IsolatedAsyncioTestCase):
+    """What goes to the model before a message is Hermes's own field for it, not the message's text (D-237)."""
+
+    async def test_inject_passes_context_apart_from_the_text(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict("os.environ", {"HERMES_HOME": folder}):
+            adapter = MarmotAdapter({})
+        adapter.build_source = lambda **kw: Source(chat_id=kw["chat_id"], user_id=kw["user_id"], chat_type=kw["chat_type"])
+        seen: list[MessageEvent] = []
+
+        async def handle(event):
+            seen.append(event)
+
+        adapter.handle_message = handle
+        chat, sender = {"id": "c-1", "group": False}, {"id": "u-1", "name": "Alice"}
+        await adapter.inject(chat, sender, "m-1", "yes", None, context="[Alice reacted 👍 to your message: Done.]")
+        await adapter.inject(chat, sender, "m-2", "and then?", None)
+        self.assertEqual([(e.text, e.channel_context) for e in seen],
+                         [("yes", "[Alice reacted 👍 to your message: Done.]"), ("and then?", None)])
 
 
 if __name__ == "__main__":

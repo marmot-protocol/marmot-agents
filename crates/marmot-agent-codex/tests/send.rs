@@ -56,6 +56,7 @@ fn prompt(text: &str, group: bool) -> Prompt {
         },
         sender: alice(),
         reply_to: None,
+        reactions: Vec::new(),
         attachments: Vec::new(),
         session: None,
         owners_chat: false,

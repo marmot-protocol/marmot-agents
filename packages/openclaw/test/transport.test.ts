@@ -2460,3 +2460,31 @@ test("streaming and final delivery do not produce duplicate messages", async () 
     [["First part", {}], ["Closing part", { phase: "final" }]],
   );
 });
+
+test("reactions reach the agent beside the message, whose text stays as typed", async () => {
+  const { openclaw, connector } = setUp();
+  const reactions = [{ emoji: "👍", by: alice, text: "All tests pass." }];
+  const reply_to = { message: "m-0", text: "Shall I go on?", author: alice };
+  await connector.serve("prompt", { ...prompt("m-1", "yes"), reactions, reply_to });
+  await connector.serve("prompt", prompt("m-2", "and then?"));
+  assert.deepEqual(
+    openclaw.contexts.map((c) => [c["message"], c["supplemental"]]),
+    [
+      [
+        { rawBody: "yes", bodyForAgent: "yes" },
+        {
+          quote: { id: "m-0", body: "Shall I go on?", sender: "Alice", isQuote: true },
+          channelStructuredContext: [
+            {
+              label: "Emoji reactions to your earlier messages",
+              source: "marmot",
+              type: "reactions",
+              payload: [{ sender: "Alice", emoji: "👍", message: "All tests pass." }],
+            },
+          ],
+        },
+      ],
+      [{ rawBody: "and then?", bodyForAgent: "and then?" }, {}],
+    ],
+  );
+});

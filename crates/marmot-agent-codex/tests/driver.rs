@@ -114,6 +114,7 @@ fn prompt(message: &str, text: &str) -> Prompt {
         },
         sender: alice(),
         reply_to: None,
+        reactions: Vec::new(),
         attachments: Vec::new(),
         session: None,
         owners_chat: false,

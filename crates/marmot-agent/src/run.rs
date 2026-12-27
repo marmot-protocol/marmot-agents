@@ -42,7 +42,7 @@ use crate::chat_folder::FolderRule;
 use crate::chats::{Held, Marks, Progress};
 use crate::config::Config;
 use crate::conversation::{
-    Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
+    Act, AgentInfo, Conversation, HEARTBEAT_SECS, HeldReaction, IncomingFile, Saved, Sending,
 };
 use crate::files::{Folders, Inbox, MAX_INBOUND_FILE, MAX_INBOUND_MESSAGE, StageError};
 use crate::keys::{EventKey, GroupKey, PubKey};
@@ -2136,6 +2136,10 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.agent_seen(&group, &member);
                 Vec::new()
             }
+            Ok(Some(Incoming::Reacted(author, reaction))) => {
+                self.conversation.reacted(&group, &author, reaction);
+                Vec::new()
+            }
             Ok(None) => Vec::new(),
             Err(NotNow) => {
                 self.read_later(&group);
@@ -2195,6 +2199,11 @@ impl<D: Driver, M: Side> Core<D, M> {
             if held.fetching || !(nothing || self.driver.ready(Next::Prompt(&prompt))) {
                 return Ok(None);
             }
+            let reactions = if nothing {
+                Vec::new()
+            } else {
+                self.bring_reactions(group, &mut prompt)
+            };
             let marks = self.conversation.marks_mut(group);
             let before = marks.read;
             marks.read = before.max(Some(held.order));
@@ -2207,6 +2216,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.gone = true;
                 if before < Some(held.order) {
                     self.conversation.marks_mut(group).read = before;
+                    self.conversation.hold_reactions(group, reactions);
                     self.save()?;
                     return Ok(None);
                 }
@@ -2225,6 +2235,22 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.conversation.progress_mut(group).held.remove(0);
             handed += 1;
             self.carry_out(acts).await?;
+        }
+    }
+
+    /// Puts into `prompt`, which goes to the driver now, what was reacted to the agent's words in
+    /// `group` since the last one, as the chat shows it now. What was held of it comes back: it is
+    /// held no longer, and shares the prompt's fate (D-237). A slash command goes as typed (D-031),
+    /// and a prompt goes without when MDK cannot be read for a moment: then all of it waits for the
+    /// next.
+    fn bring_reactions(&mut self, group: &GroupKey, prompt: &mut Prompt) -> Vec<HeldReaction> {
+        let held = self.conversation.reactions(group);
+        if held.is_empty() || prompt.text.starts_with('/') {
+            return Vec::new();
+        }
+        match self.marmot.reactions(group, held) {
+            Ok(shown) => (self.conversation).pass_on_reactions(group, shown, prompt),
+            Err(NotNow) => Vec::new(),
         }
     }
 

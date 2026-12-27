@@ -87,6 +87,10 @@ pub struct PromptParams {
     /// The message it replies to, when it is a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<Quoted>,
+    /// What people reacted to the agent's messages since its last prompt in the chat, oldest
+    /// first (D-237). Sent only when there are any, and never with a slash command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
     /// The session to resume, only when the core resumes one (D-065).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -155,6 +159,19 @@ pub struct Quoted {
     pub text: String,
     /// Who wrote it.
     pub author: Person,
+}
+
+/// An emoji reaction to one of the agent's own messages (D-237).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct Reaction {
+    /// The emoji: whatever the person's app sent as one, cut at 32 characters.
+    pub emoji: String,
+    /// Who reacted.
+    pub by: Person,
+    /// The message's text as the chat shows it now, cut at 200 characters; empty when it has none.
+    pub text: String,
 }
 
 /// A person's answer to an approval or a question. It goes to the harness's own answer call
@@ -753,6 +770,7 @@ impl From<&driver::Prompt> for PromptParams {
             chat,
             sender,
             reply_to,
+            reactions,
             attachments,
             session,
             owners_chat,
@@ -787,6 +805,13 @@ impl From<&driver::Prompt> for PromptParams {
                     author: author.into(),
                 },
             ),
+            reactions: (reactions.iter())
+                .map(|driver::Reaction { emoji, by, text }| Reaction {
+                    emoji: emoji.clone(),
+                    by: by.into(),
+                    text: text.clone(),
+                })
+                .collect(),
             session: session.as_ref().map(|s| s.as_str().to_string()),
             owners_chat: *owners_chat,
             from_owner: *owners_chat,

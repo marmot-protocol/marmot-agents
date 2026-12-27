@@ -19,7 +19,7 @@ import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { renameSession } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent, CoreEvent } from "./event.ts";
-import { object, text, type Json } from "./fields.ts";
+import { list, object, text, type Json } from "./fields.ts";
 import { fileServer, SEND_FILE_TOOL, type FileServer } from "./files.ts";
 import { fitEvent } from "./fit.ts";
 import { CoreConnection, MAX_MESSAGE, notificationSize, Refusal, type Capabilities, type Hello } from "./socket.ts";
@@ -219,13 +219,28 @@ function push(map: Map<string, string[]>, key: string, value: string): void {
 }
 
 /**
+ * The reactions that came with a prompt, a line for each and an empty line after them, or nothing when there are none
+ * (D-237). Everything in a line is on that line, so no name, emoji or text can pass for another.
+ */
+function reactionLines(reactions: unknown): string {
+  const oneLine = (value: unknown): string => text(value).trim().split(/\s+/).join(" ");
+  const lines = list(reactions).map(object).map((r) => {
+    // One that is files alone has no text.
+    const about = oneLine(r["text"]);
+    return `[${oneLine(object(r["by"])["name"])} reacted ${oneLine(r["emoji"])} to your message${about && `: ${about}`}]\n`;
+  });
+  return lines.length > 0 ? `${lines.join("")}\n` : "";
+}
+
+/**
  * What Claude Code reads for a chat message, as for Codex (D-062): in a group the sender's name comes
- * first, a reply first quotes the message it answers, and a slash command goes exactly as typed (D-031).
+ * first, a reply first quotes the message it answers, reactions to the agent's messages come before both
+ * (D-237), and a slash command goes exactly as typed (D-031).
  */
 export function promptText(params: Json): string {
   const said = text(params["text"]);
   if (said.startsWith("/")) return said;
-  let out = "";
+  let out = reactionLines(params["reactions"]);
   const reply = params["reply_to"];
   if (reply !== undefined && reply !== null) {
     const r = object(reply);

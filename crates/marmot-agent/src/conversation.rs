@@ -11,6 +11,8 @@
 //! - who the agent answers: everyone in a direct chat, and in a group a message that mentions
 //!   it or replies to it, or, where the owner set the group to every message, any message from
 //!   someone who may prompt there (D-075, D-204);
+//! - a reaction to the agent's words from someone who may prompt starts nothing, and goes to the
+//!   harness with the chat's next prompt (D-237);
 //! - who may do what: the right to prompt or to approve (D-010, D-032, D-039, D-043, D-047), and
 //!   a secret answer only in a two-person chat (D-041);
 //! - the ids a driver sees are the core's own (D-036);
@@ -49,7 +51,7 @@ use crate::rows::{Fields, Part, Row, Rows};
 use crate::updates::{self, Program, UPDATE_CHECK};
 use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, FilesIn, Given,
-    MessageId, Person, PersonId, Prompt, Quoted, Reason, Refusal, Reply, RequestId,
+    MessageId, Person, PersonId, Prompt, Quoted, Reaction, Reason, Refusal, Reply, RequestId,
 };
 use marmot_agent_events::body::{
     Body, Liveness, LivenessStatus, Notice, NoticeKind, Reasoning, Session, SessionCapabilities,
@@ -130,6 +132,30 @@ pub struct Heard {
     /// Files attached to the Marmot message, not downloaded yet; downloaded and staged only after
     /// the prompt is admitted.
     pub incoming_files: Vec<IncomingFile>,
+}
+
+/// A reaction to one of the agent's own messages, held for its chat's next prompt. Only its events
+/// are kept, and not the emoji or any text: what they say is read as the prompt goes, so one taken
+/// back meanwhile is not passed on, and nothing of a message that disappeared stays behind (D-237).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldReaction {
+    /// The reaction's own event.
+    pub event: EventKey,
+    /// The agent's message it is to.
+    pub target: EventKey,
+}
+
+/// A held reaction as the chat shows it now.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HeardReaction {
+    /// Who reacted.
+    pub author: PubKey,
+    /// Their name.
+    pub author_name: String,
+    /// The emoji.
+    pub emoji: String,
+    /// The start of the text of the message it is to.
+    pub text: String,
 }
 
 /// The message a chat message replies to.
@@ -1179,7 +1205,8 @@ impl Conversation {
             reply_to,
             attachments: heard.attachments,
             session,
-            // The program says it as it hands the prompt over, which may wait first.
+            // The program says both as it hands the prompt over, which may wait first.
+            reactions: Vec::new(),
             owners_chat: false,
         };
         let prompt = self.prompt_now(&heard.chat.group, &prompt);
@@ -1215,6 +1242,51 @@ impl Conversation {
         prompt.chat.folder =
             (self.moving_to(&named.id)).or_else(|| self.chosen_folder(&prompt.chat.id));
         prompt
+    }
+
+    /// Someone reacted to one of the agent's messages in `group` (D-237). It starts nothing, and
+    /// nobody is told anything: it waits for the chat's next prompt. One from someone who may not
+    /// prompt here is passed over.
+    pub fn reacted(&mut self, group: &GroupKey, author: &PubKey, reaction: HeldReaction) {
+        if self.first_time(group, &reaction.event) && self.holds(group, author, Right::Prompt) {
+            self.hold_reactions(group, [reaction]);
+        }
+    }
+
+    /// What was reacted to the agent's messages in `group` and waits for the chat's next prompt,
+    /// oldest first.
+    pub fn reactions(&self, group: &GroupKey) -> &[HeldReaction] {
+        (self.saved.chats.get(group)).map_or(&[], |chat| &chat.reactions)
+    }
+
+    /// Holds `reactions` too for the next prompt in `group`.
+    pub(crate) fn hold_reactions(
+        &mut self,
+        group: &GroupKey,
+        reactions: impl IntoIterator<Item = HeldReaction>,
+    ) {
+        self.saved.chats.entry(group).hold_reactions(reactions);
+    }
+
+    /// Puts into `prompt`, which goes to the driver now, what was reacted in `group` since the last
+    /// one, `shown` as the chat shows it now, but for what is from someone who may no longer prompt
+    /// here. Nothing is held any longer: what was comes back.
+    pub(crate) fn pass_on_reactions(
+        &mut self,
+        group: &GroupKey,
+        shown: Vec<HeardReaction>,
+        prompt: &mut Prompt,
+    ) -> Vec<HeldReaction> {
+        for reaction in shown {
+            if self.holds(group, &reaction.author, Right::Prompt) {
+                prompt.reactions.push(Reaction {
+                    emoji: reaction.emoji,
+                    by: self.person(&reaction.author, reaction.author_name),
+                    text: reaction.text,
+                });
+            }
+        }
+        std::mem::take(&mut self.saved.chats.entry(group).reactions)
     }
 
     /// The chat that `heard` is a control for, if the driver has to be ready for it first

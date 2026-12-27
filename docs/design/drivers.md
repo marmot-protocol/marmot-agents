@@ -131,9 +131,9 @@ one only to resume it, so a driver opens or resumes one when the core has a prom
 is no "steer". And "new session" is a control.
 
 What the drivers in Rust do alike is in the same crate and written once: [the connection to the
-harness](#the-connection-to-a-harness) (`Link`); a prompt's words, with the sender's name in a group and the quote in a
-reply (`Prompt::words`); each event's number, the items still open, and closing those that a turn leaves behind
-(`Items`); and the chats that wait for the harness, and until when (`Waits`).
+harness](#the-connection-to-a-harness) (`Link`); a prompt's words, with the reactions since the last one, the
+sender's name in a group and the quote in a reply (`Prompt::words`); each event's number, the items still open, and
+closing those that a turn leaves behind (`Items`); and the chats that wait for the harness, and until when (`Waits`).
 
 A driver also says when each output it hands back reached it (`arrived`): one that reads its harness while a
 request waits, and holds what it read, says when it read it. It hands its outputs back in the order they reached
@@ -1048,7 +1048,10 @@ the translator reads in use what it was tested on:
   the run. Each chat is a group to OpenClaw, and the plugin asks for a session per group, so each has its own.
   Otherwise OpenClaw puts every direct chat in one session, and every group too when it is set to
   (`session.groupScope: main`). A binding can still put Marmot chats into one session. A reply carries the id and the
-  quoted text. The turn that the run starts names the prompt. A message sent during a turn waits, and runs as a turn of
+  quoted text. Reactions to the agent's messages go beside the text, as structured context
+  (`supplemental.channelStructuredContext`), so OpenClaw reads no command in them
+  ([D-237](../decisions.md#d-237-a-reaction-to-the-agents-words-comes-with-the-chats-next-message-and-starts-no-turn)).
+  The turn that the run starts names the prompt. A message sent during a turn waits, and runs as a turn of
   its own (`queue`), with its writer's rights, unless it answers a question.
 - **Who may prompt and approve is the core's** ([D-084](../decisions.md#d-084-the-core-decides-first-and-a-gateway-allows-what-the-core-lets-through)).
   The plugin hands OpenClaw an open policy for whatever the core sends. It claims OpenClaw's approval
@@ -1225,7 +1228,10 @@ the part that needs Hermes) records every call Hermes makes on the platform as a
 does, and feeds it to the chat's translator:
 
 - A prompt is handed to Hermes as a chat message from its sender, in its chat, with the quoted text and author
-  of a reply. Hermes keeps its own sessions, one for each chat and sender (`sessions: own`); a session the core
+  of a reply, and with the reactions to the agent's messages as its `channel_context`
+  ([D-237](../decisions.md#d-237-a-reaction-to-the-agents-words-comes-with-the-chats-next-message-and-starts-no-turn)).
+  Hermes leaves both out of a message that it folds into a running turn.
+  Hermes keeps its own sessions, one for each chat and sender (`sessions: own`); a session the core
   names is not used. The plugin names a session after the chat and the sender, and counts when Hermes replaces
   it; the count is kept in Hermes's home, so a replaced session's name never comes back after a restart.
   Because a group has a session for each sender, two senders' turns can overlap: an approval, a question, the
