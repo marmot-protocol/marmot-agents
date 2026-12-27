@@ -16,11 +16,12 @@ your recommendation, mark it as provisional, and ask.
 
 ## 2. Verify locally
 
-Run everything in the Verification section of [AGENTS.md](../AGENTS.md#verification) that applies to what you changed.
-If your machine cannot run a part of it, give the pull request the label `ci:full` when you open it, and wait for that
-run too. A label added later counts only once you run all jobs again.
+Run everything that applies to what you changed. The Verification section of [AGENTS.md](../AGENTS.md#verification) says
+what belongs to which change, and [docs/checks.md](../docs/checks.md) has all the commands. If your machine cannot run a
+part of it, give the pull request the label `ci:full` when you open it, and wait for that run too. A label added later
+counts only once you run all jobs again.
 
-Even that run leaves out what the section says CI does not check, and of the fuzz targets it tries only the seeds. If
+Even that run leaves out what docs/checks.md says CI does not check, and of the fuzz targets it tries only the seeds. If
 one of those applies and you could not do it yourself, say so in the pull request.
 
 ## 3. Review locally

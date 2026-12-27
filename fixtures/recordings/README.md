@@ -531,8 +531,8 @@ per line, as JSON that the Rust item types read. `claude/expected/` holds the sa
 `openclaw/expected/` for the OpenClaw plugin, and `hermes/expected/` for the Hermes plugin. The replay test of each
 checks them, and writes them again when its translation changes on purpose
 ([D-242](../../docs/decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)).
-The commands are in [`AGENTS.md`](../../AGENTS.md#verification). The order of an event's fields means nothing: a line
-that a Rust driver's test writes has them in another order than the older lines.
+The commands are in [`docs/checks.md`](../../docs/checks.md#recordings-translators-and-the-event-model). The order of an
+event's fields means nothing: a line that a Rust driver's test writes has them in another order than the older lines.
 
 ACP messages are JSON-RPC 2.0, like Codex's, but carry `"jsonrpc": "2.0"`. The recorder's own markers are `out`
 lines whose message is `{"_recorder": "..."}`, as in the Codex recordings.
@@ -569,7 +569,7 @@ again after any new recording, and read the result before committing.
 
 ## Not recorded yet
 
-- A to-do list that changes during a turn
+- A to-do list from Codex or Claude Code, or one sent as ACP's own `plan`
 - A rate limit, an expired sign-in, and a harness crash
 - Claude Code stopped while it is in the middle of writing a reply
 - A file attachment other than an image

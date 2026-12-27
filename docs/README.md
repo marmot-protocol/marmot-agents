@@ -92,6 +92,7 @@ Details and reasons are in [`design/drivers.md`](design/drivers.md).
 | How does an agent install itself? | [`../INSTALL.md`](../INSTALL.md) |
 | How do I use an agent from White Noise? | [`using.md`](using.md) |
 | How does an install of the old connectors move over? | [`move.md`](move.md) |
+| What do I check before I push, and what does CI run? | [`checks.md`](checks.md) |
 | What is true of the system now? | [`current-state.md`](current-state.md) |
 | What have we decided, and why? | [`decisions.md`](decisions.md) |
 | What is still undecided? | [`open-questions.md`](open-questions.md) |

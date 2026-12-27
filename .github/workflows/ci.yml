@@ -1,7 +1,7 @@
 name: CI
 
-# Five lanes across three tiers (D-169, replacing D-130). The same commands are in AGENTS.md under
-# "Verification"; keep the two in step.
+# Five lanes across three tiers (D-169, replacing D-130). The same commands are in docs/checks.md, and
+# the short ones also in AGENTS.md under "Verification"; keep the three in step.
 #
 # - Fast Team PR gate (same-repo PR into `master` by a write/maintain/admin collaborator without
 #   `ci:full`, ~45-60s, zero Rust compile): verified PR commit signatures, `tree-state` check (fails

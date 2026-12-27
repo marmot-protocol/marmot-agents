@@ -470,6 +470,18 @@ class UnitParsingTests(unittest.TestCase):
         missing = sorted(j for j in ci_jobs if j not in ba.PURE_WRAPPER_JOBS and j not in ba.JOB_SPECS)
         self.assertEqual(missing, [], f"ci.yml jobs missing from bisect_agent.JOB_SPECS: {missing}")
 
+    def test_job_specs_run_every_python_suite_that_their_job_runs(self):
+        # ci.yml runs a suite through `unittest_junit.py`, and the agent through `unittest`, from the same folder.
+        ci_yml = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        suites = [
+            (re.search(r"^    name: (.+)$", job, re.M)[1], suite)
+            for job in re.split(r"^  (?=[\w-]+:$)", ci_yml, flags=re.M)
+            for suite in re.findall(r"unittest_junit\.py .*(-s \S+)", job)
+        ]
+        self.assertTrue(suites)
+        missing = [(job, suite) for job, suite in suites if suite not in ba.JOB_SPECS[job].command]
+        self.assertEqual(missing, [], "ci.yml runs these tests in the job, and bisect_agent.JOB_SPECS does not")
+
     def test_no_jobs_command_has_brackets(self):
         # It is cut at each `&&`, so that the report can name the step that failed.
         for name, spec in ba.JOB_SPECS.items():

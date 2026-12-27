@@ -129,7 +129,8 @@ class JobSpec:
 
 # Maps normalized CI job names (with leading "CI / " stripped) to local reproduction commands.
 # Note: test_bisect_agent verifies that every job name in .github/workflows/ci.yml is present
-# here; keep the commands aligned with ci.yml when workflow steps change.
+# here, with every suite of Python tests the job runs; keep the rest of the commands aligned
+# with ci.yml when workflow steps change.
 JOB_SPECS: dict[str, JobSpec] = {
     "Rust format": JobSpec(
         command="cargo fmt --all --check",
@@ -172,10 +173,11 @@ JOB_SPECS: dict[str, JobSpec] = {
     ),
     "Recordings": JobSpec(
         command=(
+            "python3 -m unittest discover -s tools/record -p 'test_*.py' && "
             "python3 -m unittest discover -s tools/model_double -p 'test_*.py' && "
             "python3 tools/model_double/check_cassettes.py fixtures/cassettes --offline"
         ),
-        required_bins=("python3",),
+        required_bins=("python3", "node"),
     ),
     "TypeScript (claude-code)": JobSpec(
         command="cd packages/claude-code && npm ci && npm run check && TMPDIR=/tmp npm test",

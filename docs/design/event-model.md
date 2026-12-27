@@ -241,7 +241,9 @@ Detail and evidence for each: [`../reference/harness-messages.md`](../reference/
 
 **What is still unchecked**
 
-- A to-do list that changes during a turn. No harness produced one, so `plan` with `entries` is untested.
+- A to-do list from any harness but Cursor. Its `plan` recording has one of three steps that changes during the turn, so
+  `plan` with `entries` is checked on that. The drivers read the lists of Codex, Claude Code and ACP too, but no
+  recording has one.
 - Reasoning, beyond two recordings.
 - Failures other than a bad model: a rate limit, an expired sign-in, a crash.
 - Volume. In one developer's real use a turn averaged about 12 tool calls, 7 reasoning blocks and 3.5 pieces of
