@@ -2387,6 +2387,17 @@ impl Conversation {
         Some(self.as_sent(queued))
     }
 
+    /// The send of the item that `asked` may name, when the conversation knows no item by that
+    /// event: the oldest of the chat's group, if MDK was handed it and no answer named its event. A
+    /// group's sends go one after the other, so it can be no other.
+    pub fn may_name(&self, asked: &HeardRequest) -> Option<Token> {
+        let group = &asked.chat.group;
+        let oldest = self.saved.outbox.iter().find(|q| q.group == *group)?;
+        let in_doubt = oldest.tried_at.is_some() && oldest.event.is_none();
+        let known = self.item_by_first(group, asked.target.as_ref()?).is_some();
+        (in_doubt && !known).then(|| self.as_sent(oldest).0)
+    }
+
     fn as_sent(&self, queued: &Queued) -> (Token, Sending) {
         let mut what = queued.what.clone();
         let place = match &queued.placed {

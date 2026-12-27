@@ -2294,6 +2294,15 @@ impl<D: Driver, M: Side> Core<D, M> {
             Ok(Some(Incoming::Heard(heard))) => self.conversation.heard(heard),
             Ok(Some(Incoming::Asked(asked))) => {
                 let chosen = self.conversation.update_check_chosen();
+                // When MDK's answer to a send was lost, the chat can show an item that the core does
+                // not know. Before a request that may name it is refused, MDK is asked what became
+                // of that send (S16).
+                if let Some(token) = self.conversation.may_name(&asked)
+                    && let Ok(Outcome::Went(event) | Outcome::Queued(event)) =
+                        self.marmot.outcome(&group, &token)
+                {
+                    self.conversation.took(&token.send, event);
+                }
                 let acts = self.conversation.asked(asked);
                 // Each of the owner's two-person chats shows it, not this one alone (D-210).
                 if self.conversation.update_check_chosen() != chosen {
