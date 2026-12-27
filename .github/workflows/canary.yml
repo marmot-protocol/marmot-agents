@@ -155,9 +155,21 @@ jobs:
             echo "canary is at ${canary_sha}, which already contains ${TARGET_SHA}."
             exit 0
           fi
-          gh api --method PATCH "repos/${GH_REPO}/git/refs/heads/canary" \
+          if ! answer="$(gh api --method PATCH "repos/${GH_REPO}/git/refs/heads/canary" \
             -f sha="${TARGET_SHA}" \
-            -F force=false
+            -F force=false 2>&1)"; then
+            echo "${answer}"
+            # This token may bring a changed workflow file to a branch only while another branch has the
+            # same file. `master` has it, unless the file changed there again during the run (#595).
+            workflows() { gh api "repos/${GH_REPO}/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows").sha'; }
+            tested="$(workflows "${TARGET_SHA}")"
+            newest="$(workflows master)"
+            if [[ "${answer}" != *"Resource not accessible by integration (HTTP 403)"* ]] || [ "${tested}" = "${newest}" ]; then
+              exit 1
+            fi
+            echo "::warning::A workflow file changed on master during this run, so GitHub refuses to move canary. It stays at ${canary_sha} until the next hourly run, which tests the newer commit."
+            exit 0
+          fi
           echo "Advanced canary: ${canary_sha} -> ${TARGET_SHA}"
 
   report:

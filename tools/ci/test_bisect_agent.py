@@ -2092,10 +2092,18 @@ class CanaryWorkflowScriptTests(unittest.TestCase):
     """Run the bash steps of `.github/workflows/canary.yml` themselves, with a fake `gh` and the real `jq`."""
 
     def run_step(
-        self, step: str, status: str, failed_runs: tuple[int, ...] = (), force: bool = False
-    ) -> tuple[int, list[str], bool]:
+        self,
+        step: str,
+        status: str,
+        failed_runs: tuple[int, ...] = (),
+        force: bool = False,
+        refusal: str = "",
+        workflows_changed: bool = False,
+    ) -> tuple[int, list[str], bool, str]:
         """Run a step for a commit that is `status` compared with `canary`, and of which runs failed that
-        had this many attempts each. Returns its exit code, its outputs, and whether it moved `canary`."""
+        had this many attempts each. GitHub refuses to move `canary` with a `refusal`, and `master` may have
+        other workflow files than the commit by then. Returns the step's exit code, its outputs, whether it
+        moved `canary`, and its log."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -2108,6 +2116,11 @@ class CanaryWorkflowScriptTests(unittest.TestCase):
                 "total_count": len(failed_runs),
                 "workflow_runs": [{"run_attempt": attempts} for attempts in failed_runs],
             },
+            f"/contents/.github?ref={commit}": [{"name": "actions", "sha": "1"}, {"name": "workflows", "sha": "2"}],
+            "/contents/.github?ref=master": [
+                {"name": "actions", "sha": "3"},
+                {"name": "workflows", "sha": "4" if workflows_changed else "2"},
+            ],
         }
         gh = root / "gh"
         gh.write_text(
@@ -2117,6 +2130,8 @@ args = sys.argv[1:]
 if "PATCH" in args:  # without force, GitHub moves a branch only forwards
     if {status!r} != "ahead":
         sys.exit("HTTP 422: Update is not a fast forward")
+    if {refusal!r}:
+        sys.exit({refusal!r})
     open({str(moved)!r}, "w").close()
     sys.exit()
 answer = next(answer for path, answer in {answers!r}.items() if path in args[1])
@@ -2136,12 +2151,13 @@ sys.exit(jq.returncode)
         }
         script = _extract_step_run_script("canary.yml", step)
         proc = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=False)
-        return proc.returncode, output.read_text(encoding="utf-8").splitlines() if output.exists() else [], moved.exists()
+        outputs = output.read_text(encoding="utf-8").splitlines() if output.exists() else []
+        return proc.returncode, outputs, moved.exists(), proc.stdout
 
     def test_a_commit_that_failed_twice_is_left_alone_also_when_one_run_was_run_again(self):
         for failed_runs, tried in (((), "true"), ((1,), "true"), ((2,), "false"), ((1, 1), "false")):
             with self.subTest(attempts=failed_runs):
-                code, outputs, _ = self.run_step("Compare master with canary", "ahead", failed_runs)
+                code, outputs, *_ = self.run_step("Compare master with canary", "ahead", failed_runs)
                 self.assertEqual((code, outputs[1:3]), (0, [f"should_run={tried}", f"should_advance={tried}"]))
 
     def test_the_models_are_compared_with_the_commit_canary_is_at(self):
@@ -2149,7 +2165,7 @@ sys.exit(jq.returncode)
         # somebody forced the run, and there is nothing to compare with (D-240).
         for status, compared_with in (("ahead", ["last_verified=" + "c" * 40]), ("identical", [])):
             with self.subTest(status):
-                _, outputs, _ = self.run_step("Compare master with canary", status, force=True)
+                _, outputs, *_ = self.run_step("Compare master with canary", status, force=True)
                 self.assertEqual((outputs[1], outputs[3:]), ("should_run=true", compared_with))
         canary_yml = Path(__file__).resolve().parents[2] / ".github/workflows/canary.yml"
         workflow, _ = fr._block(fr._lines(canary_yml.read_text(encoding="utf-8")), 0, 0)
@@ -2165,8 +2181,24 @@ sys.exit(jq.returncode)
             ("diverged", False, False),
         ):
             with self.subTest(status=status):
-                code, _, moved = self.run_step("Advance canary ref to the verified SHA", status)
+                code, _, moved, _ = self.run_step("Advance canary ref to the verified SHA", status)
                 self.assertEqual((code == 0, moved), (passes, moves))
+
+    def test_a_run_that_passed_does_not_fail_because_a_workflow_file_changed_on_master_meanwhile(self):
+        # GitHub then refuses to move canary, and a second failure would freeze `master` (#595).
+        forbidden = "gh: Resource not accessible by integration (HTTP 403)"
+        for refusal, workflows_changed, passes in (
+            (forbidden, True, True),
+            (forbidden, False, False),
+            ("gh: You have exceeded a secondary rate limit (HTTP 403)", True, False),
+        ):
+            with self.subTest(refusal, workflows_changed=workflows_changed):
+                code, _, moved, log = self.run_step(
+                    "Advance canary ref to the verified SHA", "ahead", refusal=refusal, workflows_changed=workflows_changed
+                )
+                self.assertEqual((code == 0, moved), (passes, False))
+                self.assertEqual("::warning::" in log and "next hourly run" in log, passes)
+                self.assertIn(refusal, log)
 
 
 class NightlyWorkflowScriptTests(unittest.TestCase):
