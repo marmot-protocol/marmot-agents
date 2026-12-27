@@ -432,6 +432,9 @@ Five minutes is a first value with no evidence behind it. It can change.
 Extended by [D-123](#d-123-stop-and-writing-in-a-subagents-thread): a Stop that reaches several subagents is settled
 once, when the last of them has ended, by the edit of whichever ended last.
 
+Extended by [D-241](#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too): a third
+exception. On OpenClaw an ordinary message answers the question that the agent waits on.
+
 Decided 2026-11-18.
 
 ## D-029 Three shared controls, and the rest comes from the harness
@@ -1681,7 +1684,9 @@ Decided 2026-11-21. The project owner accepted the recommendation.
   prompts (`restart`). A setting in ACP's `mode` category needs the right to approve. OpenCode's question tool
   and Cursor's to-do tool make no tool item, so each shows once, as a question or a plan.
 - **OpenClaw.** Every chat is shown to OpenClaw as a group, so each has its own session. Its list of commands that
-  need the right to approve stands. It queues a message sent during a turn, picks its own sessions, resumes them
+  need the right to approve stands. It queues a message sent during a turn (since
+  [D-241](#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too) not one that answers the
+  agent's question), picks its own sessions, resumes them
   and forwards approvals. Its replies to typed commands, and a notice when it drops one, are `command_output`
   notices. The container's defaults: commands need approval, approval forwarding is on, `/bash` is off, nobody is
   OpenClaw's owner, and the agent's message tool has no actions. The entrypoint clears a dead gateway's state
@@ -6277,6 +6282,64 @@ and canary would not.
 Decided 2026-12-25 by the project owner, who agreed to
 [#508](https://github.com/marmot-protocol/marmot-agents/issues/508), and written down on 2026-12-27. The builder chose what
 a run compares with.
+
+## D-241 An agent on OpenClaw can ask a question with choices, and words answer it too
+
+**Decision.** The plugin tells OpenClaw that a Marmot chat can show choices to tap. So the agent gets OpenClaw's
+question tool there (`ask_user`). Its question shows in the chat with the choices, and the agent goes on as soon as
+somebody who may prompt has answered. The tool is offered, not forced: an agent can still ask in plain words, as before.
+
+- **There are three ways to answer:** tap a choice, type words into the question's own field, or write in the chat as
+  usual. All three go to OpenClaw's own call for an answer, with the question's id. So an answer reaches that question
+  or none, and never the agent as a prompt
+  ([D-028](#d-028-an-answer-or-a-control-is-a-request-and-the-agents-reply-settles-it)). If the question is over by
+  then, a message goes on as any other. If OpenClaw does not say whether it took the message, the chat is told so, and
+  the message is not sent again.
+- **A command stays a command.** A Stop ends the turn at once, and a typed `/approve` goes through. Every other command
+  waits until the question is over, because OpenClaw has it wait, and so does a message with a file. The chat is told
+  so. OpenClaw says what may hold a command. It is careful, and also says so of a path such as `/srv/data`. Such an
+  answer can be typed into the question's field.
+- **The app's New session, and a new model or thinking level, are refused while a question waits,** with the reason.
+  OpenClaw would have them wait too, and the core gives up on a control after two minutes
+  ([D-087](#d-087-the-core-settles-a-request-whose-effect-never-shows)). So one could still take effect long after the
+  chat was told that nothing came of it.
+- **Nobody else's words get into a turn that has the owner's rights**
+  ([D-224](#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)). In a turn that
+  answers the owner in their own two-person chat only the owner's words are an answer. What somebody else writes in the
+  chat, because they have joined since, waits for a turn of its own, and the chat is told so. What they type into the
+  question's field is refused, with the reason. A choice is the agent's own text, so anybody who may prompt can tap one.
+- **In any other turn the words of everybody who may prompt count.** As after any message of somebody else's, what the
+  owner wrote before then no longer has the owner's rights.
+- **When nobody answers, the chat shows the question as closed without an answer,** and the agent goes on without one.
+  It says itself how long it waits: 30 seconds to an hour, and 15 minutes if it does not say. OpenClaw has no setting
+  for it.
+- **The agent is refused a question that nobody could answer,** and is told to ask in plain words, or one question at a
+  time. That is so for several questions at once, for one that takes several choices, and wherever the agent is not
+  answering a message: in a scheduled job, in a webhook's run, and in a further turn towards a goal. OpenClaw sends
+  these with no buttons, and the agent would wait for nothing.
+
+**Why.** With the other harnesses the agent's questions come with choices to tap, and on OpenClaw it could only ask in
+plain words ([#554](https://github.com/marmot-protocol/marmot-agents/issues/554)). Buttons alone would have made it
+worse: in a recording, somebody who wrote their answer in the chat waited 15 minutes behind the question, until it had
+run out.
+
+OpenClaw has a way of its own to take a typed answer, for a message that the plugin lets join the running turn. The
+plugin does not use it. It counts only the words of the person whose message started the turn. It puts what comes just
+too late into the turn all the same, with that turn's rights. And it changes what becomes of every other message during
+a turn.
+
+**The cost.** Whatever somebody who may prompt writes next to the agent counts as the answer, also when they had not
+seen the question yet. In a group where the agent answers every message
+([D-204](#d-204-the-owner-can-set-a-group-to-answer-every-message-from-those-who-may-prompt)), so does what was meant
+for the others there. The chat shows what was taken. A message that the answer replies to is left out. And OpenClaw
+publishes the call for a tapped choice, but does not promise that it takes words too
+([what the plugin relies on](reference/openclaw-messages.md#what-the-plugin-relies-on-outside-the-plugin-sdk)).
+
+Decided 2026-12-26 by the project owner, who said yes to
+[#554](https://github.com/marmot-protocol/marmot-agents/issues/554) with these points: words count both ways if OpenClaw
+can take them, a command never does, nobody else's words get into a turn with the owner's rights, and a question that
+nobody answers closes. The builder chose the call that takes the words, that a message with a file is no answer, what
+the chat is told, and which questions the agent is refused.
 
 ## D-242 Each driver's replay test writes its expected events, and the Python prototype is gone
 

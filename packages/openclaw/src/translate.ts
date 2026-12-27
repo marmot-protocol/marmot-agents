@@ -368,6 +368,10 @@ export class Translator {
   private ending: Ending | null = null;
   /** The ask_user call in progress. */
   private asking: unknown = null;
+  /** What the agent last asked with its question tool, if the plugin heard of the call before it ran. */
+  private lastAsked: unknown = null;
+  /** OpenClaw's id of the question that a press answers, which the result of the press leaves out. */
+  private pressed: unknown = null;
   /** Calls of the agent's message tool in the open turn whose words have not come yet, oldest first. */
   private readonly sending = new Set<unknown>();
   /** Message id -> what the person sent, until OpenClaw is handed it. */
@@ -447,10 +451,33 @@ export class Translator {
    * is an item of its own, outside any turn. Replays never call this.
    */
   lost(message: string): AgentEvent[] {
+    return this.told(`lost:${message}`, "OpenClaw dropped a message", "A message was not passed to the agent. It is not sent again.");
+  }
+
+  /** Nobody knows whether OpenClaw took a person's message as the answer to the agent's question. */
+  unsure(message: string): AgentEvent[] {
+    const text = "A message may not have been passed to the agent as the answer to its question. It is not sent again.";
+    return this.told(`lost:${message}`, "OpenClaw did not confirm an answer", text);
+  }
+
+  /**
+   * A person's message waits until the agent's question is over, which nothing OpenClaw sends says either. `choices` says
+   * whether the question has any to tap.
+   */
+  waits(message: string, choices: boolean): AgentEvent[] {
+    const text = "The agent is waiting for an answer to its question. This message was not taken as one, so the agent gets it afterwards.";
+    return this.told(`waits:${message}`, "The agent waits for an answer", choices ? `${text} Tap one of the choices to go on.` : text);
+  }
+
+  private told(item: string, title: string, text: string): AgentEvent[] {
     this.made = [];
-    const text = "A message was not passed to the agent. It is not sent again.";
-    this.emit(`lost:${message}`, "error", "failed", "OpenClaw dropped a message", text, {}, BY_DRIVER, null, [this.session, null]);
+    this.emit(item, "error", "failed", title, text, {}, BY_DRIVER, null, [this.session, null]);
     return this.shaped();
+  }
+
+  /** The agent is about to ask these questions. OpenClaw shows a channel the call itself only if it is set to. Not in a replay. */
+  willAsk(questions: unknown): void {
+    this.lastAsked = questions;
   }
 
   private shaped(): AgentEvent[] {
@@ -594,6 +621,8 @@ export class Translator {
         return this.reasoningEnd(name);
       case "deliver":
         return this.deliver(name, p);
+      case "questionGatewayRuntime.finalize":
+        return this.questionOver(`question:${word(object(p)["questionId"])}`, name, object(p));
       case "message.send.text":
         return this.sent(name, object(p), object(p)["text"]);
       case "message.send.payload":
@@ -624,6 +653,7 @@ export class Translator {
 
   private press(m: Json): void {
     if ("approvalId" in m) return this.skip("client: button press on an approval");
+    this.pressed = m["questionId"];
     this.skip("client: button press on a question");
   }
 
@@ -982,12 +1012,8 @@ export class Translator {
     if (state === undefined) return this.noRule(`onItemEvent end [${word(status)}]`);
     if (t.mode === "question" && t["question"]) {
       this.tools.set(tid, null);
-      const prev = this.open.get(String(t["question"]));
-      if (prev === undefined) return this.skip("end of a tool call that is really a question (ask_user)");
-      // The tool ended and no answer went through the plugin. The result line says why, in words; the
-      // callback does not.
-      this.emit(prev.item, "question", "cancelled", prev.title, "Closed with no answer from the chat", prev.body, "onItemEvent [end of ask_user]", p);
-      return;
+      // The result line says how it ended, in words; the callback does not.
+      return this.questionOver(String(t["question"]), "onItemEvent [end of ask_user]", p);
     }
     if (t.mode === "send" && t["message"]) {
       this.tools.set(tid, null);
@@ -1169,8 +1195,8 @@ export class Translator {
     const info = object(pair[1]);
     const kind = info["kind"];
     const text = payload["text"];
+    if (object(payload["channelData"])["askUser"]) return this.questionAsked(`${method} [${word(kind)}, channelData.askUser]`, payload, p);
     if (kind === "tool") {
-      if (object(payload["channelData"])["askUser"]) return this.questionAsked(payload, p);
       if (this.ending !== null) return this.finishTool(text ?? null, p);
       return this.skip("deliver [tool]: formatted line about a tool that is already an item");
     }
@@ -1241,58 +1267,41 @@ export class Translator {
 
   // -- questions
 
-  private questionAsked(payload: Json, p: unknown): void {
-    const ask = object(object(payload["channelData"])["askUser"]);
-    // The delivery names the question, not the tool call. It is taken to belong to the one ask_user
-    // call in progress, whose arguments hold the question in full.
+  /**
+   * The agent asks a question. OpenClaw sends the buttons to draw for it, and each names what a press of it answers. What
+   * they leave out, such as what an option means, only the agent's call holds, which the delivery does not name. If there
+   * are none, as for a secret, nobody can answer in the chat, and all there is to show is OpenClaw's own text.
+   */
+  private questionAsked(nativeKind: string, payload: Json, p: unknown): void {
+    const blocks = list(object(payload["presentation"])["blocks"]).map(object);
+    const buttons = blocks.flatMap((block) => list(block["buttons"]).map(object));
+    const choices = buttons.filter((button) => "optionValue" in object(button["action"]));
+    const text = asText(blocks.find((block) => block["type"] === "text")?.["text"] ?? payload["text"]) ?? "";
     const t: Json = this.tools.get(this.asking) ?? {};
-    const buttons: Json[] = [];
-    for (const blk of list(object(payload["presentation"])["blocks"])) {
-      if (object(blk)["type"] === "buttons") for (const b of list(object(blk)["buttons"])) buttons.push(object(b));
-    }
-    const allowText = buttons.some((b) => object(b["action"])["intent"] === "custom-input");
-    const qs: Json[] = [];
-    // OpenClaw's value for each option of the first question, which a press answers.
-    let values: unknown[] = [];
-    list(object(t["args"])["questions"]).forEach((asked, n) => {
-      const q = object(asked);
-      const options = list(q["options"]).map((o) => (isObject(o) ? o : { label: o }));
-      if (n === 0) values = options.map((o) => ("value" in o ? o["value"] : (o["label"] ?? null)));
-      qs.push({
-        id: asText(q["id"] || `q${n}`),
-        header: asText(q["header"]),
-        text: asText(q["question"]) ?? "",
-        multiple: Boolean(q["multiSelect"]),
-        allow_text: allowText,
-        options: options.map((o, k) => ({
-          id: `o${k}`,
-          label: asText(o["label"]) ?? "",
-          description: asText(o["description"]),
-        })),
-      });
-    });
-    if (qs.length === 0) {
-      qs.push({
-        id: "q0",
-        text: asText(payload["text"]) ?? "",
-        multiple: false,
-        allow_text: allowText,
-        options: list(ask["optionValues"]).map((v, k) => ({ id: `o${k}`, label: asText(v) ?? "" })),
-      });
-      values = list(ask["optionValues"]);
-    }
-    const item = `question:${word(ask["questionId"])}`;
+    const calls = [this.lastAsked, object(t["args"])["questions"]].map((questions) => object(list(questions)[0]));
+    const { id, header, options } = calls.find((call) => word(call["question"]).trim() === text) ?? {};
+    const question = {
+      id: asText(id || "q0"),
+      header: asText(header),
+      text,
+      multiple: false,
+      allow_text: buttons.some((button) => object(button["action"])["intent"] === "custom-input"),
+      options: choices.map((button, n) => ({
+        id: `o${n}`,
+        label: asText(button["label"]) ?? "",
+        description: asText(object(list(options)[n])["description"]),
+      })),
+    };
+    const item = `question:${word(object(object(payload["channelData"])["askUser"])["questionId"])}`;
     t["question"] = item;
-    this.natives.set(item, new Map(values.map((v, k) => [`o${k}`, v])));
-    this.emit(item, "question", "waiting", "Question", qs[0]!["text"], { answer_via: "request", subject: asText(this.asking), questions: qs }, "deliver [tool, channelData.askUser]", p);
+    this.natives.set(item, new Map(choices.map((button, n) => [`o${n}`, object(button["action"])["optionValue"]])));
+    const body = { answer_via: "request", subject: asText(this.asking), questions: [question] };
+    this.emit(item, "question", "waiting", "Question", text, body, nativeKind, p);
   }
 
   private questionAnswered(method: string, result: Json): void {
-    const item = this.tools.get(this.asking)?.["question"];
-    const prev = typeof item === "string" ? this.open.get(item) : undefined;
+    const prev = this.open.get(`question:${word(this.pressed)}`);
     if (prev === undefined || result["status"] !== "answered") return this.noRule(`${method} result [${word(result["status"])}]`);
-    // The press names the question as OpenClaw does, which is not the id of one of its questions: a
-    // press answers the first, as a button does.
     const q = object(list(prev.body["questions"])[0]);
     const values = this.natives.get(prev.item);
     const chosen = list(q["options"])
@@ -1300,6 +1309,13 @@ export class Translator {
       .filter((id) => values?.has(word(id)) === true && values.get(word(id)) === result["optionValue"]);
     const answer = [{ question: q["id"], options: chosen, text: chosen.length > 0 ? null : asText(result["optionValue"]) }];
     this.emit(prev.item, "question", "done", prev.title, "Answered", { ...prev.body, answer }, `result of ${method}`, result);
+  }
+
+  /** OpenClaw waits for no answer any more. If one was given in the chat, that has closed the question already. */
+  private questionOver(item: string, nativeKind: string, native: Json): void {
+    const prev = this.open.get(item);
+    if (prev === undefined) return this.skip(`${nativeKind}: a question that is over already`);
+    this.emit(item, "question", "cancelled", prev.title, "Closed with no answer from the chat", prev.body, nativeKind, native);
   }
 
   // -- approvals

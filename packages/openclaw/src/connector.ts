@@ -71,6 +71,8 @@ export interface Port {
   resolveApproval(params: Json): Promise<unknown>;
   /** Answers a question, as a press does. */
   resolveQuestion(params: Json): Promise<unknown>;
+  /** Has OpenClaw say when a question is over, however it ends, with its words for that. It may say so at once. */
+  onQuestionOver(questionId: string, over: (status: string) => void): void;
   /** The stored entry of a session. */
   sessionEntry(params: { agentId: unknown; sessionKey: unknown }): Promise<unknown>;
   /** The session a scheduled job was made in, empty if it was made in none. Nothing for a job that the scheduler does not know. */
@@ -79,6 +81,8 @@ export interface Port {
   forbidden(reason: string): Error;
   /** Whether a message is a command OpenClaw answers itself. */
   hasControlCommand(text: string): boolean;
+  /** Whether there may be a command anywhere in a message. It also says so of what only looks like one, such as a path. */
+  mayHoldCommand(text: string): boolean;
   /** Whether an agent's session starts anew with a message, such as `/new`. */
   startsSession(text: string, agentId: string): boolean;
   /** Whether OpenClaw takes a message to an agent as a Stop. */
@@ -282,7 +286,15 @@ interface Asking {
   id: string;
   /** The native value of each choice or option, by its id. */
   natives: Map<string, unknown>;
+  /** The id that a question has in its item, which holds only one. */
+  question?: string;
+  /** Whose own words answer a question: the owner's alone, or those of all who may prompt. Unset if nobody's do. */
+  words?: "owner" | "anyone";
 }
+
+/** What the agent is told instead of asking a question that nobody could answer. */
+const NO_TAP = "Nobody can tap an answer to a question here. If you need one, ask for it in plain words in your reply.";
+const ONE_CHOICE = "This chat takes one question at a time, and one choice as the answer. Ask one such question, or ask in plain words in your reply.";
 
 /** One message on its way to OpenClaw. */
 interface Inbound {
@@ -322,6 +334,8 @@ class Chat {
    * somebody else has written.
    */
   owners: Map<string, Promise<boolean>> | null = null;
+  /** OpenClaw's run that answers a message here now, and whether it has the owner's rights, as that message was theirs. */
+  answering: { run: string; owners: boolean } | null = null;
   /** OpenClaw's route for it, once asked. */
   route: Json | null = null;
   /** The command and model lists have been asked for. */
@@ -358,12 +372,14 @@ export class Connector {
   private readonly asking = new Map<string, Asking>();
   /** Items answered through this plugin. */
   private readonly answered = new Set<string>();
-  /** Approvals and questions whose answer OpenClaw has not yet confirmed. */
-  private readonly pressing = new Map<string, Asking>();
+  /** Approvals and questions whose answer OpenClaw has not yet confirmed, each until it is known what came of that. */
+  private readonly pressing = new Map<string, Promise<void>>();
   /** Approval and question items an event has named. */
   private readonly seen = new Set<string>();
   /** Senders the core has vouched for as approvers, with how many reasons are still open. */
   private readonly vouched = new Map<string, number>();
+  /** The owner's id in the core, once they have written in their own two-person chat. */
+  private owner: string | null = null;
   private count = 0;
   /** Cancels every run this connection started, once it closes. */
   private readonly abort = new AbortController();
@@ -411,6 +427,20 @@ export class Connector {
    */
   owners(chat: string): ReadonlyMap<string, Promise<boolean>> | null {
     return this.chats.get(chat)?.owners ?? null;
+  }
+
+  /**
+   * The agent is about to ask questions in a run for a Marmot chat. Gives back what it is told instead if nobody could
+   * answer them, as OpenClaw would wait for that until the time is up. It sends buttons only for one question that takes
+   * one choice, and only as a reply to a message: a job, say, sends its question as plain text.
+   */
+  asks(run: unknown, questions: unknown): string | null {
+    const chat = [...this.chats.values()].find(({ answering }) => answering !== null && answering.run === run);
+    if (chat === undefined) return NO_TAP;
+    const asked = Array.isArray(questions) ? questions.map(object) : [];
+    if (asked.length > 1 || asked[0]?.["multiSelect"] === true) return ONE_CHOICE;
+    chat.translator.willAsk(asked);
+    return null;
   }
 
   /** A call OpenClaw made to have an approval shown, outside any run. It is fed to the chat it names. */
@@ -500,7 +530,10 @@ export class Connector {
     const owners = params["owners_chat"] === true && params["from_owner"] === true;
     chat.owners = owners ? (chat.owners ?? new Map()) : null;
     const sender = object(params["sender"]);
-    const id = owners ? OWNER : text(sender["id"]);
+    const by = text(sender["id"]);
+    if (owners) this.owner = by;
+    if (attachments.length === 0 && (await this.answers(chat, by, message, said))) return;
+    const id = owners ? OWNER : by;
     // The core sends a typed approval only from someone with the right to approve (D-032), and OpenClaw
     // will ask whether the sender may approve while the message runs.
     const approves = /^\s*\/approve(\s|$)/.test(said);
@@ -514,6 +547,46 @@ export class Connector {
       vouch: approves ? id : null,
       owners: chat.owners,
     });
+    const [, waiting] = this.question(chat) ?? [];
+    // OpenClaw takes a Stop and an approval at once. All else waits until the question is over.
+    if (waiting === undefined || approves || this.options.port.stops(said, text(chat.route?.["agentId"]))) return;
+    this.dispatch(chat, chat.translator.waits(message, waiting.natives.size > 0));
+  }
+
+  /** The question that waits for an answer in a chat, by its item. OpenClaw has the agent ask one at a time. */
+  private question(chat: Chat): [string, Asking] | undefined {
+    return [...this.asking].findLast(([, asking]) => asking.kind === "question" && asking.chat === chat.id);
+  }
+
+  /**
+   * Gives OpenClaw a message as the answer to the question that waits in its chat, if it is one (D-241). As a message it
+   * would wait there until the question is over. A command is never an answer, nor is what comes after one that starts a new
+   * session (D-229). Gives back whether that was all: if not, the message goes on as any other.
+   */
+  private async answers(chat: Chat, by: string, message: string, said: string): Promise<boolean> {
+    const [item, asking] = this.question(chat) ?? [];
+    if (item === undefined || asking === undefined || !this.mayWord(asking, by)) return false;
+    const { port } = this.options;
+    const agent = text(chat.route?.["agentId"]);
+    if (chat.starting !== null || chat.releasing) return false;
+    if (port.mayHoldCommand(said) || port.startsSession(said, agent) || port.stops(said, agent)) return false;
+    try {
+      await this.reply(chat, asking, item, "", said, by);
+    } catch (e) {
+      // The question was over, so OpenClaw did not take it.
+      if (e instanceof Refusal && e.reason === "not_waiting") return false;
+      // OpenClaw may have taken it all the same, and the agent must not get it twice.
+      this.dispatch(chat, chat.translator.unsure(message));
+    }
+    return true;
+  }
+
+  /**
+   * Whether somebody's own words may answer a question. A choice is the agent's own text, and words are not: in a turn with
+   * the owner's rights only the owner's reach the agent (D-222, D-224).
+   */
+  private mayWord(asking: Asking, by: string): boolean {
+    return asking.words === "anyone" || (asking.words === "owner" && by === this.owner);
   }
 
   /**
@@ -658,6 +731,7 @@ export class Connector {
     replyOptions["onPreparedAgentRunStart"] = tap("onPreparedAgentRunStart", (start) => {
       if (answer !== undefined) return;
       answer = text(object(start)["runId"]);
+      if (answer !== "") chat.answering = { run: answer, owners: m.sender.id === OWNER };
       if (answer === "" || !m.owners) return;
       // While the chat has an active goal, OpenClaw has the agent go on with it in its answers too, whoever set it. This
       // answer's prompt holds it by now, so it counts also when the agent then marks it as done. One that cannot be read
@@ -722,6 +796,7 @@ export class Connector {
       chat.runs.delete(running);
       // Nor is what starts after this an answer.
       m.owners?.delete((answer ??= ""));
+      if (chat.answering?.run === answer) chat.answering = null;
     };
     void running.finally(over).catch(() => undefined);
     void running.then(
@@ -848,18 +923,29 @@ export class Connector {
       );
       return;
     }
-    // A press answers one option, as a button does.
-    const replies = Array.isArray(given["questions"]) ? given["questions"].map(object) : [];
-    const options = replies.length === 1 && Array.isArray(replies[0]!["options"]) ? (replies[0]!["options"] as unknown[]) : [];
-    if (options.length !== 1 || text(replies[0]!["text"]) !== "") {
-      throw new Refusal("not_supported", "Pick one of the options.");
+    // The item holds one question, and it takes one option, or words.
+    const replies = Array.isArray(given["questions"]) ? given["questions"] : [];
+    const reply = object(replies.length === 1 ? replies[0] : undefined);
+    if (text(reply["question"]) !== asking.question) throw new Refusal("invalid");
+    const options = Array.isArray(reply["options"]) ? reply["options"] : [];
+    const words = text(reply["text"]).trim();
+    if (options.length !== (words === "" ? 1 : 0)) throw new Refusal("not_supported", "Pick one of the options.");
+    if (words !== "" && !this.mayWord(asking, senderId)) {
+      const why = asking.words === "owner" ? "Only the owner can answer this in words. " : "";
+      throw new Refusal("not_supported", `${why}Pick one of the options.`);
     }
-    const value = asking.natives.get(text(options[0]));
+    const value = words !== "" ? words : asking.natives.get(text(options[0]));
     if (value === undefined) throw new Refusal("invalid");
-    const press = { questionId: asking.id, optionValue: value, senderId };
-    await this.press(chat, asking, item, request, press, "questionGatewayRuntime.resolveOption", null, () =>
-      this.options.port.resolveQuestion(press),
-    );
+    // As with a message: once somebody else has written, what the owner wrote before has their rights no more (D-224).
+    if (words !== "" && senderId !== this.owner) chat.owners = null;
+    await this.reply(chat, asking, item, request, value, senderId);
+  }
+
+  /** Answers a question, by the value of an option or in words, which OpenClaw takes in the same place. */
+  private async reply(chat: Chat, asking: Asking, item: string, request: string, optionValue: unknown, senderId: string): Promise<void> {
+    const press = { questionId: asking.id, optionValue, senderId };
+    const method = "questionGatewayRuntime.resolveOption";
+    await this.press(chat, asking, item, request, press, method, null, () => this.options.port.resolveQuestion(press));
   }
 
   /**
@@ -878,8 +964,9 @@ export class Connector {
     vouch: string | null,
     fn: () => Promise<unknown>,
   ): Promise<void> {
+    const known = Promise.withResolvers<void>();
     this.asking.delete(item);
-    this.pressing.set(item, asking);
+    this.pressing.set(item, known.promise);
     this.feed(chat, { dir: "out", via: "press", msg: press });
     if (vouch !== null) this.vouch(vouch, +1);
     try {
@@ -902,6 +989,7 @@ export class Connector {
       throw new Refusal("failed");
     } finally {
       this.pressing.delete(item);
+      known.resolve();
       if (vouch !== null) this.vouch(vouch, -1);
     }
   }
@@ -958,6 +1046,10 @@ export class Connector {
     hold?: AgentEvent[],
   ): Promise<void> {
     try {
+      // OpenClaw would run it once the question is over, which can be long after the core has given up on it (D-087).
+      if (command !== "/stop" && this.question(chat) !== undefined) {
+        throw new Refusal("busy", "It is waiting for an answer to its question. Answer that first, or stop the turn.");
+      }
       await this.inbound(chat, {
         messageId: `${request || this.receipt()}`,
         text: command,
@@ -1134,7 +1226,19 @@ export class Connector {
   private remember(chat: Chat, event: AgentEvent): void {
     const natives = chat.translator.valuesOf(event.item);
     const id = event.item.slice(event.item.indexOf(":") + 1);
-    this.asking.set(event.item, { chat: chat.id, kind: event.type as "approval" | "question", id, natives });
+    const asking: Asking = { chat: chat.id, kind: event.type as "approval" | "question", id, natives };
+    this.asking.set(event.item, asking);
+    if (event.type !== "question") return;
+    const [question] = event.body["questions"] as Json[];
+    asking.question = text(question!["id"]);
+    if (question!["allow_text"] === true) asking.words = chat.answering?.owners === false ? "anyone" : "owner";
+    this.options.port.onQuestionOver(id, (status) => void this.questionOver(chat, event.item, id, status));
+  }
+
+  /** OpenClaw says that a question is over. It may say so before it says what came of an answer, which shows that itself. */
+  private async questionOver(chat: Chat, item: string, questionId: string, status: string): Promise<void> {
+    await this.pressing.get(item);
+    this.feed(chat, { dir: "in", via: "hook", msg: { method: "questionGatewayRuntime.finalize", params: { questionId, status } } });
   }
 
   /**

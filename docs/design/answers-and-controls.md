@@ -41,8 +41,8 @@ Read from the recordings of all four harnesses. See [`../reference/harness-messa
 | | Codex | Claude Code | Hermes | OpenClaw |
 | --- | --- | --- | --- | --- |
 | Answer an approval | A reply to a request, naming a decision | A reply to a callback: allow or deny | A call with a request id, or `/approve` | A call with an approval id, or `/approve <id>` |
-| Answer a question | A reply with the chosen options | A reply through the approval callback | A chat message | Its own call with a question id. A chat message was not taken |
-| Several questions in one request | Yes | Yes, and several selections each | No | No |
+| Answer a question | A reply with the chosen options | A reply through the approval callback | A chat message | Its own call with a question id, for a choice or for words. A chat message was not taken by OpenClaw itself, so the plugin gives it to that call ([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)) |
+| Several questions in one request | Yes | Yes, and several selections each | No | Not with buttons. The plugin has the agent ask one at a time ([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)) |
 | Interrupt | A request | A call | The message `/stop` | The message `/stop` |
 | Switch model | A field on the next turn | A call between turns | Not recorded | Not recorded |
 | Switch mode | A field on the next turn | A setting | Not recorded | Not recorded |
@@ -135,11 +135,15 @@ Added here:
 - **An answer for an item that is no longer waiting has no effect.** The harness may have expired the request,
   or the turn may have ended.
 
-Two exceptions stay, because the evidence forces them.
+Three exceptions stay, because the evidence forces them.
 
 - **A question that is answered by a message.** A question whose `answer_via` is `message` has nothing to
   answer: the harness simply waits for the person's next message. Codex does this outside plan mode, and Hermes
   always. For such a question the reply is an ordinary chat message.
+- **A question that a message answers as well.** On OpenClaw a message that is sent while the agent waits for an answer
+  would wait behind the question until its time is up. So the plugin takes it as the answer, and gives it to OpenClaw's
+  own answer call. A command is never taken so, and in a turn with the owner's rights only the owner's words are
+  ([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)).
 - **A gateway that takes an approval as text.** Hermes accepts `/approve` and `/deny` as chat messages, and
   OpenClaw accepts `/approve` with an id. A typed message is a prompt, so without a rule, someone who may prompt
   and may not approve could approve by typing. The rule: a connector lists the commands that need the right to
@@ -206,8 +210,8 @@ approve, interrupt or change settings.
 Steering is not a control. A chat message that arrives while a turn is running is a prompt like any other. What
 happens to it depends on the harness: Codex, Pi, Claude Code, OpenCode and Antigravity 1.5.28 or later
 ([D-213](../decisions.md#d-213-the-acp-driver-sends-antigravity-a-message-during-a-turn-as-a-second-prompt-and-does-not-cancel)) can fold it into the running
-turn, Hermes does so by itself, OpenClaw holds it until the turn ends, and the other ACP agents end the turn and
-start another.
+turn, Hermes does so by itself, OpenClaw holds it until the turn ends, unless it [answers the agent's
+question](#4-rules-for-answers), and the other ACP agents end the turn and start another.
 
 The core keeps no queue of its own. It passes the message on at once, and the harness does what it does
 natively ([D-040](../decisions.md#d-040-a-message-sent-during-a-turn-goes-straight-to-the-harness)). A connector
@@ -227,7 +231,7 @@ and there is no third right ([D-032](../decisions.md#d-032-every-action-needs-on
 | Action | Right needed | Why |
 | --- | --- | --- |
 | Send a prompt or a slash command | Prompt | Except a command on the connector's list, which needs the right to approve |
-| Answer a question | Prompt | The answer is information for the agent, like a prompt |
+| Answer a question | Prompt | The answer is information for the agent, like a prompt. On OpenClaw, in a turn with the owner's rights, only the owner may answer in words ([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)) |
 | Interrupt | Prompt | Anyone who can start work can stop it |
 | Start a new session | Prompt | |
 | Change a setting other than the permission mode, or use a harness's own action | Prompt | |
@@ -503,6 +507,7 @@ In the core:
 | The rights a session item names are the agent's statement, for display; nothing proves a member is an agent | [D-182](../decisions.md#d-182-nothing-in-a-chat-proves-that-a-member-is-an-agent-or-whose-it-is) |
 | A listed command says where in a message it counts | [D-047](../decisions.md#d-047-a-listed-command-says-where-in-a-message-it-counts) |
 | The core matches a typed command as any harness reads it, failing towards asking for the right to approve | [D-150](../decisions.md#d-150-the-core-matches-a-typed-command-as-the-harness-reads-it-failing-towards-asking-for-the-right-to-approve) |
+| On OpenClaw a question comes with choices, and words answer it too, typed into its field or written in the chat | [D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too) |
 | A request to confirm a command is a question | [D-048](../decisions.md#d-048-a-request-to-confirm-a-command-is-a-question) |
 | Hermes's plugin answers a confirmation by its id, so the answer resolves it or nothing | [D-146](../decisions.md#d-146-the-hermes-plugin-answers-a-request-to-confirm-a-command-by-its-id) |
 | A standing approval is an ordinary approval answer | [D-049](../decisions.md#d-049-a-standing-approval-is-an-ordinary-approval-answer) |

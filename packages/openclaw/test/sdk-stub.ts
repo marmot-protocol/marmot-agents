@@ -11,6 +11,7 @@ export const createChatChannelPlugin = (plugin: Json): Json => plugin;
 export const defineChannelPluginEntry = (entry: Json): Json => entry;
 export const defineChannelMessageAdapter = (adapter: Json): Json => adapter;
 export const hasControlCommand = (text: string): boolean => text.startsWith("/");
+export const shouldComputeCommandAuthorized = (text: string): boolean => /(?:^|\s)[/!][a-z]/i.test(text);
 export const isAbortRequestText = (text: string): boolean => /^\/?stop$/i.test(text);
 /** What tells OpenClaw that nothing of a send went out, and whether it may try again. */
 export class PlatformMessageNotDispatchedError extends Error {
@@ -21,7 +22,16 @@ export class PlatformMessageNotDispatchedError extends Error {
   }
 }
 export const resolveApprovalOverGateway = absent;
-export const questionGatewayRuntime = { resolveOption: absent };
+/** OpenClaw takes every answer to a question, and tells the channel that the question is over before it gives back. */
+const ends = new Map<unknown, (statusLine: string) => void>();
+export const questionGatewayRuntime = {
+  resolveOption: async ({ questionId, optionValue }: Json): Promise<Json> => {
+    ends.get(questionId)?.(`Answered: ${optionValue}`);
+    return { status: "answered", questionId: "colour", optionValue };
+  },
+  registerChannelDelivery: ({ questionId, finalize }: { questionId: string; finalize: (statusLine: string) => void }): void =>
+    void ends.set(questionId, finalize),
+};
 /** Every session asked for here is a helper that one chat started. The chat c-2 has switched to another model, and OpenClaw
  * marks the session of a webhook's run. */
 export const getSessionEntryAsync = async ({ sessionKey }: Json): Promise<Json> => ({

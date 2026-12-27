@@ -94,20 +94,40 @@ class FakeOpenClaw implements Port {
     this.runs.push(run);
     return run.done;
   }
-  async resolveApproval(params: Json): Promise<unknown> {
-    this.approvals.push(params);
+  private async pressed(): Promise<void> {
     const fails = this.pressFails;
     this.pressFails = null;
     const wait = this.pressWait;
     this.pressWait = null;
     if (wait !== null) await wait;
     if (fails !== null) throw fails;
+  }
+  async resolveApproval(params: Json): Promise<unknown> {
+    this.approvals.push(params);
+    await this.pressed();
     this.authorized.push(this.connector.mayApprove(params["senderId"]).authorized);
     return { applied: true, approval: { id: params["approvalId"], status: "resolved", decision: params["decision"] } };
   }
+  /** The questions that wait, each with what tells the plugin that it is over. */
+  private readonly waiting = new Map<unknown, (status: string) => void>();
+  onQuestionOver(id: string, tell: (status: string) => void): void {
+    this.waiting.set(id, tell);
+  }
+  /** A question is over, however it ended. OpenClaw takes no answer to it any more. */
+  questionOver(id: unknown, status: string): void {
+    const tell = this.waiting.get(id);
+    this.waiting.delete(id);
+    tell?.(status);
+  }
+  /** OpenClaw says that the question is over before it gives back what came of the answer. That names it as the agent did. */
   async resolveQuestion(params: Json): Promise<unknown> {
     this.questions.push(params);
-    return { status: "answered", questionId: params["questionId"], optionValue: params["optionValue"] };
+    await this.pressed();
+    const { questionId, optionValue } = params;
+    if (!this.waiting.has(questionId)) return { status: "already-terminal", reason: "already-terminal" };
+    this.questionOver(questionId, `Answered: ${optionValue}`);
+    await tick();
+    return { status: "answered", questionId: "colour", optionValue };
   }
   /** The stored session entry, as the last command left it. */
   entry: Json = { sessionId: "s-1" };
@@ -124,6 +144,9 @@ class FakeOpenClaw implements Port {
   }
   hasControlCommand(text: string): boolean {
     return text.startsWith("/");
+  }
+  mayHoldCommand(text: string): boolean {
+    return /(?:^|\s)[/!][a-z]/i.test(text);
   }
   startsSession(text: string): boolean {
     return /^(@Pip )?\/(new|reset)(\s|$)/i.test(text);
@@ -742,30 +765,6 @@ test("a run that fails ends its turn as cancelled, and no other run's", async ()
   run.crash();
   await settle();
   assert.deepEqual(turns(), ["running", "cancelled"]);
-});
-
-test("a question is answered by one option, as a press", async () => {
-  const { openclaw, events, connector } = setUp();
-  await connector.serve("prompt", prompt("m-1", "ask me"));
-  const run = openclaw.last();
-  run.start("r-1");
-  run.on("onItemEvent", { toolCallId: "t-2", phase: "start", name: "ask_user", status: "running" });
-  run.on("onToolStart", {
-    toolCallId: "t-2",
-    name: "ask_user",
-    phase: "start",
-    args: { questions: [{ id: "g", question: "Which?", options: [{ label: "Hello", value: "Hello" }, { label: "Hi", value: "Hi" }] }] },
-  });
-  run.deliver({ text: "Which?", channelData: { askUser: { questionId: "q-1", optionValues: ["Hello", "Hi"] } } }, { kind: "tool" });
-  const asked = events.find((e) => e.type === "question")!;
-  await refused(
-    connector.serve("answer", { request: "r-3", item: asked.item, by: alice, given: { questions: [{ question: "g", options: [], text: "Hey" }] } }),
-    "not_supported",
-  );
-  await connector.serve("answer", { request: "r-4", item: asked.item, by: alice, given: { questions: [{ question: "g", options: ["o1"] }] } });
-  assert.deepEqual(openclaw.questions, [{ questionId: "q-1", optionValue: "Hi", senderId: "u-1" }]);
-  const done = events.filter((e) => e.item === asked.item).at(-1)!;
-  assert.deepEqual([done.state, done.settles], ["done", ["r-4"]]);
 });
 
 test("a model is set by /model, and settled once the stored entry shows it", async () => {
@@ -1418,6 +1417,245 @@ test("nothing that is held goes on once the connection to the core has closed", 
   assert.deepEqual([given(openclaw), events.length], [["/new"], sent]);
 });
 
+// -- the agent's questions (D-241)
+
+const bob = { id: "u-2", name: "Bob" };
+
+/** The agent asks for a colour, as OpenClaw sends that to a channel with buttons. Gives back the item that shows it. */
+function question(run: FakeRun, questionId: string, kind = "tool"): string {
+  const button = (label: string, what: Json) => ({ label, action: { type: "question", questionId, ...what } });
+  const colours = ["Red", "Blue"];
+  const buttons = [...colours.map((colour) => button(colour, { optionValue: colour })), button("Other…", { intent: "custom-input" })];
+  const how = "Reply with the number, the option text, or your own answer.";
+  const blocks = [{ type: "text", text: "Which colour?" }, { type: "text", text: `- Red\n- Blue: Like the wall\n\n${how}` }, { type: "buttons", buttons }];
+  const text = `Question for you:\n\nColour\nWhich colour?\n1. Red\n2. Blue - Like the wall\nOther: reply with your own answer.\n\n${how}`;
+  run.deliver({ text, presentation: { blocks }, channelData: { askUser: { questionId, optionValues: colours } } }, { kind });
+  return `question:${questionId}`;
+}
+
+/** The agent's call that asks it. */
+const CALL = [{ id: "colour", header: "Colour", question: "Which colour?", options: [{ label: "Red" }, { label: "Blue", description: "Like the wall" }] }];
+
+/** What a person gives with the question's own controls. */
+const reply = (request: string, item: string, by: Json, picked: Json): Json => ({
+  request,
+  item,
+  by,
+  given: { questions: [{ question: "colour", options: [], ...picked }] },
+});
+
+/** A chat whose agent has asked for a colour, in the turn that answers a message. */
+async function asked(more: Json = {}, openclaw = new FakeOpenClaw()) {
+  const s = setUp([], {}, openclaw);
+  await s.connector.serve("prompt", { ...prompt("m-1", "paint the door"), ...more });
+  const run = openclaw.last();
+  run.start("r-1");
+  s.connector.asks("r-1", CALL);
+  return { ...s, run, item: question(run, "q-1") };
+}
+
+/** How each question stands, in order: what of it was given, if it was answered. */
+const questions = (events: CoreEvent[]): unknown[] =>
+  events.filter((e) => e.type === "question").map((e) => [e.item, e.state, ...((e.body["answer"] as Json[]) ?? []).map((a) => a["options"] ?? a["text"])]);
+
+const WAITS = "The agent is waiting for an answer to its question. This message was not taken as one, so the agent gets it afterwards.";
+const waits = (message: string): string => `waits:${message} failed: ${WAITS} Tap one of the choices to go on.`;
+
+test("the agent's question shows as it was asked, and is answered by one choice or in a person's own words", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "paint the door"));
+  const run = openclaw.last();
+  run.start("r-1");
+  assert.equal(connector.asks("r-1", CALL), null);
+  // OpenClaw reports the agent's tool calls to a channel only when it is set to.
+  const first = question(run, "q-1");
+  const shown = events.at(-1)!;
+  assert.deepEqual([shown.turn, shown.text, shown.body], ["r-1", "Which colour?", {
+    answer_via: "request",
+    questions: [{
+      id: "colour",
+      header: "Colour",
+      text: "Which colour?",
+      multiple: false,
+      allow_text: true,
+      options: [{ id: "o0", label: "Red" }, { id: "o1", label: "Blue", description: "Like the wall" }],
+    }],
+  }]);
+
+  for (const picked of [{ options: ["o0"], text: "Green" }, { options: ["o0", "o1"] }, { text: " " }]) {
+    await refused(connector.serve("answer", reply("r-2", first, alice, picked)), "not_supported");
+  }
+  const colour = { question: "colour", options: [], text: "Green" };
+  const size = { question: "size", options: [], text: "Big" };
+  for (const replies of [[], [size], [{ ...size, options: ["o0"], text: null }], [colour, size], [{ ...colour, options: ["o2"], text: null }]]) {
+    await refused(connector.serve("answer", { ...reply("r-3", first, alice, {}), given: { questions: replies } }), "invalid");
+  }
+  assert.deepEqual(openclaw.questions, []);
+  await connector.serve("answer", reply("r-4", first, alice, { options: ["o1"] }));
+  // What runs an agent inside OpenClaw can have a question tool of its own, whose questions come as a block.
+  const second = question(run, "q-2", "block");
+  await connector.serve("answer", reply("r-5", second, bob, { text: " Green " }));
+  assert.deepEqual(openclaw.questions, [
+    { questionId: "q-1", optionValue: "Blue", senderId: "u-1" },
+    { questionId: "q-2", optionValue: "Green", senderId: "u-2" },
+  ]);
+  await settle();
+  assert.deepEqual(questions(events), [[first, "waiting"], [first, "done", ["o1"]], [second, "waiting"], [second, "done", "Green"]]);
+  assert.deepEqual(settled(events), [["r-4", "question"], ["r-5", "question"]]);
+});
+
+test("a question that nobody answers shows as closed once OpenClaw waits no more, and the turn goes on", async () => {
+  const { openclaw, events, connector, item } = await asked();
+  openclaw.questionOver("q-1", "Expired");
+  await settle();
+  assert.deepEqual([events.at(-1)!.item, events.at(-1)!.state, events.at(-1)!.text], [item, "cancelled", "Closed with no answer from the chat"]);
+  await refused(connector.serve("answer", reply("r-2", item, alice, { options: ["o0"] })), "not_waiting");
+});
+
+test("what somebody writes in the chat while the agent's question waits is the answer to it", async () => {
+  const { openclaw, events, connector, item } = await asked();
+  await connector.serve("prompt", { ...prompt("m-2", "hello"), chat: other });
+  await connector.serve("prompt", { ...prompt("m-3", "Green, please"), sender: bob });
+  await connector.serve("prompt", prompt("m-4", "and the wall?"));
+  assert.deepEqual(openclaw.questions, [{ questionId: "q-1", optionValue: "Green, please", senderId: "u-2" }]);
+  assert.deepEqual(questions(events), [[item, "waiting"], [item, "done", "Green, please"]]);
+  // Only the others go to OpenClaw as messages, and of none does the chat have to be told.
+  assert.deepEqual(given(openclaw), ["paint the door", "hello", "and the wall?"]);
+  assert.deepEqual(seen(events), ["m-1 in 1"]);
+});
+
+for (const [text, more, told] of [
+  ["/status", {}, true],
+  ["well, /think high", {}, true],
+  ["!ls", {}, true],
+  ["/new", {}, true],
+  // Set in OpenClaw's settings, which its test for commands leaves out.
+  ["start over", {}, true],
+  ["@Pip stop", {}, false],
+  ["/approve ap-1 allow-once", {}, false],
+  ["this one", { attachments: [{ path: "/inbox/photo.jpg", name: "photo.jpg", media_type: "image/jpeg" }] }, true],
+] as const) {
+  test(`"${text}"${"attachments" in more ? " with a photo" : ""} is no answer to the agent's question${told ? ", and the chat is told that it waits" : ""}`, async () => {
+    const openclaw = new FakeOpenClaw();
+    openclaw.startsSession = (said) => ["/new", "start over"].includes(said);
+    openclaw.stops = (said) => said === "@Pip stop";
+    const { events, connector, item } = await asked({}, openclaw);
+    await connector.serve("prompt", { ...prompt("m-2", text), ...more });
+    assert.deepEqual([openclaw.questions, given(openclaw)], [[], ["paint the door", text]]);
+    assert.deepEqual(seen(events), ["m-1 in 1", ...(told ? [waits("m-2")] : [])]);
+    assert.deepEqual(questions(events), [[item, "waiting"]]);
+  });
+}
+
+test("what is written after a command that starts a new session is for that one, and a tap still answers the question", async () => {
+  const { openclaw, events, connector, item } = await asked();
+  await connector.serve("prompt", prompt("m-2", "/new"));
+  await connector.serve("prompt", prompt("m-3", "Green"));
+  assert.deepEqual(openclaw.questions, []);
+  assert.deepEqual(seen(events).slice(1), [waits("m-2"), waits("m-3")]);
+  await connector.serve("answer", reply("r-4", item, alice, { options: ["o0"] }));
+  assert.equal(openclaw.questions.length, 1);
+});
+
+test("while the agent's question waits, the app's controls are refused, but for a Stop", async () => {
+  const { openclaw, connector } = await asked();
+  const control = (request: string, action: Json) => connector.serve("control", { request, by: alice, action });
+  await refused(control("r-2", { type: "new_session", chat }), "busy");
+  await refused(control("r-3", { type: "set", session: KEY, setting: "model", value: "p/m2" }), "busy");
+  await control("r-4", { type: "interrupt", turn: "r-1" });
+  openclaw.questionOver("q-1", "Cancelled");
+  await settle();
+  await control("r-5", { type: "new_session", chat });
+  assert.deepEqual(given(openclaw), ["paint the door", "/stop", "/new"]);
+});
+
+test("in a turn with the owner's rights only the owner's words answer the agent's question, and anybody's tap does", async () => {
+  const { openclaw, events, connector, run, item } = await asked({ chat: { ...chat, group: false }, owners_chat: true, from_owner: true });
+  // Somebody has joined who may prompt.
+  await connector.serve("prompt", { ...prompt("m-2", "Green"), sender: bob });
+  await refused(connector.serve("answer", reply("r-3", item, bob, { text: "Green" })), "not_supported");
+  assert.deepEqual([openclaw.questions, given(openclaw)], [[], ["paint the door", "Green"]]);
+  assert.deepEqual(seen(events), ["m-1 in 1", waits("m-2")]);
+  // The core no longer calls the chat the owner's own, and they are still the owner.
+  await connector.serve("prompt", prompt("m-4", "Yellow"));
+  await connector.serve("answer", reply("r-5", question(run, "q-2"), bob, { options: ["o1"] }));
+  await connector.serve("answer", reply("r-6", question(run, "q-3"), alice, { text: "White" }));
+  assert.deepEqual(openclaw.questions.map((q) => [q["optionValue"], q["senderId"]]), [["Yellow", "u-1"], ["Blue", "u-2"], ["White", "u-1"]]);
+});
+
+test("somebody else's words in another turn end the owner's rights for what the owner has written before", async () => {
+  const { openclaw, connector, item } = await asked({ sender: bob });
+  // The owner writes while they are alone with the agent, and Bob is back before the turn that he started is over.
+  await connector.serve("prompt", { ...prompt("m-2", "/status"), chat: { ...chat, group: false }, owners_chat: true, from_owner: true });
+  assert.notEqual(connector.owners("c-1"), null);
+  await connector.serve("answer", reply("r-3", item, bob, { text: "Green" }));
+  assert.deepEqual([openclaw.questions.length, connector.owners("c-1")], [1, null]);
+});
+
+test("the agent is told to ask in words what nobody could answer with a tap", async () => {
+  const { openclaw, connector } = setUp();
+  const inWords = (run: string, call: unknown) => assert.match(connector.asks(run, call) ?? "", /in plain words/);
+  await connector.serve("prompt", prompt("m-1", "paint the door"));
+  // A scheduled job's run, or a webhook's, answers no message.
+  inWords("r-1", CALL);
+  const run = openclaw.last();
+  run.start("r-1");
+  assert.equal(connector.asks("r-1", CALL), null);
+  inWords("r-1", [...CALL, ...CALL]);
+  inWords("r-1", [{ ...CALL[0], multiSelect: true }]);
+  // OpenClaw refuses these itself, and says what is wrong.
+  for (const broken of [undefined, "Which colour?", [], [null]]) assert.equal(connector.asks("r-1", broken), null);
+  // The next turn towards a goal, which comes with the callbacks of the same message.
+  run.on("onAgentRunTerminalOutcome", "completed");
+  run.on("onQueuedFollowupAdmitted");
+  run.start("r-2");
+  inWords("r-2", CALL);
+  run.end();
+  await settle();
+  inWords("r-1", CALL);
+});
+
+test("words that come when the question has just closed go on as any other message", async () => {
+  const { openclaw, events, connector } = await asked();
+  openclaw.questionOver("q-1", "Expired");
+  await connector.serve("prompt", prompt("m-2", "Green"));
+  assert.deepEqual(given(openclaw), ["paint the door", "Green"]);
+  assert.deepEqual(seen(events), ["m-1 in 1"]);
+});
+
+test("words are not sent again when OpenClaw does not say whether it took them as the answer, and the chat is told", async () => {
+  const { openclaw, events, connector } = await asked();
+  // It has taken them, and the call for that fails all the same.
+  let fail!: () => void;
+  openclaw.pressWait = new Promise<void>((now) => (fail = now));
+  openclaw.pressFails = new Error("gateway timeout");
+  const answered = connector.serve("prompt", prompt("m-2", "Green"));
+  await tick();
+  openclaw.questionOver("q-1", "Answered: Green");
+  fail();
+  await answered;
+  await settle();
+  await connector.serve("prompt", prompt("m-3", "and the wall?"));
+  assert.deepEqual(given(openclaw), ["paint the door", "and the wall?"]);
+  const unsure = "A message may not have been passed to the agent as the answer to its question. It is not sent again.";
+  assert.deepEqual(seen(events), ["m-1 in 1", `lost:m-2 failed: ${unsure}`]);
+});
+
+test("what the agent asks for elsewhere, such as a secret, takes nothing from the chat, and shows its own words", async () => {
+  const { openclaw, events, connector } = setUp();
+  await connector.serve("prompt", prompt("m-1", "paint the door"));
+  const run = openclaw.last();
+  run.start("r-1");
+  // OpenClaw has refused this call since.
+  connector.asks("r-1", CALL);
+  run.deliver({ text: "Open the link to give it.", channelData: { askUser: { questionId: "q-1" } } }, { kind: "tool" });
+  assert.deepEqual(events.at(-1)!.body["questions"], [{ id: "q0", text: "Open the link to give it.", multiple: false, allow_text: false, options: [] }]);
+  await refused(connector.serve("answer", reply("r-2", "question:q-1", alice, { question: "q0", text: "hunter2" })), "not_supported");
+  await connector.serve("prompt", prompt("m-2", "hunter2"));
+  assert.deepEqual(openclaw.questions, []);
+  assert.deepEqual(seen(events), ["m-1 in 1", `waits:m-2 failed: ${WAITS}`]);
+});
+
 // -- files the agent sends (D-090)
 
 /** A connector whose core is asked to send files: what it was asked, and a refusal for any path under /etc. */
@@ -1920,10 +2158,7 @@ test("the plugin reads nothing from the core's requests that the core does not s
       const run = openclaw.last();
       run.start("r-1");
       if ("questions" in given) {
-        run.on("onItemEvent", { toolCallId: "t-2", phase: "start", name: "ask_user", status: "running" });
-        run.on("onToolStart", { toolCallId: "t-2", name: "ask_user", phase: "start", args: { questions: [{ id: "q0", question: "Which?", options: [{ label: "A", value: "A" }, { label: "B", value: "B" }] }] } });
-        run.deliver({ text: "Which?", channelData: { askUser: { questionId: "q-1", optionValues: ["A", "B"] } } }, { kind: "tool" });
-        params["item"] = events.filter((e) => e.type === "question").at(-1)!.item;
+        params["item"] = question(run, "q-1");
       } else {
         run.on("onItemEvent", { toolCallId: "t-1", phase: "start", name: "exec", status: "running", commandBearing: true });
         run.on("onToolStart", { toolCallId: "t-1", name: "exec", phase: "start", args: { command: "touch x" } });
