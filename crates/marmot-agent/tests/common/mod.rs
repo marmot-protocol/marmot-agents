@@ -20,6 +20,7 @@ use marmot_agent_events::{AgentEvent, Header, SessionId, State, TurnId};
 use marmot_app::{
     AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
 };
+use nostr_relay_builder::prelude::{BoxedFuture, Event, Kind, PolicyResult, WritePolicy};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -169,6 +170,8 @@ pub struct World {
     pub state: tempfile::TempDir,
     /// The test relay's address.
     pub relay: String,
+    /// While set, the relay refuses each group message for good ([`relay_refusing`]).
+    pub refusing: Arc<AtomicBool>,
     _home: tempfile::TempDir,
     _relay: nostr_relay_builder::LocalRelay,
 }
@@ -200,7 +203,8 @@ impl World {
         storage_sqlite::relax_storage_for_test_process();
         marmot_agent::marmot::start_sqlite();
         let home = tempfile::tempdir().unwrap();
-        let relay = relay().await;
+        let refusing = Arc::new(AtomicBool::new(false));
+        let relay = relay_refusing(refusing.clone()).await;
         let url = relay.url().await.to_string();
         // As `MarmotApp::with_relay`, with a stand-in Blossom server on this machine as where a
         // new group keeps its files, as a deployment names its own; the agent's files go there
@@ -247,6 +251,7 @@ impl World {
             config: Config::parse(&settings).unwrap(),
             state: tempfile::tempdir().unwrap(),
             relay: url,
+            refusing,
             _home: home,
             _relay: relay,
         }
@@ -504,12 +509,20 @@ pub fn acp_agent(dir: &Path, url: &str, command: &[String]) -> (PathBuf, PathBuf
 /// can take the port in between, and the bind fails as in use. Nothing was bound then, so a relay
 /// that cannot bind is made again, on another port.
 pub async fn relay() -> nostr_relay_builder::LocalRelay {
+    relay_refusing(Arc::default()).await
+}
+
+/// As [`relay`], refusing each group message for good while `refusing` is set, as a relay that
+/// blocks its sender does.
+pub async fn relay_refusing(refusing: Arc<AtomicBool>) -> nostr_relay_builder::LocalRelay {
     use nostr_relay_builder::builder::RateLimit;
     let unlimited = RateLimit {
         notes_per_minute: u32::MAX,
         ..RateLimit::default()
     };
-    let builder = nostr_relay_builder::RelayBuilder::default().rate_limit(unlimited);
+    let builder = nostr_relay_builder::RelayBuilder::default()
+        .rate_limit(unlimited)
+        .write_policy(Refusing(refusing));
     let mut tries = 0;
     loop {
         let relay = nostr_relay_builder::LocalRelay::new(builder.clone());
@@ -522,6 +535,25 @@ pub async fn relay() -> nostr_relay_builder::LocalRelay {
             }
             Err(e) => panic!("the test relay could not start: {e}"),
         }
+    }
+}
+
+/// What [`relay_refusing`]'s relay asks about each event it is sent.
+#[derive(Debug)]
+struct Refusing(Arc<AtomicBool>);
+
+impl WritePolicy for Refusing {
+    fn admit_event<'a>(
+        &'a self,
+        event: &'a Event,
+        _from: &'a std::net::SocketAddr,
+    ) -> BoxedFuture<'a, PolicyResult> {
+        let refused = self.0.load(Ordering::SeqCst) && event.kind == Kind::MlsGroupMessage;
+        Box::pin(std::future::ready(if refused {
+            PolicyResult::Reject("not now".into())
+        } else {
+            PolicyResult::Accept
+        }))
     }
 }
 

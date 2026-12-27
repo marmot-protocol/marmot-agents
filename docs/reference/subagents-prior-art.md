@@ -155,9 +155,11 @@ Read on 2026-11-24, in the source. MDK pull requests 3622, 3630 and 3640 built w
   (`agent_item_first_event_missing`, MDK pull request 3640).
 - **A thread message's edit is MDK's plain edit only.** `edit_message` takes a kind 1111 comment as its target;
   the durable edit kept under a token, `submit_tagged_edit_for_local_send`, takes only a chat message or an agent
-  item (`crates/marmot-app/src/local_submissions.rs`). A thread message whose parent, or whose thread's root,
-  MDK no longer holds is refused before MDK keeps it ("thread parent is unavailable",
-  `crates/marmot-app/src/thread_placement.rs`).
+  item (`crates/marmot-app/src/local_submissions.rs`). A thread message whose parent MDK no longer holds is
+  refused before MDK keeps it ("thread parent is unavailable", `crates/marmot-app/src/thread_placement.rs`).
+  One whose thread's root is gone is refused only if no message from the parent up names the root's kind and
+  author ("thread root is unavailable", read at `9ec3bd72` on 2026-12-27); the core's items in a thread always
+  name them.
 
 ### White Noise apps
 

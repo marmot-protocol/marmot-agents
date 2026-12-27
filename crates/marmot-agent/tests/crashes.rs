@@ -403,15 +403,19 @@ async fn an_answer_is_marked_read_only_with_its_request() {
     .await;
     let target = first(&target, &read);
     // The first save that marks the answer read must hold its request too, or it fails, and so
-    // does the one after it.
+    // does the one after it. The mark moves past the agent's own messages too, and any save writes
+    // it: only one at the answer's place in storage, or after it, marks the answer read.
     let group = GroupKey(chat.hex.clone());
+    let marmot = world.marmot.clone();
     let mark = Store::new(world.state.path()).load().unwrap().read[&group];
     let marked = AtomicBool::new(false);
     *armed.lock().unwrap() = Some(Box::new(move |state| {
         if marked.load(SeqCst) {
             return true;
         }
-        if state["read"][group.as_str()].as_i64() <= Some(mark) {
+        let read = state["read"][group.as_str()].as_i64();
+        let stored = marmot.stored(&group, mark, 100).unwrap().messages;
+        if !stored.iter().any(|answer| answer.order <= read) {
             return false;
         }
         marked.store(true, SeqCst);
