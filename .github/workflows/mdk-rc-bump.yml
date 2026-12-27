@@ -4,10 +4,11 @@ name: MDK release candidate bump
 # repositories that use it (`rc/latest.json` on MDK's `rc-meta` branch). When it names an MDK commit
 # newer than the one `master` pins, it opens a pull request that moves every pin and `Cargo.lock`
 # to it, and starts CI's full tier on it: the workflow's own token opened the pull request, so GitHub
-# holds the pull request's own run until a person approves it. When MDK's `[patch]` entries differ at
-# the new revision, the pull request names them, for a builder to finish by hand (they move together
-# with the pin). Otherwise the workflow waits for the run it started, reports that it passed as the
-# check `master` requires, and merges the commit it passed (D-205).
+# holds the pull request's own run until a person approves it. When what `Cargo.toml` copies from MDK's
+# (its `[patch]` entries and its settings for dependencies in test builds) differs at the new revision,
+# the pull request names it, for a builder to finish by hand (it moves together with the pin). Otherwise
+# the workflow waits for the run it started, reports that it passed as the check `master` requires, and
+# merges the commit it passed (D-205).
 #
 # Rules for this file, as for release.yml: every action is pinned to a commit, the only secret is
 # the job's own token, no job sets RUSTFLAGS, and only the `propose` and `merge` jobs, which check

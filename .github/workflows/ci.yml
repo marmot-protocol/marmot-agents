@@ -287,7 +287,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fast != 'true'
     runs-on: ubuntu-24.04
-    # Without a cache (after Cargo.lock or the compiler changes) Clippy takes about 4 minutes.
+    # Without a cache (.github/actions/rust says what changes its key) Clippy takes about 4 minutes.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -319,16 +319,14 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fast != 'true'
     runs-on: ubuntu-24.04
-    # Cargo runs one test program at a time, and the core's take about three minutes, so the
-    # workspace's tests run in two jobs side by side: the core's package, and every other but the
-    # simulator's, which runs in a job of its own. The conformance suite
-    # (crates/marmot-agent-conformance) is in the second, in about 30 s; its Pi tests need the
-    # runner's python3. The core's run the real Claude Code and Codex on the model double
-    # (tools/model_double), with no key, in about 30 s. The property tests run in both at
-    # proptest's normal count, 256 cases each (the core's in about a minute, the translators' in
-    # the conformance suite's package in about 20 s), and the second runs every fuzz target's
-    # check over its seeds (crates/marmot-agent-fuzz), on this compiler; the nightly run raises
-    # the count and fuzzes (D-144). Without a cache the build takes about 5 minutes more.
+    # The workspace's tests run in two jobs side by side, the core's package and every other, and
+    # the simulator's in a job of its own. The core's take about two and a half minutes, the others'
+    # about one. The conformance suite (crates/marmot-agent-conformance) is in the second; its Pi
+    # tests need the runner's python3. The core's run the real Claude Code and Codex on the model
+    # double (tools/model_double), with no key. The property tests run in both at proptest's normal
+    # count, 256 cases each, and the second runs every fuzz target's check over its seeds
+    # (crates/marmot-agent-fuzz), on this compiler; the nightly run raises the count and fuzzes
+    # (D-144). Without a cache the build takes 7 to 10 minutes more.
     timeout-minutes: 30
     strategy:
       fail-fast: false

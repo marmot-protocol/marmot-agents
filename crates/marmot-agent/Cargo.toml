@@ -32,8 +32,8 @@ rustix = { version = "1", features = ["fs"] }
 # Ends the program while threads of it are still at work (`stop::leave`): `_exit` as a safe call. Its
 # other half, `signal-hook-registry`, is tokio's already.
 signal-hook = { version = "0.4", default-features = false }
-# MDK, as a library (D-002). The revision moves together with the [patch] entries in the workspace
-# Cargo.toml.
+# MDK, as a library (D-002). The revision moves together with what the workspace's Cargo.toml copies
+# from MDK's: the [patch] entries and how test builds treat dependencies.
 marmot-app = { git = "https://github.com/marmot-protocol/mdk.git", rev = "9ec3bd72c78d12e94660b0de78a6d613ff70a1c3" }
 marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "9ec3bd72c78d12e94660b0de78a6d613ff70a1c3" }
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "9ec3bd72c78d12e94660b0de78a6d613ff70a1c3" }

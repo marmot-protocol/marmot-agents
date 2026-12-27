@@ -74,6 +74,27 @@ class BumpMdkTests(unittest.TestCase):
         self.assertTrue(any("hax-lib-macros" in line for line in found))
         self.assertTrue(any("`extra`" in line for line in found))
 
+    def test_names_settings_for_dependencies_that_moved_in_mdk(self) -> None:
+        ours = '[profile.dev.package."*"]\nopt-level = 1\n[profile.dev.package.libsqlite3-sys]\nopt-level = 3\n'
+        make_repo(self.root, patch=ours + "[profile.dev.package.marmot-app]\nopt-level = 0\n")
+        # What either side sets for MDK's own crates, and MDK for a build of its own, may differ.
+        own = (
+            '[workspace.dependencies]\nmarmot-app = { path = "crates/marmot-app" }\nserde = "1"\n'
+            "[profile.dev]\nincremental = false\n[profile.dev.package.marmot-app]\nincremental = true\n"
+        )
+        self.assertEqual(bump_mdk.drift(self.root, own + ours), [])
+
+        found = bump_mdk.drift(
+            self.root, own + ours.replace("opt-level = 1", "opt-level = 2") + "[profile.dev.package.serde]\nopt-level = 3\n"
+        )
+        self.assertEqual(
+            found,
+            [
+                '`[profile.dev.package]` `*`: here {"opt-level": 1}, MDK {"opt-level": 2}',
+                '`[profile.dev.package]` `serde`: here null, MDK {"opt-level": 3}',
+            ],
+        )
+
     def test_cli_apply_reports_json(self) -> None:
         make_repo(self.root)
         cargo = self.root / "mdk-Cargo.toml"

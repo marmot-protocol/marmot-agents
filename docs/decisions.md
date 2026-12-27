@@ -4998,6 +4998,9 @@ GitHub does not count that job in a run that `workflow_dispatch` started, as the
 request's own run would count, but GitHub holds it until a person approves it. So once the full tier has passed, the
 workflow reports that on the commit as a commit status named `CI passed`, and then merges.
 
+Added 2026-12-27: how MDK's test builds treat dependencies (`[profile.dev.package]` in its `Cargo.toml`) also has to
+be unchanged, because this repository copies that too (#507).
+
 ## D-206 The owner sets each chat to the agent's full activity or the reduced set, from its session item
 
 **Decision.** How much of the agent's activity a chat is sent is an owner-only setting the core owns on the chat's

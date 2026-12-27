@@ -23,9 +23,28 @@ hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e5
 # `cargo tree -i libsqlite3-sys` shows which is built.
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
-# Unoptimised SQLite dominates MDK's test time, so MDK builds it optimised even in tests.
+# Test builds spend most of their time in the code of MDK and of what it depends on, so all dependencies
+# are optimised a little there, and SQLite fully. MDK does the same, but Cargo reads profiles only from
+# the workspace it builds, so these are copied from MDK's Cargo.toml too.
+# `tools/release/bump_mdk.py` says when MDK's differ.
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+# "*" also covers MDK's own crates, which are dependencies here. The three largest stay unoptimised, as in
+# MDK's own builds: every new MDK revision builds them again, which would take minutes longer, and the
+# tests would be no faster.
+[profile.dev.package.marmot-app]
+opt-level = 0
+
+[profile.dev.package.cgka-engine]
+opt-level = 0
+
+[profile.dev.package.storage-sqlite]
+opt-level = 0
 
 # What the simulator is built with: release, but with the debug checks of the workspace's own crates,
 # so that its many random runs also stop on a change to the core's state that a save would miss

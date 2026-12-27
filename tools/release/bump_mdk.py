@@ -7,10 +7,11 @@ the repositories that use it (`rc/latest.json` on MDK's `rc-meta` branch) and ru
     python3 tools/release/bump_mdk.py pin
         Print the MDK revision every crate pins (they must agree).
     python3 tools/release/bump_mdk.py apply --rev SHA --mdk-cargo FILE [--json]
-        Point every crate's MDK dependencies at SHA, then compare MDK's `[patch.crates-io]` entries
-        (FILE is MDK's Cargo.toml at SHA) with this repository's, which move together with the
-        revision. Prints what differs, for the pull request to name; it changes nothing in Cargo.toml,
-        since that needs a builder.
+        Point every crate's MDK dependencies at SHA, then compare what this repository copies from
+        MDK's Cargo.toml (FILE is that file at SHA) and what moves together with the revision: the
+        `[patch.crates-io]` entries, and how test builds treat dependencies
+        (`[profile.dev.package]`). Prints what differs, for the pull request to name; it changes
+        nothing in Cargo.toml, since that needs a builder.
 
 `Cargo.lock` is brought up to date by Cargo afterwards (`cargo metadata`), not here.
 """
@@ -54,20 +55,37 @@ def set_pin(root: Path, rev: str) -> list[str]:
     return changed
 
 
-def patch_entries(cargo_toml: str) -> dict[str, object]:
-    return tomllib.loads(cargo_toml).get("patch", {}).get("crates-io", {})
+def own_crates(mdk_cargo: str) -> set[str]:
+    """The names of MDK's own crates."""
+    dependencies = tomllib.loads(mdk_cargo).get("workspace", {}).get("dependencies", {})
+    return {name for name, given in dependencies.items() if isinstance(given, dict) and "path" in given}
+
+
+def copied(cargo_toml: str, own: set[str]) -> dict[str, dict[str, object]]:
+    """The entries of a workspace's Cargo.toml that this repository copies from MDK's, by table.
+
+    Settings for MDK's `own` crates are left out: MDK builds them as its workspace and this
+    repository as dependencies, so each has its own.
+    """
+    cargo = tomllib.loads(cargo_toml)
+    packages = cargo.get("profile", {}).get("dev", {}).get("package", {})
+    return {
+        "patch.crates-io": cargo.get("patch", {}).get("crates-io", {}),
+        "profile.dev.package": {name: entry for name, entry in packages.items() if name not in own},
+    }
 
 
 def drift(root: Path, mdk_cargo: str) -> list[str]:
     """What moves with MDK's revision and differs from MDK's at the new one."""
     found = []
-    ours = patch_entries((root / "Cargo.toml").read_text(encoding="utf-8"))
-    theirs = patch_entries(mdk_cargo)
-    for name in sorted(set(ours) | set(theirs)):
-        if ours.get(name) != theirs.get(name):
-            found.append(
-                f"`[patch.crates-io]` `{name}`: here {json.dumps(ours.get(name))}, MDK {json.dumps(theirs.get(name))}"
-            )
+    own = own_crates(mdk_cargo)
+    ours = copied((root / "Cargo.toml").read_text(encoding="utf-8"), own)
+    theirs = copied(mdk_cargo, own)
+    for table in ours:
+        for name in sorted(set(ours[table]) | set(theirs[table])):
+            here, there = ours[table].get(name), theirs[table].get(name)
+            if here != there:
+                found.append(f"`[{table}]` `{name}`: here {json.dumps(here)}, MDK {json.dumps(there)}")
     return found
 
 
