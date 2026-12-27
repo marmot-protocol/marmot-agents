@@ -49,8 +49,9 @@ class HelloRefused(Exception):
 
 
 def line_of(message) -> bytes | None:
-    """A message as one line, or None when it is over the limit."""
-    data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    """A message as one line, or None when it is over the limit. Half of a character, which a harness can cut a text
+    to and UTF-8 cannot hold, goes as `?`."""
+    data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
     return None if len(data) > MAX_MESSAGE else data + b"\n"
 
 

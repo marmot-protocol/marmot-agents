@@ -29,8 +29,9 @@ Environment:
     MARMOT_LOG          optional; a file the plugin appends its own log lines to, and nothing else does
 
 It logs what went wrong by kind only: never a message, a prompt, a key or a path (D-071). Each line is
-one of the fixed descriptions written in this plugin, at most with an event's item type. They go to
-Hermes's log, and to `MARMOT_LOG` if it is set, which is the only log `python/hermes/run.sh` keeps.
+one of the fixed descriptions written in this plugin, at most with an event's item type, or with what Hermes
+called and the kind of the error. They go to Hermes's log, and to `MARMOT_LOG` if it is set, which is the only
+log `python/hermes/run.sh` keeps.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ import enum
 import functools
 import inspect
 import logging
+import math
 import os
 import re
 import time
@@ -116,10 +118,12 @@ def jsonable(v, depth=0):
     """Anything Hermes passes, as JSON: its structure kept, what cannot be kept named by its type."""
     if depth > 6:
         return f"<{type(v).__name__}>"
+    if isinstance(v, float) and not math.isfinite(v):
+        return str(v)  # JSON has no such number, and the core passes over a line that is not JSON
     if v is None or isinstance(v, (bool, int, float, str)):
         return v
     if isinstance(v, enum.Enum):
-        return v.value
+        return jsonable(v.value, depth + 1)
     if isinstance(v, bytes):
         return {"_bytes": len(v)}
     if isinstance(v, datetime):
@@ -339,8 +343,8 @@ class MarmotAdapter(BasePlatformAdapter):
         self.n += 1
         result = SendResult(success=True, message_id=f"out-{self.n}")
         self.note({"dir": "in", "via": "hook", "msg": {"method": "send", "params": {
-            "chat_id": chat_id, "content": content, "reply_to": reply_to, "metadata": jsonable(metadata),
-            **jsonable(kwargs)}}}, str(chat_id))
+            "chat_id": jsonable(chat_id), "content": jsonable(content), "reply_to": jsonable(reply_to),
+            "metadata": jsonable(metadata), **jsonable(kwargs)}}}, str(chat_id))
         self.note({"dir": "out", "via": "result", "msg": {"method": "send", "result": jsonable(result)}}, str(chat_id))
         return result
 
@@ -350,7 +354,8 @@ class MarmotAdapter(BasePlatformAdapter):
     async def on_processing_complete(self, event, outcome):
         message_id = getattr(event, "message_id", None)
         self.note({"dir": "in", "via": "hook", "msg": {"method": "on_processing_complete", "params": {
-            "message_id": message_id, "outcome": jsonable(outcome)}}}, self.connector.message_chat.get(str(message_id)))
+            "message_id": jsonable(message_id), "outcome": jsonable(outcome)}}},
+            self.connector.message_chat.get(str(message_id)))
 
     async def on_processing_start(self, event):
         params = {"event": jsonable(event)}
