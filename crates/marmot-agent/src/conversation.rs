@@ -155,6 +155,13 @@ pub struct HeardRequest {
     pub asked: Result<Asked, Unreadable>,
 }
 
+impl HeardRequest {
+    /// Whether it points at nothing and is too old to act on (D-028).
+    fn late(&self) -> bool {
+        self.target.is_none() && self.age_secs > LATE_SECS
+    }
+}
+
 /// Something the program running the core is to do.
 #[derive(Debug)]
 pub enum Act {
@@ -1259,18 +1266,23 @@ impl Conversation {
         prompt
     }
 
-    /// The chat that `asked` is a control for, if the driver has to be ready for it first
-    /// ([`marmot_agent_driver::Driver::ready`]). An answer and a Stop never wait, and what the core
-    /// does itself, such as a setting of its own, is not for the driver. Nor can anything be under
-    /// way in a chat the core gave no id yet.
-    pub(crate) fn control_for(&self, asked: &HeardRequest) -> Option<ChatId> {
-        let for_driver = match asked.asked.as_ref().ok()? {
+    /// The chat that `heard` is a control for, if the driver has to be ready for it first
+    /// ([`marmot_agent_driver::Driver::ready`]). An answer and a Stop never wait. Nor does what the
+    /// core does itself, such as a setting of its own, or does not pass on, such as what its sender
+    /// may not ask for. Nor can anything be under way in a chat the core gave no id yet.
+    pub(crate) fn control_for(&self, heard: &HeardRequest) -> Option<ChatId> {
+        let asked = heard.asked.as_ref().ok()?;
+        let for_driver = match asked {
             Asked::NewSession | Asked::Own { .. } => true,
             Asked::Set { setting, .. } => CoreSetting::named(setting).is_none(),
             Asked::Choice { .. } | Asked::Questions { .. } | Asked::Interrupt => false,
         };
-        let named = self.saved.chats.named(&asked.chat.group)?;
-        for_driver.then(|| ChatId(named.id.clone()))
+        let group = &heard.chat.group;
+        let id = &self.saved.chats.named(group)?.id;
+        let passed_on = for_driver
+            && !heard.late()
+            && self.holds(group, &heard.author, self.right_for(id, asked));
+        passed_on.then(|| ChatId(id.clone()))
     }
 
     /// Whether `asked` is a Stop that names no item, and comes right behind a message that the
@@ -1280,6 +1292,7 @@ impl Conversation {
         let group = &asked.chat.group;
         asked.target.is_none()
             && matches!(asked.asked, Ok(Asked::Interrupt))
+            && !asked.late()
             && self.holds(group, &asked.author, Right::Prompt)
             && (self.progress(group).and_then(|chat| chat.starting.as_ref()))
                 .is_some_and(|(_, since)| since.elapsed() < TURN_WAIT)
@@ -1333,7 +1346,7 @@ impl Conversation {
         }
         self.note_place(&heard.chat, &heard.author);
         let chat = self.chat(&heard.chat);
-        if heard.target.is_none() && heard.age_secs > LATE_SECS {
+        if heard.late() {
             return Vec::new();
         }
         // The right comes first: someone without it is told only that, and nothing of the item
@@ -1359,13 +1372,7 @@ impl Conversation {
         {
             return self.set_core_setting(&heard, &chat, core, value);
         }
-        let right = match &asked {
-            Asked::Choice { .. } => Right::Approve,
-            // A folder changes what the agent can touch (D-101).
-            Asked::Set { setting, .. } if self.moves_folder(setting) => Right::Approve,
-            Asked::Set { setting, .. } => self.right_to_set(&chat.id.0, setting),
-            _ => Right::Prompt,
-        };
+        let right = self.right_for(&chat.id.0, &asked);
         if !self.holds(&heard.chat.group, &heard.author, right) {
             return self.not_allowed(&heard, &chat, right);
         }
@@ -3061,6 +3068,17 @@ impl Conversation {
         )
         .expect("a session item repeats no secret");
         Emitted { event, ..emitted }
+    }
+
+    /// The right that `asked` needs in `chat`.
+    fn right_for(&self, chat: &str, asked: &Asked) -> Right {
+        match asked {
+            Asked::Choice { .. } => Right::Approve,
+            // A folder changes what the agent can touch (D-101).
+            Asked::Set { setting, .. } if self.moves_folder(setting) => Right::Approve,
+            Asked::Set { setting, .. } => self.right_to_set(chat, setting),
+            _ => Right::Prompt,
+        }
     }
 
     /// The right a setting needs, from the chat's session item (D-043).

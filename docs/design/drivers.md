@@ -183,7 +183,8 @@ sequenceDiagram
   or the end of a run of Goose's own. With Codex, the chat's session, or its answer to what was sent before. With Pi, the
   chat's own Pi, which has to start.
 - **A new session, a setting or an action of the harness's own** waits while the chat's session is being opened, and
-  starts nothing itself. The core does not ask about an answer or a Stop.
+  starts nothing itself. The core does not ask about an answer or a Stop, nor about what it does not pass on, as from
+  somebody who may not ask for it.
 - **The harness has a minute for each step.** The driver watches the time as it reads (`next_event`), since nobody waits
   for a request. When the time is over, the harness counts as broken.
 - **When the chat cannot be made ready**, the driver says that it is, and refuses the message once it is handed it. The

@@ -3156,6 +3156,8 @@ async fn serve_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carrier::Asked;
+    use crate::conversation::LATE_SECS;
     use crate::keys::{EventKey, PubKey};
     use crate::marmot::Page;
     use marmot_agent_events::State;
@@ -4123,11 +4125,15 @@ mod tests {
                 direct: true,
                 members: 2,
             };
-            // `/new` stands for the owner's request for a new session, a control, and `/stop` for a
-            // Stop that names no item.
-            let asked = match message.content.as_str() {
-                "/new" => Some(crate::carrier::Asked::NewSession),
-                "/stop" => Some(crate::carrier::Asked::Interrupt),
+            // `/new` stands for a request for a new session, a control, and `/stop` for a Stop that
+            // names no item: with `late` before it, one that is too old to act on.
+            let (age_secs, words) = match message.content.strip_prefix("late ") {
+                Some(words) => (LATE_SECS + 1, words),
+                None => (0, message.content.as_str()),
+            };
+            let asked = match words {
+                "/new" => Some(Asked::NewSession),
+                "/stop" => Some(Asked::Interrupt),
                 _ => None,
             };
             if let Some(asked) = asked {
@@ -4136,7 +4142,7 @@ mod tests {
                     event: message.event,
                     author: message.sender,
                     author_name: "Owner".into(),
-                    age_secs: 0,
+                    age_secs,
                     target: None,
                     asked: Ok(asked),
                 })));
@@ -4460,11 +4466,12 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             std::fs::write(folder.path().join("notes.txt"), "hello").unwrap();
             let state = tempfile::tempdir().unwrap();
-            let owner = "ab".repeat(32);
-            // The home is real, as the core copies each file it sends into it.
+            let (owner, someone) = ("ab".repeat(32), "ef".repeat(32));
+            // One person besides the owner may prompt. The home is real, as the core copies each
+            // file it sends into it.
             let settings = format!(
                 "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
-                 prompt = \"everyone\"\nfiles_from = [\"{}\"]\n[connector]\n",
+                 prompt = {{ people = [\"{someone}\"] }}\nfiles_from = [\"{}\"]\n[connector]\n",
                 state.path().join("home").display(),
                 folder.path().display()
             );
@@ -4740,6 +4747,30 @@ mod tests {
         desk.readies("/new").await;
         assert_eq!(desk.prompted().await.text, "after");
         assert_eq!(desk.gate.lock().unwrap().controls.len(), 1);
+    }
+
+    // A request that the core does not pass on waits for nothing, and the driver never hears of it.
+    // Catches somebody without the right who can hold up a chat, or have a slow harness given up.
+    #[tokio::test]
+    async fn a_request_the_core_does_not_pass_on_waits_for_nothing() {
+        let mut desk = Desked::start();
+        desk.gate.lock().unwrap().shut = vec!["/new"];
+        desk.side.say_in("a", "before");
+        assert_eq!(desk.prompted().await.text, "before");
+        let guest = PubKey::from("12".repeat(32).as_str());
+        for (author, words) in [
+            (&guest, "/new"),
+            (&guest, "/stop"),
+            (&desk.side.owner, "late /new"),
+            (&desk.side.owner, "late /stop"),
+            (&desk.side.owner, "after"),
+        ] {
+            desk.side.say_as(author, "a", words);
+        }
+        assert_eq!(desk.prompted().await.text, "after");
+        assert!(!desk.gate.lock().unwrap().asked.contains_key("/new"));
+        let told = until(|| desk.side.notices.lock().unwrap().first().cloned()).await;
+        assert_eq!(told, "Only people the owner chose can direct this agent.");
     }
 
     // A Stop that names no item, sent while a message waits, is for that message: it is neither

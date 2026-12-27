@@ -326,7 +326,8 @@ impl<S: Subject> Run<S> {
         self.send_with(chat_id, words, None, Vec::new()).await
     }
 
-    async fn send_with(
+    /// [`Run::send`], naming the session to resume, if one is given (D-065), and with files.
+    pub(crate) async fn send_with(
         &mut self,
         chat_id: &str,
         words: &str,

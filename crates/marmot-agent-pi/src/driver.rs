@@ -356,7 +356,8 @@ pub struct Pi {
     setup: Setup,
     version: Option<String>,
     chats: HashMap<ChatId, Chat>,
-    /// Every session a chat has had, and the chat: a session belongs to its chat for good.
+    /// Every session a chat has had, or was to resume, and the chat: a session belongs to its chat
+    /// for good.
     owners: HashMap<String, ChatId>,
     /// Sessions known to have held a message, so Pi has written their file: those in the setup's
     /// file, and those seen since.
@@ -1081,10 +1082,12 @@ impl Pi {
             self.waits.refuse(chat, Refusal::new(Reason::NotSupported));
             return true;
         }
-        // The core names a session only to resume it (D-065); one that belongs to another chat
-        // would show its history here.
+        // The core names a session only to resume it (D-065), so it is the chat's from now on, not
+        // only once a Pi has it open. One that belongs to another chat would show its history here.
         let wanted = prompt.session.as_ref().map(|s| s.as_str().to_string());
-        if (wanted.as_ref().and_then(|w| self.owners.get(w))).is_some_and(|owner| owner != chat) {
+        if let Some(wanted) = &wanted
+            && self.owners.entry(wanted.clone()).or_insert(chat.clone()) != chat
+        {
             self.waits.refuse(chat, Refusal::new(Reason::Invalid));
             return true;
         }

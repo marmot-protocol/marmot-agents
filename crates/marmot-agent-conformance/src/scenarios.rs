@@ -664,8 +664,14 @@ pub async fn restart<S: Subject>(subject: S) -> Result<(), Violation> {
 /// A prompt naming `session` takes it up, and its turn ends.
 async fn resumes<S: Subject>(run: &mut Run<S>, session: &str) -> Result<(), Violation> {
     let before = run.subject.fake().heard().len();
-    let again = taken(
-        run.prompt_in("c-1", "where were we", Some(session)).await?,
+    let again = (run.send_with("c-1", "where were we", Some(session), Vec::new())).await?;
+    // It is chat 1's from the moment the driver asks for it, not only once the harness has it open.
+    let other = run.prompt_in("c-2", "let me in", Some(session)).await?;
+    if !other.is_err_and(|refusal| refusal.reason == Reason::Invalid) {
+        return Err(broke("S5", "a chat was let into the session of another"));
+    }
+    taken(
+        run.outcome(&again).await?,
         "a prompt naming the chat's session",
     )?;
     run.wait("L2", "the resumed turn's end", ended_turn_of(&again))
