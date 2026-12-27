@@ -37,7 +37,7 @@ pub(crate) struct ChatState {
 pub(crate) struct Named {
     /// The core's id for the chat (D-036).
     pub(crate) id: String,
-    /// The chat's session (D-065).
+    /// The chat's session, the one to resume (D-065).
     pub(crate) session: Option<SessionId>,
     /// The folder the chat chose for its sessions, resolved (D-101). A chat that chose none works
     /// in the driver's own folder.
@@ -87,6 +87,9 @@ pub(crate) struct Progress {
     pub(crate) taken: bool,
     /// The last message the driver took for the chat, and when, until the turn it started shows.
     pub(crate) starting: Option<(MessageId, Instant)>,
+    /// A session that showed while a message of the chat waited for the driver, until a turn shows
+    /// in it: only then is it the chat's to resume, in place of the one before (D-244).
+    pub(crate) unused: Option<SessionId>,
     /// For an owner's two-person chat this core is tracking liveness for, when its next heartbeat
     /// is due on the core's monotonic clock (D-197).
     pub(crate) next_heartbeat: Option<Instant>,
@@ -168,6 +171,7 @@ impl ChatState {
             direct,
             taken,
             starting,
+            unused,
             next_heartbeat,
             behind,
             unread,
@@ -206,12 +210,25 @@ impl ChatState {
         own.session_at = own.session_at.max(session_at);
         // The chat keeps the id it had, and so its session, folder and settings, unless the new
         // group has a session of its own already.
-        let has_session = (self.named.as_ref()).is_some_and(|n| n.session.is_some());
+        let has_session =
+            own.unused.is_some() || (self.named.as_ref()).is_some_and(|n| n.session.is_some());
         if named.is_none() || has_session {
             return named;
         }
-        (own.taken, own.starting) = (taken, starting);
+        (own.taken, own.starting, own.unused) = (taken, starting, unused);
         std::mem::replace(&mut self.named, named)
+    }
+
+    /// The chat's session is `session` now: to resume, or else, as an `unused` one, only once a turn
+    /// shows in it (D-244).
+    pub(crate) fn set_session(&mut self, session: Option<SessionId>, unused: bool) {
+        let (resume, unused) = if unused {
+            (None, session)
+        } else {
+            (session, None)
+        };
+        self.named.as_mut().expect("an id the core gave").session = resume;
+        self.progress.unused = unused;
     }
 }
 
@@ -540,6 +557,7 @@ mod tests {
                 direct: Some(n == 1),
                 taken: true,
                 starting: Some((MessageId(format!("m-{n}")), at)),
+                unused: Some(SessionId::from(format!("unused-{n}").as_str())),
                 next_heartbeat: Some(at),
                 behind: true,
                 unread: Some(Again { at: Some(at), wait }),
@@ -609,16 +627,29 @@ mod tests {
             both.progress.behind = true;
             both.progress.held = vec![held(1), held(2)];
 
-            // A new group with a session of its own keeps its id, and what belongs to that.
-            let (chat, gave_way) = moved(old.clone(), new.clone());
-            assert!(chat == both);
-            assert!(gave_way == [old.named.clone().unwrap()]);
+            // A new group with a session of its own keeps its id, and what belongs to that: with one
+            // to resume, or with one that shows and has had no turn yet.
+            for to_resume in [true, false] {
+                let (mut new, mut both) = (new.clone(), both.clone());
+                for chat in [&mut new, &mut both] {
+                    if to_resume {
+                        chat.progress.unused = None;
+                    } else {
+                        chat.named.as_mut().unwrap().session = None;
+                    }
+                }
+                let (chat, gave_way) = moved(old.clone(), new);
+                assert!(chat == both, "{to_resume}");
+                assert!(gave_way == [old.named.clone().unwrap()]);
+            }
 
             // Without one the chat keeps its own id, and with it whether the driver has its session.
             new.named.as_mut().unwrap().session = None;
+            new.progress.unused = None;
             both.named.clone_from(&old.named);
             both.progress.taken = true;
             both.progress.starting.clone_from(&old.progress.starting);
+            both.progress.unused.clone_from(&old.progress.unused);
             let (chat, gave_way) = moved(old, new.clone());
             assert!(chat == both);
             assert!(gave_way == [new.named.unwrap()]);

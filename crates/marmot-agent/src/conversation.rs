@@ -1674,27 +1674,28 @@ impl Conversation {
         if matches!(emitted.event.body(), Body::Session(_)) && header.state != State::Done {
             self.named_mut(&chat).current = Some(key.clone());
         }
-        if let (Body::Session(_), Some(session)) = (emitted.event.body(), &header.session) {
-            // One opened for a message that still waits for the driver has held none, and a harness
-            // need not keep such a one. So no change of its item makes it the chat's to resume, only
-            // a turn in it, below (D-244).
-            let shows = self.session(&chat) == Some(session);
-            let unused = (self.progress(&group))
-                .and_then(|chat| chat.held.first())
-                .is_some_and(|held| !held.fetching);
-            let named = self.named_mut(&chat);
+        let shows = header.session.is_some() && self.session(&chat) == header.session.as_ref();
+        let known = self.saved.chats.entry(&group);
+        if matches!(emitted.event.body(), Body::Session(_)) && header.session.is_some() {
             match header.state {
                 // The session has ended, as a new session ends the one before: it is no longer
                 // the chat's to resume (D-065).
-                State::Done if named.session.as_ref() == Some(session) => named.session = None,
-                // One the core closed because something stopped stays the chat's, if it was.
+                State::Done if shows => known.set_session(None, false),
+                // One the core closed because something stopped is closed as cancelled, and stays
+                // the chat's, if it was.
                 State::Done | State::Cancelled => {}
                 _ if shows => {}
-                _ => named.session = (!unused).then(|| session.clone()),
+                // One that shows while a message waits for the driver has held none, and a harness
+                // need not keep such a one, also if somebody asked for it (D-244).
+                _ => {
+                    let first = known.progress.held.first();
+                    let unused = first.is_some_and(|held| !held.fetching);
+                    known.set_session(header.session.clone(), unused);
+                }
             }
-        } else if header.turn.is_some() && self.session(&chat) == header.session.as_ref() {
-            // The harness works in the session that shows, so it has it.
-            self.named_mut(&chat).session = header.session.clone();
+        } else if shows && header.turn.is_some() {
+            // The harness works in it, so it has it.
+            known.set_session(header.session.clone(), false);
         }
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
         let number = self
@@ -2869,12 +2870,9 @@ impl Conversation {
     /// The session of the chat the core calls `chat` now: the one to resume (D-065), or else one that
     /// shows and has had no turn yet (D-244).
     fn session(&self, chat: &str) -> Option<&SessionId> {
-        let named = self.saved.chats.by_id(chat)?;
-        let shows = || {
-            let item = self.saved.items.get(named.current.as_ref()?)?;
-            item.last.header().session.as_ref().filter(|_| item.open())
-        };
-        named.session.as_ref().or_else(shows)
+        let chats = &self.saved.chats;
+        let unused = || chats.get(chats.group_of(chat)?)?.progress.unused.as_ref();
+        chats.by_id(chat)?.session.as_ref().or_else(unused)
     }
 
     /// What the core has found out of `group`'s chat as it runs, and still has to do there.
@@ -3022,7 +3020,8 @@ impl Conversation {
     /// of an effect (D-087): the harness works there then, and the chat's files come from the
     /// folder it works in. Each is the chat's in the order the driver shows them, so a late move
     /// followed by a plain new session leaves the chat where the plain one runs. Any other item
-    /// that names a late one ends the wait for it.
+    /// that names a late one ends the wait for it. While a message waits, the folder is saved
+    /// first, and the session once a turn shows in it (D-244).
     fn moved(&mut self, chat: &str, emitted: &Emitted) {
         let session = matches!(emitted.event.body(), Body::Session(_));
         for request in &emitted.settles {

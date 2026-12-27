@@ -4458,17 +4458,23 @@ fn a_new_session_after_a_late_move_keeps_its_own_folder() {
 
 // A saved folder is checked again when the core starts: one the owner no longer allows is the
 // chat's no more, and the chat's session there is not taken up again, so its next prompt starts
-// a session in the driver's own folder (D-101).
+// a session in the driver's own folder (D-101). A core that crashed may have left that session and
+// an approval in it open, and the next one closes both: that does not make it the chat's again.
 #[test]
 fn a_saved_folder_the_owner_no_longer_allows_is_dropped() {
     let place = layout();
-    let (talk, chat) = moved(&place);
+    let (mut talk, chat) = moved(&place);
+    let mut asks = event("a1", State::Waiting, approval()).header().clone();
+    asks.session = Some("th2".into());
+    let asks = AgentEvent::new(asks, approval(), None).unwrap();
+    let _ = sent(&mut talk, &chat.0, asks, "ea1");
     let mut narrowed = moving(
         &place,
         Some(vec![place.outside.clone()]),
         talk.saved().clone(),
     );
     assert_eq!(narrowed.chosen_folder(&chat), None);
+    let _ = narrowed.recover();
     let prompt = the_prompt(narrowed.heard(heard(direct(), "e2", OWNER, "and now?")));
     assert_eq!((prompt.chat.folder, prompt.session), (None, None));
 }

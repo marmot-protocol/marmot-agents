@@ -343,7 +343,7 @@ pub struct Harness {
     pub sessions_started: Vec<(String, String)>,
     /// Sessions a new session ended: never started again.
     ended: BTreeSet<String>,
-    /// The sessions this life opened for a message that waits, until a turn begins in one.
+    /// The sessions this life opened for a message that waits, until a turn shows in one.
     unused: BTreeSet<String>,
     /// Those an earlier life left so. The harness did not keep them, as Codex keeps no session that
     /// never held a message (#470).
@@ -1114,7 +1114,6 @@ impl World {
         }
         let (session, start) = self.session_for(prompt);
         let h = &mut self.harness;
-        h.unused.remove(&session);
         h.next += 1;
         let turn = format!("t{}-{}", h.life, h.next);
         h.scripts.push(Script {
@@ -1297,6 +1296,7 @@ impl World {
                 Stage::TurnStart
             }
             Stage::TurnStart => {
+                self.harness.unused.remove(&script.session);
                 self.send_event(
                     &script,
                     &turn_item,

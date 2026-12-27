@@ -4313,7 +4313,7 @@ mod tests {
         /// The chat of each it was asked about.
         asked: HashMap<String, marmot_agent_driver::ChatId>,
         /// The controls it was handed.
-        controls: Vec<Action>,
+        controls: Vec<Control>,
     }
 
     impl Driver for Hand {
@@ -4359,7 +4359,7 @@ mod tests {
         }
 
         async fn control(&mut self, control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            self.gate.lock().unwrap().controls.push(control.action);
+            self.gate.lock().unwrap().controls.push(control);
             self.controls.pop_front().unwrap_or(Ok(()))
         }
 
@@ -4808,9 +4808,9 @@ mod tests {
         );
         desk.outputs.send(running(&second, "t2", 3)).unwrap();
         until(|| (!desk.gate.lock().unwrap().controls.is_empty()).then_some(())).await;
-        let stopped = desk.gate.lock().unwrap().controls.clone();
+        let stopped = desk.gate.lock().unwrap().controls.remove(0).action;
         assert!(
-            matches!(&stopped[..], [Action::Interrupt { turn, .. }] if turn.as_str() == "t2"),
+            matches!(&stopped, Action::Interrupt { turn, .. } if turn.as_str() == "t2"),
             "{stopped:?}"
         );
         assert!(desk.side.notices.lock().unwrap().is_empty());
@@ -4825,8 +4825,10 @@ mod tests {
         desk.side.say("/stop");
         desk.side.say("next");
         assert_eq!(desk.prompted().await.text, "a command");
-        let next = tokio::time::timeout(Duration::from_secs(30), desk.prompts.recv()).await;
-        assert_eq!(next.expect("in time").unwrap().text, "next");
+        let mut next =
+            async |secs| tokio::time::timeout(Duration::from_secs(secs), desk.prompts.recv()).await;
+        assert!(next(9).await.is_err(), "it waits for the Stop");
+        assert_eq!(next(21).await.expect("in time").unwrap().text, "next");
         let told = desk.side.notices.lock().unwrap().clone();
         assert_eq!(told, ["There is nothing to act on."]);
         assert_eq!(desk.gate.lock().unwrap().controls.len(), 0);
@@ -4901,13 +4903,15 @@ mod tests {
     // The driver opens a session for a message that waits. A harness need not keep one that never
     // held a message: Codex does not, and refuses every message that names it (#470). The driver
     // says that it took a message once it has passed it on, so only a turn shows that the harness
-    // has the session. From then on the next core names it, and not before, however this one ended.
+    // has the session. From then on the next core names it, and not before, however this one ended,
+    // and also when a person asked for the session right before the message.
     // Catches a session saved as the chat's as it shows, as its item changes, as the core closes it
-    // or as the driver takes the message, and one never saved.
+    // or as the driver takes the message, one saved for settling a request, and one never saved.
     #[tokio::test]
     async fn a_session_is_the_chats_to_resume_once_a_turn_shows_in_it() {
         for (message, then) in [
             ("waits", ("first", None)),
+            ("waits behind a request for a new one", ("first", None)),
             ("is refused", ("second", None)),
             ("is taken", ("second", None)),
             ("gets a turn", ("second", Some("s1"))),
@@ -4919,15 +4923,20 @@ mod tests {
                     let refused = Refusal::new(Reason::Failed);
                     desk.gate.lock().unwrap().refused = [("first", refused)].into();
                 }
+                if message == "waits behind a request for a new one" {
+                    desk.side.say("/new");
+                }
                 desk.side.say("first");
                 let chat = desk.asked("first").await;
-                desk.shows(session_shown(&chat, 1, "opened"), "opened")
+                let controls = std::mem::take(&mut desk.gate.lock().unwrap().controls);
+                let asked_for = controls.into_iter().map(|c| c.request).collect();
+                desk.shows(session_shown(&chat, 1, "opened", asked_for), "opened")
                     .await;
-                if message != "waits" {
+                if !message.starts_with("waits") {
                     desk.readies("first").await;
                     let first = desk.prompted().await;
                     assert_eq!(first.text, "first");
-                    desk.shows(session_shown(&chat, 2, "changed"), "changed")
+                    desk.shows(session_shown(&chat, 2, "changed", Vec::new()), "changed")
                         .await;
                     if message == "gets a turn" {
                         let turn = shown(&chat, "t1", 3, State::Running, vec![first.message]);
@@ -5755,8 +5764,14 @@ mod tests {
         })
     }
 
-    /// The session `s1` of `chat`, as a driver hands it over: event `seq`, with the words `text`.
-    fn session_shown(chat: &marmot_agent_driver::ChatId, seq: u64, text: &str) -> Output {
+    /// The session `s1` of `chat`, as a driver hands it over: event `seq`, with the words `text`,
+    /// the effect of `settles`.
+    fn session_shown(
+        chat: &marmot_agent_driver::ChatId,
+        seq: u64,
+        text: &str,
+        settles: Vec<marmot_agent_driver::RequestId>,
+    ) -> Output {
         let header = marmot_agent_events::Header {
             harness: "test".into(),
             session: Some("s1".into()),
@@ -5773,7 +5788,7 @@ mod tests {
             event: marmot_agent_events::AgentEvent::new(header, body, None).unwrap(),
             chat: Some(chat.clone()),
             prompts: Vec::new(),
-            settles: Vec::new(),
+            settles,
         })
     }
 

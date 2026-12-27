@@ -218,14 +218,14 @@ fn what_is_handed_over_before_the_harness_is_ready_fails_s11() {
 // The harness opens a session for a message that waits, and shows it. Like Codex, it has forgotten
 // it in its next life when no turn began there. A core that names it then would leave the chat
 // refused for good with a real one (#470), so it fails S12, also when the driver took the message:
-// it can say so of one that the harness stopped on, or put into another session without a word.
+// it can say so of one that no turn begins for, or that goes to another session without a word.
 #[test]
 fn naming_a_session_that_never_had_a_turn_fails_s12() {
     paused(async || {
         for (went, kept) in [
             ("waits", false),
             ("is cut off as the core stops", false),
-            ("is taken as the harness stops", false),
+            ("is taken", false),
             ("gets a turn in another session", false),
             ("gets a turn", true),
         ] {
@@ -246,11 +246,18 @@ fn naming_a_session_that_never_had_a_turn_fails_s12() {
                 let Decision::Later(_, take) = hand(&mut w, 1, Handed::Prompt(&first)) else {
                     panic!("a slow move holds the message");
                 };
-                if went == "is taken as the harness stops" {
-                    w.driver_stops();
-                }
                 if went != "is cut off as the core stops" {
                     assert_eq!(w.take(life, Handed::Prompt(&first), take), Ok(()));
+                }
+                if went.starts_with("gets a turn") {
+                    while !w
+                        .harness
+                        .emissions
+                        .iter()
+                        .any(|e| e.item.starts_with("turn-"))
+                    {
+                        w.emit(0, false);
+                    }
                 }
             }
             let _events = w.new_life();
