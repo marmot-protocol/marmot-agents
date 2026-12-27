@@ -141,7 +141,7 @@ impl Gateway {
             Std::new("docker").args(["start", &gateway.container]),
             "starting the gateway's container",
         );
-        let inside = gateway.inside().join(" ");
+        let inside = gateway.inside(program).join(" ");
         let command = format!(
             "if [ \"$*\" = 'gateway restart' ]; then echo \"{program} $*\" >>\"$HOME/calls\"; exit; fi\n\
              exec docker {inside} \"$@\""
@@ -150,22 +150,14 @@ impl Gateway {
         gateway
     }
 
-    /// What `docker` is given to run the gateway's command in the container. The image's own settings
-    /// for its plugin (`MARMOT_AGENT_HOME`, which would point our plugin elsewhere, and
-    /// `MARMOT_ALLOW_ALL_USERS`) are taken out first: a person's own gateway has neither.
-    fn inside(&self) -> [&str; 9] {
+    /// What `docker` is given to run `program` in the container, such as the gateway's command. The
+    /// image's own settings for its plugin (`MARMOT_AGENT_HOME`, which would point our plugin
+    /// elsewhere, and `MARMOT_ALLOW_ALL_USERS`) are taken out first: a person's own gateway has neither.
+    pub fn inside<'a>(&'a self, program: &'a str) -> [&'a str; 9] {
         let container = self.container.as_str();
         let [home, all] = ["MARMOT_AGENT_HOME", "MARMOT_ALLOW_ALL_USERS"];
         [
-            "exec",
-            "-i",
-            container,
-            "env",
-            "-u",
-            home,
-            "-u",
-            all,
-            self.program,
+            "exec", "-i", container, "env", "-u", home, "-u", all, program,
         ]
     }
 
@@ -180,7 +172,7 @@ impl Gateway {
     /// kind (D-071), are kept, in `plugin.log` in the person's folder, to show when a step fails.
     pub fn start(&mut self) {
         let mut child = Command::new("docker")
-            .args(self.inside())
+            .args(self.inside(self.program))
             .args(["gateway", "run"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
