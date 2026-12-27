@@ -3,7 +3,8 @@
 //! - On start, the core sends one `notice` status item (`kind = "status"`, `state = "done"`,
 //!   `liveness.status = "running"`) in the owner's two-person chat alone.
 //! - Every 15 minutes (`HEARTBEAT_SECS`), the core edits that same item with a fresh `updated_at`.
-//! - On clean shutdown, the core edits that same item to `liveness.status = "stopped"`.
+//! - On clean shutdown, the core edits that same item to `liveness.status = "stopped"`. An agent
+//!   that has no core by then says so too (#542).
 //! - On crash (no clean shutdown), no `stopped` edit is sent, so the last `running` update goes
 //!   stale past `heartbeat_secs`; when a new core starts on the same state, it edits the same
 //!   status item back to `running`.
@@ -19,7 +20,8 @@ use common::Running;
 use common::driver::{Scripted, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND};
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::{Core, Store, say_stopped};
+use marmot_agent::stop::LIMIT;
 use marmot_agent::updates::{Failed, Release, Releases};
 use marmot_agent::{EventKey, GroupKey, Sending};
 use marmot_agent_driver::Connector;
@@ -286,6 +288,105 @@ async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_it
     assert_eq!(after_stop[2].1, 3);
     assert_eq!(after_stop[2].2.as_ref(), Some(&first_event));
     assert_eq!(after_stop[2].5.status, LivenessStatus::Stopped);
+}
+
+/// What the program does last when it is asked to stop now, for the agent whose state is in
+/// `state`. It is done in the time a stop may take (D-220).
+async fn stopped_with_no_core(mdk: &Mdk, state: &Path) {
+    let asked = tokio::time::Instant::now();
+    let (config, store) = (config(CHECK_ON), Store::new(state));
+    let saying = say_stopped(mdk.clone(), &config, store, async move { asked });
+    assert_eq!(tokio::time::timeout(LIMIT, saying).await, Ok(Ok(())));
+}
+
+// Contract (D-199, #542): an agent that has no core when it is stopped, as its connector went
+// first, says "Stopped" where a chat still shows it as running. That is an edit of the status which
+// changes nothing else, so it goes on naming the harness and the connector's newer release. Said
+// once, it is not said again. A chat that never showed the agent as running is told nothing, and
+// neither is any when nobody stopped the agent, as when its harness failed. Catches a stop that is
+// not said, one said twice, a status that starts with "Stopped", and a failure said to be a stop.
+#[tokio::test(start_paused = true)]
+async fn an_agent_with_no_core_says_stopped_once_where_it_showed_as_running() {
+    let mdk = Mdk::with(&[owner()]);
+    let state = tempfile::tempdir().unwrap();
+    let releases = Listed::of(&[("claude-code-v0.5.0", false)]);
+    let start = || {
+        let connector = quiet().connected(Connector {
+            name: "marmot-agent-claude-code".into(),
+            version: "0.1.0".into(),
+        });
+        Running::checking(&mdk, state.path(), CHECK_ON, connector, &releases)
+    };
+    let core = start();
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    core.crash().await;
+    stopped_with_no_core(&mdk, state.path()).await;
+    assert!(mdk.statuses().is_empty(), "it never showed as running");
+
+    let core = start();
+    tokio::time::sleep(Duration::from_secs(135)).await;
+    core.crash().await;
+    let running = mdk.statuses();
+    let (first, before) = (&running[0].0, running.last().unwrap());
+    assert_eq!(before.4, "Running · claude-code-v0.5.0 available");
+    let (settings, store) = (config(CHECK_ON), Store::new(state.path()));
+    let failed = say_stopped(mdk.clone(), &settings, store, std::future::pending()).await;
+    assert_eq!(failed, Ok(()));
+    assert_eq!(mdk.statuses().len(), running.len(), "nobody stopped it");
+    stopped_with_no_core(&mdk, state.path()).await;
+    stopped_with_no_core(&mdk, state.path()).await;
+    let said = &mdk.statuses()[running.len()..];
+    let [(_, version, target, _, text, liveness)] = said else {
+        panic!("said once: {said:?}");
+    };
+    assert_eq!((*version, target.as_ref()), (before.1 + 1, Some(first)));
+    assert_eq!(text, "Stopped · claude-code-v0.5.0 available");
+    assert_eq!(liveness.status, LivenessStatus::Stopped);
+    assert_eq!(liveness.updates, before.5.updates);
+    let sent = mdk.sent();
+    let Some(Sending::Item { item, .. }) = sent.last().map(|sent| &sent.what) else {
+        panic!("the status is sent last");
+    };
+    assert_eq!(item.event.header().harness, "quiet");
+}
+
+// Contract (#542, D-220): MDK that does not answer when it is handed the "Stopped" of an agent with
+// no core holds the stop up no longer than the stop may take, and the next core sends it. Catches a
+// stop that waits for MDK until the service manager kills it.
+#[tokio::test(start_paused = true)]
+async fn an_agent_with_no_core_stops_in_time_while_mdk_does_not_answer() {
+    let mdk = Mdk::with(&[owner()]);
+    let state = tempfile::tempdir().unwrap();
+    let core = Running::start(&mdk, state.path(), false);
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    core.crash().await;
+    mdk.goes(|call| match status_busy(call) {
+        Goes::NotNow => Goes::Never,
+        goes => goes,
+    });
+    stopped_with_no_core(&mdk, state.path()).await;
+    assert_eq!(mdk.statuses().len(), 1, "only that it runs");
+    mdk.recovers();
+    let core = Running::start(&mdk, state.path(), false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(mdk.statuses().last().unwrap().4, "Stopped");
+    core.crash().await;
+}
+
+// Contract (#542): MDK can give a chat a new group while the agent has no core (`ReInit`). The chat
+// is told of the stop there, as a core that starts sends there what is left. Catches a send to the
+// group that is gone, which is lost.
+#[tokio::test(start_paused = true)]
+async fn an_agent_with_no_core_says_stopped_in_the_chats_new_group() {
+    let mdk = Mdk::with(&[owner()]);
+    let state = tempfile::tempdir().unwrap();
+    let core = Running::start(&mdk, state.path(), false);
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    core.crash().await;
+    mdk.replaces(&chat(), &group(2));
+    stopped_with_no_core(&mdk, state.path()).await;
+    assert_eq!(mdk.statuses().last().unwrap().4, "Stopped");
+    assert_eq!(mdk.sent().last().unwrap().group, group(2));
 }
 
 // Contract (D-197): a harness that fails on every start never survives the start grace period,

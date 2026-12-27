@@ -752,7 +752,8 @@ impl Marmot {
     }
 
     /// Accepts or declines an invitation. MDK is asked once, since the core's loop waits for the
-    /// answer: while MDK is busy catching up, the core asks again later.
+    /// answer, though not long for a decline: while MDK is busy catching up, the core asks again
+    /// later.
     pub async fn decide(&self, group: &GroupKey, accept: bool) -> Result<(), AppError> {
         let id = group_id(group).ok_or_else(|| AppError::UnknownGroup(String::new()))?;
         if (self.faults)
@@ -1029,7 +1030,8 @@ pub trait Side: Clone + Send + Sync + 'static {
     /// The invitations waiting for a decision, each with who sent it.
     fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)>;
 
-    /// Accepts or declines an invitation; whether that was done.
+    /// Accepts or declines an invitation; whether that was done. The core can stop waiting for a
+    /// decline, and asks again later if the invitation is still there.
     fn decide(&self, group: &GroupKey, accept: bool) -> impl Future<Output = bool> + Send;
 
     /// The groups the agent has accepted; [`NotNow`] when they could not be listed.

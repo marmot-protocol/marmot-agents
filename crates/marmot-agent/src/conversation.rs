@@ -364,6 +364,29 @@ impl Saved {
         numbers
     }
 
+    /// The status notice of `group`'s chat in its latest version, if the chat has one (D-199).
+    fn status(&self, group: &GroupKey) -> Option<(&AgentEvent, &Liveness)> {
+        let key = self.chats.named(group)?.status.as_ref()?;
+        let last = &self.items.get(key)?.last;
+        match last.body() {
+            Body::Notice(Notice {
+                liveness: Some(liveness),
+                ..
+            }) => Some((last, liveness)),
+            _ => None,
+        }
+    }
+
+    /// Each group whose chat still shows the agent as running, and the harness its notice names
+    /// (D-199).
+    pub fn shown_running(&self) -> impl Iterator<Item = (&GroupKey, &str)> {
+        self.chats.known().filter_map(|group| {
+            let (last, liveness) = self.status(group)?;
+            let running = liveness.status == LivenessStatus::Running;
+            running.then_some((group, last.header().harness.as_str()))
+        })
+    }
+
     /// Takes up a state file that kept its finished items whole, as one from before did: the
     /// first save after a restart is as small as the ones after it ([`Record::slim`]).
     fn slim_finished(&mut self) {
@@ -3219,13 +3242,6 @@ impl Conversation {
         vec![self.queue_as(group, what, None, true)]
     }
 
-    /// Whether `group` already has a persisted liveness status item (D-197).
-    pub fn has_status(&self, group: &GroupKey) -> bool {
-        (self.saved.chats.named(group))
-            .and_then(|chat| chat.status.as_ref())
-            .is_some_and(|key| self.saved.items.contains_key(key))
-    }
-
     /// Whether the core checks for newer releases: as the owner chose in their two-person chat,
     /// or else as the settings file says (D-210).
     pub fn checks_updates(&self) -> bool {
@@ -3279,19 +3295,7 @@ impl Conversation {
     /// Whether `group`'s status item shows other updates than there are now: one to edit (D-210).
     /// No item, none to edit: the first version shows them.
     pub fn status_out_of_date(&self, group: &GroupKey) -> bool {
-        let shown = (self.saved.chats.named(group))
-            .and_then(|chat| chat.status.as_ref())
-            .and_then(|key| self.saved.items.get(key));
-        let Some(record) = shown else {
-            return false;
-        };
-        match record.last.body() {
-            Body::Notice(Notice {
-                liveness: Some(liveness),
-                ..
-            }) => liveness.updates != self.updates(),
-            _ => false,
-        }
+        (self.saved.status(group)).is_some_and(|(_, shown)| shown.updates != self.updates())
     }
 
     /// Queues a liveness status update for `group`, which the caller has verified is the owner's
@@ -3317,7 +3321,12 @@ impl Conversation {
             return Vec::new();
         }
         let chat = self.chat_id(group);
-        let updates = self.updates();
+        let updates = match self.saved.status(group) {
+            // Said also when no connector is left whose release could be looked up: what the chat
+            // shows of that stays.
+            Some((_, shown)) if status == LivenessStatus::Stopped => shown.updates.clone(),
+            _ => self.updates(),
+        };
         let existing = (self.saved.chats.named(group))
             .and_then(|chat| chat.status.clone())
             .filter(|k| self.saved.items.contains_key(k));
