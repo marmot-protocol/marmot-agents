@@ -14,24 +14,14 @@
 //! What can be known to stand in the way of either is asked first, with the old agent still
 //! running ([`can_take`], [`can_make`]).
 
+use crate::home::{
+    Copied, at, copy_folder, entries, folder_path, partial_beside, remove, rename_new,
+};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// What a backup holds.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Copied {
-    /// Files copied and checked.
-    pub files: u64,
-    /// Their bytes.
-    pub bytes: u64,
-    /// Links copied as links.
-    pub links: u64,
-    /// Sockets and other special files left out.
-    pub left_out: u64,
-}
 
 /// Why a backup or a file could not be put in place.
 #[derive(Debug)]
@@ -73,18 +63,11 @@ pub fn take(home: &Path, to: &Path) -> Result<Copied, Failed> {
     let partial = partial_beside(to).map_err(Failed::NotMade)?;
     // Opened before anything is put in place, so the one step left afterwards is the sync.
     let folder = folder_of(to).map_err(Failed::NotMade)?;
-    let made = (|| {
-        let mut copied = Copied::default();
-        copy_folder(home, &partial, &mut copied)?;
-        let checked = check(home, &partial)?;
-        if checked != copied {
-            return Err(io::Error::other("the backup does not match the home"));
-        }
-        rename_new(&partial, to, true).map_err(at(to))?;
-        Ok(copied)
-    })();
-    let copied = made.map_err(|e| {
-        let _ = fs::remove_dir_all(&partial);
+    let copied = copy_folder(home, &partial, &[]).map_err(Failed::NotMade)?;
+    let named =
+        make_private(&partial).and_then(|()| rename_new(&partial, to, true).map_err(at(to)));
+    named.map_err(|e| {
+        let _ = remove(&partial);
         Failed::NotMade(e)
     })?;
     folder.sync_all().map_err(Failed::Unconfirmed)?;
@@ -111,19 +94,6 @@ pub fn publish_file(to: &Path, bytes: &[u8]) -> Result<(), Failed> {
         Failed::NotMade(e)
     })?;
     folder.sync_all().map_err(Failed::Unconfirmed)
-}
-
-/// What a partial copy of `to` is called: hidden, beside it, and unique to this run, so one an
-/// earlier run left never stands in the way.
-fn partial_beside(to: &Path) -> io::Result<PathBuf> {
-    let name = to
-        .file_name()
-        .ok_or_else(|| io::Error::other("the path has no name"))?
-        .to_string_lossy();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    Ok(to.with_file_name(format!(".{name}.partial-{}-{nanos}", std::process::id())))
 }
 
 /// Checks, making nothing, that [`take`] can be expected to copy `home` to `to`: something can be
@@ -171,7 +141,7 @@ pub fn can_make(to: &Path) -> Result<(), String> {
 /// read is found now. The old agent still runs, so what is gone by then is passed over.
 fn room_for(folder: &Path) -> io::Result<u64> {
     let mut room = 0;
-    for entry in sorted_entries(folder)? {
+    for entry in entries(folder, &[])? {
         let path = entry.path();
         let one = fs::symlink_metadata(&path).and_then(|there| {
             if there.is_dir() {
@@ -228,233 +198,27 @@ fn left_beside(home: &Path, before: &str, fits: fn(&str) -> bool) -> Vec<PathBuf
     found
 }
 
-/// Renames `from`, a folder when `folder` is set and a file otherwise, to `to`, failing if `to`
-/// is there.
-fn rename_new(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
-    // rustix exposes `renameat_with` on Linux, Android, Apple systems and Redox. On other
-    // Unix systems use the same fallback as a file system that cannot refuse to replace.
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    ))]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        use rustix::io::Errno;
-        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-            Ok(()) => Ok(()),
-            // A file system, or a system, that cannot refuse to replace. A Mac says NOTSUP.
-            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP].contains(&e) => {
-                rename_new_fallback(from, to, folder)
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    )))]
-    {
-        rename_new_fallback(from, to, folder)
-    }
-}
-
-/// Where renaming cannot refuse to replace: looking first and then renaming would replace what
-/// appeared in between. For a folder that can only be an empty folder, so it is renamed all the
-/// same. A file is put in place by a link, which is made only where nothing is.
-fn rename_new_fallback(from: &Path, to: &Path, folder: bool) -> io::Result<()> {
-    if folder {
-        return fs::rename(from, to);
-    }
-    fs::hard_link(from, to)?;
-    // In place already; a partial name left behind is only untidy.
-    let _ = fs::remove_file(from);
-    Ok(())
-}
-
-/// The folder `path` is in; `.` for a bare name.
-fn folder_path(path: &Path) -> io::Result<&Path> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
-        Some(_) => Ok(Path::new(".")),
-        None => Err(io::Error::other("the path has no folder")),
-    }
-}
-
 /// The folder `path` is in, open.
 fn folder_of(path: &Path) -> io::Result<fs::File> {
     let folder = folder_path(path)?;
     fs::File::open(folder).map_err(at(folder))
 }
 
-/// Says what an error of the system was about, as the system does not. One that already says so,
-/// from further in, stays as it is.
-fn at(path: &Path) -> impl Fn(io::Error) -> io::Error {
-    move |e| match e.raw_os_error() {
-        Some(_) => io::Error::new(e.kind(), format!("{}: {e}", path.display())),
-        None => e,
-    }
-}
-
-fn new_private_folder(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().mode(0o700).create(path)?;
-    // The umask may have taken bits away, never added them; set it exactly.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-fn copy_folder(from: &Path, to: &Path, copied: &mut Copied) -> io::Result<()> {
-    new_private_folder(to).map_err(at(to))?;
-    for entry in sorted_entries(from)? {
-        let source = entry.path();
-        copy_entry(&source, &to.join(entry.file_name()), copied).map_err(at(&source))?;
-    }
-    // The folder's entries, on disk.
-    fs::File::open(to)
-        .and_then(|folder| folder.sync_all())
-        .map_err(at(to))
-}
-
-fn copy_entry(source: &Path, target: &Path, copied: &mut Copied) -> io::Result<()> {
-    let kind = fs::symlink_metadata(source)?.file_type();
-    if kind.is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
-        copied.links += 1;
-    } else if kind.is_dir() {
-        copy_folder(source, target, copied)?;
-    } else if kind.is_file() {
-        copied.bytes += copy_file(source, target)?;
-        copied.files += 1;
-    } else {
-        copied.left_out += 1;
-    }
-    Ok(())
-}
-
-/// Copies one file, readable and writable by its owner alone, and makes sure it is on disk.
-fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
-    let mode = fs::metadata(from)?.permissions().mode() & 0o700;
-    let mut source = fs::File::open(from)?;
-    let mut target = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to)?;
-    let bytes = io::copy(&mut source, &mut target)?;
-    target.sync_all()?;
-    fs::set_permissions(to, fs::Permissions::from_mode(mode | 0o600))?;
-    Ok(bytes)
-}
-
-/// Walks the home and the copy side by side, and gives what the copy holds when every file,
-/// link and folder in one is in the other, the same.
-pub fn check(home: &Path, copy: &Path) -> io::Result<Copied> {
-    let mut seen = Copied::default();
-    check_folder(home, copy, &mut seen)?;
-    Ok(seen)
-}
-
-fn differs(path: &Path, what: &str) -> io::Error {
-    let path = path.display();
-    io::Error::other(format!(
-        "the backup differs from the home at {path}: {what}"
-    ))
-}
-
-fn check_folder(home: &Path, copy: &Path, seen: &mut Copied) -> io::Result<()> {
-    if fs::symlink_metadata(copy)?.permissions().mode() & 0o077 != 0 {
-        return Err(differs(copy, "a folder others can read"));
-    }
-    // What the copy should hold, everything but special files, against what it holds: both in
-    // name order, so one pass finds an entry missing or added.
-    let mut kept = Vec::new();
-    for entry in sorted_entries(home)? {
-        let kind = fs::symlink_metadata(entry.path())?.file_type();
-        if kind.is_symlink() || kind.is_dir() || kind.is_file() {
-            kept.push((entry, kind));
-        } else {
-            seen.left_out += 1;
-        }
-    }
-    let copies = sorted_entries(copy)?;
-    if kept.len() != copies.len()
-        || kept
-            .iter()
-            .zip(&copies)
-            .any(|((a, _), b)| a.file_name() != b.file_name())
-    {
-        return Err(differs(
-            home,
-            "an entry missing, or one the home does not have",
-        ));
-    }
-    for (entry, kind) in kept {
-        let source = entry.path();
-        let target = copy.join(entry.file_name());
-        let target_kind = fs::symlink_metadata(&target)?.file_type();
-        if kind.is_symlink() {
-            if !target_kind.is_symlink() || fs::read_link(&source)? != fs::read_link(&target)? {
-                return Err(differs(&source, "a link"));
-            }
-            seen.links += 1;
-        } else if kind.is_dir() {
-            if !target_kind.is_dir() {
-                return Err(differs(&source, "a folder"));
-            }
-            check_folder(&source, &target, seen)?;
-        } else {
-            if !target_kind.is_file() {
-                return Err(differs(&source, "a file"));
-            }
-            if fs::metadata(&target)?.permissions().mode() & 0o077 != 0 {
-                return Err(differs(&target, "a file others can read"));
-            }
-            seen.bytes += same_bytes(&source, &target).map_err(at(&source))?;
-            seen.files += 1;
+/// Makes a copy, and all it holds, readable and writable by its owner alone.
+fn make_private(copy: &Path) -> io::Result<()> {
+    let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    set(copy, 0o700).map_err(at(copy))?;
+    for entry in entries(copy, &[])? {
+        let path = entry.path();
+        let about = entry.metadata().map_err(at(&path))?;
+        if about.is_dir() {
+            make_private(&path)?;
+        } else if about.is_file() {
+            let mode = about.permissions().mode() & 0o700 | 0o600;
+            set(&path, mode).map_err(at(&path))?;
         }
     }
     Ok(())
-}
-
-/// Compares two files byte for byte, and gives their length.
-fn same_bytes(source: &Path, target: &Path) -> io::Result<u64> {
-    let mut a = fs::File::open(source)?;
-    let mut b = fs::File::open(target)?;
-    let mut left = vec![0u8; 64 * 1024];
-    let mut right = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = read_full(&mut a, &mut left)?;
-        let m = read_full(&mut b, &mut right)?;
-        if n != m || left[..n] != right[..m] {
-            return Err(differs(source, "a file's contents"));
-        }
-        if n == 0 {
-            return Ok(total);
-        }
-        total += n as u64;
-    }
-}
-
-fn read_full(file: &mut fs::File, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match file.read(&mut buffer[filled..])? {
-            0 => break,
-            n => filled += n,
-        }
-    }
-    Ok(filled)
-}
-
-fn sorted_entries(folder: &Path) -> io::Result<Vec<fs::DirEntry>> {
-    let mut entries = fs::read_dir(folder)
-        .and_then(|all| all.collect::<io::Result<Vec<_>>>())
-        .map_err(at(folder))?;
-    entries.sort_by_key(|e| e.file_name());
-    Ok(entries)
 }
 
 /// The time as `YYYYMMDDTHHMMSSZ`, in UTC.
@@ -508,6 +272,8 @@ mod tests {
         fs::write(home.join("accounts/a/account.json"), b"{}").unwrap();
         fs::write(home.join("store.sqlite"), vec![7u8; 200_000]).unwrap();
         fs::set_permissions(home.join("store.sqlite"), fs::Permissions::from_mode(0o644)).unwrap();
+        let store = fs::File::open(home.join("store.sqlite")).unwrap();
+        store.set_modified(UNIX_EPOCH).unwrap();
         std::os::unix::fs::symlink("store.sqlite", home.join("link")).unwrap();
         fs::create_dir(home.join("dev")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(home.join("dev/s.sock")).unwrap();
@@ -527,16 +293,16 @@ mod tests {
         let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&to), 0o700);
         assert_eq!(mode(&to.join("store.sqlite")), 0o600);
+        let store = fs::metadata(to.join("store.sqlite")).unwrap();
+        assert_eq!(store.modified().unwrap(), UNIX_EPOCH, "it keeps its time");
         assert_eq!(
             fs::read_link(to.join("link")).unwrap(),
             Path::new("store.sqlite")
         );
         assert!(!to.join("dev/s.sock").exists());
 
-        // A second backup to the same place is refused, and a changed copy fails the check.
+        // A second backup to the same place is refused.
         assert!(take(&home, &to).is_err());
-        fs::write(to.join("store.sqlite"), vec![8u8; 200_000]).unwrap();
-        assert!(check(&home, &to).is_err());
     }
 
     #[test]
@@ -582,61 +348,10 @@ mod tests {
         assert_eq!(left.len(), 1, "no partial file is left");
     }
 
-    /// Where renaming cannot refuse to replace, nothing already there is lost: a file goes in by a
-    /// link, which fails on anything there, and a folder by a rename, which fails on anything but
-    /// an empty folder.
-    #[test]
-    fn without_a_safe_rename_nothing_is_replaced() {
-        let root = tempfile::tempdir().unwrap();
-        let (from, to) = (root.path().join("partial"), root.path().join("final"));
-        fs::write(&from, b"new").unwrap();
-        fs::write(&to, b"there first").unwrap();
-        let err = rename_new_fallback(&from, &to, false).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&to).unwrap(), b"there first");
-        fs::remove_file(&to).unwrap();
-        rename_new_fallback(&from, &to, false).unwrap();
-        assert_eq!(fs::read(&to).unwrap(), b"new");
-        assert!(!from.exists());
-
-        let (from, to) = (root.path().join("dir.partial"), root.path().join("dir"));
-        fs::create_dir(&from).unwrap();
-        fs::write(from.join("file"), b"new").unwrap();
-        fs::create_dir(&to).unwrap();
-        fs::write(to.join("file"), b"there first").unwrap();
-        let err = rename_new_fallback(&from, &to, true).unwrap_err();
-        // File systems differ in which of the two they say.
-        use io::ErrorKind::{AlreadyExists, DirectoryNotEmpty};
-        assert!(matches!(err.kind(), AlreadyExists | DirectoryNotEmpty));
-        assert_eq!(fs::read(to.join("file")).unwrap(), b"there first");
-        fs::remove_dir_all(&to).unwrap();
-        rename_new_fallback(&from, &to, true).unwrap();
-        assert_eq!(fs::read(to.join("file")).unwrap(), b"new");
-        assert!(!from.exists());
-    }
-
     /// A bare file name is in the working folder, which is what is put on disk after it.
     #[test]
     fn a_bare_name_is_in_the_working_folder() {
         assert!(folder_of(Path::new("imported.toml")).is_ok());
         assert!(folder_of(Path::new("/")).is_err());
-    }
-
-    #[test]
-    fn a_copy_with_an_entry_missing_or_added_fails_the_check() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("codex");
-        fs::create_dir(&home).unwrap();
-        fs::write(home.join("a"), b"a").unwrap();
-        fs::write(home.join("b"), b"b").unwrap();
-        let to = place_for(&home, UNIX_EPOCH);
-        take(&home, &to).unwrap();
-        fs::write(to.join("c"), b"c").unwrap();
-        fs::set_permissions(to.join("c"), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(check(&home, &to).is_err(), "an entry added");
-        fs::remove_file(to.join("c")).unwrap();
-        check(&home, &to).unwrap();
-        fs::remove_file(to.join("b")).unwrap();
-        assert!(check(&home, &to).is_err(), "an entry missing");
     }
 }

@@ -14,6 +14,7 @@
 //! - [`groups`]: what `marmot-agent groups` prints, the groups the agent is in.
 //! - [`files`]: which files the agent may send, and reading them (D-090).
 //! - [`chat_folder`]: which folder a chat may move its harness to (D-101).
+//! - [`home`]: an agent's account home, copied and put back whole (D-159, D-245).
 //! - [`import`]: taking over one of today's connector installs (D-089).
 //! - [`welcome`]: the message the agent sends its owner once (D-192).
 //! - [`updates`]: the update check, which the owner turns on (D-210).
@@ -29,6 +30,7 @@ pub mod config;
 pub mod conversation;
 pub mod files;
 pub mod groups;
+pub mod home;
 pub mod import;
 pub mod keys;
 pub mod marmot;
