@@ -3189,13 +3189,15 @@ mod tests {
 
     /// A stand-in for MDK with one group, whose `messages` were stored while the core was down,
     /// each read as nothing for the agent, and noted in `read`, by its place. It counts the
-    /// `pages` of them it gave. Nothing arrives live, and nothing is sent.
+    /// `pages` of them it gave. Nothing arrives live, and nothing is sent. The agent is `invited`
+    /// to groups, by nobody it knows, each with whether MDK can decide on it now.
     #[derive(Clone)]
     struct Backlog {
         agent: PubKey,
         messages: u32,
         read: Arc<Mutex<Vec<i64>>>,
         pages: Arc<Mutex<u32>>,
+        invited: Arc<Mutex<Vec<(GroupKey, bool)>>>,
     }
 
     impl Side for Backlog {
@@ -3223,11 +3225,15 @@ mod tests {
         }
 
         fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-            Vec::new()
+            let invited = self.invited.lock().unwrap();
+            invited.iter().map(|(g, _)| (g.clone(), None)).collect()
         }
 
-        async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
-            unreachable!("no invitations")
+        async fn decide(&self, group: &GroupKey, _accept: bool) -> bool {
+            let mut invited = self.invited.lock().unwrap();
+            let before = invited.len();
+            invited.retain(|(g, can)| g != group || !can);
+            invited.len() < before
         }
 
         fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
@@ -3388,6 +3394,7 @@ mod tests {
             messages: stored,
             read,
             pages,
+            invited: Arc::default(),
         };
         let core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
         let live = Subscribed { events: (), since };
@@ -3507,6 +3514,7 @@ mod tests {
             messages: 40,
             read: read.clone(),
             pages: Arc::default(),
+            invited: Arc::default(),
         };
         let driver = Burst {
             ready: 0,
@@ -3522,6 +3530,107 @@ mod tests {
         assert_eq!(read.lock().unwrap().len(), READS, "one turn's reads");
         let chat = core.conversation.progress(&group).unwrap();
         assert!(chat.behind, "the rest in the next turn");
+    }
+
+    /// A core with nothing to do, and the folder of its state, which lasts as long as it is held.
+    fn idle() -> (tempfile::TempDir, Core<Burst, Backlog>) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = format!(
+            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n[connector]\n",
+            "ab".repeat(32)
+        );
+        let config = Config::parse(&settings).unwrap();
+        let side = Backlog {
+            agent: PubKey::from("agent"),
+            messages: 0,
+            read: Arc::default(),
+            pages: Arc::default(),
+            invited: Arc::default(),
+        };
+        let driver = Burst {
+            ready: 0,
+            told: Arc::default(),
+        };
+        let core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
+        (dir, core)
+    }
+
+    // Anybody can invite the agent, as often as they like. Catches an entry that stays for each
+    // group it declined, which every turn of the loop and every save would go over.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_kept_of_a_group_the_agent_declined() {
+        let (_dir, mut core) = idle();
+        let invited = core.marmot.invited.clone();
+        let [at_once, later, gone] = ["at once", "later", "gone"].map(GroupKey::from);
+
+        *invited.lock().unwrap() = vec![(at_once, true), (later.clone(), false), (gone, false)];
+        core.reconcile_invitations().await.unwrap();
+        let waiting = core.conversation.each_progress().count();
+        assert_eq!(waiting, 2, "those MDK could not decide on yet");
+
+        // MDK can decide on one of them now, and the other is no longer there.
+        *invited.lock().unwrap() = vec![(later, true)];
+        tokio::time::advance(Duration::from_secs(1)).await;
+        core.reconcile_invitations().await.unwrap();
+        assert!(invited.lock().unwrap().is_empty());
+        assert_eq!(core.conversation.each_progress().count(), 0);
+    }
+
+    // The files under way in a chat go along when MDK moves it to a new group (`ReInit`), those of
+    // another chat do not. Catches a file sent to the group that is gone, and a download that keeps
+    // the chat from being read on once it has ended.
+    #[tokio::test]
+    async fn files_under_way_go_to_the_chats_new_group() {
+        let (_dir, mut core) = idle();
+        let [old, new, other] = ["old", "new", "other"].map(GroupKey::from);
+        let chat = marmot_agent_driver::ChatId("chat".into());
+        for group in [old.clone(), other.clone()] {
+            core.files.waiting.push_back(Waiting {
+                id: "file".into(),
+                chat: chat.clone(),
+                path: PathBuf::new(),
+                group: group.clone(),
+                turn: None,
+                folders: Folders::new(&[], None),
+            });
+            core.downloads.waiting.push_back(WaitingDownload {
+                order: 1,
+                prompt: Prompt {
+                    message: marmot_agent_driver::MessageId("message".into()),
+                    text: String::new(),
+                    chat: marmot_agent_driver::Chat {
+                        id: chat.clone(),
+                        group: true,
+                        name: None,
+                        folder: None,
+                    },
+                    sender: marmot_agent_driver::Person {
+                        id: marmot_agent_driver::PersonId("person".into()),
+                        name: String::new(),
+                    },
+                    reply_to: None,
+                    attachments: Vec::new(),
+                    session: None,
+                    owners_chat: false,
+                },
+                group: group.clone(),
+                event: EventKey::from("event"),
+                files: Vec::new(),
+            });
+            let under_way = core.downloads.running.spawn(std::future::pending());
+            (core.downloads.active_groups).insert(under_way.id(), group.clone());
+            core.conversation.progress_mut(&group).downloading = true;
+        }
+
+        assert!(core.rebind_group(&old, &new));
+
+        let uploads: Vec<_> = core.files.waiting.iter().map(|f| &f.group).collect();
+        assert_eq!(uploads, [&new, &other]);
+        let waiting: Vec<_> = core.downloads.waiting.iter().map(|d| &d.group).collect();
+        assert_eq!(waiting, [&new, &other]);
+        let under_way: HashSet<_> = core.downloads.active_groups.values().collect();
+        assert_eq!(under_way, [&new, &other].into());
+        assert!(core.downloading(&new) && !core.downloading(&old));
     }
 
     /// Uploads a small file from a folder of its own to `side`, and says how it went and how long

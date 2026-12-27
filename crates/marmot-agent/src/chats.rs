@@ -439,3 +439,130 @@ impl From<InFile> for Chats {
         read
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rights::ChatWho;
+
+    /// A chat of which everything is known, each thing with another value for another `n`. It names
+    /// every field, so a new one is filled here too before the tests compile.
+    fn full(n: u8, start: Instant) -> ChatState {
+        let at = start + Duration::from_secs(n.into());
+        let wait = Duration::from_millis(n.into());
+        ChatState {
+            named: Some(Named {
+                id: format!("c-{n}"),
+                session: Some(SessionId::from(format!("session-{n}").as_str())),
+                folder: Some(format!("/work/{n}").into()),
+                current: Some(format!("c-{n}/session")),
+                status: Some(format!("c-{n}/status")),
+                rights: Some(ChatRights {
+                    prompt: Some(ChatWho::Everyone),
+                    approve: Some(ChatWho::Owner),
+                }),
+                answers: Some(Answers::EveryMessage),
+                activity: Some(Level::Limited),
+            }),
+            agents: [PubKey(format!("agent-{n}"))].into(),
+            progress: Progress {
+                read: Some(n.into()),
+                history: Some(n.into()),
+                members: Some(vec![PubKey(format!("member-{n}"))]),
+                owners: Some(n == 1),
+                direct: Some(n == 1),
+                taken: true,
+                next_heartbeat: Some(at),
+                behind: true,
+                unread: Some(Again { at: Some(at), wait }),
+                downloading: true,
+                invite: Some(Again { at: None, wait }),
+                retry: Some((at, wait)),
+                queued: true,
+                drained: n.into(),
+            },
+        }
+    }
+
+    /// Moves `old` to a group of which `new` is known: what is known of that group then, and what
+    /// belongs to the id that lost its group. Nothing is left under the old group, and each id is
+    /// found where it is.
+    fn moved(old: ChatState, new: ChatState) -> (ChatState, Vec<Named>) {
+        let (from, to) = (GroupKey::from("old"), GroupKey::from("new"));
+        let mut chats = Chats::default();
+        for (group, chat) in [(&from, old), (&to, new)] {
+            let id = chat.named.as_ref().map(|n| n.id.clone());
+            chats.groups.extend(id.map(|id| (id, group.clone())));
+            *chats.entry(group) = chat;
+        }
+        assert!(chats.rebind(&from, &to));
+        assert!(!chats.rebind(&from, &to), "nothing is left to move");
+        for named in chats.ids() {
+            assert!(chats.by_id(&named.id) == Some(named));
+        }
+        let id = chats.named(&to).map(|n| n.id.clone());
+        assert_eq!(
+            chats.groups,
+            id.map(|id| (id, to.clone())).into_iter().collect()
+        );
+        assert!(chats.by_group.keys().eq([&to]));
+        let chat = chats.by_group.remove(&to).unwrap();
+        (chat, chats.gave_way.into_values().collect())
+    }
+
+    // A chat that MDK moves to a new group (`ReInit`) is there as it was. Catches a field that the
+    // move leaves behind, also one that is not saved, which the state file's tests do not see.
+    #[test]
+    fn all_that_is_known_of_a_chat_goes_to_its_new_group() {
+        let start = Instant::now();
+        let (chat, gave_way) = moved(full(1, start), ChatState::default());
+        assert!(chat == full(1, start));
+        assert!(gave_way.is_empty());
+    }
+
+    // The core can know the new group before it hears of the move. Then each thing known of both
+    // follows its rule. Catches a rule turned round, which reads a message twice or never, or gives
+    // the chat the session of another.
+    #[test]
+    fn what_is_known_of_the_new_group_already_is_joined_with_the_chat() {
+        let start = Instant::now();
+        for (old, new) in [(1, 2), (2, 1)] {
+            let (old, mut new) = (full(old, start), full(new, start));
+            (new.progress.taken, new.progress.behind) = (false, false);
+            let mut both = new.clone();
+            both.agents = ["agent-1", "agent-2"].map(PubKey::from).into();
+            both.progress.read = Some(2);
+            both.progress.history = Some(1);
+            both.progress.next_heartbeat = full(1, start).progress.next_heartbeat;
+            both.progress.behind = true;
+
+            // A new group with a session of its own keeps its id, and what belongs to that.
+            let (chat, gave_way) = moved(old.clone(), new.clone());
+            assert!(chat == both);
+            assert!(gave_way == [old.named.clone().unwrap()]);
+
+            // Without one the chat keeps its own id, and with it whether the driver has its session.
+            new.named.as_mut().unwrap().session = None;
+            both.named.clone_from(&old.named);
+            both.progress.taken = true;
+            let (chat, gave_way) = moved(old, new.clone());
+            assert!(chat == both);
+            assert!(gave_way == [new.named.unwrap()]);
+        }
+    }
+
+    // Of a group the agent was only invited to, the core knows the mark and the invitation, and no
+    // id. Catches a chat that loses its id, and so its session, to such a group.
+    #[test]
+    fn a_group_with_no_id_yet_is_joined_with_the_chat() {
+        let start = Instant::now();
+        let chat = full(1, start);
+        let mut invited = ChatState::default();
+        invited.progress.read = Some(0);
+        invited.progress.invite = full(2, start).progress.invite;
+        let mut both = chat.clone();
+        both.progress.invite = invited.progress.invite;
+        assert!(moved(chat.clone(), invited.clone()) == (both, vec![]));
+        assert!(moved(invited, chat.clone()) == (chat, vec![]));
+    }
+}
