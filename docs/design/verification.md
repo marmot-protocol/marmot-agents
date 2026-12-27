@@ -59,7 +59,7 @@ The properties come from the decisions. Each gets an id that the models, tests a
 | --- | --- | --- |
 | S1 | Every answer and control is settled exactly once: by the event that shows its effect, by a refusal, by the core's `no_effect` net, or as failed when the driver or core stops | D-028, D-070, D-087 |
 | S2 | No item is left open after the driver stops or the core restarts | D-058, D-070 |
-| S3 | An item's versions rise by one, and every later version is an edit of its first event; MDK reads each one | D-025, D-112 |
+| S3 | An item's versions rise by one, and every later version is an edit of its first event; MDK reads each one. Where MDK moves a chat to a new group, its session item may take over the first event of one the group had already, and goes on above the versions of both | D-025, D-112, D-175 |
 | S4 | A prompt reaches the harness at most once, across any crash, unless the harness refused it | D-037, D-070 |
 | S5 | An event, an answer or a file reaches only the chat it belongs to | D-060 |
 | S6 | Nobody prompts, approves or sets something without the right to, in any form the harness reads | D-010, D-032, D-047, D-084 |
@@ -326,7 +326,9 @@ The core's integration tests share one stand-in for MDK and one scripted driver 
 only `tests/saves.rs` still has its own, as the unit tests in `src/run.rs` do. One set of checks, `rules.rs` there, says
 what the core takes for granted of its Marmot side. It runs on MDK itself over its test relay, on the stand-in and on the
 simulator's side, so that the last two stay true to the first. In the simulator no message disappears, so what follows
-from that is not checked on its side.
+from that is not checked on its side. No rule there covers a chat that moves to a new group (`ReInit`), since MDK does
+that when it sees fit. The stand-in moves one when a test says so, once the test has put the agent in the new group:
+that order is read in MDK's code.
 
 **The socket's messages are checked in every language** (built 2026-11-23). The core writes and reads them through
 types, and the JSON Schema made from those types is committed with an example of each message,

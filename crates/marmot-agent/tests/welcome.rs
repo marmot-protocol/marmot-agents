@@ -40,7 +40,7 @@ impl Mdk {
 /// MDK cannot say who is in a two-person chat now.
 fn unsure(call: &Call) -> Goes {
     match call {
-        Call::TwoPeople => Goes::NotNow,
+        Call::TwoPeople(_) => Goes::NotNow,
         _ => Goes::Well,
     }
 }
@@ -48,7 +48,7 @@ fn unsure(call: &Call) -> Goes {
 /// MDK is busy for the agent's words, which it is handed and does not take.
 fn words_busy(call: &Call) -> Goes {
     match call {
-        Call::Send(Sending::Words { .. }) => Goes::NotNow,
+        Call::Send(_, Sending::Words { .. }) => Goes::NotNow,
         _ => Goes::Well,
     }
 }

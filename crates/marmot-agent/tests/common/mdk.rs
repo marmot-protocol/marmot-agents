@@ -13,6 +13,7 @@ use marmot_agent::marmot::{
 };
 use marmot_agent::{EventKey, GroupKey, Heard, HeardRequest, PubKey, Sending, Token, Where};
 use marmot_agent_events::TurnId;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -47,14 +48,16 @@ pub fn config(more: &str) -> Config {
 pub enum Call<'a> {
     PublishName,
     Groups,
-    TwoPeople,
+    /// To say who is in a group.
+    Members(&'a GroupKey),
+    TwoPeople(&'a GroupKey),
     /// To list the invitations. When MDK cannot, the core sees none.
     Invitations,
     /// Whether to accept an invitation.
     Decide(bool),
     Stored,
-    /// To take a send that it has not taken yet.
-    Send(&'a Sending),
+    /// To take a send to a group that it has not taken yet.
+    Send(&'a GroupKey, &'a Sending),
 }
 
 /// How a call goes.
@@ -66,11 +69,14 @@ pub enum Goes {
     NotNow,
     /// MDK never answers. Only for a call that the core waits for.
     Never,
+    /// MDK takes it, and its answer is lost. Only for a send.
+    Lost,
 }
 
 /// Something the agent sent.
 #[derive(Clone)]
 pub struct Sent {
+    /// The group it was sent in. One that took its place since shows it before its own.
     pub group: GroupKey,
     pub event: EventKey,
     /// As the core handed it over, but an edit names the event that its token stands for.
@@ -102,7 +108,7 @@ struct State {
     rows: Vec<Row>,
     sent: Vec<Sent>,
     /// Each group that MDK replaced, and the one in its place.
-    replaced: Vec<(GroupKey, GroupKey)>,
+    replaced: HashMap<GroupKey, GroupKey>,
     /// Each invitation decided, and whether it was accepted.
     decided: Vec<(GroupKey, bool)>,
     /// Where the core that subscribed last hears of things.
@@ -130,9 +136,18 @@ impl State {
         (place, EventKey(format!("{place:064x}")))
     }
 
+    /// What `group` is now: the last group that took its place, or else itself.
+    fn head<'a>(&'a self, mut group: &'a GroupKey) -> &'a GroupKey {
+        while let Some(new) = self.replaced.get(group) {
+            group = new;
+        }
+        group
+    }
+
     /// What went to `group` under `token`: each group has tokens of its own.
     fn sent_under(&self, group: &GroupKey, token: &str) -> Option<&Sent> {
-        (self.sent.iter()).find(|sent| sent.group == *group && sent.token.mdk == token)
+        let head = self.head(group);
+        (self.sent.iter()).find(|sent| self.head(&sent.group) == head && sent.token.mdk == token)
     }
 }
 
@@ -171,18 +186,18 @@ impl Mdk {
         });
     }
 
-    /// MDK puts `new` in the place of `old` (`ReInit`). All that was in the old one is in the new one
-    /// from now on.
-    pub fn replaces(&self, old: &GroupKey, new: &GroupKey) {
+    /// `new`, which the agent is in already, takes the place of `old` (`ReInit`): what is in `old` is
+    /// in `new` from now on.
+    pub fn moves(&self, old: &GroupKey, new: &GroupKey) {
         let mut state = self.state();
-        let state = &mut *state;
-        let groups = (state.chats.iter_mut().map(|chat| &mut chat.group))
-            .chain(state.rows.iter_mut().map(|row| &mut row.group))
-            .chain(state.sent.iter_mut().map(|sent| &mut sent.group));
-        for group in groups.filter(|group| *group == old) {
-            *group = new.clone();
+        state.chats.retain(|chat| chat.group != *old);
+        for row in state.rows.iter_mut().filter(|row| row.group == *old) {
+            row.group = new.clone();
+            if let Some(message) = &mut row.message {
+                message.group = new.clone();
+            }
         }
-        state.replaced.push((old.clone(), new.clone()));
+        state.replaced.insert(old.clone(), new.clone());
     }
 
     /// `by` invites the agent to `group`, a chat of the two.
@@ -200,9 +215,16 @@ impl Mdk {
         self.arrives(group, CHAT, text, Vec::new(), arrived)
     }
 
-    /// The owner sends a control to `group`, and it arrives in second `arrived`.
-    pub fn owner_asks(&self, group: &GroupKey, asked: &Asked, arrived: u64) -> Message {
-        let out = carrier::request(&self.agent, None, asked, "asked");
+    /// The owner sends a control to `group`, about the item `target` if they name one, and it
+    /// arrives in second `arrived`.
+    pub fn owner_asks(
+        &self,
+        group: &GroupKey,
+        target: Option<&EventKey>,
+        asked: &Asked,
+        arrived: u64,
+    ) -> Message {
+        let out = carrier::request(&self.agent, target, asked, "asked");
         self.arrives(group, out.kind, &out.content, out.tags, arrived)
     }
 
@@ -306,6 +328,7 @@ impl Mdk {
             }
             Goes::NotNow => Err(NotNow),
             Goes::Never => std::future::pending().await,
+            Goes::Lost => panic!("only a send's answer can be lost"),
         }
     }
 
@@ -319,7 +342,7 @@ impl Mdk {
                 Ok(())
             }
             Goes::NotNow => Err(NotNow),
-            Goes::Never => panic!("the core does not wait for this call"),
+            Goes::Never | Goes::Lost => panic!("the core does not wait for this call"),
         }
     }
 
@@ -423,19 +446,18 @@ impl Side for Mdk {
     }
 
     fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
-        let state = self.state();
-        let replaced = state.replaced.iter().find(|(old, _)| old == group);
-        Ok(Some(replaced.map_or(group, |(_, new)| new).clone()))
+        Ok(Some(self.state().head(group).clone()))
     }
 
     fn two_people(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-        self.can(Call::TwoPeople)?;
+        self.can(Call::TwoPeople(group))?;
         let state = self.state();
         let two = state.chat(group).filter(|chat| chat.members.len() == 2);
         Ok(two.map(|chat| chat.members.clone()))
     }
 
     async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+        self.answers(Call::Members(group)).await?;
         Ok(self.state().chat(group).map(|chat| chat.members.clone()))
     }
 
@@ -461,6 +483,7 @@ impl Side for Mdk {
     ) -> Result<EventKey, SendFailed> {
         let refused = SendFailed::Refused { gone: false };
         let bytes = bytes(what).ok_or(refused.clone())?;
+        let group = &self.state().head(group).clone();
         // MDK answers a token it took before anything can go wrong with the send.
         if let Some(sent) = self.state().sent_under(group, &token.mdk) {
             let same = sent.bytes == bytes && sent.token.edits == token.edits;
@@ -470,8 +493,16 @@ impl Side for Mdk {
                 _ => Err(refused),
             };
         }
-        let answer = self.answers(Call::Send(what)).await;
-        answer.map_err(|NotNow| SendFailed::Busy)?;
+        let lost = match self.how(&Call::Send(group, what)) {
+            Goes::Well => false,
+            Goes::After(wait) => {
+                tokio::time::sleep(wait).await;
+                false
+            }
+            Goes::NotNow => return Err(SendFailed::Busy),
+            Goes::Never => std::future::pending().await,
+            Goes::Lost => true,
+        };
         let mut state = self.state();
         if state.joined(group).is_none() {
             return Err(refused);
@@ -496,7 +527,10 @@ impl Side for Mdk {
             bytes,
             gone: false,
         });
-        Ok(event)
+        match lost {
+            true => Err(SendFailed::Unknown),
+            false => Ok(event),
+        }
     }
 
     async fn send_file(

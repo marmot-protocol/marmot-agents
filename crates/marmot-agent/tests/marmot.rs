@@ -402,7 +402,7 @@ impl Scene for Mdk {
     }
 
     async fn ask(&self, group: &GroupKey) {
-        self.owner_asks(group, &Asked::NewSession, 1);
+        self.owner_asks(group, None, &Asked::NewSession, 1);
     }
 
     async fn disappear(&self, _group: &GroupKey, event: &EventKey) -> bool {

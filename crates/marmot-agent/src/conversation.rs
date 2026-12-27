@@ -364,10 +364,15 @@ impl Saved {
         numbers
     }
 
+    /// The key of the status notice of `group`'s chat, if the chat has one (D-199).
+    fn status_key(&self, group: &GroupKey) -> Option<&String> {
+        let key = self.chats.named(group)?.status.as_ref()?;
+        self.items.contains_key(key).then_some(key)
+    }
+
     /// The status notice of `group`'s chat in its latest version, if the chat has one (D-199).
     fn status(&self, group: &GroupKey) -> Option<(&AgentEvent, &Liveness)> {
-        let key = self.chats.named(group)?.status.as_ref()?;
-        let last = &self.items.get(key)?.last;
+        let last = &self.items[self.status_key(group)?].last;
         match last.body() {
             Body::Notice(Notice {
                 liveness: Some(liveness),
@@ -969,6 +974,105 @@ impl Conversation {
         }
         let moved = self.saved.rebind(old, new);
         self.activity.rebind(old, new) || moved
+    }
+
+    /// Moves the chat in `old` to `new`, as [`Conversation::rebind_group`]. If the core took `new`
+    /// for a chat by itself before, the chat goes on in the items of the core's own that it has
+    /// there: MDK puts what was sent in the old group before them, and apps go by the newest. The
+    /// status notice there is the chat's from now on (D-199), and one edit shows the chat's current
+    /// session in the session item there (D-175).
+    pub(crate) fn move_chat(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+        let session = |talk: &Self| {
+            let chat = talk.saved.chats.named(new)?;
+            talk.current_session(&chat.id)
+        };
+        // Read before the move: nothing says after it which group an item went out in.
+        let own_session = session(self).filter(|key| joined_item(&self.saved.items[key]));
+        let own_status = self.saved.status_key(new).cloned();
+        let moved = self.rebind_group(old, new);
+        if let Some(own) = own_status {
+            let now = self.saved.status_key(new).cloned();
+            if now.as_deref().is_none_or(|now| self.gives_way(now, &own)) {
+                // Nothing more is sent of the one that is left, not even what MDK was handed: as no
+                // chat's status any more, it would not be kept from others who join (D-199).
+                (self.saved.outbox).retain(|q| Some(q.what.key()) != now.as_deref());
+                let chat = self.chat_id(new);
+                self.named_mut(&chat).status = Some(own);
+            }
+        }
+        if let Some(own) = own_session {
+            if let Some(now) = session(self) {
+                if self.gives_way(&now, &own) {
+                    self.change_places(&now, &own);
+                    let last = self.saved.items[&now].last.clone();
+                    self.queue_versions(&now, new, last, Vec::new(), None);
+                }
+            } else {
+                let chat = self.chat_id(new);
+                self.named_mut(&chat).current = Some(own);
+            }
+        }
+        moved
+    }
+
+    /// Whether the chat goes on in the place of `own`, one of the core's own items, and not in that
+    /// of the one named `now`: not if it never gets `own`, nor if `now` is still to come, as it is
+    /// the newest then. What is queued of the one that is left is dropped, where it may be.
+    fn gives_way(&mut self, now: &str, own: &str) -> bool {
+        if now == own {
+            return false;
+        }
+        // One that names no session is the core's own too: the chat needs no two that MDK never got.
+        let record = &self.saved.items[now];
+        let wanted = record.last.header().session.is_some() || self.stays(now);
+        let to_come = record.first.is_none() && wanted;
+        if self.stays(own) && !to_come {
+            self.drop_unsent(now);
+            return true;
+        }
+        self.drop_unsent(own);
+        // What MDK was handed of `own` goes before one that is still to come.
+        let at = (self.saved.outbox.iter()).position(|q| q.what.key() == own);
+        if let Some(queued) = at.and_then(|at| self.saved.outbox.remove(at)) {
+            self.saved.outbox.push_front(queued);
+        }
+        false
+    }
+
+    /// Puts the session item named `now` in the place that `own`, one of the core's own, has in the
+    /// chat, and `own` in its place.
+    fn change_places(&mut self, now: &str, own: &str) {
+        self.drop_unsent(own);
+        let known = "an item the core knows";
+        let mut other = self.saved.items.remove(own).expect(known);
+        let record = self.saved.items.get_mut(now).expect(known);
+        std::mem::swap(&mut record.first, &mut other.first);
+        std::mem::swap(&mut record.first_token, &mut other.first_token);
+        // They go on above all that either place has shown: the highest version counts.
+        record.version = record.version.max(other.version);
+        other.version = record.version;
+        self.saved.items.insert(own.to_string(), other);
+        // What MDK was handed for a place goes with it: MDK takes nothing else under its token.
+        for queued in &mut self.saved.outbox {
+            if let Sending::Item { key, .. } = &mut queued.what {
+                if key == now {
+                    *key = own.to_string();
+                } else if key == own {
+                    *key = now.to_string();
+                }
+            }
+        }
+    }
+
+    /// Whether the chat has the item named `key`, or gets it whatever [`Self::drop_unsent`] drops.
+    fn stays(&self, key: &str) -> bool {
+        self.saved.items[key].first.is_some()
+            || (self.saved.outbox.iter()).any(|q| q.what.key() == key && !unsent(q))
+    }
+
+    /// Drops what is queued of the item named `key` and may be ([`unsent`]).
+    fn drop_unsent(&mut self, key: &str) {
+        (self.saved.outbox).retain(|q| q.what.key() != key || !unsent(q));
     }
 
     /// The folder a chat's sessions work in: the one it chose, or else the driver's own. `None`
@@ -3327,10 +3431,7 @@ impl Conversation {
             Some((_, shown)) if status == LivenessStatus::Stopped => shown.updates.clone(),
             _ => self.updates(),
         };
-        let existing = (self.saved.chats.named(group))
-            .and_then(|chat| chat.status.clone())
-            .filter(|k| self.saved.items.contains_key(k));
-        let (key, item_id) = match existing {
+        let (key, item_id) = match self.saved.status_key(group).cloned() {
             Some(key) => {
                 if coalesce && self.saved.outbox.iter().any(|q| q.what.key() == key) {
                     return Vec::new();
@@ -3775,6 +3876,13 @@ fn status_text(status: LivenessStatus, updates: &[Update]) -> String {
 /// Whether `queued` is the welcome (D-192).
 fn welcome(queued: &Queued) -> bool {
     queued.what.key().starts_with(WELCOME)
+}
+
+/// Whether `queued` can be dropped as if it had never been queued: MDK was never handed it, and it
+/// settles no request.
+fn unsent(queued: &Queued) -> bool {
+    let settles = matches!(&queued.what, Sending::Item { item, .. } if !item.settles.is_empty());
+    queued.tried_at.is_none() && !settles
 }
 
 /// Whether `record` is the session item the core sends a chat on joining, which names no session
