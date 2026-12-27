@@ -8,7 +8,8 @@ mod common;
 mod old_connector;
 mod person;
 
-use common::{Echo, eventually, within};
+use common::driver::echo;
+use common::{eventually, within};
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
 use marmot_agent::config::Config;
@@ -187,7 +188,7 @@ async fn imported(answers: bool) {
     let prompts = Arc::new(AtomicUsize::new(0));
     let core = Core::new(
         marmot,
-        Echo::new(prompts.clone()),
+        echo(prompts.clone()),
         &config,
         Store::new(&config.home),
     )

@@ -5,144 +5,55 @@
 
 mod common;
 
+use common::driver::{Handed, Script, Scripted, Takes, plain, scripted, turn};
 use common::{Chat, World, eventually};
 use marmot_agent::carrier::Asked;
 use marmot_agent::carrier::ITEM_KIND;
-use marmot_agent_driver::{
-    Answer, Capabilities, Control, Driver, Emitted, FilesIn, Harness, MidTurn, Output, Prompt,
-    Refusal, SendFile, Sessions,
-};
-use marmot_agent_events::body::{Body, Message, NoticeKind, StartedBy, Turn};
-use marmot_agent_events::{AgentEvent, Header, State};
+use marmot_agent_driver::{Capabilities, FilesIn, Output, SendFile, Sessions};
+use marmot_agent_events::State;
+use marmot_agent_events::body::{Body, Message, NoticeKind};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// A harness that, for each prompt, starts a turn and asks to send the file whose path is the
 /// prompt's text; once the core says how it went, it says "sent" or "refused" and ends the turn.
-struct Sender {
-    out: mpsc::UnboundedReceiver<Output>,
-    to_self: mpsc::UnboundedSender<Output>,
-    /// The prompt each file request came from.
-    asked: HashMap<String, Prompt>,
-    /// How each file went, in order.
-    results: Arc<Mutex<Vec<Result<(), Refusal>>>>,
-    /// How many controls, such as an interrupt, reached it.
-    controls: Arc<Mutex<u32>>,
-    count: u64,
-    seq: u64,
-}
-
-impl Sender {
-    fn new(results: Arc<Mutex<Vec<Result<(), Refusal>>>>, controls: Arc<Mutex<u32>>) -> Self {
-        let (to_self, out) = mpsc::unbounded_channel();
-        Self {
-            out,
-            to_self,
-            asked: HashMap::new(),
-            results,
-            controls,
-            count: 0,
-            seq: 0,
+fn sender() -> (Scripted, Script) {
+    let interrupt = Capabilities {
+        interrupt: true,
+        ..plain()
+    };
+    let (driver, harness) = scripted("sender", interrupt);
+    let says = harness.clone();
+    // The prompt each file request came from, with its number.
+    let mut asked = HashMap::new();
+    let mut count = 0;
+    let driver = driver.takes(move |handed| {
+        match handed {
+            Handed::Prompt(prompt) => {
+                count += 1;
+                says.say(prompt, count, "turn", State::Running, turn(), "Working");
+                let id = format!("call-{count}");
+                asked.insert(id.clone(), (prompt.clone(), count));
+                says.emit(Output::SendFile(SendFile {
+                    id,
+                    chat: prompt.chat.id.clone(),
+                    path: prompt.text.clone().into(),
+                }));
+            }
+            Handed::File(id, result) => {
+                let (prompt, n) = asked.remove(id).expect("a file this harness asked for");
+                let said = if result.is_ok() { "sent" } else { "refused" };
+                let words = format!("{said} {n}");
+                let message = Body::Message(Message::default());
+                says.say(&prompt, n, "words", State::Done, message, &words);
+                says.say(&prompt, n, "turn", State::Done, turn(), "Done");
+            }
+            _ => {}
         }
-    }
-
-    fn emit(&mut self, prompt: &Prompt, n: u64, item: &str, state: State, body: Body, text: &str) {
-        self.seq += 1;
-        let header = Header {
-            harness: "sender".into(),
-            session: Some("s1".into()),
-            turn: Some(format!("t{n}").into()),
-            subagent: None,
-            item: format!("{item}{n}").into(),
-            seq: self.seq,
-            state,
-            title: item.into(),
-            text: text.into(),
-        };
-        let prompts = match body {
-            Body::Turn(_) => vec![prompt.message.clone()],
-            _ => Vec::new(),
-        };
-        let _ = self.to_self.send(Output::Event(Emitted {
-            event: AgentEvent::new(header, body, None).unwrap(),
-            chat: Some(prompt.chat.id.clone()),
-            prompts,
-            settles: Vec::new(),
-        }));
-    }
-}
-
-fn turn() -> Body {
-    Body::Turn(Turn {
-        started_by: StartedBy::User,
-        duration_ms: None,
-        usage: None,
-    })
-}
-
-impl Driver for Sender {
-    fn harness(&self) -> Harness {
-        Harness {
-            name: "sender".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            interrupt: true,
-            mid_turn: MidTurn::Queue,
-            sessions: Sessions::Core,
-            resume: false,
-            approvals: false,
-            files_in: FilesIn::None,
-            subagents: false,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        self.count += 1;
-        let n = self.count;
-        self.emit(&prompt, n, "turn", State::Running, turn(), "Working");
-        let id = format!("call-{n}");
-        self.asked.insert(id.clone(), prompt.clone());
-        let _ = self.to_self.send(Output::SendFile(SendFile {
-            id,
-            chat: prompt.chat.id.clone(),
-            path: prompt.text.clone().into(),
-        }));
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        *self.controls.lock().unwrap() += 1;
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        self.out.recv().await
-    }
-
-    async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
-        let prompt = self
-            .asked
-            .remove(&id)
-            .expect("a file this harness asked for");
-        let n: u64 = id.trim_start_matches("call-").parse().unwrap();
-        let said = if result.is_ok() { "sent" } else { "refused" };
-        self.results.lock().unwrap().push(result);
-        let words = format!("{said} {n}");
-        let message = Body::Message(Message::default());
-        self.emit(&prompt, n, "words", State::Done, message, &words);
-        self.emit(&prompt, n, "turn", State::Done, turn(), "Done");
-    }
+        Takes::Now
+    });
+    (driver, harness)
 }
 
 // The agent sends a file from its working folder: the person receives it as an ordinary chat
@@ -163,8 +74,8 @@ async fn the_agent_sends_a_file_from_its_folder_and_nothing_from_outside() {
     let settings = format!("[codex]\ncwd = \"{}\"\n", work.path().display());
     let world = World::new(&settings).await;
     world.runtime.start().await.unwrap();
-    let results = Arc::new(Mutex::new(Vec::new()));
-    let core = world.start(Sender::new(results.clone(), Arc::default()));
+    let (driver, harness) = sender();
+    let core = world.start(driver);
     let group = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -203,7 +114,7 @@ async fn the_agent_sends_a_file_from_its_folder_and_nothing_from_outside() {
     assert_eq!(reference.media_type, "text/plain");
 
     // The refusals: the harness heard why, and the person saw it, without a path.
-    let results = results.lock().unwrap().clone();
+    let results = harness.files();
     assert!(results[0].is_ok());
     for refused in &results[1..] {
         let refusal = refused.as_ref().unwrap_err();
@@ -262,9 +173,8 @@ async fn a_slow_upload_holds_up_nothing_else() {
     let settings = format!("[codex]\ncwd = \"{}\"\n", work.path().display());
     let (world, uploads) = World::with_held_files(&settings).await;
     world.runtime.start().await.unwrap();
-    let results = Arc::new(Mutex::new(Vec::new()));
-    let controls = Arc::new(Mutex::new(0));
-    let core = world.start(Sender::new(results.clone(), controls.clone()));
+    let (driver, harness) = sender();
+    let core = world.start(driver);
     let group = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -292,14 +202,14 @@ async fn a_slow_upload_holds_up_nothing_else() {
     .await;
     eventually(|| (uploads.started() == 1).then_some(())).await;
     chat.ask(None, &Asked::Interrupt, "Stop").await;
-    eventually(|| (*controls.lock().unwrap() == 1).then_some(())).await;
+    eventually(|| (harness.controls().len() == 1).then_some(())).await;
     assert!(
-        results.lock().unwrap().is_empty(),
+        harness.files().is_empty(),
         "the interrupt arrived while the file was still uploading"
     );
     uploads.release();
     world.words(&hex, "sent 1").await;
-    assert_eq!(results.lock().unwrap().len(), 1, "one outcome for the file");
+    assert_eq!(harness.files().len(), 1, "one outcome for the file");
     assert_eq!(common::files_sent(&world, &group, 1).await.len(), 1);
 
     core.stop().await;
@@ -321,64 +231,37 @@ struct ReceivedPrompt {
     files: Vec<ReceivedFile>,
 }
 
-/// A driver that accepts any inbound file (`FilesIn::Any`) and records each prompt's text and
-/// staged attachment bytes.
-struct Receiver {
-    received: Arc<Mutex<Vec<ReceivedPrompt>>>,
-}
-
-impl Driver for Receiver {
-    fn harness(&self) -> Harness {
-        Harness {
-            name: "receiver".into(),
-            version: None,
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            interrupt: false,
-            mid_turn: MidTurn::Queue,
-            sessions: Sessions::Own,
-            resume: true,
-            approvals: false,
-            files_in: FilesIn::Any,
-            subagents: false,
-            stop_subagent: false,
-            approval_commands: Vec::new(),
-        }
-    }
-
-    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        let mut files = Vec::new();
-        for att in prompt.attachments {
-            let bytes = std::fs::read(&att.path).expect("staged attachment is readable");
-            files.push(ReceivedFile {
-                name: att.name,
-                media_type: att.media_type,
-                bytes,
-                path: att.path,
+/// A harness that accepts any inbound file (`FilesIn::Any`), and each prompt's text and staged
+/// attachment bytes, read as it is handed them.
+fn receiver() -> (Scripted, Script, Arc<Mutex<Vec<ReceivedPrompt>>>) {
+    let any_file = Capabilities {
+        sessions: Sessions::Own,
+        resume: true,
+        files_in: FilesIn::Any,
+        ..plain()
+    };
+    let (driver, harness) = scripted("receiver", any_file);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let records = received.clone();
+    let driver = driver.takes(move |handed| {
+        if let Handed::Prompt(prompt) = handed {
+            let files = (prompt.attachments.iter())
+                .map(|att| ReceivedFile {
+                    name: att.name.clone(),
+                    media_type: att.media_type.clone(),
+                    bytes: std::fs::read(&att.path).expect("staged attachment is readable"),
+                    path: att.path.clone(),
+                })
+                .collect();
+            records.lock().unwrap().push(ReceivedPrompt {
+                text: prompt.text.clone(),
+                reply_to: prompt.reply_to.as_ref().map(|q| q.text.clone()),
+                files,
             });
         }
-        self.received.lock().unwrap().push(ReceivedPrompt {
-            text: prompt.text,
-            reply_to: prompt.reply_to.map(|q| q.text),
-            files,
-        });
-        Ok(())
-    }
-
-    async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-        Ok(())
-    }
-
-    async fn next_event(&mut self) -> Option<Output> {
-        std::future::pending().await
-    }
+        Takes::Now
+    });
+    (driver, harness, received)
 }
 
 // Inbound attachments: an authorized captioned image sent over Marmot is downloaded, decrypted,
@@ -389,10 +272,7 @@ async fn inbound_captioned_image_reaches_driver_and_failed_attachment_notifies_s
     let world = World::new("[connector]\n").await;
     world.runtime.start().await.unwrap();
 
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let driver = Receiver {
-        received: received.clone(),
-    };
+    let (driver, _, received) = receiver();
     let core = world.start(driver);
     let group = world
         .runtime
@@ -648,10 +528,8 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
         base
     };
 
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let core = world.start(Receiver {
-        received: received.clone(),
-    });
+    let (driver, _, received) = receiver();
+    let core = world.start(driver);
     let chat_a = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -742,10 +620,8 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
     // download is stalled leaves the group's read mark before that message so the next core
     // delivers it once started (D-180, D-197).
     allow_gets_tx.send_replace(false);
-    let received_after = Arc::new(Mutex::new(Vec::new()));
-    let core2 = world.start(Receiver {
-        received: received_after.clone(),
-    });
+    let (driver, _, received_after) = receiver();
+    let core2 = world.start(driver);
     world
         .runtime
         .upload_media(
@@ -785,10 +661,8 @@ async fn a_slow_inbound_download_does_not_stall_other_chats() {
     );
 
     // Start core3 and open the Blossom gate: the unread message is delivered cleanly.
-    let received_third = Arc::new(Mutex::new(Vec::new()));
-    let core3 = world.start(Receiver {
-        received: received_third.clone(),
-    });
+    let (driver, _, received_third) = receiver();
+    let core3 = world.start(driver);
     allow_gets_tx.send_replace(true);
     eventually(|| {
         received_third
@@ -900,10 +774,8 @@ async fn quoted_attachments_are_forwarded_only_for_active_addressed_replies() {
         base
     };
 
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let core = world.start(Receiver {
-        received: received.clone(),
-    });
+    let (driver, _, received) = receiver();
+    let core = world.start(driver);
     let group = world
         .runtime
         .create_group(
@@ -1163,76 +1035,6 @@ async fn quoted_attachments_are_forwarded_only_for_active_addressed_replies() {
 // notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reply_to_agent_sent_file_forwards_quoted_attachment() {
-    struct SendThenReceive {
-        out: mpsc::UnboundedReceiver<Output>,
-        to_self: mpsc::UnboundedSender<Output>,
-        send_path: std::path::PathBuf,
-        sent_once: bool,
-        received: Arc<Mutex<Vec<ReceivedPrompt>>>,
-    }
-
-    impl Driver for SendThenReceive {
-        fn harness(&self) -> Harness {
-            Harness {
-                name: "send-recv".into(),
-                version: None,
-            }
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                interrupt: false,
-                mid_turn: MidTurn::Queue,
-                sessions: Sessions::Own,
-                resume: true,
-                approvals: false,
-                files_in: FilesIn::Any,
-                subagents: false,
-                stop_subagent: false,
-                approval_commands: Vec::new(),
-            }
-        }
-
-        async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-            let mut files = Vec::new();
-            for att in prompt.attachments {
-                let bytes = std::fs::read(&att.path).expect("staged attachment is readable");
-                files.push(ReceivedFile {
-                    name: att.name,
-                    media_type: att.media_type,
-                    bytes,
-                    path: att.path,
-                });
-            }
-            if !self.sent_once {
-                self.sent_once = true;
-                let _ = self.to_self.send(Output::SendFile(SendFile {
-                    id: "send-1".into(),
-                    chat: prompt.chat.id.clone(),
-                    path: self.send_path.clone(),
-                }));
-            }
-            self.received.lock().unwrap().push(ReceivedPrompt {
-                text: prompt.text,
-                reply_to: prompt.reply_to.map(|q| q.text),
-                files,
-            });
-            Ok(())
-        }
-
-        async fn answer(&mut self, _answer: Answer) -> Result<(), Refusal> {
-            Ok(())
-        }
-
-        async fn control(&mut self, _control: Control) -> Result<(), Refusal> {
-            Ok(())
-        }
-
-        async fn next_event(&mut self) -> Option<Output> {
-            self.out.recv().await
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let outbound = dir.path().join("outbound.txt");
     std::fs::write(&outbound, b"agent-made-file").unwrap();
@@ -1240,15 +1042,8 @@ async fn reply_to_agent_sent_file_forwards_quoted_attachment() {
     let world = World::new(&extra).await;
     world.runtime.start().await.unwrap();
 
-    let (to_self, out) = mpsc::unbounded_channel();
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let core = world.start(SendThenReceive {
-        out,
-        to_self,
-        send_path: outbound,
-        sent_once: false,
-        received: received.clone(),
-    });
+    let (driver, harness, received) = receiver();
+    let core = world.start(driver);
     let group = world
         .runtime
         .create_group(
@@ -1276,6 +1071,12 @@ async fn reply_to_agent_sent_file_forwards_quoted_attachment() {
         )
         .await
         .unwrap();
+    let asked = eventually(|| harness.prompts().pop()).await;
+    harness.emit(Output::SendFile(SendFile {
+        id: "send-1".into(),
+        chat: asked.chat.id,
+        path: outbound,
+    }));
     let agent_file_msg = eventually(|| {
         let mut sent = world.sent_by_agent(&group_hex, 9);
         sent.retain(|m| m.tags.iter().any(|t| t[0] == "imeta"));
@@ -1427,10 +1228,8 @@ async fn multi_message_attachment_burst_delivers_all_files_in_order() {
         base
     };
 
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let core = world.start(Receiver {
-        received: received.clone(),
-    });
+    let (driver, _, received) = receiver();
+    let core = world.start(driver);
     let group = world
         .runtime
         .create_group(
