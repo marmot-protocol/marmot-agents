@@ -5103,8 +5103,40 @@ class Download(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("could not list the releases", result.stderr)
+        self.assertIn("curl: (37)", result.stderr)  # why
         self.assertFalse((m.home / ".local/bin/marmot-agent").exists())
         self.assertFalse((m.data / "channel").exists())
+
+    def test_a_list_of_releases_that_github_refuses_says_to_try_later(self):
+        # GitHub refuses an address that has asked too often within the hour. Catches a message that reads
+        # as if the installer were broken, when waiting is all it takes (#627).
+        m = Machine(self)
+        url = self.release(m)
+        api = "https://api.example/repos/o/r/releases"
+        m.write(m.bin / "curl", f"""#!/usr/bin/env bash
+case "$*" in
+    *"{api}"*)
+        echo "curl: (22) The requested URL returned error: $ANSWER" >&2
+        case "$*" in *"--write-out %{{http_code}}"*) printf '%s' "$ANSWER" ;; esac
+        exit 22
+        ;;
+esac
+exec "{shutil.which("curl")}" "$@"
+""")
+        env = {"MARMOT_AGENT_RELEASES": url, "MARMOT_AGENT_RELEASES_API": api}
+        for answer, too_often in (("403", True), ("429", True), ("404", False)):
+            with self.subTest(answer=answer):
+                staging = m.run("codex", *m.args("codex", "--channel", "staging", "--no-service"),
+                                env={**env, "ANSWER": answer}, check=False)
+                self.assertNotEqual(staging.returncode, 0)
+                self.assertIn("could not list the releases", staging.stderr)
+                self.assertIn(f"returned error: {answer}", staging.stderr)
+                self.assertEqual("60 times an hour" in staging.stderr, too_often)
+        # On stable the list only tells whether there is a newer connector than the core's own.
+        stable = m.run("claude-code", *m.args("claude-code", "--version", "v1.2.3", "--no-service"),
+                       env={**env, "ANSWER": "403"})
+        for said in ("returned error: 403", "60 times an hour", "keeping the bundled connector"):
+            self.assertIn(said, stable.stderr)
 
     def test_channel_takes_stable_or_staging(self):
         m = Machine(self)

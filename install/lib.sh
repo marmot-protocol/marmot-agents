@@ -1666,9 +1666,10 @@ bundled_connector_version() {
 }
 
 # Fetches up to 10 pages of GitHub Releases API JSON (100 releases/page) into $work/releases-*.json,
-# following same-origin https Link: rel="next" headers, or one local file:// fixture.
+# following same-origin https Link: rel="next" headers, or one local file:// fixture. Why one could not
+# be read is said here, and what follows from it by the caller.
 fetch_release_pages() {
-    local work=$1 api_url=$2 page=1 hdr next url origin
+    local work=$1 api_url=$2 page=1 hdr next url origin code
     case $api_url in
         https://*)
             case $api_url in *\?*) url="$api_url&per_page=100" ;; *) url="$api_url?per_page=100" ;; esac
@@ -1676,9 +1677,15 @@ fetch_release_pages() {
             origin="https://${origin%%/*}/"
             while [ -n "$url" ] && [ "$page" -le 10 ]; do
                 hdr="$work/releases-$page.hdr"
-                curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-                    --connect-timeout 15 --max-time 60 --retry 3 \
-                    --dump-header "$hdr" --output "$work/releases-$page.json" "$url" 2>/dev/null || return 1
+                code=$(curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+                    --connect-timeout 15 --max-time 60 --retry 3 --write-out '%{http_code}' \
+                    --dump-header "$hdr" --output "$work/releases-$page.json" "$url") || {
+                    case $code in
+                        403 | 429) warn "GitHub gives one address its list of releases only 60 times an hour: \
+if that is why, try again later" ;;
+                    esac
+                    return 1
+                }
                 next=$(awk '
                     /^[Ll][Ii][Nn][Kk]:/ {
                         s = $0
@@ -1698,7 +1705,7 @@ fetch_release_pages() {
             done
             ;;
         *)
-            download "$api_url" "$work/releases-1.json" 2>/dev/null || return 1
+            download "$api_url" "$work/releases-1.json" || return 1
             ;;
     esac
 }
