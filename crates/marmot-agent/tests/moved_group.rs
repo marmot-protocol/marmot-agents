@@ -14,7 +14,7 @@ use common::Running;
 use common::driver::{Handed, Script, Takes, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
 use marmot_agent::carrier::Asked;
-use marmot_agent::marmot::Live;
+use marmot_agent::marmot::{Live, Side};
 use marmot_agent::run::{Core, Store, say_stopped};
 use marmot_agent::{EventKey, GroupKey, PubKey, Sending};
 use marmot_agent_driver::{Action, Control, Emitted};
@@ -369,6 +369,39 @@ async fn an_item_of_the_cores_own_that_mdk_never_got_is_not_sent_after_a_move() 
 
     assert_eq!(mdk.sent().len(), sent);
     core.stop().await;
+}
+
+// A chat that MDK moves all at once is never taken for a new one, whichever list of the groups the
+// move comes before: nothing is sent. Catches the core asking which groups were replaced by one
+// list, and sending what each new chat is sent by a later one.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_moves_between_two_looks_at_the_groups_is_sent_nothing() {
+    for lists in 0..=6 {
+        let mdk = Mdk::with(&[owner(), someone()]);
+        let state = tempfile::tempdir().unwrap();
+        let (core, _) = start(&mdk, &state).await;
+        mdk.session_starts().await;
+        let sent = mdk.sent().len();
+
+        let (moves, mut listed) = (mdk.clone(), 0);
+        mdk.goes(move |call| {
+            if matches!(call, Call::Groups) {
+                if listed == lists {
+                    moves.joins(&new(), &[owner(), someone()]);
+                    moves.moves(&old(), &new());
+                }
+                listed += 1;
+            }
+            Goes::Well
+        });
+        mdk.tells().await;
+        mdk.tells().await;
+
+        mdk.recovers();
+        assert_eq!(mdk.groups(), Ok(vec![new()]));
+        assert_eq!(mdk.sent().len(), sent, "moved after {lists} more lists");
+        core.stop().await;
+    }
 }
 
 // What MDK was handed before the move is tried again as it was, whichever item took over its place

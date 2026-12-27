@@ -1251,10 +1251,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         // one it replaced, before anything is sent there. While MDK cannot say which those are, a
         // group with no mark may be one of them, and nothing is noted: the start stays kept, for
         // the next catch-up to try again, or the next core (D-231).
-        if !self.reconcile_reinit()? {
-            return Ok(());
-        }
-        let Ok(groups) = self.marmot.groups() else {
+        let Some(groups) = self.reconcile_reinit()? else {
             return Ok(());
         };
         for group in groups {
@@ -1695,11 +1692,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// edited where that changed (D-175, D-176). On a start, on a group's change, and on the
     /// tick after MDK could not say, or after the owner changed what each of their chats shows.
     async fn show_rights(&mut self) -> Result<(), Unsaved> {
-        if !self.reconcile_reinit()? {
-            self.members_again = true;
-            return Ok(());
-        }
-        let Ok(groups) = self.marmot.groups() else {
+        let Some(groups) = self.reconcile_reinit()? else {
             self.members_again = true;
             return Ok(());
         };
@@ -1909,13 +1902,15 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Checks every known group no longer listed as accepted against MDK's `ReInit` lineage head
-    /// and migrates any predecessor group id to its successor. Returns `true` when every candidate
-    /// could be checked, or `false` if listing groups or any lookup returned [`NotNow`].
-    fn reconcile_reinit(&mut self) -> Result<bool, Unsaved> {
-        let Ok(accepted) = self.marmot.groups() else {
-            return Ok(false);
+    /// and migrates any predecessor group id to its successor. Returns the groups it went by when
+    /// every candidate could be checked, or `None` if listing groups or any lookup returned
+    /// [`NotNow`]. A caller that does something for each group goes by the same ones: a group
+    /// listed only since may be the successor of one that was still accepted here.
+    fn reconcile_reinit(&mut self) -> Result<Option<Vec<GroupKey>>, Unsaved> {
+        let Ok(groups) = self.marmot.groups() else {
+            return Ok(None);
         };
-        let accepted: HashSet<GroupKey> = accepted.into_iter().collect();
+        let accepted: HashSet<&GroupKey> = groups.iter().collect();
 
         let mut complete = true;
         let mut migrated = false;
@@ -1936,7 +1931,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if migrated {
             self.save()?;
         }
-        Ok(complete)
+        Ok(complete.then_some(groups))
     }
 
     /// Moves all core and conversation state from `old` to `new` after a `ReInit` ciphersuite
@@ -2077,7 +2072,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 // replaced one of our known groups with it via ReInit (e.g. a classical-to-PQ
                 // upgrade): MDK stitches predecessor messages into the successor's timeline, so
                 // starting fresh would replay prompts and drop the chat's session.
-                let complete = self.reconcile_reinit()?;
+                let complete = self.reconcile_reinit()?.is_some();
                 if let Some(mark) = self.mark(&group) {
                     mark
                 } else if !complete {
