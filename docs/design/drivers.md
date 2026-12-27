@@ -193,8 +193,8 @@ sequenceDiagram
   ends. The exception is a message that the next harness could fail on in the same way, as one whose own session was
   being opened: the driver refuses it.
 - **The session that was opened for a message** is the chat's to resume once a turn shows in it. A harness need not keep
-  one that never held a message. That goes for one that somebody asked for too, if a message already waits behind that
-  request.
+  one that never held a message. That goes for one that somebody asked for too, if a message behind that request already
+  waits for the driver.
 
 A connector on the socket hands a message on without waiting for its harness, so the core counts it as ready, always.
 
@@ -381,9 +381,9 @@ OpenClaw keep the workspace they manage. Built 2026-11-22; what other programs a
 - **It applies from the next session, so setting it starts one.** The core hands the driver a new session for
   the chat, with the new folder on the chat (`Chat::folder`). The folder is the chat's once the new
   session's item shows, which settles the `set`: the folder and the session are saved together, and a new
-  session the driver or the harness refuses moves nothing. If a message already waits, the folder is saved first, and
-  the session [once a turn shows in it](#getting-a-chat-ready). Every new session works this way, a plain one in
-  the folder the chat had when it was asked for, and the chat takes each folder in the order the driver
+  session the driver or the harness refuses moves nothing. If a message already waits for the driver, the folder is
+  saved first, and the session [once a turn shows in it](#getting-a-chat-ready). Every new session works this way, a
+  plain one in the folder the chat had when it was asked for, and the chat takes each folder in the order the driver
   shows their sessions. A new session that shows only after the core settled it for want of
   an effect ([D-087](../decisions.md#d-087-the-core-settles-a-request-whose-effect-never-shows)) still
   counts, so a late move still moves the chat, since the harness works there then: the person was told

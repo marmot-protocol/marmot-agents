@@ -3020,8 +3020,8 @@ impl Conversation {
     /// of an effect (D-087): the harness works there then, and the chat's files come from the
     /// folder it works in. Each is the chat's in the order the driver shows them, so a late move
     /// followed by a plain new session leaves the chat where the plain one runs. Any other item
-    /// that names a late one ends the wait for it. While a message waits, the folder is saved
-    /// first, and the session once a turn shows in it (D-244).
+    /// that names a late one ends the wait for it. While a message waits for the driver, the folder
+    /// is saved first, and the session once a turn shows in it (D-244).
     fn moved(&mut self, chat: &str, emitted: &Emitted) {
         let session = matches!(emitted.event.body(), Body::Session(_));
         for request in &emitted.settles {

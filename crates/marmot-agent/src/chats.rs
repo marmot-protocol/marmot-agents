@@ -88,7 +88,7 @@ pub(crate) struct Progress {
     /// The last message the driver took for the chat, and when, until the turn it started shows.
     pub(crate) starting: Option<(MessageId, Instant)>,
     /// A session that showed while a message of the chat waited for the driver, until a turn shows
-    /// in it: only then is it the chat's to resume, in place of the one before (D-244).
+    /// in it, which makes it the chat's to resume (D-244). The chat has none to resume meanwhile.
     pub(crate) unused: Option<SessionId>,
     /// For an owner's two-person chat this core is tracking liveness for, when its next heartbeat
     /// is due on the core's monotonic clock (D-197).
