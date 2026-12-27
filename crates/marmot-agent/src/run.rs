@@ -876,6 +876,9 @@ pub struct Bugs {
     /// A live message in a group with a mark is handled itself, and moves the mark to its place,
     /// as before MDK #3606: one announced before a message stored earlier passes it (S10, L3).
     pub mark_from_live: bool,
+    /// An item is known only once the core learned that its send went out, as before #533: who
+    /// answers it before that is told that the agent does not know it (S16).
+    pub known_once_sent: bool,
 }
 
 /// Validated startup configuration and saved state for a [`Core`].
@@ -997,6 +1000,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.bugs = bugs;
         self.conversation
             .settles_only_from_items(bugs.settles_only_from_items);
+        self.conversation.bug_known_once_sent = bugs.known_once_sent;
         self
     }
 
@@ -2294,6 +2298,15 @@ impl<D: Driver, M: Side> Core<D, M> {
             Ok(Some(Incoming::Heard(heard))) => self.conversation.heard(heard),
             Ok(Some(Incoming::Asked(asked))) => {
                 let chosen = self.conversation.update_check_chosen();
+                // When MDK's answer to a send was lost, the chat can show an item that the core does
+                // not know. Before a request that may name it is refused, MDK is asked what became
+                // of that send (S16).
+                if let Some(token) = self.conversation.may_name(&asked)
+                    && let Ok(Outcome::Went(event) | Outcome::Queued(event)) =
+                        self.marmot.outcome(&group, &token)
+                {
+                    self.conversation.took(&token.send, event);
+                }
                 let acts = self.conversation.asked(asked);
                 // Each of the owner's two-person chats shows it, not this one alone (D-210).
                 if self.conversation.update_check_chosen() != chosen {

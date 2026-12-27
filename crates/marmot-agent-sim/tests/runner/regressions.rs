@@ -2,7 +2,7 @@
 //! every test run covers them. Each names the run it came from and the issue.
 
 use marmot_agent_sim::{
-    Action, BugSet, Family, Faults, Posted, Report, RunName, Schedule, What, run,
+    Action, BugSet, Family, Faults, Outcome, Posted, Report, RunName, Schedule, What, run,
 };
 
 fn property(report: &Report) -> Option<(String, String)> {
@@ -190,4 +190,40 @@ fn an_effect_shown_in_time_behind_many_outputs_is_not_settled_by_the_net() {
         );
         assert_eq!(property(&report), None, "wait {wait}\n{:#?}", report.trace);
     }
+}
+
+// `sends/v3/0/104` (#534). The chat shows an approval, but MDK's answer to its send was lost, so the
+// core does not know the approval's event. A person who answered it at once was told that the agent
+// does not know that item (S16). Now the core first asks MDK, once, what became of that send.
+#[test]
+fn an_approval_is_answered_although_mdks_answer_to_its_send_was_lost() {
+    let messages = [What::Prompt { approval: true }, What::Answer];
+    let emit = Action::Emit {
+        pick: 0,
+        force: false,
+    };
+    let steps = vec![
+        Action::Invite { chat: 0 },
+        Action::Store { msg: 0 },
+        Action::Hear { msg: 0 },
+        // The session, the turn, and the approval.
+        emit,
+        emit,
+        Action::Send {
+            outcome: Outcome::AmbiguousLanded,
+        },
+        emit,
+        Action::Store { msg: 1 },
+        Action::Ask { msg: 1 },
+    ];
+    let ask = steps.len() - 1;
+    let messages = messages.map(|what| Posted { chat: 0, what });
+    let report = run(&schedule(messages.to_vec(), steps));
+    assert_eq!(property(&report), None, "{:#?}", report.trace);
+    let done: Vec<&str> = (report.trace.iter())
+        .filter(|t| t.step == Some(ask))
+        .map(|t| t.what.as_str())
+        .filter(|what| what.starts_with("Outcome(") || what.starts_with("Deliver("))
+        .collect();
+    assert_eq!(done, ["Outcome(c0): Went", "Deliver(answer m1), Take"]);
 }

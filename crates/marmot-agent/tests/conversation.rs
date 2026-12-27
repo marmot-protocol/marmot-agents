@@ -2442,6 +2442,39 @@ fn an_item_can_be_answered_before_the_core_learns_that_it_went_out() {
     assert!(is_refused(&notice, "unknown_item"));
 }
 
+// When MDK's answer to a send is lost, the chat can show an item by an event that the core was never
+// told (#534). A request that names an event which the core does not know can then only mean the
+// oldest send of its chat: once MDK was handed that, and as long as MDK named no event for it.
+#[test]
+fn a_request_may_name_the_send_whose_answer_was_lost() {
+    let (mut talk, prompt) = started();
+    let chat = prompt.chat.id.0.clone();
+    let named = |talk: &Conversation, target| {
+        let stop = request(direct(), "r1", OWNER, target, Asked::Interrupt);
+        talk.may_name(&stop).map(|token| token.send)
+    };
+    sent(
+        &mut talk,
+        &chat,
+        event("turn", State::Running, turn()),
+        "e-turn",
+    );
+    let ap = event("ap", State::Waiting, approval());
+    the_item(&mut talk, |t| t.emitted(emitted(&chat, ap)));
+    let (token, _) = talk.next_send(&direct().group).unwrap();
+    assert_eq!(named(&talk, Some("e-ap")), None, "MDK was not handed it");
+    talk.attempting(&token.send, 0);
+    assert_eq!(named(&talk, Some("e-ap")), Some(token.send.clone()));
+    assert_eq!(
+        named(&talk, Some("e-turn")),
+        None,
+        "the core knows this one"
+    );
+    assert_eq!(named(&talk, None), None);
+    assert!(talk.took(&token.send, "e-ap".into()));
+    assert_eq!(named(&talk, Some("e-other")), None, "MDK named its event");
+}
+
 // A version that settles a request is queued with it: after a restart before it went out, it is
 // sent as it was, and the request is not also settled as failed (S1).
 #[test]

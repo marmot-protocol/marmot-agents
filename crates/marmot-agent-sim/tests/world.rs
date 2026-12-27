@@ -414,3 +414,94 @@ fn an_edit_edits_what_its_original_token_went_under() {
         assert_eq!(failure.property, "S3", "{failure:?}");
     });
 }
+
+// A send that MDK still has queued is in the chat at once, so a person can answer it before the core
+// learns that it went out (#534). Until its time is over, its event is the answer to each try and to
+// the core's question. It goes out once.
+#[test]
+fn a_send_still_queued_is_shown_and_named_by_its_event() {
+    use marmot_agent::marmot::{Outcome as Became, SendFailed, Side};
+    use marmot_agent::{Sending, Token};
+    use marmot_agent_sim::Outcome;
+    use marmot_agent_sim::side::SimSide;
+    paused(async || {
+        let mut w = world(&[]);
+        w.posted.push(Posted {
+            chat: 0,
+            what: What::Answer,
+        });
+        w.msgs.push(None);
+        w.outcomes.push_back(Outcome::Pending { ms: 2_000 });
+        let group = w.chats[0].group.clone();
+        let agent = w.agent.clone();
+        let side = SimSide {
+            world: std::sync::Arc::new(std::sync::Mutex::new(w)),
+            notify: Default::default(),
+            agent,
+        };
+        let what = Sending::Item {
+            key: "appr-a".into(),
+            item: Box::new(approval("appr-a", State::Waiting, 1, None)),
+        };
+        let token = Token {
+            send: "a".into(),
+            mdk: "a".into(),
+            edits: None,
+            tried_at: None,
+        };
+        let first = side.send(&group, &what, &token).await;
+        let answer = (side.world.lock().expect("not poisoned"))
+            .post(0)
+            .expect("posted")
+            .tags
+            .clone();
+        let named = carrier::read_request(&side.agent, &answer).and_then(|(item, _)| item);
+        let event = named.expect("the chat shows the approval");
+        let queued = Err(SendFailed::Pending(event.clone()));
+        let became = || side.outcome(&group, &token);
+        assert_eq!(first, queued);
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert_eq!(side.send(&group, &what, &token).await, queued);
+        assert_eq!(became(), Ok(Became::Queued(event.clone())));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(became(), Ok(Became::Went(event.clone())));
+        assert_eq!(side.send(&group, &what, &token).await, Ok(event));
+        let world = side.world.lock().expect("not poisoned");
+        assert_eq!(world.rows.iter().filter(|r| r.from_agent).count(), 1);
+    });
+}
+
+// A Stop that names an item names the latest that runs, as the chat last saw it: one that ended
+// would be refused with nothing to do, whatever the core knows of it.
+#[test]
+fn a_stop_names_the_latest_item_that_runs() {
+    paused(async || {
+        let mut w = world(&[]);
+        let mut sent = |state, version, id: &str, first: Option<&marmot_agent::EventKey>| {
+            let turn = Body::Turn(marmot_agent_events::body::Turn {
+                started_by: marmot_agent_events::body::StartedBy::User,
+                duration_ms: None,
+                usage: None,
+            });
+            let item = Item {
+                event: AgentEvent::new(header(id, state), turn, None).expect("no secret"),
+                ..approval(id, state, version, first)
+            };
+            let out = carrier::item(&item).expect("fits");
+            let edits = out.edits().map(marmot_agent::EventKey::from);
+            let row = w.store_sent(0, out.kind, out.content, out.tags, edits);
+            w.keep(row)
+        };
+        let a = sent(State::Running, 1, "turn-a", None);
+        let b = sent(State::Running, 1, "turn-b", None);
+        sent(State::Done, 2, "turn-b", Some(&b));
+        w.posted.push(Posted {
+            chat: 0,
+            what: What::Interrupt { item: true },
+        });
+        w.msgs.push(None);
+        let tags = w.post(0).expect("posted").tags.clone();
+        let target = carrier::read_request(&w.agent, &tags).and_then(|(t, _)| t);
+        assert_eq!(target, Some(a));
+    });
+}

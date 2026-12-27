@@ -14,7 +14,7 @@ fn fail(property: &str, detail: &str) -> Failure {
 }
 use crate::schedule::{Action, Schedule};
 use crate::side::{Shared, SimEvents, SimSide, lock};
-use crate::world::{Move, Trace, World};
+use crate::world::{Kept, Move, Trace, World};
 use marmot_agent::config::Config;
 use marmot_agent::marmot::Subscribed;
 use marmot_agent::run::{Core, Store};
@@ -266,6 +266,7 @@ impl<'a> Sim<'a> {
                 retry_ambiguous_with_new_token: bugs.retry_ambiguous_with_new_token,
                 settles_only_from_items: bugs.settles_only_from_items,
                 mark_from_live: bugs.mark_from_live,
+                known_once_sent: bugs.known_once_sent,
             })
         };
         #[cfg(not(feature = "bugs"))]
@@ -400,7 +401,9 @@ impl<'a> Sim<'a> {
             Action::Hang => lock(&self.world).harness.moves.push_front(Move::Hang),
             Action::Ignore => lock(&self.world).harness.moves.push_back(Move::Ignore),
             Action::DriverStops => lock(&self.world).driver_stops(),
-            Action::Send { outcome } => lock(&self.world).outcomes.push_back(outcome),
+            // The very next send meets it, ahead of any outcome still armed: who answers right after
+            // it in a schedule then answers what that send shows.
+            Action::Send { outcome } => lock(&self.world).outcomes.push_front(outcome),
             Action::ReadFails { at } => lock(&self.world).read_errors.push_back(at),
             Action::SaveFails => lock(&self.world).save_fails = true,
             Action::Crash { after: 0 } => {
@@ -500,11 +503,12 @@ impl<'a> Sim<'a> {
             let left = oracle::liveness(&lock(&self.world));
             let (work, landing) = {
                 let world = lock(&self.world);
-                (world.has_work(), !world.landings.is_empty())
+                let queued = world.tokens.values().any(Kept::queued);
+                (world.has_work(), queued || !world.landings.is_empty())
             };
             let waited = began.elapsed();
-            // Done only within the bound, on the virtual clock, and with nothing still to land
-            // (a late send would be a duplicate if the core sent it again under a new token).
+            // Done only within the bound, on the virtual clock, and with nothing still queued or to
+            // land (a late send would be a duplicate if the core sent it again under a new token).
             if left.is_empty() && !work && !landing && waited <= LIVENESS_BOUND {
                 break;
             }

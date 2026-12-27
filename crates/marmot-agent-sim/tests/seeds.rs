@@ -99,6 +99,8 @@ fn sends() {
             "send ambiguous, gone",
             "send dropped",
             "send again, same event",
+            "item named while still queued",
+            "core asks what became of a send",
         ],
     );
 }
@@ -138,6 +140,7 @@ fn mixed() {
         &[
             "crash before a save",
             "send ambiguous, gone",
+            "item named while still queued",
             "lag",
             "driver stops",
             "item in a subagent's thread",
@@ -150,7 +153,11 @@ fn mixed() {
 fn late() {
     gate(
         Family::Late,
-        &["send again, still to land", "send again, same event"],
+        &[
+            "send again, still to land",
+            "send again, same event",
+            "item named while still queued",
+        ],
     );
 }
 

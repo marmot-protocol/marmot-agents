@@ -62,7 +62,7 @@ pub struct Campaign {
 }
 
 /// The kinds of event a campaign counts, each with what marks it in a trace entry.
-pub const MARKS: [(&str, &str); 29] = [
+pub const MARKS: [(&str, &str); 33] = [
     ("harness takes", "), Take"),
     ("crash before a save", "Crash(before Save)"),
     ("crash before a send", "Crash(before Send)"),
@@ -79,6 +79,10 @@ pub const MARKS: [(&str, &str); 29] = [
     ("send given up", ": given up"),
     ("send again, same event", "Sent before, same token"),
     ("send again, still to land", "still to land, same token"),
+    ("send queued, and shown", " ms, shown"),
+    ("send again, still queued", "still queued, same token"),
+    ("item named while still queued", ", still queued)"),
+    ("core asks what became of a send", "Outcome("),
     ("place error", "Place: Error"),
     ("live event again", "Reannounce("),
     ("stored error", "Stored: Error"),
