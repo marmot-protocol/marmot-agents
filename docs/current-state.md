@@ -508,6 +508,8 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   commit of `canary`, a read-only check, one approved plan, a dry run, then checks of the result. An install
   script given `--owner` for an agent with settings stops, changing nothing, unless it is their owner, compared
   as a key; the scripts print the agent's key as an npub too ([D-191](decisions.md#d-191-one-install-guide-for-agents-and-apps-point-a-single-prompt-at-it)).
+  They still do both in shell. `marmot-agent key` prints a key in hex and `marmot-agent key npub` as an npub, and the
+  scripts use them once the latest stable release has both ([D-245](decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)).
 - The approved plan names each step that needs admin rights, and each change to the agent's own approval, sandbox
   or permission settings, with the reason; the agent runs them only as approved ([D-194](decisions.md#d-194-the-setup-prompt-asks-for-admin-steps-and-setting-changes-in-the-plan-instead-of-forbidding-them)).
 - A first install writes `welcome.md` into the agent's folder from `install/welcome.md`. The core sends it once,

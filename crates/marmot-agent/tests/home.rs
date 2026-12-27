@@ -501,7 +501,7 @@ fn a_restore_that_cannot_clear_up_leaves_the_home_whole() {
 fn the_usage_names_the_commands() {
     let said = marmot_agent(&[], &[]);
     let said = String::from_utf8(said.stderr).unwrap();
-    for command in ["home copy", "home restore"] {
+    for command in ["home copy", "home restore", "key npub"] {
         assert!(said.contains(&format!("marmot-agent {command} ")), "{said}");
     }
 }

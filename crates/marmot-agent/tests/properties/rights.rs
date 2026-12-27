@@ -1,7 +1,7 @@
 //! S6: who may prompt and approve (D-010, D-032), the right a typed command needs (D-047), and the
 //! keys the settings name them by.
 
-use marmot_agent::keys::public_key_hex;
+use marmot_agent::keys::{public_key_hex, public_key_npub};
 use marmot_agent::rights::{ChatRights, ChatWho, Right, needed_for};
 use marmot_agent::{PubKey, Rights, Who};
 use marmot_agent_driver::{ApprovalCommand, Position};
@@ -204,6 +204,7 @@ proptest! {
         let hrp = bech32::Hrp::parse("npub").expect("an hrp");
         let npub = bech32::encode::<bech32::Bech32>(hrp, &bytes).expect("encodes");
         prop_assert_eq!(public_key_hex(&npub), Some(hex.clone()));
+        prop_assert_eq!(public_key_npub(&typed), Some(npub));
         if let Some(read) = public_key_hex(&junk) {
             prop_assert_eq!(read.len(), 64);
             prop_assert!(read.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));

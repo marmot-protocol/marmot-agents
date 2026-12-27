@@ -6427,7 +6427,7 @@ commands of `marmot-agent`. Once the latest stable release has a command, the sc
 | Command | What it is for | Who has it |
 | --- | --- | --- |
 | `home copy <home> <copy>` and `home restore <copy> <home>` | Copying an agent's account home before an update, and putting it back if the update fails ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)) | The core. The scripts use them once the latest stable release has them |
-| `key`, which then prints an npub too | Checking the owner's key, and showing the agent's | Next. The core learns it first, and the scripts use it once the latest stable release has it |
+| `key <key>` and `key npub <key>` | Checking the owner's key, and showing the agent's as an npub | The core. The scripts use them once the latest stable release has both |
 
 - **They are made for the install scripts.** People see them, because `marmot-agent` names them when it says how it is
   used. But what they take and how they end may change with any release.
