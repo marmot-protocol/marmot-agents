@@ -649,7 +649,10 @@ OpenCode above; only what differs is written here.
   started a run of its own (`_meta.goose.activeRunId` `resume_…`), refused a prompt sent at once with -32602
   "session already has active run", and failed the cut-off tool call with "Tool approval expired" without
   running it again. A `session/cancel` sent before the prompt ended the run, but only after the prompt was
-  refused.
+  refused. Goose starts such a run at every `session/load` for as long as the last turn in the saved session
+  holds a tool call that asked for approval and has no result, so a run that is cut off before then comes back
+  at the next load. That was read on 2026-12-27 in Goose's source at `v1.59.2`
+  (`crates/goose/src/acp/server/load_session.rs`); no recording holds a second restart.
 - **A provider failure** (seen once, in a run that was not kept) came as an error reply to `session/prompt`,
   code -32603, with the provider's message and a request id in it, and `data.reason` `turn_failed`.
 

@@ -636,16 +636,20 @@ impl Acp {
         server.for_session(&token)
     }
 
-    /// Reads one message, or one call of the agent's tool, giving up at `deadline`. False once the
-    /// agent has gone or the time is up. A call is made ready for the core, as when the core reads.
+    /// Reads one message, or one call of the agent's tool, for a request that waits until `deadline`
+    /// for the agent to do something. An agent that has not done it by then has stopped working: the
+    /// connection ends, so nothing it says later is read (D-066). False once it has ended, or the
+    /// agent has gone. A call is made ready for the core, as when the core reads.
     async fn read_until(&mut self, deadline: Instant) -> bool {
         if self.gone {
             return false;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        // Reading is safe to give up on: nothing of a line, nor a call, is lost.
         match tokio::time::timeout(left, self.next_read()).await {
-            Err(_) => false,
+            Err(_) => {
+                self.end();
+                false
+            }
             Ok(read) => self.handle(read).await,
         }
     }
@@ -1101,7 +1105,6 @@ impl Acp {
         let deadline = Instant::now() + self.patience;
         while self.chats.get(chat).is_some_and(|c| c.picking.is_some()) {
             if !self.read_until(deadline).await {
-                self.end();
                 return Err(Refusal::new(Reason::Failed));
             }
         }
@@ -1112,12 +1115,9 @@ impl Acp {
     /// and each chat closes what it had open. Nothing the agent says later is read, even when the
     /// driver did not start it and cannot stop it.
     fn end(&mut self) {
-        // One that went by itself is left to end, for its exit code.
-        if !self.gone {
-            self.given_up = true;
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.start_kill();
-            }
+        self.given_up = true;
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
         }
         self.writing.abort();
         let nothing: Box<dyn AsyncRead + Unpin + Send> = Box::new(tokio::io::empty());
@@ -1187,6 +1187,9 @@ impl Acp {
     /// session is taken up again, says so in `_meta.goose.activeRunId`, and refuses a prompt until
     /// it clears it. A restart closes that turn (D-070), so the driver cancels the run and waits for
     /// Goose to clear it. Other agents say nothing of the kind, and are not waited for.
+    ///
+    /// A run that does not end can come back after every restart, so the prompt is refused as failed
+    /// and the person told: kept for the next driver, it could go from one to the next without end.
     async fn wait_for_own_run(&mut self, chat: &ChatId) -> Result<(), Refusal> {
         let Some(session) = self
             .translator(chat)
@@ -1253,7 +1256,6 @@ impl Acp {
             if !self.read_until(deadline).await {
                 // The agent may have taken it, or may yet: nothing more is read from it, so a
                 // prompt the core is told failed is never answered (D-066).
-                self.end();
                 return Err(Refusal::new(Reason::Failed));
             }
         }
@@ -1369,7 +1371,9 @@ impl Driver for Acp {
         }
         self.chat(&chat);
         self.picked(&chat).await?;
-        if self.steers && self.steer(&chat, &prompt, &blocks).await? {
+        // Whether the agent is offered the message for its running turn. It may not take it.
+        let offered = self.steers && self.running_turn(&chat, &prompt).is_some();
+        if offered && self.steer(&chat, &prompt, &blocks).await? {
             return Ok(());
         }
         if self.folds && self.fold(&chat, &prompt, &blocks).await? {
@@ -1388,7 +1392,12 @@ impl Driver for Acp {
                     return Err(Refusal::new(Reason::Busy));
                 }
                 if !self.read_until(deadline).await {
-                    return Err(Refusal::new(Reason::Failed));
+                    // The message waits for the next driver, unless it was offered to this one's
+                    // agent (D-180).
+                    return Err(Refusal {
+                        ended: !offered,
+                        ..Refusal::new(Reason::Failed)
+                    });
                 }
             }
         }

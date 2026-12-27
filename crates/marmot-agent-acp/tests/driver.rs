@@ -1134,6 +1134,33 @@ async fn a_steer_never_answered_ends_the_connection() {
     assert_eq!(refused.unwrap_err(), Refusal::ended());
 }
 
+/// An agent that did not take the steer, and then never ends the turn the driver cancels instead, is
+/// given up as well. But it was sent the message, so the message does not wait for the next driver: it
+/// is refused as failed, and the person told (D-180).
+#[tokio::test(start_paused = true)]
+async fn a_steer_not_taken_in_a_turn_that_never_ends_is_refused_as_failed() {
+    let (mut acp, mut stand) = connected_steering().await;
+    let agent = tokio::spawn(async move {
+        let new = stand.next().await;
+        stand.reply(&new, json!({"sessionId": "s1"})).await;
+        let _first = stand.next().await;
+        let steer = stand.next().await;
+        assert_eq!(steer["method"], "_session/steering");
+        let idle = json!({"outcome": "promptRequired", "reason": "noRunningTurn"});
+        stand.reply(&steer, idle).await;
+        let cancel = stand.next().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        stand
+    });
+    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+    let refused = acp.prompt(prompt_in("c-1", "m-2", None)).await;
+    let told = Refusal::new(Reason::Failed);
+    assert_eq!(refused.unwrap_err(), told, "the message is not kept");
+    let _stand = agent.await.unwrap();
+    let refused = acp.prompt(prompt_in("c-1", "m-3", None)).await;
+    assert_eq!(refused.unwrap_err(), Refusal::ended());
+}
+
 /// A stand-in that names itself as Antigravity at `version`.
 async fn connected_antigravity(version: &'static str) -> (Acp, Stand) {
     let (driver_side, stand_side) = tokio::io::duplex(1 << 16);

@@ -124,7 +124,7 @@ with the same checks.
 | Fake | From | Shapes | What differs |
 | --- | --- | --- | --- |
 | Codex | the stand-in in `crates/marmot-agent-codex/tests/driver.rs` | threads, turns, `commandExecution`, approvals, `requestUserInput`, the driver's `send_file` dynamic tool (`item/tool/call`, only on a thread started with it), steer, interrupt, settings, resume, a compaction (a turn of its own that refuses a steer and runs until the test ends it), subagents (`subAgentActivity`, `collabAgentToolCall`, `rootTurnId`; an interrupt leaves a turn's subagents running) | one process for every chat |
-| ACP | the agent in `crates/marmot-agent-acp/tests/driver.rs` | sessions, prompts, tool calls, `request_permission` (with `#twice`, two at once for one tool call; with `#garbled`, one naming no tool call), `elicitation/create` (with `#garbled`, a form at a web address), a turn that goes on without what the client refused, cancel, config options, MCP servers over HTTP (`src/fake/mcp.rs` is the client: `initialize`, `tools/list`, `tools/call`) | **OpenCode**: `session/resume`; one tool server of a name for every session in a folder, the last handed over, the calling session named in `_meta["ai.opencode/sessionID"]`. **Goose**: `session/load` with a replay, sessions numbered by day, `activeRunId`, and after a crash a run of its own until cancelled; servers kept per session, the caller named in `_meta["agent-session-id"]`. **Cursor**: `session/load`, no name, `cursor/update_todos` naming only its tool call; servers kept per session, the caller not named. **Antigravity**: `session/resume`, omits `mcpCapabilities` in `initialize` while keeping HTTP servers per session and naming the caller in `_meta["antigravity.google/conversation_id"]`, puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other` and string JSON-RPC ids. Each holds a cancelled turn open while its tool call is out. The driver is run with file sending switched on (`serve_files`, as `send_files = true` does) |
+| ACP | the agent in `crates/marmot-agent-acp/tests/driver.rs` | sessions, prompts, tool calls, `request_permission` (with `#twice`, two at once for one tool call; with `#garbled`, one naming no tool call), `elicitation/create` (with `#garbled`, a form at a web address), a turn that goes on without what the client refused, cancel, config options, MCP servers over HTTP (`src/fake/mcp.rs` is the client: `initialize`, `tools/list`, `tools/call`) | **OpenCode**: `session/resume`; one tool server of a name for every session in a folder, the last handed over, the calling session named in `_meta["ai.opencode/sessionID"]`. **Goose**: `session/load` with a replay, sessions numbered by day, `activeRunId`, and after a crash a run of its own until cancelled, which comes back at the next load when it is cut off too; servers kept per session, the caller named in `_meta["agent-session-id"]`. **Cursor**: `session/load`, no name, `cursor/update_todos` naming only its tool call; servers kept per session, the caller not named. **Antigravity**: `session/resume`, omits `mcpCapabilities` in `initialize` while keeping HTTP servers per session and naming the caller in `_meta["antigravity.google/conversation_id"]`, puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other` and string JSON-RPC ids. Each holds a cancelled turn open while its tool call is out. The driver is run with file sending switched on (`serve_files`, as `send_files = true` does) |
 | Pi | `crates/marmot-agent-pi/tests/fake_pi.py` | Pi's records, extension dialogs, the driver's `send_file` tool (only with the driver's extension loaded, asking in its dialog), steering, abort, a session's file written once it holds a message | one process per chat: the driver runs `src/fake/relay.py`, which connects its standard input and output to a socket the test serves, so each Pi is scripted in Rust |
 
 The faults, set as `Knobs` and changeable between steps: frames written in pieces; replies late; replies after the
@@ -186,7 +186,7 @@ names the property, the test also requires the words of the check meant for the 
 alone (S5, OpenCode-shaped, where the token is the last chat's), by the session it names alone (L2, Cursor-shaped, which
 names none: the file never comes), and a relative path made whole from the driver's folder instead of the chat's (D-101).
 
-Ten driver bugs were found, each fixed after its scenario failed:
+Eleven driver bugs were found, each fixed after its scenario failed:
 
 - **The ACP driver took an answer the agent could no longer read** (`answer_after_death`). A request's message went to
   the writer task's queue and the request returned at once, then fed the translator, so an answer to an agent that had
@@ -230,6 +230,11 @@ Ten driver bugs were found, each fixed after its scenario failed:
   when the reply named another. Now it is refused with -32002, resource not found, naming the session, as the
   official ACP library refuses a request for a session it does not have (`Error::session_not_found`); so is one
   that comes when no session is being picked, which was refused as an unknown method.
+- **The ACP driver kept an agent that never ended what it was told to cancel** (`never_ends_a_cancelled_turn` and
+  `a_run_goose_took_up_and_never_ends_ends_the_connection` in `tests/acp.rs`, 2026-12-27; found by reading the source,
+  issue #500). Every later message in that chat waited a minute and failed, and a new session was refused as busy.
+  Now the connection ends, as it does when the agent does not answer. A message that waited for the turn's end waits
+  for the agent started again; one that waited for a run of Goose's own is refused as failed.
 
 Not covered yet, and why:
 
