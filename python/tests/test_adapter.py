@@ -871,6 +871,20 @@ class Connecting(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.running
 
+    async def test_a_core_that_does_not_answer_the_hello_is_a_reason_and_another_try(self):
+        async def silent(reader, writer):
+            try:
+                await reader.readline()
+                await reader.read()
+            finally:
+                writer.close()
+
+        self.server = await asyncio.start_unix_server(silent, self.socket)
+        self.token.write_text("a-token\n", encoding="utf-8")
+        with mock.patch.object(adapter_module, "HELLO_TIMEOUT_SECONDS", 0.01):
+            self.plugin_starts()
+            await self.fails("the core did not answer the hello")
+
     async def test_the_longer_the_core_is_away_the_less_often_the_plugin_tries(self):
         """For two minutes every two seconds, so the agent is back as soon as the core is after an upgrade."""
         self.plugin_starts()
