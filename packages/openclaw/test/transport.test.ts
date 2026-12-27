@@ -1734,6 +1734,43 @@ test("the plugin lets go of a tool call once it is over, and of a failed command
   assert.deepEqual(kept, { command: 0, denied: 0, file: 0, message: 0, failed: 0 });
 });
 
+test("the plugin lets go of what a person wrote, whether OpenClaw answers it, drops it or doesn't let it in", async () => {
+  const { openclaw, connector } = setUp();
+  const much = "x".repeat(10_000);
+  const messages: Record<string, (id: string) => Promise<void>> = {
+    answered: async (id) => {
+      await connector.serve("prompt", prompt(id, much));
+      openclaw.last().start(`r-${id}`);
+      openclaw.last().on("onAgentRunTerminalOutcome", "completed");
+      openclaw.last().end(result(true));
+    },
+    command: async (id) => {
+      await connector.serve("prompt", prompt(id, `/think ${much}`));
+      openclaw.last().deliver({ text: "Unrecognized thinking level." }, { kind: "final" });
+      openclaw.last().end(result(true));
+    },
+    dropped: async (id) => {
+      await connector.serve("prompt", prompt(id, `/think ${much}`));
+      openclaw.last().end(result(false));
+    },
+    refused: async (id) => {
+      openclaw.admission = "drop";
+      await refused(connector.serve("prompt", prompt(id, much)), "failed");
+    },
+  };
+  /** How many texts as long as `much` the plugin still holds after 50 messages of each kind. */
+  const kept: Record<string, number> = {};
+  for (const [kind, send] of Object.entries(messages)) {
+    const before = held(connector);
+    for (let n = 0; n < 50; n += 1) await send(`${kind}-${n}`);
+    await settle();
+    // What the fake OpenClaw noted is not the plugin's.
+    for (const notes of [openclaw.runs, openclaw.contexts, openclaw.ingresses]) notes.length = 0;
+    kept[kind] = Math.max(0, Math.floor((held(connector) - before) / much.length));
+  }
+  assert.deepEqual(kept, { answered: 0, command: 0, dropped: 0, refused: 0 });
+});
+
 test("a command that failed shows as declined once OpenClaw says that it was denied, also after other calls", async () => {
   const { openclaw, events, connector } = setUp();
   await connector.serve("prompt", prompt("m-1", "hello"));

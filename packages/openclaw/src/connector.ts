@@ -522,11 +522,6 @@ export class Connector {
   private async inbound(chat: Chat, m: Inbound): Promise<void> {
     const { channel, accountId, port } = this.options;
     const kind = "group";
-    this.feed(chat, {
-      dir: "out",
-      via: "inbound",
-      msg: { message_id: m.messageId, chat: chat.id, user: m.sender.id, user_name: m.sender.name, text: m.text },
-    });
     // Every chat is a group to OpenClaw, so each has a session of its own: OpenClaw puts every direct
     // chat in one session otherwise.
     const peer = { kind, id: chat.id } as const;
@@ -701,6 +696,11 @@ export class Connector {
     const starts = port.startsSession(m.text, text(route["agentId"]));
     // The connection closed while the message was on its way: it does not run.
     if (this.closed) throw new Refusal("failed", "The connection to the core closed.");
+    this.feed(chat, {
+      dir: "out",
+      via: "inbound",
+      msg: { message_id: m.messageId, chat: chat.id, user: m.sender.id, user_name: m.sender.name, text: m.text },
+    });
     this.feed(chat, { dir: "out", via: "call", msg: { method: "inbound.run", params: { messageId: m.messageId, startsSession: starts } } }, from);
     if (m.vouch) this.vouch(m.vouch, +1);
     const running = port.run({
