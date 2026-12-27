@@ -17,9 +17,18 @@ export const PROTOCOL = "marmot.agent-control.v3";
 /** The largest line either side may send (D-033). */
 export const MAX_MESSAGE = 4 * 1024 * 1024;
 
+/**
+ * A message as one line, without its newline. A harness can cut a text in the middle of an emoji. `JSON.stringify` writes
+ * such a half of a character as an escape (`\ud83d`), which the core cannot read, so it goes as a replacement character.
+ */
+function lineOf(message: unknown): string {
+  // A backslash of a text is two here. Those are matched too, so that what follows them is not taken for an escape.
+  return JSON.stringify(message).replace(/(\\\\)+|\\ud[0-9a-f]{3}/g, (found) => (found[1] === "\\" ? found : "\ufffd"));
+}
+
 /** The size of a notification's line in bytes, without its newline, as {@link CoreConnection.notify} writes it. */
 export function notificationSize(method: string, params: unknown): number {
-  return Buffer.byteLength(JSON.stringify({ jsonrpc: "2.0", method, params }));
+  return Buffer.byteLength(lineOf({ jsonrpc: "2.0", method, params }));
 }
 
 /**
@@ -194,7 +203,7 @@ export class CoreConnection {
 
   private write(message: unknown): boolean {
     if (this.closed) return false;
-    const line = JSON.stringify(message);
+    const line = lineOf(message);
     if (Buffer.byteLength(line) > MAX_MESSAGE) return false;
     this.socket.write(line + "\n");
     return true;

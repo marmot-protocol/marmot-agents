@@ -13,6 +13,7 @@ use crate::check::{Violation, broke, mark};
 use crate::fake::{Fake, Heard, Knobs, Unanswered};
 use crate::run::{Run, Subject, waiting};
 use crate::scenarios::{ended_turn_of, of_chat, taken};
+use marmot_agent_events::Body;
 use std::future::Future;
 use std::time::Duration;
 
@@ -42,6 +43,21 @@ pub async fn reconnect<S: Subject>(subject: S) -> Result<(), Violation> {
         "chat 1's next prompt",
     )?;
     run.wait("L2", "that turn's end", ended_turn_of(&next))
+        .await?;
+    run.end().await
+}
+
+/// The harness's words hold half of a character, as when it cuts a text in the middle of an emoji. The
+/// core cannot read such words, and drops the event, so they arrive only when the connector puts
+/// something in its place (#591).
+pub async fn half_a_character<S: Subject>(subject: S) -> Result<(), Violation> {
+    let mut run = Run::start(subject).await;
+    let prompt = taken(run.prompt("c-1", "#half").await?, "the prompt")?;
+    run.wait("L2", "the harness's words", |e| {
+        matches!(e.event.body(), Body::Message(_))
+    })
+    .await?;
+    run.wait("L2", "the turn's end", ended_turn_of(&prompt))
         .await?;
     run.end().await
 }

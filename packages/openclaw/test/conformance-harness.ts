@@ -7,7 +7,8 @@
 //
 // The scripted OpenClaw reads the same words in a prompt as every fake of the suite: `#ask` asks to run a
 // command (an exec approval, through the plugin's approval adapter), `#quiz` asks a question (`ask_user`),
-// `#sleep` runs until `/stop`; anything else is answered in words that echo the prompt.
+// `#sleep` runs until `/stop`; anything else is answered in words that echo the prompt, with half of an
+// emoji for `#half`.
 //
 // It tells the suite what it does on standard output, one JSON object a line, which the plugin uses for
 // nothing else (it says what went wrong on standard error), and ends when its standard input closes, as
@@ -162,7 +163,7 @@ async function dispatch(params: Json): Promise<unknown> {
     else heard("answer", { session, text: value });
     frame(asking ? "resolveApproval" : "resolveQuestion");
   }
-  await deliver({ text: `Done: ${text}` }, { kind: "final", assistantMessageIndex: 0 });
+  await deliver({ text: `Done: ${text.replace("#half", "\ud83d")}` }, { kind: "final", assistantMessageIndex: 0 });
   on("onAgentRunTerminalOutcome", "completed");
   return { admission: "dispatch", dispatched: true };
 }

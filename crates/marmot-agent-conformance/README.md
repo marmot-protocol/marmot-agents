@@ -292,7 +292,7 @@ key and no network.
 | Hermes's entry | `python/tests/conformance_harness.py` | The plugin's own `MarmotAdapter` and its reconnecting socket client, with Hermes's `gateway` modules stood in for and what Hermes does played by a script |
 | Claude Code's entry | `packages/claude-code/test/conformance-harness.ts` | The driver's own `run`, with a scripted `query` in place of the SDK's: `init` at each turn, `canUseTool` for an approval, AskUserQuestion for a question, `interrupt()` |
 | OpenClaw's entry | `packages/openclaw/test/conformance-harness.ts`, `test/conformance-sdk.ts` | The plugin as OpenClaw loads it, its account started by `startAccount`, with a scripted channel runtime and plugin SDK: runs, an exec approval through the plugin's approval adapter, `ask_user`, `/stop` |
-| Socket scenarios | `src/socket.rs` | `reconnect` and `dropped_after_delivery`, below |
+| Socket scenarios | `src/socket.rs` | `half_a_character`, `reconnect` and `dropped_after_delivery`, below |
 
 **What the harness reports.** JSON lines on the connector process's standard output, which no connector uses for
 anything else (their logs go to standard error): `{"heard": {...}}` in the `Heard` shapes, and `{"frame": <kind>}`
@@ -321,7 +321,7 @@ asked to resume.
 
 | Connector | Scenarios | Left out |
 | --- | --- | --- |
-| Hermes | `one_turn`, `two_chats`, `answered_once`, `reconnect`, `dropped_after_delivery` | `restart`: Hermes keeps its own sessions (`sessions: own`), so the core never names one, and the scenario checks that a named one is taken up |
+| Hermes | `one_turn`, `two_chats`, `answered_once`, `half_a_character`, `reconnect`, `dropped_after_delivery` | `restart`: Hermes keeps its own sessions (`sessions: own`), so the core never names one, and the scenario checks that a named one is taken up |
 | Claude Code | the same, and `restart`, `context` and `inbound_attachments` | |
 | OpenClaw | as Hermes, with `dropped_after_delivery` run as `openclaw_dropped_after_delivery`, which also requires that the event settling the answer reached the core before the drop | as Hermes |
 
@@ -332,6 +332,7 @@ OpenClaw.
 
 | Scenario | What happens |
 | --- | --- |
+| `half_a_character` | The harness's words hold half of an emoji (`#half`), as when it cuts a text there. The core cannot read such words, and drops the event, so they arrive only when the connector puts something in its place |
 | `reconnect` | A turn, then an approval waits in another chat, and the connection drops: nothing of the first connection is settled on the next (S1) or shown there again (S13), an answer to the approval asked before is refused (S11), and the first chat's next prompt is answered |
 | `dropped_after_delivery` | The connection drops once the harness has a prompt and the connector has responded, its response held back by the relay; a drop that does not happen there, or finds anything else in flight, fails the scenario (L3). The prompt is taken exactly when an event the core read before the drop showed it (S1, D-147). The connector connects again, and the chat's next prompt is answered, with the first heard once (S4). Then the same for an answer to an approval: whatever the core was told, it reached the harness once (S11), and nothing the old connection was handed is settled on the next (S1) |
 

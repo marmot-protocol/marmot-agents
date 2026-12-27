@@ -77,6 +77,10 @@ app server and ACP use the same framing, so libraries exist in every language we
 
 A message is at most 4 MB. A connector cuts anything larger before sending it.
 
+No text in a message may hold half of a character, which a harness leaves when it cuts a text in the middle of an emoji:
+the core cannot read such a message, and drops it. A connector puts `�` or `?` in its place, in the harness's own
+message too.
+
 Windows has not been looked at.
 
 ## The hello
