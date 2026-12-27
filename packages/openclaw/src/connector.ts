@@ -769,7 +769,8 @@ export class Connector {
       },
     };
 
-    const starts = port.startsSession(m.text, text(route["agentId"]));
+    const agent = text(route["agentId"]);
+    const starts = port.startsSession(m.text, agent);
     // The connection closed while the message was on its way: it does not run.
     if (this.closed) throw new Refusal("failed", "The connection to the core closed.");
     this.feed(chat, {
@@ -777,7 +778,8 @@ export class Connector {
       via: "inbound",
       msg: { message_id: m.messageId, chat: chat.id, user: m.sender.id, user_name: m.sender.name, text: m.text },
     });
-    this.feed(chat, { dir: "out", via: "call", msg: { method: "inbound.run", params: { messageId: m.messageId, startsSession: starts } } }, from);
+    const params = { messageId: m.messageId, startsSession: starts, stops: port.stops(m.text, agent) };
+    this.feed(chat, { dir: "out", via: "call", msg: { method: "inbound.run", params } }, from);
     if (m.vouch) this.vouch(m.vouch, +1);
     const running = port.run({
       messageId: m.messageId,

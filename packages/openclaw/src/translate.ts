@@ -299,6 +299,8 @@ interface PendingCommand {
   text: string;
   /** Whether OpenClaw starts a new session with it. */
   starts: boolean;
+  /** Whether it is a Stop, which OpenClaw also takes in plain words. */
+  stops: boolean;
 }
 
 export interface TranslatorOptions {
@@ -665,10 +667,12 @@ export class Translator {
       const text = this.inboundText.get(messageId) ?? "";
       this.inboundText.delete(messageId);
       this.lastRun = text;
-      // The plugin says what OpenClaw takes as a new session, such as `/NEW`. A recording does not.
+      // The plugin says what OpenClaw takes as a new session, such as `/NEW`, or as a Stop, such as `stop`. A recording
+      // does not.
       const starts = params["startsSession"] === true || ["/new", "/reset"].includes(words(text)[0] ?? "");
-      if (starts || text.startsWith("/") || text.startsWith("!")) {
-        this.commands.push({ run: typeof messageId === "string" ? messageId : null, text, starts });
+      const stops = params["stops"] === true || words(text)[0] === "/stop";
+      if (starts || stops || text.startsWith("/") || text.startsWith("!")) {
+        this.commands.push({ run: typeof messageId === "string" ? messageId : null, text, starts, stops });
         const parts = words(text);
         if (parts[0] === "/approve" && parts.length >= 3) this.decisions.set(parts[1], parts[2]);
       }
@@ -699,9 +703,9 @@ export class Translator {
       }
       if (this.turnRun !== null && this.turnRun === this.lineRun && !this.following) {
         // OpenClaw reports no outcome for a run that was cancelled, such as in its own app, or that failed as a whole.
-        const stop = this.commands.find(({ text }) => words(text)[0] === "/stop");
+        const stop = this.commands.find(({ stops }) => stops);
         if (stop === undefined) return this.closeTurn("cancelled", "result of inbound.run", m["error"] || m["result"]);
-        // To a `/stop` it replies next, and that ends the turn, or else the end of that command's own run.
+        // To a Stop it replies next, and that ends the turn, or else the end of that command's own run.
         this.turnRun = stop.run;
       }
     } else if (
@@ -1246,9 +1250,9 @@ export class Translator {
    * the answer to the oldest command still waiting.
    */
   private ownReply(method: string, text: unknown, p: unknown, cmdIdx: number): void {
-    const { text: typed, starts } = this.commands.splice(cmdIdx, 1)[0]!;
-    const command = words(typed)[0] ?? "";
-    if (command !== "/stop") {
+    const { text: typed, starts, stops } = this.commands.splice(cmdIdx, 1)[0]!;
+    const command = stops ? "/stop" : (words(typed)[0] ?? "");
+    if (!stops) {
       // The session's end is no part of the reply: the hook `session_end` says so, if there was one to end.
       const title = starts && object(list(p)[0])["isStatusNotice"] ? "New session" : "Command output";
       const body: Json = { kind: "command_output" };

@@ -6338,8 +6338,9 @@ publishes the call for a tapped choice, but does not promise that it takes words
 Decided 2026-12-26 by the project owner, who said yes to
 [#554](https://github.com/marmot-protocol/marmot-agents/issues/554) with these points: words count both ways if OpenClaw
 can take them, a command never does, nobody else's words get into a turn with the owner's rights, and a question that
-nobody answers closes. The builder chose the call that takes the words, that a message with a file is no answer, what
-the chat is told, and which questions the agent is refused.
+nobody answers closes. The builder chose the call that takes the words, that a message with a file is no answer, that
+the app's New session, model and thinking level are refused while a question waits, what the chat is told, and which
+questions the agent is refused.
 
 ## D-242 Each driver's replay test writes its expected events, and the Python prototype is gone
 
