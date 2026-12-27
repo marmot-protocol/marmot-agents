@@ -133,6 +133,7 @@ A driver prints nothing: the core writes the log. It asks the driver how the har
 (`exit`), and now and then for what else belongs in the log (`notes`): a kind of message the driver does not know, or
 that the Pi of one chat went. The driver answers in kinds, exit codes and signals, and never in the harness's words. A
 connector has no such messages on the socket ([D-228](../decisions.md#d-228-an-agent-that-ends-by-itself-or-does-not-start-says-why-and-ends-with-a-failure)).
+What the core cannot read of what a connector sends, it drops, and its log says so.
 
 It is decided ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)). The core waits for
 every request to return

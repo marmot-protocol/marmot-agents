@@ -44,6 +44,23 @@ pub enum Body {
     Session(Session),
 }
 
+impl Body {
+    /// The eleven item types, by their names on the wire.
+    pub const TYPES: [&'static str; 11] = [
+        "turn",
+        "message",
+        "reasoning",
+        "tool",
+        "approval",
+        "question",
+        "plan",
+        "task",
+        "notice",
+        "error",
+        "session",
+    ];
+}
+
 // ---------------------------------------------------------------------------------------- turn
 
 /// A turn: who or what started it, and once it has ended, how long it took and what it used.

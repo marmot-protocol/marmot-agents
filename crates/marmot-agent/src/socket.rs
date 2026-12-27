@@ -21,8 +21,8 @@ pub mod lines;
 pub mod wire;
 
 use marmot_agent_driver::{
-    Answer, Capabilities, ChatId, Connector, Control, Driver, Emitted, Harness, MessageId, Output,
-    Prompt, Reason, Refusal, RequestId, SendFile,
+    Answer, Capabilities, ChatId, Connector, Control, Driver, Emitted, Harness, MessageId, Note,
+    Output, Prompt, Reason, Refusal, RequestId, SendFile,
 };
 use marmot_agent_events::AgentEvent;
 use marmot_agent_events::body::Body;
@@ -45,6 +45,11 @@ pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// for the answer to a request, or to answer a connector's repeated `send_file` (D-145): eight
 /// messages of the largest size. A connector that sends more is given up.
 pub const HELD_MAX: usize = 8 * MAX_MESSAGE;
+/// The most notes of what it dropped that the core holds until they are in its log. It only counts
+/// what is dropped beyond them, so a connector that sends nothing else does not fill the memory.
+const DROPPED_MAX: usize = 100;
+/// The longest wait before accepting a connection is tried again.
+const ACCEPT_WAIT_MAX: Duration = Duration::from_secs(5);
 /// How long a connector has to give its hello.
 pub const HELLO_WITHIN: Duration = Duration::from_secs(10);
 /// How long a connector has to take or refuse a request: it answers once it has handed the
@@ -123,12 +128,38 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// The next connection `accept` gives. When it fails, it may go on failing, as while the program has
+/// too many files open. So it is tried again after a wait, twice as long each time, and `say` gets
+/// why once (#514).
+pub(crate) async fn accepted<T, F: Future<Output = io::Result<T>>>(
+    accept: impl Fn() -> F,
+    say: impl FnOnce(io::ErrorKind),
+) -> T {
+    let mut wait = Duration::from_millis(100);
+    let mut say = Some(say);
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                if let Some(say) = say.take() {
+                    say(error.kind());
+                }
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(ACCEPT_WAIT_MAX);
+    }
+}
+
 /// Lines read from the connection, none over [`MAX_MESSAGE`]: a longer one is passed over as it
 /// arrives, without being held ([`lines::Splitter`]). What is read so far is kept here, so a read
 /// that is dropped half way loses nothing.
 struct Lines {
     inner: BufReader<OwnedReadHalf>,
     splitter: lines::Splitter,
+    /// What the core dropped of what it read, for its log: at most [`DROPPED_MAX`], and then how
+    /// many more.
+    dropped: Vec<Note>,
 }
 
 impl Lines {
@@ -136,6 +167,19 @@ impl Lines {
         Self {
             inner: BufReader::new(read),
             splitter: lines::Splitter::new(MAX_MESSAGE),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// Notes for the log that `what` was dropped, and the type of the item in it, if the core knows
+    /// it (#513).
+    fn note_dropped(&mut self, what: &'static str, item: Option<&'static str>) {
+        if let Some(Note::DroppedMore(more)) = self.dropped.last_mut() {
+            *more += 1;
+        } else if self.dropped.len() == DROPPED_MAX {
+            self.dropped.push(Note::DroppedMore(1));
+        } else {
+            self.dropped.push(Note::Dropped { what, item });
         }
     }
 
@@ -147,9 +191,13 @@ impl Lines {
                 return None;
             }
             let (used, line) = self.splitter.take(available);
+            let ended = available[used - 1] == b'\n';
             self.inner.consume(used);
             if line.is_some() {
                 return line;
+            }
+            if ended {
+                self.note_dropped("a line over the size limit", None);
             }
         }
     }
@@ -499,37 +547,47 @@ impl SocketDriver {
 
     /// What a message from the connector is for the core: an event, a file to send, or nothing.
     fn output(&mut self, envelope: &Envelope, size: usize) -> Option<Output> {
-        if let Some(file) = self.send_file(envelope, size) {
-            return Some(Output::SendFile(file));
+        let params = envelope.params.as_deref().unwrap_or(RawValue::NULL);
+        match (envelope.method.as_deref(), &envelope.id) {
+            (Some("send_file"), Some(id)) => self.send_file(id, params, size).map(Output::SendFile),
+            (Some("event"), None) => match self.event(params) {
+                Ok(event) => Some(Output::Event(event)),
+                Err(error) => {
+                    // The error's own words can quote what was sent (D-071).
+                    let what = if error.is_data() {
+                        "an event with a field missing or wrong"
+                    } else {
+                        "an event the core cannot read as JSON"
+                    };
+                    self.lines.note_dropped(what, item_type(params));
+                    None
+                }
+            },
+            _ => {
+                let what = "a message the core does not understand";
+                self.lines.note_dropped(what, None);
+                None
+            }
         }
-        self.event(envelope).map(Output::Event)
     }
 
     /// A `send_file` request (D-090): the chat and the file's path. One the core cannot read is
     /// still handed on, with what could be read, so the core answers it with a refusal: the
     /// connector waits for an answer.
-    fn send_file(&mut self, envelope: &Envelope, size: usize) -> Option<SendFile> {
-        if envelope.method.as_deref() != Some("send_file") {
-            return None;
-        }
-        let id = envelope.id.clone().filter(|id| !id.is_null())?;
+    fn send_file(&mut self, id: &Value, params: &RawValue, size: usize) -> Option<SendFile> {
         // Each field on its own, so a chat that can be read still gets the refusal's notice when
         // the path cannot.
-        let params: Value = envelope
-            .params
-            .as_ref()
-            .and_then(|raw| serde_json::from_str(raw.get()).ok())
-            .unwrap_or(Value::Null);
+        let params: Value = serde_json::from_str(params.get()).unwrap_or(Value::Null);
         let key = id.to_string();
         if self.files.contains_key(&key) {
             // The same id again, while the first is unanswered: refused, and not sent. Its
             // refusal waits for the next write, so it is held.
             if self.hold(size) {
-                self.duplicates.push((id, size));
+                self.duplicates.push((id.clone(), size));
             }
             return None;
         }
-        self.files.insert(key.clone(), id);
+        self.files.insert(key.clone(), id.clone());
         Some(SendFile {
             id: key,
             chat: params["chat"].as_str().unwrap_or_default().into(),
@@ -538,7 +596,7 @@ impl SocketDriver {
     }
 
     /// The next message, with the length of its line, or `None` once the connection is gone. A
-    /// line that is not a JSON message is passed over.
+    /// line that is not a JSON message is dropped.
     async fn read(&mut self) -> Option<(Envelope, usize)> {
         if self.gone {
             return None;
@@ -551,18 +609,16 @@ impl SocketDriver {
             if let Ok(envelope) = serde_json::from_slice(&line) {
                 return Some((envelope, line.len()));
             }
+            self.lines
+                .note_dropped("a line that is not a message", None);
         }
     }
 
-    /// An `event` notification as an event, with the harness and its place in its session filled
-    /// in by the core. Its fields are kept as the text they arrived as, so the native message is
-    /// exact. Anything else, or an event the core cannot read, is `None`.
-    fn event(&mut self, envelope: &Envelope) -> Option<Emitted> {
-        if envelope.method.as_deref() != Some("event") || envelope.id.is_some() {
-            return None;
-        }
-        let mut fields: BTreeMap<String, Box<RawValue>> =
-            serde_json::from_str(envelope.params.as_ref()?.get()).ok()?;
+    /// An `event` notification's `params` as an event, with the harness and its place in its
+    /// session filled in by the core. Its fields are kept as the text they arrived as, so the
+    /// native message is exact.
+    fn event(&mut self, params: &RawValue) -> serde_json::Result<Emitted> {
+        let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str(params.get())?;
         // What the event follows from, each field on its own and as lenient as before the schema:
         // one the core cannot read is left out, and the event is still read.
         let text = |raw: Option<Box<RawValue>>| -> Option<String> {
@@ -583,17 +639,17 @@ impl SocketDriver {
             .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
             .unwrap_or_default();
         // The next number in the session, taken only once the event is read, so one the core
-        // passes over leaves no gap.
+        // drops leaves no gap.
         let seq = self.seq.get(&session).copied().unwrap_or(0) + 1;
         fields.insert(
             "harness".into(),
-            serde_json::value::to_raw_value(&self.harness.name).ok()?,
+            serde_json::value::to_raw_value(&self.harness.name)?,
         );
-        fields.insert("seq".into(), serde_json::value::to_raw_value(&seq).ok()?);
-        let whole = serde_json::to_string(&fields).ok()?;
-        let event: AgentEvent = serde_json::from_str(&whole).ok()?;
+        fields.insert("seq".into(), serde_json::value::to_raw_value(&seq)?);
+        let whole = serde_json::to_string(&fields)?;
+        let event: AgentEvent = serde_json::from_str(&whole)?;
         self.seq.insert(session, seq);
-        Some(Emitted {
+        Ok(Emitted {
             event,
             chat: chat.map(marmot_agent_driver::ChatId),
             prompts: prompts.into_iter().map(MessageId).collect(),
@@ -653,6 +709,10 @@ impl Driver for SocketDriver {
         }
     }
 
+    fn notes(&mut self) -> Vec<Note> {
+        std::mem::take(&mut self.lines.dropped)
+    }
+
     async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
         // Written in the time a request has, or the connector is given up.
         let deadline = tokio::time::Instant::now() + self.answer_within;
@@ -687,6 +747,17 @@ impl Driver for SocketDriver {
     fn arrived(&self) -> Option<std::time::Instant> {
         self.arrived
     }
+}
+
+/// The type of the item in an event's `params`, if it is one the core knows. Any other could hold
+/// anything (D-071).
+fn item_type(params: &RawValue) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Typed {
+        r#type: String,
+    }
+    let Typed { r#type } = serde_json::from_str(params.get()).ok()?;
+    Body::TYPES.into_iter().find(|known| *known == r#type)
 }
 
 /// Why a message was not written whole.
@@ -781,6 +852,7 @@ fn refused(id: Option<wire::Id>, refusal: Refusal) -> wire::ErrorMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stop::Stopping;
     use serde_json::json;
     use tokio::io::AsyncReadExt;
 
@@ -876,6 +948,104 @@ mod tests {
         let driver = greeted(core).await;
         assert_eq!(driver.harness.name, "script");
         drop(sending.await.unwrap());
+    }
+
+    // Whatever the core cannot use of what a connector sends is dropped, and the log gets one line for
+    // each: what it was, with its item type if the core knows that, and nothing it held (#513, D-071).
+    #[tokio::test]
+    async fn what_the_core_drops_is_noted_without_its_content() {
+        let (core, mut connector) = UnixStream::pair().unwrap();
+        let event = |item: &str, state: &str, text: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"event","params":{{"item":"i","type":"{item}","state":"{state}","title":"t","text":"{text}","body":{{"kind":"warning"}}}}}}"#
+            )
+        };
+        let mut lines = vec![
+            hello(json!(TOKEN)).trim_end().to_string(),
+            "secret".into(),
+            "secret".repeat(MAX_MESSAGE / 6 + 1),
+            r#"{"jsonrpc":"2.0","method":"secret","params":{}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":null,"method":"send_file","params":{"path":"secret"}}"#.into(),
+            event("notice", "done", r"secret, cut in half a character: \ud83d"),
+            event("notice", "secret", ""),
+            event("secret", "done", ""),
+            event("notice", "done", "read"),
+        ];
+        // Two more than get a line each.
+        lines.extend(vec!["secret".to_string(); DROPPED_MAX + 2]);
+        lines.push(event("notice", "done", "read too"));
+        let sending = tokio::spawn(async move {
+            connector
+                .write_all((lines.join("\n") + "\n").as_bytes())
+                .await
+                .unwrap();
+            connector
+        });
+        let mut driver = greeted(core).await;
+        let read = |output: Option<Output>| {
+            let event = output.and_then(Output::into_event).expect("an event").event;
+            event.header().text.clone()
+        };
+        assert_eq!(read(driver.next_event().await), "read");
+        let said: Vec<String> = driver.notes().iter().map(Note::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "the connector sent a line that is not a message, so it was dropped",
+                "the connector sent a line over the size limit, so it was dropped",
+                "the connector sent a message the core does not understand, so it was dropped",
+                "the connector sent a message the core does not understand, so it was dropped",
+                "the connector sent an event the core cannot read as JSON, so it was dropped (item type notice)",
+                "the connector sent an event with a field missing or wrong, so it was dropped (item type notice)",
+                "the connector sent an event with a field missing or wrong, so it was dropped",
+            ]
+        );
+        assert_eq!(read(driver.next_event().await), "read too");
+        let notes = driver.notes();
+        assert_eq!(notes.len(), DROPPED_MAX + 1);
+        assert_eq!(
+            notes[DROPPED_MAX].to_string(),
+            "more of what the connector sent was dropped, without a line for each: 2"
+        );
+        assert_eq!(driver.notes(), [], "each is noted once");
+        drop(sending.await.unwrap());
+    }
+
+    // While accepting a connection fails, as it does with too many files open, it is tried again after
+    // 100 ms, and then after twice as long each time, up to 5 seconds, and the log hears why once. After
+    // one that worked, both start again. A stop ends the wait at once (#514).
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_keeps_failing_is_tried_ever_more_slowly() {
+        use tokio::time::Instant;
+        let start = Instant::now();
+        let tries = std::cell::RefCell::new(Vec::new());
+        let accept = || async {
+            tries.borrow_mut().push(start.elapsed().as_millis());
+            match tries.borrow().len() {
+                4 => Ok(()),
+                0..100 => Err(io::ErrorKind::Other.into()),
+                _ => panic!("tried again without a wait"),
+            }
+        };
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |why| said.borrow_mut().push(why);
+        accepted(&accept, say).await;
+        assert_eq!(*tries.borrow(), [0, 100, 300, 700]);
+        let stop = start + Duration::from_secs(20);
+        let asked = Box::pin(async move {
+            tokio::time::sleep_until(stop).await;
+            stop
+        });
+        let ended = Stopping::new(asked)
+            .unless_asked(accepted(&accept, say))
+            .await;
+        assert!(ended.is_none());
+        assert_eq!(Instant::now(), stop, "ended at once");
+        assert_eq!(
+            tries.borrow()[4..],
+            [700, 800, 1000, 1400, 2200, 3800, 7000, 12_000, 17_000]
+        );
+        assert_eq!(said.take(), [io::ErrorKind::Other; 2], "each time once");
     }
 
     // A connector that does not take a request in time is given up, and the request refused as

@@ -13,7 +13,7 @@
 //!
 //! The driver starts the server unless the settings switch file sending off (D-110).
 
-use marmot_agent_driver::{ChatId, Reason, Refusal};
+use marmot_agent_driver::{ChatId, Note, Reason, Refusal};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -25,6 +25,7 @@ use rmcp::transport::streamable_http_server::{
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -46,7 +47,10 @@ const SESSION_KEYS: [&str; 3] = [
 /// How long a connection may take, once the server stops, to finish what it was given. A call
 /// whose whole request has arrived is answered in that time; one still waiting for the rest of its
 /// request is cut off.
-const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// The longest wait before accepting a connection is tried again.
+const ACCEPT_WAIT_MAX: Duration = Duration::from_secs(5);
 
 /// Who a token was given to: a chat, for a session it opened in a folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -88,6 +92,8 @@ pub(crate) struct Server {
     url: String,
     /// The calls the agent makes, in order.
     pub calls: mpsc::UnboundedReceiver<Call>,
+    /// What the server has for the core's log.
+    pub notes: mpsc::UnboundedReceiver<Note>,
     stop: CancellationToken,
 }
 
@@ -103,6 +109,7 @@ impl Server {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let (to_driver, calls) = mpsc::unbounded_channel();
+        let (noting, notes) = mpsc::unbounded_channel();
         let stop = CancellationToken::new();
         let handler = Handler {
             tokens: tokens.clone(),
@@ -120,8 +127,13 @@ impl Server {
             Arc::new(NeverSessionManager::default()),
             config,
         );
-        tokio::spawn(serve(listener, service, tokens, stop.clone()));
-        Ok(Self { url, calls, stop })
+        tokio::spawn(serve(listener, service, tokens, noting, stop.clone()));
+        Ok(Self {
+            url,
+            calls,
+            notes,
+            stop,
+        })
     }
 
     /// What the driver hands the agent on `session/new`, `session/load` and `session/resume`: this
@@ -150,22 +162,40 @@ fn owner_of(headers: &http::HeaderMap, tokens: &Tokens) -> Option<Owner> {
     tokens.lock().ok()?.get(token).cloned()
 }
 
+/// The next connection `accept` gives. When it fails, it may go on failing, as while the program has
+/// too many files open. So it is tried again after a wait, twice as long each time, and `notes` gets
+/// why once (#514).
+async fn accepted<T, F: Future<Output = io::Result<T>>>(
+    accept: impl Fn() -> F,
+    notes: &mpsc::UnboundedSender<Note>,
+) -> T {
+    let mut wait = Duration::from_millis(100);
+    let mut noted = false;
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) if !noted => {
+                let _ = notes.send(Note::Unaccepted(error.kind()));
+                noted = true;
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(ACCEPT_WAIT_MAX);
+    }
+}
+
 /// Accepts connections until stopped. A request without a token the driver gave is refused before
 /// MCP reads it.
 async fn serve(
     listener: tokio::net::TcpListener,
     service: StreamableHttpService<Handler, NeverSessionManager>,
     tokens: Tokens,
+    notes: mpsc::UnboundedSender<Note>,
     stop: CancellationToken,
 ) {
-    loop {
-        let accepted = tokio::select! {
-            () = stop.cancelled() => return,
-            accepted = listener.accept() => accepted,
-        };
-        let Ok((stream, _)) = accepted else {
-            continue;
-        };
+    let next = || stop.run_until_cancelled(accepted(|| listener.accept(), &notes));
+    while let Some((stream, _)) = next().await {
         let service = service.clone();
         let tokens = tokens.clone();
         let stop = stop.clone();
@@ -307,5 +337,41 @@ impl rmcp::ServerHandler for Handler {
             Err(_) => Err(Refusal::new(Reason::Failed)), // the driver has gone
         };
         Ok(result(&sent).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Instant, sleep};
+
+    // While accepting a connection fails, as it does with too many files open, it is tried again after
+    // 100 ms, and then after twice as long each time, up to 5 seconds, and the log hears why once. A
+    // stop ends the wait at once (#514).
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_keeps_failing_is_tried_ever_more_slowly() {
+        let start = Instant::now();
+        let tries = std::cell::RefCell::new(Vec::new());
+        let accept = || async {
+            tries.borrow_mut().push(start.elapsed().as_millis());
+            assert!(tries.borrow().len() < 100, "tried again without a wait");
+            Err::<(), _>(io::ErrorKind::Other.into())
+        };
+        let (noting, mut notes) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let stopping = async {
+            sleep(Duration::from_secs(20)).await;
+            stop.cancel();
+        };
+        let serving = stop.run_until_cancelled(accepted(accept, &noting));
+        let (ended, ()) = tokio::join!(serving, stopping);
+        assert!(ended.is_none());
+        assert_eq!(start.elapsed().as_secs(), 20, "ended at once");
+        assert_eq!(
+            tries.take(),
+            [0, 100, 300, 700, 1500, 3100, 6300, 11_300, 16_300]
+        );
+        assert_eq!(notes.try_recv(), Ok(Note::Unaccepted(io::ErrorKind::Other)));
+        assert!(notes.try_recv().is_err(), "noted once");
     }
 }

@@ -191,22 +191,9 @@ mod tests {
     // as, so a body cannot travel under another type's name.
     #[test]
     fn every_item_type_is_written_under_its_own_name() {
-        let names = [
-            "turn",
-            "message",
-            "reasoning",
-            "tool",
-            "approval",
-            "question",
-            "plan",
-            "task",
-            "notice",
-            "error",
-            "session",
-        ];
         let bodies = one_of_each();
-        assert_eq!(bodies.len(), names.len());
-        for (body, name) in bodies.into_iter().zip(names) {
+        assert_eq!(bodies.len(), Body::TYPES.len());
+        for (body, name) in bodies.into_iter().zip(Body::TYPES) {
             let event = event(State::Running, body, None);
             let written = serde_json::to_value(&event).unwrap();
             assert_eq!(written["type"], json!(name));

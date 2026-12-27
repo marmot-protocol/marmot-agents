@@ -1524,7 +1524,11 @@ impl Driver for Acp {
     }
 
     fn notes(&mut self) -> Vec<Note> {
-        self.unknown.take()
+        let mut notes = self.unknown.take();
+        if let Some(server) = &mut self.mcp {
+            notes.extend(std::iter::from_fn(|| server.notes.try_recv().ok()));
+        }
+        notes
     }
 
     fn arrived(&self) -> Option<std::time::Instant> {
