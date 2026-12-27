@@ -92,8 +92,14 @@ export type Serve = (method: string, params: Record<string, unknown>) => Promise
 /** The hello's id. */
 const HELLO = 1;
 
-/** The hello was refused, or the connection went before the core answered it. */
-export class HelloRefused extends Error {}
+/** The hello was refused, with the code of the core's error, or the connection went before the core answered it. */
+export class HelloRefused extends Error {
+  readonly code: unknown;
+  constructor(kind: string, code?: unknown) {
+    super(kind);
+    this.code = code;
+  }
+}
 
 /**
  * One connection to the core. Requests from the core are served one at a time, in the order they came,
@@ -254,7 +260,7 @@ export class CoreConnection {
     if (id === HELLO && w !== undefined) {
       this.helloWaits = undefined;
       if ("result" in m && !("error" in m)) w.resolve(m["result"] as Welcome);
-      else w.reject(new HelloRefused("the core refused the hello"));
+      else w.reject(new HelloRefused("the core refused the hello", (m["error"] as { code?: unknown } | null | undefined)?.code));
     }
   }
 

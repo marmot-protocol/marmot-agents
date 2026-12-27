@@ -360,8 +360,6 @@ export class Translator {
   private readonly open = new Map<string, Kept>();
   /** Session item -> its body as last sent. */
   private readonly sessions = new Map<string, string>();
-  /** Each item's last event. */
-  private readonly lastOf = new Map<string, Kept>();
 
   private turnN = 0;
   private turnBody: Json = {};
@@ -385,7 +383,8 @@ export class Translator {
   private defaultModel: string | null = null;
   /** The model's thinking so far. */
   private thinking = "";
-  private readonly tools = new Map<unknown, ToolCall>();
+  /** The open turn's tool calls, by id: null once a call is over and nothing more of it is needed. */
+  private readonly tools = new Map<unknown, ToolCall | null>();
   /** A tool that has ended and is held for one call, for its result line. */
   private ending: Ending | null = null;
   /** The ask_user call in progress. */
@@ -532,7 +531,6 @@ export class Translator {
       native: nativeKind.startsWith("(none") ? null : { kind: nativeKind, payload: native ?? null },
     };
     this.made.push(event);
-    this.lastOf.set(item, event);
     if (state === "running" || state === "waiting") this.open.set(item, event);
     else this.open.delete(item);
     return event;
@@ -795,8 +793,8 @@ export class Translator {
   private sessionReplaced(key: string | null, nativeKind: string, native: unknown): void {
     if (key === null) return this.noRule("a session replaced with no session key");
     const old = (key === this.routeKey ? this.routeSession : this.name(key))!;
-    const prev = this.last(`session:${old}`);
-    if (prev !== undefined && prev.state === "running") {
+    const prev = this.open.get(`session:${old}`);
+    if (prev !== undefined) {
       this.emit(prev.item, "session", "done", "Session ended", prev.text, prev.body, nativeKind, native, [old, null]);
     }
     this.ended.add(old);
@@ -967,6 +965,7 @@ export class Translator {
     this.turnRun = null;
     this.outcome = null;
     this.driverTurn = false;
+    this.tools.clear();
     this.asking = null;
     this.sending.clear();
     this.session = this.routeSession ?? this.session;
@@ -1002,16 +1001,16 @@ export class Translator {
       return this.skip("onItemEvent start, kept until onToolStart gives the arguments");
     }
     const t = this.tools.get(tid);
+    if (t === null) return this.skip("onItemEvent for a tool call that is over");
     if (t === undefined || !("body" in t)) return this.noRule("onItemEvent for a tool call that never started");
     if (phase === "update") return this.skip("onItemEvent update with nothing new");
     if (phase !== "end") return this.noRule(`onItemEvent [${word(phase)}]`);
-    if (truthy(t["ended"])) return this.skip("onItemEvent end, repeated");
-    t["ended"] = true;
     this.sending.delete(tid);
     const state: State | undefined =
       status === "completed" ? "done" : status === "failed" || status === "blocked" ? "failed" : undefined;
     if (state === undefined) return this.noRule(`onItemEvent end [${word(status)}]`);
     if (t.mode === "question" && truthy(t["question"])) {
+      this.tools.set(tid, null);
       const prev = this.open.get(String(t["question"]));
       if (prev === undefined) return this.skip("end of a tool call that is really a question (ask_user)");
       // The tool ended and no answer went through the plugin. The result line says why, in words; the
@@ -1020,6 +1019,7 @@ export class Translator {
       return;
     }
     if (t.mode === "send" && truthy(t["message"])) {
+      this.tools.set(tid, null);
       if (state === "done") return this.skip("end of a tool call that is really a message (message send)");
       const prev = t["message"] as Kept;
       this.emit(prev.item, "message", "failed", prev.title, prev.text, prev.body, "onItemEvent [end of message send]", p);
@@ -1036,7 +1036,7 @@ export class Translator {
     if (phase === "update") return this.skip("onToolStart update with no arguments");
     if (phase !== "start") return this.noRule(`onToolStart [${word(phase)}]`);
     let t = this.tools.get(tid);
-    if (t === undefined) {
+    if (!t) {
       t = { name: p["name"] ?? null, title: null, command: false, mode: "tool" };
       this.tools.set(tid, t);
     }
@@ -1082,7 +1082,7 @@ export class Translator {
     if (!("itemId" in p)) return this.skip("onCommandOutput end with no fields; a second call carries them");
     const t = this.tools.get(tid);
     let state: State | undefined = p["status"] === "completed" ? "done" : p["status"] === "failed" ? "failed" : undefined;
-    if (t === undefined || !this.open.has(word(tid)) || state === undefined) {
+    if (!t || !this.open.has(word(tid)) || state === undefined) {
       return this.noRule("onCommandOutput end for a command that is not open");
     }
     if (state === "failed" && this.denied.has(tid)) state = "declined";
@@ -1094,6 +1094,8 @@ export class Translator {
       output: plain(p["output"]),
     };
     this.emit(word(tid), "tool", state, toolTitle("command", state), t["text"], object(t["body"]), `${method} [end]`, p);
+    // OpenClaw reports a command that was denied as failed. That it was denied, it may say later in the turn.
+    if (state !== "failed") this.tools.set(tid, null);
   }
 
   /** Close a tool that is not a command. Its result exists only as a formatted line. */
@@ -1101,6 +1103,7 @@ export class Translator {
     const e = this.ending!;
     this.ending = null;
     const t = this.tools.get(e.tid)!;
+    this.tools.set(e.tid, null);
     if (output !== null && output !== undefined) t["body"] = { ...object(t["body"]), output: plain(output) };
     const native = delivery !== undefined ? { onItemEvent: e.native, deliver: delivery } : e.native;
     const body = object(t["body"]);
@@ -1121,19 +1124,12 @@ export class Translator {
     const status = p["status"];
     const t = this.tools.get(tid);
     if (status === "failed") return this.skip("onApprovalEvent: the approval request failed, and the tool item already failed");
-    if (status !== "denied" || t === undefined || !("body" in t)) return this.noRule(`onApprovalEvent [${word(status)}]`);
-    const prev = this.last(word(tid));
-    if (prev !== undefined && prev.state === "declined") {
-      return this.skip("onApprovalEvent: the denial is already known from the approval");
-    }
-    // The command was reported as failed one call ago. Only this call says a person said no.
+    if (status === "denied" && t === null) return this.skip("onApprovalEvent: the denial is already known from the approval");
+    if (status !== "denied" || !t || !("body" in t)) return this.noRule(`onApprovalEvent [${word(status)}]`);
+    // The command was reported as failed. Only this call says that it was denied.
     const body = object(t["body"]);
     this.emit(word(tid), "tool", "declined", toolTitle(body["kind"], "declined"), t["text"], body, `${method} [denied]`, p);
-  }
-
-  /** The last event of an item. */
-  private last(item: string): Kept | undefined {
-    return this.lastOf.get(item);
+    this.tools.set(tid, null);
   }
 
   // -- the agent's message tool
@@ -1145,7 +1141,7 @@ export class Translator {
     const key = plain(or(params["idempotencyKey"], ""));
     const tid = [...this.tools.keys()].find((i) => key.endsWith(`:${word(i)}`));
     const t = tid === undefined ? undefined : this.tools.get(tid);
-    if (t === undefined || !("body" in t)) return this.noRule("actions.handleAction with no tool call");
+    if (!t || !("body" in t)) return this.noRule("actions.handleAction with no tool call");
     if (action === "send" && t.mode === "send") return this.said(tid, params["message"], `${method} [send]`, p);
     // react and delete. No item type says "the agent acted on the chat", so the call stays a tool
     // item, which shows the call's arguments.
