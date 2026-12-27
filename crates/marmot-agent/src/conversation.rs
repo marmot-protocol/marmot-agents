@@ -57,7 +57,7 @@ use std::path::PathBuf;
 
 /// A request older than this that points at nothing, such as "new session", is dropped (D-028).
 pub const LATE_SECS: u64 = 5 * 60;
-/// How many handled events are remembered, so that one delivered twice acts once.
+/// How many handled events are remembered of each chat, so that one delivered twice acts once.
 const SEEN: usize = 4096;
 /// How many finished items are kept, beyond those still open and each chat's session item; and
 /// how many forgotten ones the core still knows where they stood.
@@ -820,8 +820,6 @@ pub struct Conversation {
     late: HashMap<String, Late>,
     /// The core's id for each prompt, back to its event, so a turn can name what started it.
     messages: HashMap<String, EventKey>,
-    seen: HashSet<EventKey>,
-    seen_order: VecDeque<EventKey>,
     /// A bug put back for the simulator: what the agent's words settle is ignored.
     #[cfg(feature = "sim-bugs")]
     bug_settles_only_from_items: bool,
@@ -864,8 +862,6 @@ impl Conversation {
             saved: Tracked::new(saved),
             late: HashMap::new(),
             messages: HashMap::new(),
-            seen: HashSet::new(),
-            seen_order: VecDeque::new(),
             #[cfg(feature = "sim-bugs")]
             bug_settles_only_from_items: false,
             #[cfg(feature = "sim-bugs")]
@@ -1006,7 +1002,7 @@ impl Conversation {
 
     /// A chat message arrived.
     pub fn heard(&mut self, heard: Heard) -> Vec<Act> {
-        if heard.author == self.agent || !self.first_time(&heard.event) {
+        if heard.author == self.agent || !self.first_time(&heard.chat.group, &heard.event) {
             return Vec::new();
         }
         self.note_place(&heard.chat, &heard.author);
@@ -1142,7 +1138,7 @@ impl Conversation {
 
     /// An answer or a control arrived (D-027, D-028, D-039).
     pub fn asked(&mut self, heard: HeardRequest) -> Vec<Act> {
-        if heard.author == self.agent || !self.first_time(&heard.event) {
+        if heard.author == self.agent || !self.first_time(&heard.chat.group, &heard.event) {
             return Vec::new();
         }
         self.note_place(&heard.chat, &heard.author);
@@ -2105,12 +2101,12 @@ impl Conversation {
     }
 
     /// MDK refused the send named `token`, an edit, because the first event it names is gone:
-    /// the group's messages disappeared since it went, and MDK did not take this edit. The
-    /// agent's words go out as a new message, as when their message was removed
-    /// ([`Conversation::refused`]). An item's version goes out as a new first event, under the
-    /// same name, and every version after it edits that one: the item has no first event in the
-    /// chat until it goes. Its version goes on rising. The caller saves this before the send is
-    /// tried again.
+    /// the group's messages disappeared since it went, or it reached no one and was deleted. MDK
+    /// did not take this edit. The agent's words go out as a new message, as when their message
+    /// was removed ([`Conversation::refused`]). An item's version goes out as a new first event,
+    /// under the same name, and every version after it edits that one: the item has no first event
+    /// in the chat until it goes. Its version goes on rising. The caller saves this before the send
+    /// is tried again.
     pub fn first_gone(&mut self, token: &str) {
         let Some(queued) = self.saved.outbox.iter().find(|q| q.token == token) else {
             return;
@@ -2605,16 +2601,15 @@ impl Conversation {
 
     // --------------------------------------------------------------------------------- helpers
 
-    fn first_time(&mut self, event: &EventKey) -> bool {
-        if !self.seen.insert(event.clone()) {
+    /// Whether `event` is delivered in `group` for the first time. Another chat can have an event
+    /// of the same id: MDK makes the id from who sent it, when, and what it says.
+    fn first_time(&mut self, group: &GroupKey, event: &EventKey) -> bool {
+        let seen = &mut self.progress_mut(group).seen;
+        if seen.contains(event) {
             return false;
         }
-        self.seen_order.push_back(event.clone());
-        if self.seen_order.len() > SEEN
-            && let Some(old) = self.seen_order.pop_front()
-        {
-            self.seen.remove(&old);
-        }
+        seen.push_back(event.clone());
+        seen.drain(..seen.len().saturating_sub(SEEN));
         true
     }
 

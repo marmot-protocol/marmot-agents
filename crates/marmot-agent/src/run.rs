@@ -2416,11 +2416,19 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.requested(&request, result, self.clock())
             }
             Act::Control(control) => {
-                if let Action::NewSession { chat, .. } = &control.action {
-                    self.inbox.clear_chat(&chat.id);
-                }
                 let request = control.request.clone();
+                let new_session = match &control.action {
+                    Action::NewSession { chat, .. } => Some(chat.id.clone()),
+                    _ => None,
+                };
                 let result = self.driver.control(control).await;
+                // A chat's files go when it starts a new session (D-197). One the driver refused,
+                // as during a turn, starts none: the turn goes on, and may have yet to read them.
+                if let Some(chat) = new_session
+                    && result.is_ok()
+                {
+                    self.inbox.clear_chat(&chat);
+                }
                 self.conversation.requested(&request, result, self.clock())
             }
             // Sent once everything is closed and saved.
@@ -4246,11 +4254,13 @@ mod tests {
     }
 
     /// A driver the test hands outputs to, which passes on each prompt it is given and notes how
-    /// each file went. It ends when the test drops its sender, and says of its harness what `exit`
-    /// holds by then. What `notes` holds is for the core's log.
+    /// each file went. It answers each control with the next of `controls`. It ends when the test
+    /// drops its sender, and says of its harness what `exit` holds by then. What `notes` holds is
+    /// for the core's log.
     struct Hand {
         outputs: mpsc::UnboundedReceiver<Output>,
         prompts: mpsc::UnboundedSender<marmot_agent_driver::Prompt>,
+        controls: VecDeque<Result<(), Refusal>>,
         told: Told,
         exit: Option<Exit>,
         notes: Arc<Mutex<Vec<Note>>>,
@@ -4288,7 +4298,7 @@ mod tests {
         }
 
         async fn control(&mut self, _control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            unreachable!("no control")
+            self.controls.pop_front().expect("no control")
         }
 
         async fn next_event(&mut self) -> Option<Output> {
@@ -4431,6 +4441,7 @@ mod tests {
         let driver = Hand {
             outputs: outputs_in,
             prompts: prompts_out,
+            controls: VecDeque::new(),
             told: told.clone(),
             exit: None,
             notes: Arc::default(),
@@ -4585,6 +4596,25 @@ mod tests {
             let prompt = desk.prompted().await;
             assert_eq!(prompt.attachments.len(), 1, "it came with its file");
             assert_eq!(prompt.owners_chat, !joined);
+        }
+    }
+
+    // A chat's files go when it starts a new session (D-197). One the driver refuses, as during a
+    // turn, starts nothing, and the turn that goes on may have yet to read them (#529). The prompt
+    // after each request says that the core is done with it.
+    #[tokio::test]
+    async fn a_new_session_removes_the_chats_files_once_the_driver_has_taken_it() {
+        let (mut driver, _outputs, mut prompts, _) = hand();
+        driver.controls = [Err(Refusal::new(Reason::Busy)), Ok(())].into();
+        let desk = OnDesk::start(driver);
+        desk.open.send(true).unwrap();
+        desk.side.say("/file");
+        let file = recv_in_time(&mut prompts).await.attachments.remove(0).path;
+        for (answer, kept) in [("refused", true), ("taken", false)] {
+            desk.side.say("/new");
+            desk.side.say(answer);
+            assert_eq!(recv_in_time(&mut prompts).await.text, answer);
+            assert_eq!(file.exists(), kept, "{answer}");
         }
     }
 

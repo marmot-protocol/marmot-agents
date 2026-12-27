@@ -9,12 +9,12 @@
 
 use crate::activity::Level;
 use crate::answers::Answers;
-use crate::keys::{GroupKey, PubKey};
+use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::ChatRights;
 use crate::run::Again;
 use marmot_agent_events::SessionId;
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -68,6 +68,9 @@ pub(crate) struct Progress {
     /// arrived in it by that second is its history, marked read and never handed on, in this run
     /// and every one after (L3, D-111). Kept with the marks.
     pub(crate) history: Option<u64>,
+    /// The last messages and requests handled in the chat, oldest first, so that one delivered
+    /// twice acts once.
+    pub(crate) seen: VecDeque<EventKey>,
     /// Who is in the group, as MDK last listed its members: what a session item there shows of the
     /// rights (D-176).
     pub(crate) members: Option<Vec<PubKey>>,
@@ -134,6 +137,7 @@ impl ChatState {
         let Progress {
             read,
             history,
+            seen,
             members,
             owners,
             direct,
@@ -154,6 +158,8 @@ impl ChatState {
         own.read = own.read.max(read);
         own.history = own.history.into_iter().chain(history).min();
         own.next_heartbeat = own.next_heartbeat.into_iter().chain(next_heartbeat).min();
+        // What either group handled, the chat has. The old group's came first.
+        own.seen = seen.into_iter().chain(own.seen.drain(..)).collect();
         own.behind |= behind;
         own.downloading |= downloading;
         own.queued |= queued;
@@ -468,6 +474,7 @@ mod tests {
             progress: Progress {
                 read: Some(n.into()),
                 history: Some(n.into()),
+                seen: [EventKey(format!("event-{n}"))].into(),
                 members: Some(vec![PubKey(format!("member-{n}"))]),
                 owners: Some(n == 1),
                 direct: Some(n == 1),
@@ -527,12 +534,14 @@ mod tests {
     fn what_is_known_of_the_new_group_already_is_joined_with_the_chat() {
         let start = Instant::now();
         for (old, new) in [(1, 2), (2, 1)] {
+            let seen = [old, new].map(|n: u8| EventKey(format!("event-{n}")));
             let (old, mut new) = (full(old, start), full(new, start));
             (new.progress.taken, new.progress.behind) = (false, false);
             let mut both = new.clone();
             both.agents = ["agent-1", "agent-2"].map(PubKey::from).into();
             both.progress.read = Some(2);
             both.progress.history = Some(1);
+            both.progress.seen = seen.into();
             both.progress.next_heartbeat = full(1, start).progress.next_heartbeat;
             both.progress.behind = true;
 

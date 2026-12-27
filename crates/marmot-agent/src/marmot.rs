@@ -219,8 +219,8 @@ pub struct Marmot {
     pub faults: Faults,
 }
 
-/// Faults the next sends, and the next readings of where a group is, or of where its messages end,
-/// meet, one each, oldest first.
+/// Faults the next sends, the next decisions on an invitation, and the next readings of where a
+/// group is, or of where its messages end, meet, one each, oldest first.
 #[derive(Clone, Default)]
 pub struct Faults {
     next: Arc<Mutex<VecDeque<Fault>>>,
@@ -257,6 +257,8 @@ pub enum Fault {
     ProfileMissing,
     /// The agent's profile is read, and the next publish of its name fails.
     NameFails,
+    /// MDK is too busy for an invitation, the next time it is asked to decide on one.
+    InviteBusy,
     /// MDK takes the send and keeps it queued this long before its engine takes it, as when the
     /// engine is held up: until then MDK says it is queued.
     Held(Duration),
@@ -300,7 +302,8 @@ impl Faults {
             | Fault::StoredFails
             | Fault::ProfileFails
             | Fault::ProfileMissing
-            | Fault::NameFails => false,
+            | Fault::NameFails
+            | Fault::InviteBusy => false,
             Fault::RefuseKey(target, _) => target == key,
             _ => true,
         })
@@ -748,29 +751,27 @@ impl Marmot {
             .collect()
     }
 
-    /// Accepts or declines an invitation, trying again while MDK is busy catching up.
+    /// Accepts or declines an invitation. MDK is asked once, since the core's loop waits for the
+    /// answer: while MDK is busy catching up, the core asks again later.
     pub async fn decide(&self, group: &GroupKey, accept: bool) -> Result<(), AppError> {
         let id = group_id(group).ok_or_else(|| AppError::UnknownGroup(String::new()))?;
-        for _ in 0..50 {
-            let result = if accept {
-                self.runtime
-                    .accept_group_invite(&self.label, &id)
-                    .await
-                    .map(drop)
-            } else {
-                self.runtime
-                    .decline_group_invite(&self.label, &id)
-                    .await
-                    .map(drop)
-            };
-            match result {
-                Err(AppError::AccountWorkerBusy) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await
-                }
-                other => return other,
-            }
+        if (self.faults)
+            .next(|f| matches!(f, Fault::InviteBusy))
+            .is_some()
+        {
+            return Err(AppError::AccountWorkerBusy);
         }
-        Err(AppError::AccountWorkerBusy)
+        if accept {
+            self.runtime
+                .accept_group_invite(&self.label, &id)
+                .await
+                .map(drop)
+        } else {
+            self.runtime
+                .decline_group_invite(&self.label, &id)
+                .await
+                .map(drop)
+        }
     }
 
     /// The groups the agent has accepted; [`NotNow`] when MDK could not list them, which is not
