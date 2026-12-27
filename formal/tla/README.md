@@ -291,7 +291,10 @@ python3 tools/tla/check.py --bounds larger-liveness   # their liveness, which ta
 Temurin 21 image with Docker. `TLC_WORKERS` sets TLC's workers (default 1); `TLC_HEAP` its heap (default 2g).
 
 CI runs `check.py` in the `TLA+ models` jobs, three for this model, one for `SocketProtocol`, one for
-`DriverTransport`, and one for `InstallUpgrade` and `ActivityHoldBack` together: always in hourly `canary` and on
-a pull request labelled `ci:full`, and on a pull request from outside the team when it changes `formal/`,
-`tools/tla/`, the code a model follows or `.github/workflows/ci.yml`. A team pull request's fast gate does not run
-them ([D-169](../../docs/decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
+`DriverTransport`, and one for `InstallUpgrade` and `ActivityHoldBack` together. Hourly `canary` and a pull request
+into `master` run them only when `formal/`, `tools/tla/` or `.github/workflows/ci.yml` changed, and a team pull
+request's fast gate never does. They always run on release branches and in a run started by hand, and the nightly
+workflow checks every model once
+([D-240](../../docs/decisions.md#d-240-the-tla-models-are-checked-when-they-change-and-every-night)).
+None of this looks at the code. So when code that a model follows changed, the summary of a pull request's run into
+`master`, and of `canary`'s, names the model, for somebody to look whether it still says what the code does.

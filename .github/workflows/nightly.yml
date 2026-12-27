@@ -2,8 +2,9 @@ name: Nightly
 
 # The long checks (D-094, D-130, D-164), on the verified `canary` branch once a night (and on the
 # dispatched ref by hand): the simulator on many new seeds, the property tests at high counts and
-# every fuzz target (D-144), TLC on larger bounds, a coverage report, one shard of the core's
-# mutants, and a report of the model double's cassettes' age and the harnesses' releases (D-221).
+# every fuzz target (D-144), TLC on every model (D-240) and on larger bounds, a coverage report,
+# one shard of the core's mutants, and a report of the model double's cassettes' age and the
+# harnesses' releases (D-221).
 # Scheduled runs execute master's nightly.yml against canary's checkout (so a change to nightly.yml
 # that depends on new repo code takes effect once canary advances). Nothing here gates a pull
 # request; a job that fails opens an issue, or adds to the one it opened before.
@@ -307,15 +308,19 @@ jobs:
           key: fuzz-corpus-${{ github.run_id }}
 
   models:
-    name: TLA+ models on larger bounds
+    name: TLA+ models on ${{ matrix.bounds }} bounds
     needs: resolve
     runs-on: ubuntu-24.04
-    # formal/tla/README.md, "Larger bounds": CoreLifecycle's fair configuration with two items
-    # and two downs, and with two chats, safety only; liveness there had not finished on a runner
-    # in 1½ hours (`--bounds larger-liveness`, by hand). SocketProtocol and DriverTransport have
-    # no larger bounds; ci.yml runs their cases. The runner has 4 processors and 16 GB, of which
-    # TLC takes 12.
+    # small: every case of all the models, which ci.yml checks only when they changed (D-240).
+    # larger: formal/tla/README.md, "Larger bounds": CoreLifecycle's fair configuration with two
+    # items and two downs, and with two chats, safety only; liveness there had not finished on a
+    # runner in 1½ hours (`--bounds larger-liveness`, by hand). The other models have no larger
+    # bounds. The runner has 4 processors and 16 GB, of which TLC takes 12.
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        bounds: [small, larger]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -335,18 +340,18 @@ jobs:
           path: ~/.cache/marmot-agents/tla
           key: tla2tools-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 
-      - name: Every larger configuration passes
+      - name: Every case ends as it should
         env:
           TLC_WORKERS: "4"
           TLC_HEAP: 12g
-        run: python3 tools/tla/check.py --bounds larger
+        run: python3 tools/tla/check.py --bounds ${{ matrix.bounds }}
 
       - name: Keep TLC's logs
         # Each case's log and configuration, not TLC's state files, which take gigabytes.
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: tlc-larger-bounds
+          name: tlc-${{ matrix.bounds }}-bounds
           path: |
             target/tla/*/tlc.log
             target/tla/*/*.cfg
@@ -647,7 +652,7 @@ jobs:
               simulator) echo "Simulator on new seeds" ;;
               properties) echo "Property tests at high counts" ;;
               fuzzing) echo "Fuzzing" ;;
-              models) echo "TLA+ models on larger bounds" ;;
+              models) echo "TLA+ models" ;;
               coverage) echo "Coverage report" ;;
               mutants) echo "Mutation testing" ;;
               cassettes) echo "The model double's cassettes" ;;

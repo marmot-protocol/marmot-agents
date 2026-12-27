@@ -2091,7 +2091,9 @@ def _extract_step_run_script(workflow: str, step_name: str) -> str:
 class CanaryWorkflowScriptTests(unittest.TestCase):
     """Run the bash steps of `.github/workflows/canary.yml` themselves, with a fake `gh` and the real `jq`."""
 
-    def run_step(self, step: str, status: str, failed_runs: tuple[int, ...] = ()) -> tuple[int, list[str], bool]:
+    def run_step(
+        self, step: str, status: str, failed_runs: tuple[int, ...] = (), force: bool = False
+    ) -> tuple[int, list[str], bool]:
         """Run a step for a commit that is `status` compared with `canary`, and of which runs failed that
         had this many attempts each. Returns its exit code, its outputs, and whether it moved `canary`."""
         tmp = tempfile.TemporaryDirectory()
@@ -2130,7 +2132,7 @@ sys.exit(jq.returncode)
             "GITHUB_OUTPUT": str(output),
             "REF": "refs/heads/master",
             "TARGET_SHA": commit,
-            "FORCE": "false",
+            "FORCE": str(force).lower(),
         }
         script = _extract_step_run_script("canary.yml", step)
         proc = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=False)
@@ -2140,7 +2142,20 @@ sys.exit(jq.returncode)
         for failed_runs, tried in (((), "true"), ((1,), "true"), ((2,), "false"), ((1, 1), "false")):
             with self.subTest(attempts=failed_runs):
                 code, outputs, _ = self.run_step("Compare master with canary", "ahead", failed_runs)
-                self.assertEqual((code, outputs[1:]), (0, [f"should_run={tried}", f"should_advance={tried}"]))
+                self.assertEqual((code, outputs[1:3]), (0, [f"should_run={tried}", f"should_advance={tried}"]))
+
+    def test_the_models_are_compared_with_the_commit_canary_is_at(self):
+        # Not with the tested commit itself: then they would never run again. When canary is at that very commit,
+        # somebody forced the run, and there is nothing to compare with (D-240).
+        for status, compared_with in (("ahead", ["last_verified=" + "c" * 40]), ("identical", [])):
+            with self.subTest(status):
+                _, outputs, _ = self.run_step("Compare master with canary", status, force=True)
+                self.assertEqual((outputs[1], outputs[3:]), ("should_run=true", compared_with))
+        canary_yml = Path(__file__).resolve().parents[2] / ".github/workflows/canary.yml"
+        workflow, _ = fr._block(fr._lines(canary_yml.read_text(encoding="utf-8")), 0, 0)
+        jobs = workflow["jobs"]
+        self.assertEqual(jobs["check"]["outputs"]["last_verified"], "${{ steps.compare.outputs.last_verified }}")
+        self.assertEqual(jobs["ci"]["with"]["last_verified"], "${{ needs.check.outputs.last_verified }}")
 
     def test_a_run_that_passed_does_not_fail_because_canary_already_moved_past_its_commit(self):
         for status, passes, moves in (

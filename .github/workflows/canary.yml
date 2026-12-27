@@ -3,9 +3,10 @@ name: Canary
 # Hourly full-gate verification of master (D-163, #222): skips immediately when master has not
 # moved past the protected `canary` branch (or when two attempts on the same SHA already failed,
 # without force=true); otherwise runs the full ci.yml gate (including the simulator at 200 runs,
-# Docker move-over tests, Kani proofs, and all TLA+ models), refreshes master's Rust build caches
-# once per batch, and fast-forwards `canary` to the exact verified SHA. On failure, opens or
-# comments on one tracking issue so a red master is never silent.
+# Docker move-over tests, Kani proofs, and the TLA+ models if they changed since the commit `canary`
+# is at, D-240), refreshes master's Rust build caches once per batch, and fast-forwards `canary` to
+# the exact verified SHA. On failure, opens or comments on one tracking issue so a red master is
+# never silent.
 #
 # After a failure that may be random, the revert agent (tools/ci/bisect_agent.py) runs the failed
 # jobs of the same run again (D-223). That attempt tests the same commit, keeps the results of the
@@ -44,6 +45,7 @@ jobs:
       should_run: ${{ steps.compare.outputs.should_run }}
       should_advance: ${{ steps.compare.outputs.should_advance }}
       target_sha: ${{ steps.compare.outputs.target_sha }}
+      last_verified: ${{ steps.compare.outputs.last_verified }}
     steps:
       - name: Compare master with canary
         id: compare
@@ -103,8 +105,11 @@ jobs:
               exit 0
             fi
           fi
-          echo "should_run=true" >> "${GITHUB_OUTPUT}"
-          echo "should_advance=true" >> "${GITHUB_OUTPUT}"
+          {
+            echo "should_run=true"
+            echo "should_advance=true"
+            echo "last_verified=${canary_sha}"
+          } >> "${GITHUB_OUTPUT}"
 
   ci:
     name: CI
@@ -119,6 +124,7 @@ jobs:
       tier: full
       save_caches: true
       job_prefix: "CI / "
+      last_verified: ${{ needs.check.outputs.last_verified }}
 
   advance:
     name: Fast-forward canary

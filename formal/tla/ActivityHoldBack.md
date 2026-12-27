@@ -222,7 +222,4 @@ tools/tla/run.sh formal/tla ActivityHoldBack.tla ActivityHoldBack.fair.cfg
 ```
 
 CI runs this model's cases with `InstallUpgrade`'s, in the `TLA+ models (InstallUpgrade and ActivityHoldBack)`
-job: always in hourly `canary`, manual full-tier runs and a pull request labelled `ci:full`, and on a pull request
-from outside the team when it changes the core, or any other code a model follows, `formal/`, `tools/tla/` or
-`.github/workflows/ci.yml`. A team pull request's fast gate does not run it
-([D-169](../../docs/decisions.md#d-169-team-pull-requests-use-a-fast-static-gate-backed-by-hourly-canary-and-the-bisect-agent)).
+job, whenever it runs the models ([the README](README.md#running)).
