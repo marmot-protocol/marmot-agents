@@ -647,9 +647,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: The prototype handles what no recording holds
-        run: python3 tools/ci/unittest_junit.py --junit "${RUNNER_TEMP}/junit/prototype.xml" -s tools/prototype -p 'test_*.py'
-
       # The Claude recorder's tests run it under Node 24, and the runner has an older one.
       - uses: ./.github/actions/node
 
@@ -667,36 +664,6 @@ jobs:
           set -o pipefail
           python3 tools/model_double/check_cassettes.py fixtures/cassettes --offline |
             while IFS= read -r line; do echo "::warning title=Old cassette::$line"; done
-
-      - name: Every native message has a rule in the prototype
-        run: >
-          python3 tools/prototype/translate.py --check
-          fixtures/recordings/codex fixtures/recordings/claude
-          fixtures/recordings/hermes fixtures/recordings/openclaw
-          fixtures/recordings/acp/opencode fixtures/recordings/acp/goose fixtures/recordings/acp/cursor fixtures/recordings/acp/antigravity
-          fixtures/recordings/pi
-
-      - name: The Codex driver's expected events are what the prototype writes
-        run: python3 tools/prototype/translate.py --expected fixtures/recordings/codex --check
-
-      - name: The Claude Code driver's expected events are what the prototype writes
-        run: python3 tools/prototype/translate.py --expected fixtures/recordings/claude --check
-
-      - name: The ACP driver's expected events are what the prototype writes
-        run: |
-          python3 tools/prototype/translate.py --expected fixtures/recordings/acp/opencode --check
-          python3 tools/prototype/translate.py --expected fixtures/recordings/acp/goose --check
-          python3 tools/prototype/translate.py --expected fixtures/recordings/acp/cursor --check
-          python3 tools/prototype/translate.py --expected fixtures/recordings/acp/antigravity --check
-
-      - name: The Pi driver's expected events are what the prototype writes
-        run: python3 tools/prototype/translate.py --expected fixtures/recordings/pi --check
-
-      - name: The OpenClaw plugin's expected events are what the prototype writes
-        run: python3 tools/prototype/translate.py --expected fixtures/recordings/openclaw --check
-
-      - name: The Hermes plugin's expected events are what the prototype writes
-        run: python3 tools/prototype/translate.py --expected fixtures/recordings/hermes --check
 
       - name: Upload JUnit test results
         if: failure()

@@ -31,6 +31,7 @@ delivery. Attachments handed to a prompt and the context window's fill are cover
 | Faults | `src/faults.rs` | A wrapper driver that breaks one property on purpose |
 | Fake tests | `tests/fake.rs` | What the checks rely on the fakes to report: refused prompts and their copies, deaths matched to their harness, a kill that ends a blocked harness |
 | Native check | `src/native.rs` | D-007's check that every native message an event carries arrived unchanged; the translators' property test and the fuzz targets use it |
+| Expected events | `src/expected.rs` | The check that each recording gives the events in `expected/` beside it, and what writes them again (D-242); the replay test of each built-in driver, `tests/replay.rs` in its crate, uses it |
 | Translators' property | `tests/translators.rs` | Every built-in driver's translator over its recordings, changed at random (layer 6 of the plan) |
 
 The checker knows nothing of any harness. A prompt's text carries its chat's mark (`<<c-1>>`) and its message id, and
@@ -352,7 +353,7 @@ Found, each fixed after its scenario failed:
 - **OpenClaw's plugin settled an interrupt with a turn end it made up** (`two_chats`). A stopped OpenClaw run
   reports no outcome, so the plugin closes the turn on OpenClaw's reply to `/stop`, but marked the end as its own,
   with no native message, and an event a driver makes up shows no effect (S1, D-059). The end now carries that
-  reply, the line it follows from, in the plugin's translator and the prototype; `stop.jsonl`'s expected events
+  reply, the line it follows from; `stop.jsonl`'s expected events
   changed by that one native message.
 
 Shown to catch a connector put wrong by hand: Hermes's plugin with its `core_gone` keeping the items the old core

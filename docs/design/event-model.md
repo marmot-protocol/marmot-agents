@@ -4,7 +4,7 @@ Status: draft 0. The principles are decided
 ([D-007](../decisions.md#d-007-one-shared-event-vocabulary),
 [D-008](../decisions.md#d-008-pass-everything-through)), and so is which chats are sent which types for the pilot
 ([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group), [D-206](../decisions.md#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)). Everything else on this page is a proposal: the item
-types, the fields and the rules. It is no longer a guess, though. A prototype applies it to 192 recorded sessions
+types, the fields and the rules. It is no longer a guess, though. The drivers apply it to 192 recorded sessions
 from every harness, and every native message either becomes an agent event or is deliberately not sent.
 See [Checked against real sessions](#checked-against-real-sessions). The open points are
 [here](../open-questions.md#the-event-model).
@@ -47,8 +47,8 @@ clients know how to render. Agent events extend that set.
 | `error` | Something failed outside any one item |
 | `session` | A session with the harness: what it is, and the settings, actions and slash commands it offers |
 
-`session` is the newest, added on 2026-11-18 ([D-030](../decisions.md#d-030-a-session-is-an-item-the-eleventh-type)). The
-prototype produces it for every harness. What that showed is in
+`session` is the newest, added on 2026-11-18 ([D-030](../decisions.md#d-030-a-session-is-an-item-the-eleventh-type)).
+Every driver produces it. What the recordings showed about it is in
 [answers and controls](answers-and-controls.md#checked-against-the-recordings).
 
 A command, a file edit and a web search are all the `tool` type, told apart by `kind`. One harness reports them
@@ -89,7 +89,7 @@ client always draws the latest one.
 ## One turn, as events
 
 This is a real recording, [`codex/approval_allowed`](../../fixtures/recordings/codex/approval_allowed.jsonl),
-translated by the prototype. Sixty-one native messages become twelve events. The four `session` events, the
+translated by the Codex driver. Sixty-one native messages become twelve events. The four `session` events, the
 session item and its edits, are left out here, and so are ids, native payloads, repeated fields and the shell
 wrapper around the command.
 
@@ -107,10 +107,10 @@ wrapper around the command.
 Events 4 and 5 are the same item, and so are 3 and 6. A chat therefore shows six things for this turn, two of
 which changed while the person watched.
 
-To see any recording this way:
+To see any recording this way, read the events that are kept beside it:
 
 ```sh
-python3 tools/prototype/translate.py fixtures/recordings/claude/question.jsonl --brief
+jq -r '[.type, .state, .title, .text] | @tsv' fixtures/recordings/claude/expected/question.jsonl
 ```
 
 ## What each type carries
@@ -179,13 +179,15 @@ look right and are wrong.
 
 ## Checked against real sessions
 
-The prototype is [`tools/prototype/translate.py`](../../tools/prototype/translate.py). It is a design tool, not
-driver code.
+This was checked with a prototype, a translator for every harness in Python, before the drivers were written and
+beside them until 2026-12-27. The drivers now give the same events without it
+([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)).
+Commit `24fdcab4` still holds it. What it gave at the end:
 
 | | |
 | --- | --- |
 | Recordings | 125: 29 Codex, 30 Claude Code, 27 Hermes, 39 OpenClaw |
-| Native messages | 15,950 |
+| Native messages | 15,942 |
 | Agent events produced | 1,458 |
 | Native messages with no rule | 0 |
 | Items left open at the end of a recording | 0 |
@@ -193,8 +195,8 @@ driver code.
 The events by type: 429 `turn`, 328 `session`, 222 `message`, 211 `tool`, 159 `notice`, 74 `approval`,
 13 `question`, 12 `task`, 6 `error`, 2 `plan`, 2 `reasoning`.
 
-The prototype also translates the 67 recordings of Pi and of the ACP agents (OpenCode, Goose, Cursor and
-Antigravity), with no native message left without a rule. They are not in these figures.
+The 67 recordings of Pi and of the ACP agents (OpenCode, Goose, Cursor and Antigravity) are not in these figures.
+None of their native messages is left without a rule either.
 
 The `session` type was added on 2026-11-18, with 33 more recordings to test it and the controls. Its 328
 events are 130 sessions and 198 edits. The paragraphs below describe the first 90 recordings. See

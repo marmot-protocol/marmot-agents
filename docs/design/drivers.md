@@ -11,7 +11,8 @@ the Codex driver splits its work ([D-060](../decisions.md#d-060-a-codex-translat
 and how it shows Codex's subagents ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them),
 in threads since [D-142](../decisions.md#d-142-how-subagent-threads-are-built)).
 So is how drivers are tested
-([D-074](../decisions.md#d-074-every-driver-is-tested-by-replay-and-by-one-end-to-end-scenario)), and what the
+([D-074](../decisions.md#d-074-every-driver-is-tested-by-replay-and-by-one-end-to-end-scenario),
+[D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)), and what the
 Pi driver builds on ([D-086](../decisions.md#d-086-the-pi-driver-reads-pis-rpc-messages-with-types-of-its-own)).
 That an agent's file goes to the chat as an attachment from an allowed folder is decided
 ([D-090](../decisions.md#d-090-an-agent-sends-a-file-as-an-encrypted-attachment-from-an-allowed-folder)); how a
@@ -363,9 +364,12 @@ difference.
 
 Hand-written test messages are a guess about what the harness sends. Recordings are what it sends.
 
-The Codex driver is tested this way: each of its recordings must give the events the prototype gives
-([`crates/marmot-agent-codex/tests/replay.rs`](../../crates/marmot-agent-codex/tests/replay.rs)). Every driver
-is tested so, and by one end-to-end scenario
+Every driver and channel plugin is tested this way: each of its recordings must give the events that are kept in
+`expected/` beside it, as in
+[`crates/marmot-agent-codex/tests/replay.rs`](../../crates/marmot-agent-codex/tests/replay.rs). The same test
+writes them again when the translation changes on purpose
+([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)).
+Each is also tested by one end-to-end scenario
 ([D-074](../decisions.md#d-074-every-driver-is-tested-by-replay-and-by-one-end-to-end-scenario)). Every
 driver also passes the [conformance suite](../../crates/marmot-agent-conformance/README.md), on a fake harness
 that can fail in each way review found drivers mishandle.
@@ -939,8 +943,8 @@ image and out of the configuration file, and the plugin replaces its whole value
 sends. The masked form `/model status` shows is let through
 ([D-088](../decisions.md#d-088-openclaws-model-status-may-show-the-masked-model-key)).
 
-It has the same two halves as the other drivers. The translator (`src/translate.ts`) is a port of the
-prototype's OpenClaw rules and is tested against the recordings. The transport (`src/connector.ts`, and
+It has the same two halves as the other drivers. The translator (`src/translate.ts`) turns OpenClaw's calls into
+agent events and is tested against the recordings. The transport (`src/connector.ts`, and
 `src/index.ts`, the one file that touches OpenClaw's plugin SDK) does what the recorder in
 [`tools/record/openclaw`](../../tools/record/README.md#openclaw) does, and writes down every call the same way, so
 the translator reads in use what it was tested on:

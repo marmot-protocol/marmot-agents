@@ -19,7 +19,7 @@ sessions, and how each message relates to the proposed [event model](../design/e
 | [`fixtures/recordings/acp/goose`](../../fixtures/recordings/README.md#acp-goose) | The 12 of 2026-11-21 with Goose 1.59.2, in a container, and `restart_mid_turn`, recorded on 2026-11-21 | Read in full, for the [Goose section](#acp-goose) only |
 | [`fixtures/recordings/acp/cursor`](../../fixtures/recordings/README.md#acp-cursor) | 11 of them with the Cursor Agent CLI 2026.11.19, recorded on 2026-11-21 | Read in full, for the [Cursor section](#acp-cursor) only |
 | [`fixtures/recordings/acp/antigravity`](../../fixtures/recordings/README.md#acp-antigravity) | 11 with Google Antigravity CLI 1.5.18, recorded on 2026-11-26, and `fold` and `fold_refused` with 1.5.30, recorded on 2026-12-12 | Read in full, for the [Antigravity section](#acp-antigravity) only |
-| [`tools/prototype/translate.py`](../../tools/prototype/translate.py) | A prototype that turns every recording into proposed agent events, except the subagent recordings: it follows one thread, and showing several is the Codex driver's transport's work ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them)) | To check that nothing is left without a home |
+| The prototype, a translator in Python that was removed on 2026-12-27 ([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone); commit `24fdcab4` still holds it) | It turned every recording into proposed agent events, except the subagent recordings: it followed one thread, and showing several is the Codex driver's transport's work ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them)) | To check that nothing is left without a home |
 
 Limits of this evidence:
 
@@ -456,8 +456,8 @@ Read on 2026-11-21 from the twelve recordings then in
 [`tools/record/record_acp.py`](../../tools/record/record_acp.py) against OpenCode 2.3.2 (`opencode acp`, ACP
 protocol version 1) and the free model `opencode/deepseek-v4.1-flash-free`, with no account. The recorder plays
 an ACP client that can neither read or write files nor run terminals, so OpenCode does both itself. What was
-checked: every message in the recordings, the prototype's `Acp` translator and the Rust translator in
-`crates/marmot-agent-acp`, and the official Rust types in `agent-client-protocol` 5.5.1
+checked: every message in the recordings, the prototype's `Acp` translator (in commit `24fdcab4`) and the Rust
+translator in `crates/marmot-agent-acp`, and the official Rust types in `agent-client-protocol` 5.5.1
 (`agent-client-protocol-schema` 1.21.2). What was not: other ACP agents, images, MCP servers, slash commands,
 setting changes, steering and subagents. Claims marked "inferred" were concluded, not seen.
 
@@ -815,9 +815,9 @@ A prompt's response comes first, with `disposition`: `started`, `queued` or `han
 | `agent_end` | The low-level run ended; `willRetry` says whether Pi will try again |
 | `agent_settled` | Pi will do nothing more by itself; `aborted` says whether the run was stopped |
 
-Pi gives no id to a turn or to a message. Messages carry a `timestamp` in milliseconds. The prototype and the
-driver take a turn to be everything from `agent_start` to `agent_settled`, which covers retries and messages
-steered in, and name it after the first message's timestamp.
+Pi gives no id to a turn or to a message. Messages carry a `timestamp` in milliseconds. The driver
+takes a turn to be everything from `agent_start` to `agent_settled`, which covers retries and messages
+steered in, and names it after the first message's timestamp.
 
 An assistant message's `content` is a list of `text`, `thinking` and `toolCall` blocks. Its `stopReason` is
 `stop`, `toolUse`, `error` (with `errorMessage`) or `aborted`. Its `usage` counts `input` and `output` tokens
@@ -958,7 +958,7 @@ A change is an edit of the session item and never a notice: nobody set it, but i
 
 ## How the messages map to the proposed items
 
-The prototype translator applies this table to every recording: 2,157 native messages become 399 agent events,
+The two drivers apply this table to every recording: 2,602 native messages become 701 agent events,
 and no native message is left without a rule. "Not sent" means the driver uses it or drops it.
 
 | Proposed item | Codex | Claude Code |

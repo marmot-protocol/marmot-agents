@@ -17,6 +17,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
+# Checks the translator against each recording's expected events.
+marmot-agent-conformance = { path = "../marmot-agent-conformance" }
 serde = { version = "1", features = ["derive"] }
 # `test-util` pauses the clock, so a wait of a minute is tested in no time.
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "test-util", "time"] }

@@ -10,89 +10,71 @@ The first three block the most other work.
 ### Q-01 What exactly is in an agent event?
 
 [`design/event-model.md`](design/event-model.md) is now a concrete draft: ten item types, the fields of each,
-and eleven rules for drivers. A prototype applies it to 123 recorded sessions with Codex, Claude Code,
-Hermes and OpenClaw, with nothing left over. It is still a proposal. To settle: whether these are the right types and fields, and the exact
+and eleven rules for drivers. The drivers and channel plugins apply it to 192 recorded sessions, with nothing left
+over. It is still a proposal. To settle: whether these are the right types and fields, and the exact
 tags. How an event is carried is decided ([D-022](decisions.md#d-022-the-agents-words-are-ordinary-chat-messages)
 to [D-026](decisions.md#d-026-an-agent-item-is-at-most-64-kb)). A to-do list
 that changes during a turn has not been seen in a recording.
 
 An eleventh type, `session`, was added on 2026-11-18
-([D-030](decisions.md#d-030-a-session-is-an-item-the-eleventh-type)). The prototype produces it. What it raised is decided
+([D-030](decisions.md#d-030-a-session-is-an-item-the-eleventh-type)). Every driver produces it. What it raised is decided
 ([D-043](decisions.md#d-043-a-setting-says-which-right-it-needs) to
 [D-046](decisions.md#d-046-a-setting-change-is-an-edit-and-a-notice-only-when-nobody-asked-for-it)).
 
-#### Where the page, the prototype and the decisions disagree
+#### Where the page and the item types differ
 
 Found on 2026-11-19, when the item types were written in Rust
-([`crates/marmot-agent-events`](../crates/marmot-agent-events)). The page is
-[`design/event-model.md`](design/event-model.md) and the prototype is
-[`tools/prototype/translate.py`](../tools/prototype/translate.py). Nothing in this section is decided. Until
-the project owner answers, the crate does what its column says.
+([`crates/marmot-agent-events`](../crates/marmot-agent-events)): the events that a prototype in Python made of the
+123 recordings of that day were read into types that refused any field they did not know. The page is
+[`design/event-model.md`](design/event-model.md). Nothing in this section is decided. Until the project owner
+answers, the crate does what this section says of it.
 
-How it was measured: every event the prototype produces for the 123 recordings was collected, and the fields
-of each item type were listed by harness. The events were then read into a first cut of the Rust types that
-refused any field it did not know, after `v`, the native message and empty values had been taken out. Of
-Codex's 274 events, 273 fitted; the other is the answer on a question. Of the other harnesses' 1,035, 585
-fitted. That was a check of field names and shapes, not of the native message. The types have changed since:
-they no longer refuse an unknown field, and a session now needs its version.
-
-**Where the prototype goes against a decision.** These are not open. The prototype is the side to change,
-when the driver for that harness is built:
-
-| Decision | The prototype | The crate |
-| --- | --- | --- |
-| The answer to a secret question is never repeated ([D-041](decisions.md#d-041-a-secret-answer-is-accepted-only-in-a-two-person-chat), [D-056](decisions.md#d-056-a-secret-question-carries-a-native-message-only-while-it-is-waiting)) | Followed for Codex since 2026-11-19, tested with hand-written messages because no recording has a secret question. Before that it repeated the answer twice: in the item's `answer`, and in the native message, which is the client's reply to Codex's request | Cannot hold either. An answer to a secret question carries the question's id and nothing else, and a secret question that is no longer waiting cannot be built or read with a native message |
-| A session item carries the session's id ([D-030](decisions.md#d-030-a-session-is-an-item-the-eleventh-type)) | Followed for Claude Code since 2026-11-21: the session item waits for the id. Before that, a session item with no id when the session was described before its first turn | Allows an event with no session, for any item type. See below |
-| A request to confirm a command is a `question` ([D-048](decisions.md#d-048-a-request-to-confirm-a-command-is-a-question)) | For Hermes, an `approval` | Not applicable: the crate does not choose an item's type |
-| A session item carries the harness's version ([D-030](decisions.md#d-030-a-session-is-an-item-the-eleventh-type)) | For Codex, Codex's `cliVersion`. For Claude Code since 2026-11-21, `claude_code_version` from its init message. For Hermes and OpenClaw, none. The page's table has none either | `harness_version`, always present |
-| What an event carries ([D-059](decisions.md#d-059-eight-points-about-what-an-agent-event-carries)) | Followed for Codex, and for Claude Code since 2026-11-21: the answer names ids, the native message is the whole message the translator was handed, and a turn the driver opens itself carries none. For Hermes and OpenClaw, the answer on a question keeps each harness's own shape, and how much of the native message is kept was not changed | Holds D-059's shapes |
-| A command always carries its name and hint ([D-045](decisions.md#d-045-a-session-items-commands-keep-their-names-and-lose-descriptions-first)) | Followed for Claude Code since 2026-11-21. A command its init message names, and nothing more, has an empty hint | `hint`, always present, empty when the command takes nothing |
+The prototype was removed on 2026-12-27
+([D-242](decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone);
+commit `24fdcab4` still holds it). Where it went against a decision, the drivers and channel plugins follow the
+decision.
 
 **A session item with no session id.** Claude Code describes a session before its first turn and gives the
-id only when that turn starts. D-030 says the item carries the id. Either the connector waits for the id, or
-the rule gets an exception. The project owner chose on 2026-11-19 to leave this until the Claude Code connector
-is designed. It is now being designed, and the prototype and its translator wait, which follows D-030 as it
-stands: what the client learns before the first turn goes out in the session item that turn's start sends.
-The types still allow an event with no session. Nothing built today produces one. Whether they should
-refuse one is the project owner's to decide.
+id only when that turn starts. D-030 says the item carries the id. The Claude Code driver waits for it, which
+follows D-030 as it stands: what the client learns before the first turn goes out in the session item that turn's
+start sends. The types still allow an event with no session. No recording gives one. The core sends some of its
+own, such as the session item when the agent joins a chat
+([D-175](decisions.md#d-175-an-agent-sends-its-session-item-when-it-joins-a-chat-and-an-agents-messages-are-not-prompts)).
+Whether one from a driver should be refused is the project owner's to decide.
 
 **What an event carries, for every harness.** Most of what was here is settled: the version number, how much
 of the native message is kept, events the driver makes up, `seq`, the answer on a question and a plan as steps
 ([D-059](decisions.md#d-059-eight-points-about-what-an-agent-event-carries)), and the prompts a turn responds to
 ([D-058](decisions.md#d-058-the-driver-trait-and-the-capability-flags)). Each row left needs an answer:
 
-| Point | The page | The prototype | The crate, for now |
-| --- | --- | --- | --- |
-| What a task's `usage` holds | "`usage` once known" | Left off since 2026-11-21, as the crate does. Before, Claude Code's three numbers: time, tools used, tokens, not the shape a turn's usage has. They stay in the native message | Leaves `usage` off a task |
-| A field the types do not know | Does not say | Not applicable | Passed over when an event is read, so that an older core can still show a newer driver's item |
+| Point | The page | The crate, for now |
+| --- | --- | --- |
+| What a task's `usage` holds | "A `usage` once known", not built | Leaves `usage` off a task. Claude Code gives three numbers: time, tools used, tokens. That is not the shape a turn's usage has. They stay in the native message |
+| A field the types do not know | Does not say | Passed over when an event is read, so that an older core can still show a newer driver's item |
 
-**Fields only the prototype has, that Codex produces.** The crate has them, because the recordings show a
-use for each:
+**Fields the crate has and the page does not name.** The recordings show a use for each:
 
 | Item | Field |
 | --- | --- |
-| `tool` | `changes[].change`: whether a file was added, changed or deleted. `error`. `path`, for a file that was read |
+| `tool` | `changes[].change`: whether a file was added, changed or deleted |
 | `question` | `subject`. A `header` on each question. A `description` on each option |
-| `notice` | `duration_ms` on a wait. `reason` on a change of model |
-| `error` | `will_retry`. The page says "what was being attempted, and the harness's error code"; the prototype names them `request` and `code` |
 | `turn` | What `usage` holds: `input_tokens` and `output_tokens` |
 
 **Two shapes Codex can send that no recording holds**, a failed MCP call's error object and a phase such as
 `partial_answer`, are settled by D-059 and tested with hand-written messages in
 [`crates/marmot-agent-codex/tests/cases.rs`](../crates/marmot-agent-codex/tests/cases.rs).
 
-**Fields only the prototype had, from Hermes and OpenClaw**, such as `model` on a turn, `native` on an
+**Fields the crate never had, from Hermes and OpenClaw**, such as `model` on a turn, `native` on an
 approval's choices or a `command` on a notice, are gone. OpenClaw was the last to send any, and stopped
 ([D-115](decisions.md#d-115-the-sockets-schema-is-made-from-the-cores-own-types-and-checks-this-repositorys-connectors)):
 on 2026-11-23 every event in every `expected/` folder under [`fixtures/recordings`](../fixtures/recordings) is
 what the socket's schema admits, and the connectors' tests allow no field it does not. The values are still in
 the native message. A field one of them is to carry again comes back as a change to the item types.
 
-A task's `kind` is the harness's own word in the prototype, `local_bash` or `subagent` for Claude Code. The
+A task's `kind` is the harness's own word, `local_bash` or `subagent` for Claude Code. The
 crate takes it as text, since the page names `kind` and does not list its values.
 
-**On the page, and never produced by the prototype:** the notice kind `retry`, the tool kind `fetch`, and a
-plan as steps. The crate has all three.
+**On the page and in the crate, and in no recording:** the tool kind `fetch`.
 
 ### Q-02 What happens to large output?
 

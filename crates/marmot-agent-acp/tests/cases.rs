@@ -1,8 +1,7 @@
 //! What no recording holds. ACP lets an agent stream a message with no `messageId`; its chunks
 //! still make one item, and a message after its thinking is an item of its own. A turn ends only
-//! with the reply to the prompt that started it, even one the types cannot read. The prototype has
-//! the same cases (`tools/prototype/test_translate.py`). The shapes are those of
-//! `fixtures/recordings/acp/opencode/simple.jsonl`, with the ids left out.
+//! with the reply to the prompt that started it, even one the types cannot read. The shapes are
+//! those of `fixtures/recordings/acp/opencode/simple.jsonl`, with the ids left out.
 
 use marmot_agent_acp::{Direction, Translator};
 use marmot_agent_events::{AgentEvent, Body, State};

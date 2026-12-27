@@ -65,7 +65,7 @@ the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over w
 | See what MDK supports for several identities in one program | `docs/reference/mdk-multiple-identities.md` |
 | See what OpenClaw hands a channel plugin | `docs/reference/openclaw-messages.md` |
 | Record a new session or scenario | `tools/record/README.md` |
-| Try the event model against the recordings | `tools/prototype/README.md` |
+| See or change the events that a recording gives | `expected/` beside the recording, then "Verification" below for how to write it again |
 | Change a diagram | `docs/images/generate.py` |
 | Work on the item types in Rust | `crates/marmot-agent-events`, after `docs/design/event-model.md` |
 | Work on the driver trait or the capability flags | `crates/marmot-agent-driver`, after `docs/design/drivers.md` |
@@ -486,7 +486,7 @@ python3 docs/images/generate.py   # commit the regenerated files
 git diff --stat                   # the SVG files must not change unless generate.py did
 ```
 
-For a change to the recordings, the recording tools, the model double, the prototype or the event model:
+For a change to the recordings, the recording tools, the model double or the event model:
 
 ```sh
 python3 tools/record/inventory.py fixtures/recordings/codex --kinds    # every file must parse; CI does not run this
@@ -496,39 +496,34 @@ python3 tools/record/inventory.py fixtures/recordings/acp/goose --kinds      # n
 python3 tools/record/inventory.py fixtures/recordings/acp/cursor --kinds     # nor this
 python3 tools/record/inventory.py fixtures/recordings/acp/antigravity --kinds  # nor this
 python3 tools/record/inventory.py fixtures/recordings/pi --kinds             # nor this
-python3 -m unittest discover -s tools/prototype -p 'test_*.py'         # cases no recording holds
 python3 -m unittest discover -s tools/record -p 'test_*.py'            # the scrubber and the recorders (Node 24)
 shellcheck -x tools/record/*/record.sh tools/record/publish-recording.sh   # CI does not run this
 python3 -m unittest discover -s tools/model_double -p 'test_*.py'      # the model double's wire formats
-python3 tools/prototype/translate.py --check fixtures/recordings/codex fixtures/recordings/claude \
-    fixtures/recordings/hermes fixtures/recordings/openclaw fixtures/recordings/acp/opencode \
-    fixtures/recordings/acp/goose fixtures/recordings/acp/cursor fixtures/recordings/acp/antigravity \
-    fixtures/recordings/pi
-python3 tools/prototype/translate.py --expected fixtures/recordings/codex --check   # the Codex driver's expected events
-python3 tools/prototype/translate.py --expected fixtures/recordings/claude --check  # the Claude Code driver's
-python3 tools/prototype/translate.py --expected fixtures/recordings/acp/opencode --check  # the ACP driver's
-python3 tools/prototype/translate.py --expected fixtures/recordings/acp/goose --check     # and again
-python3 tools/prototype/translate.py --expected fixtures/recordings/acp/cursor --check    # and again
-python3 tools/prototype/translate.py --expected fixtures/recordings/acp/antigravity --check  # and again
-python3 tools/prototype/translate.py --expected fixtures/recordings/pi --check      # the Pi driver's
-python3 tools/prototype/translate.py --expected fixtures/recordings/openclaw --check  # the OpenClaw plugin's
-python3 tools/prototype/translate.py --expected fixtures/recordings/hermes --check  # the Hermes plugin's
 ```
 
-The `--check` over the nine folders must end with "native messages with no translation: none". If you change
-the event model, change `tools/prototype/translate.py` to match and run it again.
+Each recording has a file of the same name in `expected/` beside it, with the events that its driver or plugin must
+make of it ([D-242](docs/decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)).
+For a change to a recording, a translator or the event model:
 
-The Codex driver is tested against `fixtures/recordings/codex/expected`, the Claude Code driver against
-`fixtures/recordings/claude/expected`, the ACP driver against `expected/` in each folder under
-`fixtures/recordings/acp`, the Pi driver against `fixtures/recordings/pi/expected`, the OpenClaw plugin
-against `fixtures/recordings/openclaw/expected`, and the Hermes plugin against
-`fixtures/recordings/hermes/expected`. The prototype writes them all, and
-`crates/marmot-agent-events/tests/expected.rs` checks that the core reads every event in them. When the
-prototype's output for one harness
-changes on purpose, write them again with `python3 tools/prototype/translate.py --expected` and that folder,
-such as `fixtures/recordings/codex`, and commit them. Never write them
-again only to make the driver's test pass: when the two disagree, the recording and the event model decide
-which is wrong.
+```sh
+cargo test -p marmot-agent-codex --test replay        # fixtures/recordings/codex
+cargo test -p marmot-agent-acp --test replay          # each folder under fixtures/recordings/acp
+cargo test -p marmot-agent-pi --test replay           # fixtures/recordings/pi
+node --test packages/claude-code/test/replay.test.ts  # fixtures/recordings/claude
+node --test packages/openclaw/test/replay.test.ts     # fixtures/recordings/openclaw
+PYTHONPATH=python python3 -m unittest discover -s python/tests -p test_replay.py   # fixtures/recordings/hermes
+cargo test -p marmot-agent-events --test expected     # the core reads every expected event, and no recording
+                                                      # ends with an item left open
+```
+
+A replay test also fails when the translator has no rule for a message, when a recording is empty or has no file in
+`expected/`, and when a file there has no recording. CI on a team pull request compiles no Rust, so run those of Codex,
+ACP and Pi yourself.
+
+When a translation changes on purpose, put `MARMOT_AGENT_WRITE_EXPECTED=1` before the harness's command: it writes the
+files whose events changed. Commit them, and **say in the pull request why each kind of change in them is right**, going
+by the recording and the event model. Nobody reads the event model a second time for you, so a mistake in the
+translation is now a mistake in the expected events too. Never write them again only to make the test pass.
 
 Before relying on a claim in `docs/reference/harness-messages.md`, find it in a recording. Each recording is
 one harness version on one day.

@@ -1,12 +1,11 @@
-//! Every ACP recording, replayed through the translator, must give the events the prototype gives
-//! for it (`expected/` beside the recordings, written by `tools/prototype/translate.py --expected`).
-//! The two were written apart, from the same design; where they disagree, the recording and the
-//! event model decide which is wrong.
+//! Every ACP recording, replayed through the translator, gives its expected events (`expected/`
+//! beside the recordings of each agent). `MARMOT_AGENT_WRITE_EXPECTED=1` writes them again, for a
+//! change to the translation that is meant: the recording and the event model
+//! (`docs/design/event-model.md`) say whether an event is right, not this test.
 
 use marmot_agent_acp::{Direction, Translator};
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde::Deserialize;
-use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -38,16 +37,6 @@ fn folder(agent: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/recordings/acp")
         .join(agent)
-}
-
-fn files(folder: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(folder)
-        .expect("the recordings folder")
-        .map(|entry| entry.expect("a file").path())
-        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
-        .collect();
-    paths.sort();
-    paths
 }
 
 /// The events the translator gives for one recording.
@@ -111,58 +100,10 @@ fn replay(path: &Path) -> Vec<AgentEvent> {
     events
 }
 
-fn expected(path: &Path) -> Vec<Value> {
-    let file = path
-        .parent()
-        .expect("a folder")
-        .join("expected")
-        .join(path.file_name().expect("a name"));
-    std::fs::read_to_string(&file)
-        .unwrap_or_else(|_| panic!("{} is missing", file.display()))
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("an expected event"))
-        .collect()
-}
-
 #[test]
-fn every_recording_gives_the_prototypes_events() {
-    let mut differ = Vec::new();
+fn every_recording_gives_its_expected_events() {
     for (agent, count) in AGENTS {
-        let paths = files(&folder(agent));
-        assert_eq!(paths.len(), *count, "the {agent} recordings");
-        for path in &paths {
-            let made: Vec<Value> = replay(path)
-                .iter()
-                .map(|e| serde_json::to_value(e).expect("an event as JSON"))
-                .collect();
-            let want = expected(path);
-            let name = path.file_stem().expect("a name").to_string_lossy();
-            if let Some(at) = (0..made.len().max(want.len())).find(|&n| made.get(n) != want.get(n))
-            {
-                differ.push(format!(
-                    "{agent}/{name}, event {at} of {} (expected {}):\n  driver:    {}\n  prototype: {}",
-                    made.len(),
-                    want.len(),
-                    made.get(at).map_or("none".into(), Value::to_string),
-                    want.get(at).map_or("none".into(), Value::to_string),
-                ));
-            }
-        }
-    }
-    assert!(differ.is_empty(), "{}", differ.join("\n"));
-}
-
-#[test]
-fn the_expected_events_are_what_the_types_write() {
-    for (agent, _) in AGENTS {
-        for path in files(&folder(agent)) {
-            for (at, want) in expected(&path).into_iter().enumerate() {
-                let event: AgentEvent = serde_json::from_value(want.clone())
-                    .unwrap_or_else(|e| panic!("{}, event {at}: {e}", path.display()));
-                let back = serde_json::to_value(&event).expect("an event as JSON");
-                assert_eq!(back, want, "{}, event {at}", path.display());
-            }
-        }
+        marmot_agent_conformance::expected::check(&folder(agent), *count, replay);
     }
 }
 

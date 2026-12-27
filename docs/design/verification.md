@@ -450,8 +450,6 @@ proptest for Rust. For the connectors, in TypeScript and Python, a small generat
 - Every translator over recordings changed at random: stream chunks split, notifications repeated or reordered,
   replies dropped, restarts inserted. After each: every open item closes when the harness stops, nothing follows
   a final state, and the native message is unchanged.
-- **Differential:** each translator against the prototype on the same changed recordings, so Rust, TypeScript and
-  Python agree with one reference.
 - The carrier: an item read back equals the item sent, fits whenever it can, and is one MDK reads.
 - File confinement against the real file system on generated trees.
 
@@ -498,10 +496,11 @@ and 375 of OpenClaw's 7,800 made an event that the core cannot read, such as a t
 OpenClaw's, an event held another native message than had come, nearly always an empty object. All are fixed.
 
 Not built: **the conversation against a reference model** (the simulator does this for the whole core, and the
-outbox property above for the conversation's sends); **differential translators** against the prototype on
-changed recordings (the replay tests compare the recordings as they are); **file confinement on generated
+outbox property above for the conversation's sends); **file confinement on generated
 trees**; and **the read mark only moving forward**, which lives in the run loop that only the simulator drives (S10,
-with the `mark_from_live` bug switch).
+with the `mark_from_live` bug switch). Comparing each translator with the Python prototype on changed recordings was
+planned too, and went with the prototype
+([D-242](../decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)).
 
 ### 7. Fuzzing
 

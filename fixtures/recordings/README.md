@@ -122,8 +122,8 @@ in the recording machine's Codex history.
 | `subagent_interrupt` | The parent's turn is interrupted while the subagent runs a command |
 | `subagent_continue` | A later turn sends more work to the same subagent |
 
-They are in a folder of their own, with no `expected/` events, because the prototype follows one thread and
-does not translate them. The Codex driver shows them flat in the chat that started them
+They are in a folder of their own, with no `expected/` events, because a translator follows one thread and the
+replay test runs one translator for each recording. The Codex driver shows them flat in the chat that started them
 ([D-117](../../docs/decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them)),
 and the driver conformance suite plays four of them back through it (`replays_subagent_recordings` in
 `crates/marmot-agent-conformance/tests/codex.rs`). Threads for subagents are decided
@@ -445,7 +445,7 @@ sent during a turn (`fold`, `fold_refused`, recorded on 1.5.30 on 2026-12-12). W
 - **Scenarios with no approval run `agy acp --dangerously-skip-permissions`**: otherwise `agy acp` asks before
   shell commands.
 - **`question`**: Antigravity's `ask_question` tool sends `elicitation/create` with a string JSON-RPC id and
-  a `<name>_other` free-text twin; the translators suppress the tool item and merge `<name>_other` into the
+  a `<name>_other` free-text twin; the translator suppresses the tool item and merges `<name>_other` into the
   question.
 - **`approval_denied`**: denying the command fails the tool call and the turn finishes with `stopReason: "end_turn"`.
 - **`resume` and `load`**: both recover the session after a restart (`session/resume` without replay; `session/load`
@@ -526,11 +526,13 @@ Pi's records are its RPC records as they are: a command has a `type` and an `id`
 whose message has `_recorder` is a note the recorder wrote: Pi's version, or that it started Pi again.
 
 `codex/expected/` holds, for each Codex recording, the agent events the Codex driver must produce from it, one
-per line, as the Rust item types write them. `claude/expected/` holds the same for the Claude Code driver,
-`expected/` under each `acp` folder for the ACP driver, `pi/expected/` for the Pi driver, and
-`openclaw/expected/` for the OpenClaw plugin. The prototype writes
-them (`python3 tools/prototype/translate.py --expected fixtures/recordings/codex`, and the same with the other
-folders), and CI checks that they are current and that the core reads every event in them.
+per line, as JSON that the Rust item types read. `claude/expected/` holds the same for the Claude Code driver,
+`expected/` under each `acp` folder for the ACP driver, `pi/expected/` for the Pi driver,
+`openclaw/expected/` for the OpenClaw plugin, and `hermes/expected/` for the Hermes plugin. The replay test of each
+checks them, and writes them again when its translation changes on purpose
+([D-242](../../docs/decisions.md#d-242-each-drivers-replay-test-writes-its-expected-events-and-the-python-prototype-is-gone)).
+The commands are in [`AGENTS.md`](../../AGENTS.md#verification). The order of an event's fields means nothing: a line
+that a Rust driver's test writes has them in another order than the older lines.
 
 ACP messages are JSON-RPC 2.0, like Codex's, but carry `"jsonrpc": "2.0"`. The recorder's own markers are `out`
 lines whose message is `{"_recorder": "..."}`, as in the Codex recordings.
