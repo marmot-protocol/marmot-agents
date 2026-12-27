@@ -451,8 +451,9 @@ fn two_execpolicy_amendments_read_differently_and_a_repeat_is_dropped() {
     );
 }
 
+// Codex reads a message's words, which in a group name who wrote them (D-062), and its image.
 #[test]
-fn a_message_names_its_sender_in_a_group_and_quotes_what_it_replies_to() {
+fn a_message_goes_as_its_words_and_its_image() {
     let mut translator = Translator::new();
     translator.feed(
         Direction::Out,
@@ -462,40 +463,17 @@ fn a_message_names_its_sender_in_a_group_and_quotes_what_it_replies_to() {
         Direction::In,
         r#"{"id": 1, "result": {"thread": {"id": "th1"}}}"#,
     );
-    let text = |prompt: &Prompt| {
-        let built = json(&translator.prompt(2, prompt).expect("a prompt"));
-        built["params"]["input"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    assert_eq!(text(&prompt("run the tests", false)), "run the tests");
-    assert_eq!(text(&prompt("run the tests", true)), "Alice: run the tests");
-    let mut reply = prompt("yes, that one", true);
-    reply.reply_to = Some(marmot_agent_driver::Quoted {
-        message: "m-0".into(),
-        text: "Which file?\nThe first or the second?".into(),
-        author: Person {
-            id: "u-2".into(),
-            name: "Bob".into(),
-        },
-    });
-    assert_eq!(
-        text(&reply),
-        "> Bob: Which file?\n> The first or the second?\n\nAlice: yes, that one"
-    );
-    // A slash command goes exactly as typed (D-031).
-    assert_eq!(text(&prompt("/compact", true)), "/compact");
-
-    let mut image = prompt("what is this?", false);
+    let mut image = prompt("what is this?", true);
     image.attachments.push(Attachment {
         path: "/tmp/a.png".into(),
         name: "a.png".into(),
         media_type: "image/png".into(),
     });
     let built = json(&translator.prompt(2, &image).unwrap());
+    let input = &built["params"]["input"];
+    assert_eq!(input[0]["text"], "Alice: what is this?");
     assert_eq!(
-        built["params"]["input"][1],
+        input[1],
         json!({"type": "localImage", "path": "/tmp/a.png"})
     );
 }

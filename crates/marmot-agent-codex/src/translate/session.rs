@@ -1,7 +1,8 @@
-use super::{Known, Sent, Translator, native, show};
+use super::{Known, Sent, Translator};
 use crate::messages::{self, Envelope, ErrorReply, ListReply, Policy, Sandbox};
+use marmot_agent_driver::show;
 use marmot_agent_events::body::{Action, Error, Session, Setting};
-use marmot_agent_events::{AgentEvent, Body, State};
+use marmot_agent_events::{AgentEvent, Body, Native, State};
 use serde_json::value::RawValue;
 
 impl Translator {
@@ -32,7 +33,7 @@ impl Translator {
             });
             let text = e.message.unwrap_or_default();
             let kind = format!("error response to {}", show(method.as_deref()));
-            let native = native(&kind, error.get());
+            let native = Native::new(&kind, error.get());
             let title = "The harness refused a request";
             let state = State::Failed;
             // It belongs where the request was sent, whatever has finished or changed since.
@@ -106,7 +107,7 @@ impl Translator {
         {
             let text = "Not answered: a new session started";
             self.close_message_questions(State::Cancelled, text, out);
-            self.end_session(&old, out);
+            self.items.end_session(out, &old);
             self.known = Known::default();
             self.answered.clear();
             // A turn the old thread was asked to start is not this thread's.
@@ -169,23 +170,22 @@ impl Translator {
         }
         let k = &self.known;
         let settings = vec![
-            setting(
-                "model",
-                "Model",
-                k.model.clone(),
-                self.models.clone(),
-                false,
-            ),
-            setting("effort", "Reasoning effort", k.effort.clone(), None, false),
-            setting("mode", "Mode", k.mode.clone(), self.modes.clone(), false),
-            setting(
-                "approval_policy",
-                "Approval policy",
-                k.approval_policy.clone(),
-                None,
-                true,
-            ),
-            setting("sandbox", "Sandbox", k.sandbox.clone(), None, true),
+            Setting::new("model", "Model", k.model.clone(), self.models.clone()),
+            Setting::new("effort", "Reasoning effort", k.effort.clone(), None),
+            Setting::new("mode", "Mode", k.mode.clone(), self.modes.clone()),
+            Setting {
+                approve: true,
+                ..Setting::new(
+                    "approval_policy",
+                    "Approval policy",
+                    k.approval_policy.clone(),
+                    None,
+                )
+            },
+            Setting {
+                approve: true,
+                ..Setting::new("sandbox", "Sandbox", k.sandbox.clone(), None)
+            },
         ];
         let session = Session {
             harness_version: k.version.clone().unwrap_or_default(),
@@ -216,40 +216,9 @@ impl Translator {
             .collect::<Vec<_>>()
             .join(", ");
         let turn = self.turn.take(); // a session belongs to no turn
-        let native = native(native_kind, native_text_);
+        let native = Native::new(native_kind, native_text_);
         let body = Body::Session(session);
         self.emit(out, &item, body, State::Running, "Session", &text, native);
         self.turn = turn;
-    }
-
-    /// Nothing Codex sends says a session is over. The driver ends the item itself, when the
-    /// chat's session is replaced.
-    fn end_session(&mut self, sid: &str, out: &mut Vec<AgentEvent>) {
-        let item = format!("session:{sid}");
-        let Some(prev) = self.open_event(&item) else {
-            return;
-        };
-        let turn = self.turn.take();
-        let (body, text) = (prev.body().clone(), prev.header().text.clone());
-        self.emit(out, &item, body, State::Done, "Session ended", &text, None);
-        self.turn = turn;
-    }
-}
-
-fn setting(
-    id: &str,
-    label: &str,
-    value: Option<String>,
-    options: Option<Vec<String>>,
-    approve: bool,
-) -> Setting {
-    Setting {
-        id: id.to_string(),
-        label: label.to_string(),
-        value,
-        options,
-        option_labels: std::collections::BTreeMap::new(),
-        approve,
-        owner_only: false,
     }
 }

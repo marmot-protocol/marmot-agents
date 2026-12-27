@@ -21,14 +21,19 @@
 //! (D-090) is built on it, and is a proposal until the project owner accepts it. Nothing here
 //! says how these values are written on the socket; that is for the socket to define.
 //!
+//! Beside the trait stands what every driver built into the core does alike: a prompt's words
+//! ([`Prompt::words`]), and an event's number and the items still open ([`Items`]).
+//!
 //! This crate needs no async runtime. A driver chooses its own.
 
 mod capabilities;
+mod items;
 mod line;
 mod log;
 mod request;
 
 pub use capabilities::{ApprovalCommand, Capabilities, FilesIn, MidTurn, Position, Sessions};
+pub use items::{Items, show, tool_title};
 pub use line::mended;
 pub use log::{EXIT_WAIT, Exit, Note, STOP_HEARD, Unknown, Unstarted};
 use marmot_agent_events::AgentEvent;

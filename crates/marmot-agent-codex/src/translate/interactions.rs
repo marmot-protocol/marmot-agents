@@ -1,11 +1,11 @@
-use super::{Direction, Translator, native, notice, owner};
+use super::{Direction, Translator};
 use crate::messages::{
     ApprovalReply, ApprovalRequest, Elicitation, Envelope, Id, QuestionReply, UserInput,
 };
 use marmot_agent_driver::{Answer as DriverAnswer, Given, Reason, Refusal};
 use marmot_agent_events::body::{
-    AnswerVia, Answered, Approval, ApprovalAnswer, Asked, Choice, Effect, NoticeKind, Offered,
-    Question, ToolKind,
+    AnswerVia, Answered, Approval, ApprovalAnswer, Asked, Choice, Effect, Notice, NoticeKind,
+    Offered, Question, ToolKind,
 };
 use marmot_agent_events::{AgentEvent, Body, Native, State};
 use serde_json::value::RawValue;
@@ -115,7 +115,7 @@ impl Translator {
         });
         let text = p.command.or(p.reason).unwrap_or_default();
         let title = format!("Allow this {what}?");
-        let native = native(&format!("{method} (request)"), params);
+        let native = Native::new(&format!("{method} (request)"), params);
         self.emit(out, &item, body, State::Waiting, &title, &text, native);
     }
 
@@ -160,7 +160,7 @@ impl Translator {
             answer: None,
         });
         let text = p.reason.unwrap_or_default();
-        let native = native(&format!("{method} (request)"), params);
+        let native = Native::new(&format!("{method} (request)"), params);
         let title = "Allow this permission?";
         self.emit(out, &item, body, State::Waiting, title, &text, native);
     }
@@ -177,7 +177,7 @@ impl Translator {
         let Some(p) = self.read::<Elicitation>(method, params) else {
             return;
         };
-        let native = native(&format!("{method} (request)"), params);
+        let native = Native::new(&format!("{method} (request)"), params);
         let text = p.message.unwrap_or_default();
         let meta = p.meta.unwrap_or_default();
         let approval = meta.codex_approval_kind;
@@ -237,15 +237,14 @@ impl Translator {
                 (Some(server), Some(tool)) => Some(format!("{server}.{tool}")),
                 _ => None,
             };
-            let tools: Vec<&String> = (self.open.iter())
-                .filter(|(_, ev)| match ev.body() {
+            let tools: Vec<&AgentEvent> = (self.items.unfinished())
+                .filter(|ev| match ev.body() {
                     Body::Tool(t) => t.kind == ToolKind::Mcp && name.iter().all(|n| *n == t.name),
                     _ => false,
                 })
-                .map(|(item, _)| item)
                 .collect();
             let subject = match tools[..] {
-                [item] => Some(item.as_str().into()),
+                [tool] => Some(tool.header().item.clone()),
                 _ => None,
             };
             let body = Body::Approval(Approval {
@@ -270,7 +269,7 @@ impl Translator {
             self.outbox.push(reply.to_string());
         }
         let item = self.request_item("form", p.turn_id.as_deref(), id.as_ref());
-        let body = Body::Notice(notice(NoticeKind::Warning));
+        let body = Body::Notice(Notice::new(NoticeKind::Warning));
         let title = "A form the chat cannot show was declined";
         self.emit(out, &item, body, State::Done, title, &text, native);
     }
@@ -311,7 +310,7 @@ impl Translator {
             .collect();
         let text = asked.first().map(|q| q.text.clone()).unwrap_or_default();
         let item = self.request_item("question", p.turn_id.as_deref(), id.as_ref());
-        let native = native(&format!("{method} (request)"), params);
+        let native = Native::new(&format!("{method} (request)"), params);
         let subject = p.item_id.map(Into::into);
         self.ask(out, id, &item, subject, asked, &text, native);
     }
@@ -366,7 +365,7 @@ impl Translator {
                 reply: replied_by,
                 ..
             } => {
-                let Some(prev) = self.open_event(&item) else {
+                let Some(prev) = self.items.open_event(&item) else {
                     return;
                 };
                 let Some(reply) = self.read::<ApprovalReply>("reply", result) else {
@@ -424,11 +423,11 @@ impl Translator {
                 });
                 let title = prev.header().title.clone();
                 let text = format!("Answered: {label}");
-                let native = native("response to the approval request", result);
+                let native = Native::new("response to the approval request", result);
                 self.emit(out, &item, body, state, &title, &text, native);
             }
             Pending::Question { item, .. } => {
-                let Some(prev) = self.open_event(&item) else {
+                let Some(prev) = self.items.open_event(&item) else {
                     return;
                 };
                 let Body::Question(question) = prev.body().clone() else {
@@ -447,7 +446,7 @@ impl Translator {
                 let native = if secret {
                     None
                 } else {
-                    native("response to the question request", result)
+                    Native::new("response to the question request", result)
                 };
                 let title = prev.header().title.clone();
                 let body = Body::Question(question);
@@ -483,21 +482,8 @@ impl Translator {
                 out.push(event);
                 continue;
             }
-            let header = event.header();
-            let item = header.item.as_str().to_string();
-            let (title, text) = (header.title.clone(), header.text.clone());
-            let native = event.native().cloned();
-            let body = event.body().clone();
-            self.emit_owned(
-                &mut out,
-                owner(&event),
-                &item,
-                body,
-                State::Cancelled,
-                &title,
-                &text,
-                native,
-            );
+            let (text, native) = (&event.header().text, event.native().cloned());
+            self.end(&mut out, &event, State::Cancelled, text, native);
         }
         out
     }
@@ -512,7 +498,7 @@ impl Translator {
         let Some((id, pending)) = self.asked.iter().find(|(_, p)| match p {
             Pending::Approval { item: i, .. } | Pending::Question { item: i, .. } => i == item,
         }) else {
-            return refuse(if self.open_event(item).is_some() {
+            return refuse(if self.items.open_event(item).is_some() {
                 Reason::NotWaiting
             } else {
                 Reason::UnknownItem
@@ -520,6 +506,7 @@ impl Translator {
         };
         // An approval or question the driver closed, such as at a turn's end, takes no answer.
         if !self
+            .items
             .open_event(item)
             .is_some_and(|e| e.header().state == State::Waiting)
         {
@@ -555,7 +542,7 @@ impl Translator {
             },
             (Pending::Question { item }, Given::Questions(replies)) => {
                 let Some(Body::Question(question)) =
-                    self.open_event(item).map(|e| e.body().clone())
+                    self.items.open_event(item).map(|e| e.body().clone())
                 else {
                     return refuse(Reason::NotWaiting);
                 };

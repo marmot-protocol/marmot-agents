@@ -69,7 +69,7 @@ the last `wn-agent-v0.24.0-rc.1`. Existing installs keep running and move over w
 | See what to run before you push, what a check needs, or what CI runs | "Verification" below, then `docs/checks.md` |
 | Change a diagram | `docs/images/generate.py` |
 | Work on the item types in Rust | `crates/marmot-agent-events`, after `docs/design/event-model.md` |
-| Work on the driver trait or the capability flags | `crates/marmot-agent-driver`, after `docs/design/drivers.md` |
+| Work on the driver trait, the capability flags, or what the built-in drivers share | `crates/marmot-agent-driver`, after `docs/design/drivers.md` |
 | Work on the Codex driver | `crates/marmot-agent-codex`, after `fixtures/recordings/codex` and its `expected/` events |
 | Work on the Pi driver | `crates/marmot-agent-pi`, after `fixtures/recordings/pi`, its `expected/` events and the Pi section of `docs/design/drivers.md` |
 | Work on the Claude Code driver's translation | `packages/claude-code/src/translate.ts`, after `fixtures/recordings/claude` and its `expected/` events |

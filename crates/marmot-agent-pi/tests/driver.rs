@@ -137,14 +137,17 @@ async fn a_prompt_opens_a_session_and_a_turn_that_names_it() {
     assert_eq!(caps.sessions, Sessions::Core);
     assert_eq!(caps.files_in, FilesIn::None);
 
-    pi.prompt(prompt("c-1", "m-1", "hello")).await.unwrap();
+    let mut hello = prompt("c-1", "m-1", "hello");
+    hello.chat.group = true;
+    pi.prompt(hello).await.unwrap();
     let session = next(&mut pi).await;
     assert!(matches!(session.event.body(), Body::Session(_)));
     assert_eq!(session.chat, Some(ChatId::from("c-1")));
     let started = until(&mut pi, |e| is_turn(e, State::Running)).await;
     assert_eq!(started.prompts, vec!["m-1".into()]);
     let said = next(&mut pi).await;
-    assert_eq!(said.event.header().text, "ok: hello");
+    // The words of a message in a group name who wrote them (D-062).
+    assert_eq!(said.event.header().text, "ok: Alice: hello");
     let ended = until(&mut pi, |e| is_turn(e, State::Done)).await;
     assert_eq!(ended.prompts, vec!["m-1".into()]);
     assert_eq!(session_of(&ended), session_of(&session));

@@ -26,7 +26,9 @@ use crate::messages::{
     ThreadNameUpdated, ThreadSettingsUpdated, ThreadStarted, TokenUsageUpdated, Tokens, TurnNote,
 };
 use crate::send::{self, Setup};
-use marmot_agent_driver::{Action as DriverAction, MessageId, Prompt, Reason, Refusal};
+use marmot_agent_driver::{
+    Action as DriverAction, Items, MessageId, Prompt, Reason, Refusal, show,
+};
 use marmot_agent_events::body::{
     AnswerVia, Context, Error, Notice, NoticeKind, Session, StartedBy, Task, Turn, Usage,
 };
@@ -165,14 +167,9 @@ pub struct Translator {
     subagent: Option<Subagent>,
     /// For each of a subagent's turns, the turn the person started (`rootTurnId`).
     roots: HashMap<String, String>,
-    /// Every event made so far. Some made-up item ids use it.
-    made: u64,
-    /// Events made in each session, for each event's `seq`.
-    seq: HashMap<Option<String>, u64>,
+    items: Items,
     session: Option<String>,
     turn: Option<String>,
-    /// Items not yet finished, in the order they started, with their last event.
-    open: Vec<(String, AgentEvent)>,
     /// Each session item's body as it was last sent.
     sessions: HashMap<String, Session>,
     /// The client's requests that have not been answered, by id.
@@ -244,7 +241,7 @@ impl Translator {
     pub fn given_work(&mut self, subject: &str, description: Option<&str>) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         let item = self.turn_item(self.turn.as_deref());
-        let running = self.open_event(&item);
+        let running = self.items.open_event(&item);
         let Some(sub) = self.subagent.as_mut() else {
             return out;
         };
@@ -283,8 +280,8 @@ impl Translator {
     /// item by its id (D-117). The chat's own stay as they were.
     fn made_up(&self, kind: &str) -> String {
         match (&self.subagent, &self.session) {
-            (Some(_), Some(thread)) => format!("{kind}:{thread}:{}", self.made),
-            _ => format!("{kind}:{}", self.made),
+            (Some(_), Some(thread)) => format!("{kind}:{thread}:{}", self.items.made()),
+            _ => format!("{kind}:{}", self.items.made()),
         }
     }
 
@@ -372,7 +369,7 @@ impl Translator {
         let mut out = Vec::new();
         self.close_open_items(&mut out, false, None);
         let turn_item = self.turn_item(self.turn.as_deref());
-        if let Some(prev) = self.open_event(&turn_item) {
+        if let Some(prev) = self.items.open_event(&turn_item) {
             let body = prev.body().clone();
             let title = if self.subagent.is_some() {
                 "Subagent stopped"
@@ -565,15 +562,12 @@ impl Translator {
                     };
                     let (Pending::Approval { item, .. } | Pending::Question { item }) = asked;
                     let item = item.clone();
-                    let Some(prev) = self.open_event(&item) else {
+                    let Some(prev) = self.items.open_event(&item) else {
                         return;
                     };
-                    let header = prev.header();
-                    let (title, text) = (header.title.clone(), header.text.clone());
-                    let body = prev.body().clone();
-                    let native = native(method, params);
-                    let state = State::Cancelled;
-                    self.emit_owned(out, owner(&prev), &item, body, state, &title, &text, native);
+                    let text = &prev.header().text;
+                    let native = Native::new(method, params);
+                    self.end(out, &prev, State::Cancelled, text, native);
                 }
                 _ => {}
             }
@@ -618,8 +612,8 @@ impl Translator {
             "turn/plan/updated" => self.plan(method, params, out),
             "thread/compacted" => {
                 let item = self.made_up("compaction");
-                let body = Body::Notice(notice(NoticeKind::Compaction));
-                let native = native(method, params);
+                let body = Body::Notice(Notice::new(NoticeKind::Compaction));
+                let native = Native::new(method, params);
                 self.emit(
                     out,
                     &item,
@@ -641,12 +635,10 @@ impl Translator {
                     show(p.to_model.as_deref())
                 );
                 let body = Body::Notice(Notice {
-                    kind: NoticeKind::ModelChanged,
-                    duration_ms: None,
                     reason: p.reason,
-                    liveness: None,
+                    ..Notice::new(NoticeKind::ModelChanged)
                 });
-                let native = native(method, params);
+                let native = Native::new(method, params);
                 self.emit(
                     out,
                     &item,
@@ -662,9 +654,9 @@ impl Translator {
                     return;
                 };
                 let item = self.made_up("warning");
-                let body = Body::Notice(notice(NoticeKind::Warning));
+                let body = Body::Notice(Notice::new(NoticeKind::Warning));
                 let text = p.message.unwrap_or_default();
-                let native = native(method, params);
+                let native = Native::new(method, params);
                 self.emit(out, &item, body, State::Done, "Warning", &text, native);
             }
             "error" => {
@@ -677,7 +669,7 @@ impl Translator {
                     will_retry: p.will_retry,
                     ..Error::default()
                 });
-                let native = native(method, params);
+                let native = Native::new(method, params);
                 self.emit(out, &item, body, State::Failed, "Error", &text, native);
             }
             other => self.unknown.push(other.to_string()),
@@ -720,7 +712,7 @@ impl Translator {
             duration_ms: None,
             usage: None,
         });
-        let native = native(method, params);
+        let native = Native::new(method, params);
         self.emit(out, &item, body, State::Running, "Working", "", native);
     }
 
@@ -769,7 +761,7 @@ impl Translator {
             usage,
         });
         let item = format!("turn:{}", show(turn.id.as_deref()));
-        let native = native(method, params);
+        let native = Native::new(method, params);
         let owner = (self.session.clone(), ended);
         self.emit_owned(out, owner, &item, body, state, title, &text, native);
         if let Some(id) = &turn.id {
@@ -814,7 +806,7 @@ impl Translator {
             description: sub.description,
             subject: sub.subject.map(Into::into),
         });
-        let native = native(method, params);
+        let native = Native::new(method, params);
         let title = "Subagent working";
         self.remember_row(&body, State::Running, title, &base);
         self.emit(out, &item, body, State::Running, title, &text, native);
@@ -843,7 +835,7 @@ impl Translator {
             _ => (State::Done, "Subagent finished"),
         };
         let item = self.turn_item(turn.id.as_deref());
-        let native = native(method, params);
+        let native = Native::new(method, params);
         // The end of an earlier turn read late, after a later one started: the row shows the
         // later turn, running or ended, and the end is shown on it (D-007), so a Stop waiting for
         // that turn is settled. A failure is said on the row from then on, with its error.
@@ -864,7 +856,7 @@ impl Translator {
             let owner = (self.session.clone(), self.turn.clone().or(turn.id));
             return self.emit_owned(out, owner, &item, body, state, &title, &text, native);
         }
-        let body = match self.open_event(&item) {
+        let body = match self.items.open_event(&item) {
             Some(prev) => prev.body().clone(),
             None => {
                 let sub = self.subagent.clone().unwrap_or_default();
@@ -901,52 +893,45 @@ impl Translator {
         keep_message_questions: bool,
         only: Option<&str>,
     ) {
-        let open: Vec<(String, AgentEvent)> = self.open.clone();
-        for (item, prev) in open {
-            let turn = prev.header().turn.as_ref().map(|t| t.as_str());
+        let unfinished: Vec<AgentEvent> = self.items.unfinished().cloned().collect();
+        for last in unfinished {
+            let turn = last.header().turn.as_ref().map(|t| t.as_str());
             if only.is_some() && turn != only {
                 continue;
             }
-            match prev.body() {
-                // Tasks and sessions may outlive the turn; the turn closes itself.
-                Body::Turn(_) | Body::Task(_) | Body::Session(_) => continue,
-                Body::Question(q)
-                    if keep_message_questions && q.answer_via() == AnswerVia::Message =>
-                {
-                    continue;
-                }
-                _ => {}
+            if keep_message_questions && answered_by_message(&last) {
+                continue;
             }
-            let header = prev.header();
-            let (title, text) = (header.title.clone(), header.text.clone());
-            let body = prev.body().clone();
-            self.emit_owned(
-                out,
-                owner(&prev),
-                &item,
-                body,
-                State::Cancelled,
-                &title,
-                &text,
-                None,
-            );
+            self.end(out, &last, State::Cancelled, &last.header().text, None);
         }
     }
 
     /// A question answered by the person's next message: that message answers it, or a new
     /// session leaves it unanswered. It stays in the session and turn it was asked in.
     fn close_message_questions(&mut self, state: State, text: &str, out: &mut Vec<AgentEvent>) {
-        let open: Vec<(String, AgentEvent)> = self.open.clone();
-        for (item, prev) in open {
-            let Body::Question(q) = prev.body() else {
-                continue;
-            };
-            if q.answer_via() != AnswerVia::Message {
-                continue;
-            }
-            let (title, body) = (prev.header().title.clone(), prev.body().clone());
-            self.emit_owned(out, owner(&prev), &item, body, state, &title, text, None);
+        let asked: Vec<AgentEvent> = (self.items.unfinished())
+            .filter(|event| answered_by_message(event))
+            .cloned()
+            .collect();
+        for last in asked {
+            self.end(out, &last, state, text, None);
         }
+    }
+
+    /// Ends an item as it last stood, in the session and turn it was in. A subagent's that started
+    /// before the person's turn was known is given that turn now (`emit_owned`).
+    fn end(
+        &mut self,
+        out: &mut Vec<AgentEvent>,
+        last: &AgentEvent,
+        state: State,
+        text: &str,
+        native: Option<Native>,
+    ) {
+        let h = last.header();
+        let owner = (h.session.clone().map(|s| s.0), h.turn.clone().map(|t| t.0));
+        let (item, body) = (h.item.as_str(), last.body().clone());
+        self.emit_owned(out, owner, item, body, state, &h.title, text, native);
     }
 
     /// Reads a message's payload. One the driver cannot read is a shape it does not know: it is
@@ -959,13 +944,6 @@ impl Translator {
                 None
             }
         }
-    }
-
-    fn open_event(&self, item: &str) -> Option<AgentEvent> {
-        self.open
-            .iter()
-            .find(|(open, _)| open == item)
-            .map(|(_, ev)| ev.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -997,7 +975,6 @@ impl Translator {
         text: &str,
         native: Option<Native>,
     ) {
-        self.made += 1;
         // A subagent's events are the chat's: in its session, under the turn the person started.
         // Each names the subagent it belongs to by its `task` item, and the `task` item itself the
         // subagent that started it, if one did (D-121).
@@ -1013,37 +990,13 @@ impl Translator {
             }
             None => (session, turn, None),
         };
-        let seq = self.seq.entry(session.clone()).or_default();
-        *seq += 1;
         let header = Header {
-            harness: "codex".into(),
             session: session.map(Into::into),
             turn: turn.map(Into::into),
             subagent: subagent.map(Into::into),
-            item: item.into(),
-            seq: *seq,
-            state,
-            title: title.into(),
-            text: text.into(),
+            ..Header::new("codex", item, state, title, text)
         };
-        // A secret question that is no longer waiting cannot carry its native message (D-056).
-        let event = match AgentEvent::new(header.clone(), body.clone(), native) {
-            Ok(event) => event,
-            Err(_) => match AgentEvent::new(header, body, None) {
-                Ok(event) => event,
-                Err(_) => return,
-            },
-        };
-        let waiting = matches!(state, State::Running | State::Waiting);
-        match self.open.iter().position(|(open, _)| open == item) {
-            Some(at) if waiting => self.open[at].1 = event.clone(),
-            Some(at) => {
-                self.open.remove(at);
-            }
-            None if waiting => self.open.push((item.to_string(), event.clone())),
-            None => {}
-        }
-        out.push(event);
+        self.items.emit(out, header, body, native);
     }
 }
 
@@ -1062,44 +1015,14 @@ fn named_thread(params: &str) -> Option<String> {
     serde_json::from_str::<Named>(params).ok()?.thread_id
 }
 
-fn native(kind: &str, payload: &str) -> Option<Native> {
-    Some(native_text(kind, payload))
-}
-
-fn native_text(kind: &str, payload: &str) -> Native {
-    Native {
-        kind: kind.to_string(),
-        payload: RawValue::from_string(payload.to_string())
-            .unwrap_or_else(|_| RawValue::from_string("{}".into()).expect("valid JSON")),
-    }
-}
-
-/// The session and turn an event belongs to.
-fn owner(event: &AgentEvent) -> (Option<String>, Option<String>) {
-    let h = event.header();
-    (
-        h.session.as_ref().map(|s| s.as_str().to_string()),
-        h.turn.as_ref().map(|t| t.as_str().to_string()),
-    )
+/// Whether an item is a question that the person's next message answers.
+fn answered_by_message(event: &AgentEvent) -> bool {
+    matches!(event.body(), Body::Question(q) if q.answer_via() == AnswerVia::Message)
 }
 
 /// A count less another, as Codex reports them; a count it left out is nought.
 fn less(a: &Option<u64>, b: &Option<u64>) -> u64 {
     a.unwrap_or(0).saturating_sub(b.unwrap_or(0))
-}
-
-/// A value as a part of an id or of a text, `None` when Codex left it out.
-fn show(value: Option<&str>) -> String {
-    value.unwrap_or("None").to_string()
-}
-
-fn notice(kind: NoticeKind) -> Notice {
-    Notice {
-        kind,
-        duration_ms: None,
-        reason: None,
-        liveness: None,
-    }
 }
 
 // -- what the driver sends

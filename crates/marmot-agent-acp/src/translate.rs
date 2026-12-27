@@ -33,7 +33,7 @@ use agent_client_protocol_schema::v1::{
     SetSessionConfigOptionResponse, StopReason, ToolCallContent, ToolCallStatus,
     ToolKind as AcpKind,
 };
-use marmot_agent_driver::{Answer, Given, Reason, Refusal};
+use marmot_agent_driver::{Answer, Given, Items, Reason, Refusal, show, tool_title};
 use marmot_agent_events::body::{
     AnswerVia, Answered, Approval, ApprovalAnswer, Asked, Change, ChangeKind, Choice, Command,
     Context, Effect, Error, Message, Offered, Plan, PlanEntry, PlanEntryState, Question, Reasoning,
@@ -164,10 +164,7 @@ pub struct Translator {
     version: Option<String>,
     session: Option<String>,
     turn: Option<String>,
-    /// Events made in each session, for each event's `seq`.
-    seq: HashMap<Option<String>, u64>,
-    /// Items not yet finished, in the order they started, with their last event.
-    open: Vec<(String, AgentEvent)>,
+    items: Items,
     /// Each session item's body as it was last sent.
     sessions: HashMap<String, Session>,
     /// The client's requests not yet answered, by the id's key (`key`).
@@ -175,7 +172,7 @@ pub struct Translator {
     /// The agent's requests not yet answered, by the id's key (`key`).
     asked: HashMap<String, Asked_>,
     /// Every item id an event was made for, so that no new item takes one already used.
-    items: HashSet<String>,
+    names: HashSet<String>,
     /// The session being replayed by `session/load`, until the reply.
     loading: Option<String>,
     /// The id of the message or thinking being streamed.
@@ -230,12 +227,11 @@ impl Translator {
             version: None,
             session: None,
             turn: None,
-            seq: HashMap::new(),
-            open: Vec::new(),
+            items: Items::default(),
             sessions: HashMap::new(),
             sent: HashMap::new(),
             asked: HashMap::new(),
-            items: HashSet::new(),
+            names: HashSet::new(),
             loading: None,
             buffer: None,
             streamed: HashMap::new(),
@@ -341,9 +337,9 @@ impl Translator {
     pub fn harness_stopped(&mut self) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         self.flush(&mut out);
-        self.close_open_items(&mut out);
+        self.items.close_open_items(&mut out);
         let item = format!("turn:{}", show(self.turn.as_deref()));
-        if let Some(prev) = self.open_event(&item) {
+        if let Some(prev) = self.items.open_event(&item) {
             let body = prev.body().clone();
             self.emit(
                 &mut out,
@@ -401,7 +397,7 @@ impl Translator {
             State::Done,
             title,
             &s.texts,
-            Some(native(&kind, &payload)),
+            Native::new(&kind, &payload),
         );
     }
 
@@ -532,7 +528,7 @@ impl Translator {
         let item = match &asked {
             Asked_::Approval { item, .. } | Asked_::Question { item, .. } => item.clone(),
         };
-        let Some(prev) = self.open_event(&item) else {
+        let Some(prev) = self.items.open_event(&item) else {
             return;
         };
         let result = result.map_or("{}", RawValue::get);
@@ -552,7 +548,7 @@ impl Translator {
                         State::Cancelled,
                         &title,
                         "Not answered: the turn was cancelled",
-                        Some(native(kind, result)),
+                        Native::new(kind, result),
                     );
                 };
                 let option = selected.option_id.0.to_string();
@@ -588,7 +584,7 @@ impl Translator {
                     state,
                     &title,
                     &format!("Answered: {label}"),
-                    Some(native(kind, result)),
+                    Native::new(kind, result),
                 );
             }
             (Asked_::Question { values, custom, .. }, Body::Question(question)) => {
@@ -612,7 +608,7 @@ impl Translator {
                             state,
                             &title,
                             "Not answered",
-                            Some(native(kind, result)),
+                            Native::new(kind, result),
                         );
                     }
                 };
@@ -662,7 +658,7 @@ impl Translator {
                     State::Done,
                     &title,
                     "Answered",
-                    Some(native(kind, result)),
+                    Native::new(kind, result),
                 );
             }
             _ => {}
@@ -943,20 +939,9 @@ impl Translator {
             .find(|p| !p.is_empty())
             .cloned();
         let title_text = t.title.clone().unwrap_or_default();
-        let mut body = Tool {
-            kind,
-            name: t.name.clone().filter(|n| !n.is_empty()).unwrap_or(acp_name),
-            command: None,
-            cwd: None,
-            exit_code: None,
-            duration_ms: None,
-            output,
-            changes: Vec::new(),
-            query: None,
-            path: None,
-            input: None,
-            error: None,
-        };
+        let name = t.name.clone().filter(|n| !n.is_empty()).unwrap_or(acp_name);
+        let mut body = Tool::new(kind, &name);
+        body.output = output;
         let text = match kind {
             ToolKind::Command => {
                 // ACP gives a command no field of its own. OpenCode puts it in `rawInput.command`,
@@ -1047,7 +1032,7 @@ impl Translator {
             state,
             &title,
             &text,
-            Some(native(kind_name, params)),
+            Native::new(kind_name, params),
         );
     }
 
@@ -1133,7 +1118,7 @@ impl Translator {
                     State::Waiting,
                     &format!("Allow this {what}?"),
                     &text,
-                    Some(native(&format!("{method} (request)"), params)),
+                    Native::new(&format!("{method} (request)"), params),
                 );
             }
             "elicitation/create" => {
@@ -1288,7 +1273,7 @@ impl Translator {
                     State::Waiting,
                     "Question",
                     &text,
-                    Some(native(&format!("{method} (request)"), params)),
+                    Native::new(&format!("{method} (request)"), params),
                 );
             }
             "cursor/update_todos" => self.update_todos(method, params, out),
@@ -1379,7 +1364,7 @@ impl Translator {
             state,
             "Plan",
             &text,
-            Some(native(kind, params)),
+            Native::new(kind, params),
         );
     }
 
@@ -1413,12 +1398,12 @@ impl Translator {
                 State::Failed,
                 "The agent refused a request",
                 &message,
-                Some(native(&kind, error.get())),
+                Native::new(&kind, error.get()),
             );
             self.later_requests.retain(|r| *r != id);
             if method.as_deref() == Some("session/prompt") && self.turn_request == Some(id) {
-                let native = native(&kind, error.get());
-                self.end_turn(State::Failed, &message, None, Some(native), out);
+                let native = Native::new(&kind, error.get());
+                self.end_turn(State::Failed, &message, None, native, out);
             }
             return;
         }
@@ -1532,7 +1517,7 @@ impl Translator {
                         input_tokens: Some(u.input_tokens),
                         output_tokens: Some(u.output_tokens),
                     });
-                    self.end_turn(state, &text, usage, Some(native(&kind, result)), out);
+                    self.end_turn(state, &text, usage, Native::new(&kind, result), out);
                 }
                 Err(_) => {
                     // A reply the types cannot read, such as a stop reason they do not know, still
@@ -1548,8 +1533,8 @@ impl Translator {
                         output_tokens: u.get("outputTokens").and_then(Value::as_u64),
                     });
                     let text = format!("The turn stopped: {stop}");
-                    let native = native(&kind, result);
-                    self.end_turn(State::Failed, &text, usage, Some(native), out);
+                    let native = Native::new(&kind, result);
+                    self.end_turn(State::Failed, &text, usage, native, out);
                 }
             },
             _ => {}
@@ -1581,7 +1566,7 @@ impl Translator {
         native: Option<Native>,
         out: &mut Vec<AgentEvent>,
     ) {
-        self.close_open_items(out);
+        self.items.close_open_items(out);
         let title = match state {
             State::Done => "Finished",
             State::Cancelled => "Interrupted",
@@ -1605,7 +1590,7 @@ impl Translator {
         if let Some(old) = self.session.clone()
             && old != sid
         {
-            self.end_session(&old, out);
+            self.items.end_session(out, &old);
             self.sessions.remove(&format!("session:{sid}"));
             self.sessions.remove(&format!("session:{old}"));
             self.config.clear();
@@ -1614,17 +1599,6 @@ impl Translator {
             self.context = None;
         }
         self.session = Some(sid);
-    }
-
-    fn end_session(&mut self, sid: &str, out: &mut Vec<AgentEvent>) {
-        let item = format!("session:{sid}");
-        let Some(prev) = self.open_event(&item) else {
-            return;
-        };
-        let turn = self.turn.take();
-        let (body, text) = (prev.body().clone(), prev.header().text.clone());
-        self.emit(out, &item, body, State::Done, "Session ended", &text, None);
-        self.turn = turn;
     }
 
     /// The session item: the agent's version, its configuration options and its commands. Sent
@@ -1671,13 +1645,9 @@ impl Translator {
                     _ => (None, None, std::collections::BTreeMap::new()),
                 };
                 Setting {
-                    id: o.id.0.to_string(),
-                    label: o.name.clone(),
-                    value,
-                    options,
                     option_labels,
                     approve: matches!(o.category, Some(SessionConfigOptionCategory::Mode)),
-                    owner_only: false,
+                    ..Setting::new(&o.id.0, &o.name, value, options)
                 }
             })
             .collect();
@@ -1709,50 +1679,12 @@ impl Translator {
             State::Running,
             "Session",
             &text,
-            Some(native(kind, payload)),
+            Native::new(kind, payload),
         );
         self.turn = turn;
     }
 
     // -- events
-
-    /// An item still open, by id.
-    fn open_event(&self, item: &str) -> Option<AgentEvent> {
-        self.open
-            .iter()
-            .find(|(open, _)| open == item)
-            .map(|(_, e)| e.clone())
-    }
-
-    /// The turn ended: anything still running will never report again, so close it.
-    fn close_open_items(&mut self, out: &mut Vec<AgentEvent>) {
-        let open: Vec<(String, AgentEvent)> = self.open.clone();
-        for (item, prev) in open {
-            if matches!(
-                prev.body(),
-                Body::Turn(_) | Body::Task(_) | Body::Session(_)
-            ) {
-                continue;
-            }
-            let header = prev.header();
-            let (title, text) = (header.title.clone(), header.text.clone());
-            let owner = (
-                header.session.as_ref().map(|s| s.as_str().to_string()),
-                header.turn.as_ref().map(|t| t.as_str().to_string()),
-            );
-            let body = prev.body().clone();
-            self.emit_owned(
-                out,
-                owner,
-                &item,
-                body,
-                State::Cancelled,
-                &title,
-                &text,
-                None,
-            );
-        }
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn emit(
@@ -1783,33 +1715,13 @@ impl Translator {
         text: &str,
         native: Option<Native>,
     ) {
-        let seq = self.seq.entry(session.clone()).or_default();
-        *seq += 1;
+        self.names.insert(item.to_string());
         let header = Header {
-            harness: self.harness.clone(),
             session: session.map(Into::into),
             turn: turn.map(Into::into),
-            subagent: None,
-            item: item.into(),
-            seq: *seq,
-            state,
-            title: title.into(),
-            text: text.into(),
+            ..Header::new(&self.harness, item, state, title, text)
         };
-        let Ok(event) = AgentEvent::new(header, body, native) else {
-            return;
-        };
-        self.items.insert(item.to_string());
-        let waiting = matches!(state, State::Running | State::Waiting);
-        match self.open.iter().position(|(open, _)| open == item) {
-            Some(at) if waiting => self.open[at].1 = event.clone(),
-            Some(at) => {
-                self.open.remove(at);
-            }
-            None if waiting => self.open.push((item.to_string(), event.clone())),
-            None => {}
-        }
-        out.push(event);
+        self.items.emit(out, header, body, native);
     }
 }
 
@@ -1832,7 +1744,7 @@ impl Translator {
     /// and tool calls. No name already used is taken again.
     fn fresh(&self, kind: &str, named: &str, key: &str) -> String {
         let first = format!("{kind}:{named}");
-        if !self.items.contains(&first) {
+        if !self.names.contains(&first) {
             return first;
         }
         let key = key.replace('%', "%25").replace(':', "%3A");
@@ -1841,7 +1753,7 @@ impl Translator {
                 0 => format!("{kind}+{key}"),
                 n => format!("{kind}+{key}+{n}"),
             })
-            .find(|name| !self.items.contains(name))
+            .find(|name| !self.names.contains(name))
             .unwrap_or_default()
     }
 
@@ -1921,10 +1833,9 @@ impl Translator {
 
     /// Whether a question of a waiting question item takes several choices.
     fn multiple(&self, item: &marmot_agent_events::ItemId, question: &str) -> bool {
-        self.open
-            .iter()
-            .find(|(open, _)| open == item.as_str())
-            .and_then(|(_, e)| match e.body() {
+        self.items
+            .open_event(item.as_str())
+            .and_then(|e| match e.body() {
                 Body::Question(q) => q
                     .questions()
                     .iter()
@@ -1963,27 +1874,6 @@ impl Translator {
     }
 }
 
-/// What a tool item is called in its state.
-fn tool_title(kind: ToolKind, state: State) -> String {
-    let (running, done) = match kind {
-        ToolKind::Command => ("Running a command", "Ran a command"),
-        ToolKind::Edit => ("Editing a file", "Edited a file"),
-        ToolKind::Read => ("Reading a file", "Read a file"),
-        ToolKind::Search => ("Searching", "Searched"),
-        ToolKind::Fetch => ("Fetching", "Fetched"),
-        ToolKind::Subagent => ("Starting a subagent", "Started a subagent"),
-        ToolKind::Mcp | ToolKind::Other => ("Using a tool", "Used a tool"),
-    };
-    match state {
-        State::Running => running.into(),
-        State::Done => done.into(),
-        State::Failed => format!("{running}: failed"),
-        State::Declined => format!("{running}: declined"),
-        State::Cancelled => format!("{running}: cancelled"),
-        State::Waiting => format!("{running}: waiting"),
-    }
-}
-
 /// A file an ACP agent changed, as a unified diff of one hunk with no context: the lines between
 /// the longest common start and end of the old text and the new. ACP sends the whole of both.
 fn changed_lines(old: Option<&str>, new: &str) -> String {
@@ -2016,19 +1906,6 @@ fn changed_lines(old: Option<&str>, new: &str) -> String {
         diff.push_str(&format!("+{line}\n"));
     }
     diff
-}
-
-fn native(kind: &str, payload: &str) -> Native {
-    Native {
-        kind: kind.to_string(),
-        payload: RawValue::from_string(payload.to_string())
-            .unwrap_or_else(|_| RawValue::from_string("{}".into()).expect("valid JSON")),
-    }
-}
-
-/// A value as a part of an id or of a text, `None` when the agent left it out.
-fn show(value: Option<&str>) -> String {
-    value.unwrap_or("None").to_string()
 }
 
 /// A JSON-RPC id as the key it is known by: its JSON text as `serde_json` writes it, so that one

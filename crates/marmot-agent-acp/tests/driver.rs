@@ -125,12 +125,15 @@ async fn a_prompt_starts_a_session_and_a_turn_that_responds_to_it() {
         stand.reply(&new, json!({"sessionId": "s1"})).await;
         let asked = stand.next().await;
         assert_eq!(asked["method"], "session/prompt");
-        assert_eq!(asked["params"]["prompt"][0]["text"], "hello");
+        // The words of a message in a group name who wrote them (D-062).
+        assert_eq!(asked["params"]["prompt"][0]["text"], "Alice: hello");
         stand.update(json!({"sessionUpdate": "agent_message_chunk", "messageId": "m", "content": {"type": "text", "text": "hi"}})).await;
         stand.reply(&asked, json!({"stopReason": "end_turn"})).await;
         stand
     });
-    acp.prompt(prompt("hello")).await.unwrap();
+    let mut hello = prompt("hello");
+    hello.chat.group = true;
+    acp.prompt(hello).await.unwrap();
     let mut seen = Vec::new();
     while seen.len() < 4 {
         seen.push(event(&mut acp).await);
