@@ -37,7 +37,9 @@ agent on Hermes or OpenClaw looks up its other chats only in the owner's own two
 and so is that on Hermes only what the owner started there does
 ([D-230](../decisions.md#d-230-on-hermes-only-what-the-owner-started-looks-into-the-agents-other-chats)).
 So is what becomes of a message sent to OpenClaw while a new session starts
-([D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)).
+([D-229](../decisions.md#d-229-a-message-sent-after-new-waits-for-openclaws-new-session-and-the-chat-is-told-of-a-lost-one)),
+and how an agent there asks a question and gets its answer
+([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)).
 
 ## What a driver does
 
@@ -958,7 +960,7 @@ the translator reads in use what it was tested on:
   Otherwise OpenClaw puts every direct chat in one session, and every group too when it is set to
   (`session.groupScope: main`). A binding can still put Marmot chats into one session. A reply carries the id and the
   quoted text. The turn that the run starts names the prompt. A message sent during a turn waits, and runs as a turn of
-  its own (`queue`), with its writer's rights.
+  its own (`queue`), with its writer's rights, unless it answers a question.
 - **Who may prompt and approve is the core's** ([D-084](../decisions.md#d-084-the-core-decides-first-and-a-gateway-allows-what-the-core-lets-through)).
   The plugin hands OpenClaw an open policy for whatever the core sends. It claims OpenClaw's approval
   capability, so each approval arrives with its fields, and when OpenClaw asks whether a sender may approve, it
@@ -970,14 +972,30 @@ the translator reads in use what it was tested on:
   OpenClaw knows its owner by the sender's id. For a prompt that the core marks as the owner's there (`owners_chat` and
   `from_owner`), the plugin hands it `owner-in-own-chat` in place of the core's id. A press, a control and every other
   prompt go under the core's id.
-- **An answer** to an approval is a press, through OpenClaw's approval gateway, as the person who answered. A
-  question takes one option, the same way; an answer in words is refused for now.
-- **A control is typed**, as OpenClaw takes it, from the person who sent it: interrupt is `/stop`, new session
-  is `/new`, and `set` is `/model <provider/model>` or `/think <level>`. A `set` is settled when its own
-  command is over: by the session's edit if the stored entry now shows the value, otherwise by OpenClaw's
-  answer, such as a refusal or a value already in use, or by a notice the plugin makes when OpenClaw dropped
-  the command with no answer. OpenClaw's answer to a command belongs to no turn, but for the one to `/stop`, which ends
-  the turn. Other settings are refused.
+- **An answer** to an approval is a press, through OpenClaw's approval gateway, as the person who answered. One to a
+  question is a press as well, through OpenClaw's call for that, with one option or with words.
+- **The agent asks with choices to tap**
+  ([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)). The
+  plugin declares that it can show them, and OpenClaw then gives the agent its tool `ask_user`. The plugin builds the
+  item from the buttons that OpenClaw sends with the question. OpenClaw shows it the tool call itself only when its tool
+  activity is on, so what else the call holds, such as what an option means, the plugin reads in the hook
+  `before_tool_call`. There it also refuses a question that nobody could answer. OpenClaw tells the plugin when a
+  question is over, and one with no answer from the chat closes as cancelled.
+- **What is written in the chat while a question waits is the answer**, by the same press. A message with a file is not,
+  nor is a command, nor what comes after a command that starts a new session. Whose words count goes by the turn that
+  asks. If it answers the owner in their own chat, only the owner's do, also once somebody has joined. A message that is
+  no answer goes on to OpenClaw, which has it wait. The chat is told so, and also when OpenClaw does not say whether it
+  took an answer, which is then not sent again. Both are `error` items outside any turn, since a chat that is sent less
+  than everything gets no notice
+  ([D-136](../decisions.md#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)).
+- **A control is typed**, as OpenClaw takes it, from the person who sent it: interrupt is `/stop`, new session is
+  `/new`, and `set` is `/model <provider/model>` or `/think <level>`. While a question waits, all but an interrupt are
+  refused as `busy`: OpenClaw would have them wait, and the core gives up on a control after two minutes
+  ([D-087](../decisions.md#d-087-the-core-settles-a-request-whose-effect-never-shows)). A `set` is settled when its own
+  command is over: by the session's edit if the stored entry now shows the value, otherwise by OpenClaw's answer, such
+  as a refusal or a value already in use, or by a notice the plugin makes when OpenClaw dropped the command with no
+  answer. OpenClaw's answer to a command belongs to no turn, but for the one to `/stop`, which ends the turn. Other
+  settings are refused.
 - **A new session keeps OpenClaw's session key and id**, so the plugin counts sessions under each key (the
   second is `key#2`) and keeps the count in OpenClaw's state folder, so a restart does not bring back a
   session that ended. It keeps one from a chat's first message on, so a session that ends right after a restart counts

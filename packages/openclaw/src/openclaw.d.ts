@@ -26,6 +26,7 @@ declare module "openclaw/plugin-sdk/error-runtime" {
 
 declare module "openclaw/plugin-sdk/command-detection" {
   export function hasControlCommand(text: string, cfg: unknown): boolean;
+  export function shouldComputeCommandAuthorized(text: string, cfg: unknown): boolean;
 }
 
 declare module "openclaw/plugin-sdk/command-primitives-runtime" {
@@ -39,6 +40,7 @@ declare module "openclaw/plugin-sdk/approval-gateway-runtime" {
 declare module "openclaw/plugin-sdk/question-gateway-runtime" {
   export const questionGatewayRuntime: {
     resolveOption(params: Record<string, unknown>): Promise<unknown>;
+    registerChannelDelivery(params: { questionId: string; deliveryId: string; finalize: (statusLine: string) => void }): void;
   };
 }
 

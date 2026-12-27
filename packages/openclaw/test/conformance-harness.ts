@@ -149,10 +149,13 @@ async function dispatch(params: Json): Promise<unknown> {
       const request = { id, request: { command: text, toolCallId: tool, allowedDecisions: ["allow-once", "deny"] } };
       pending({ request, target: { channel: "marmot", to: chat } });
     } else {
-      const question = { id: "q0", question: `${text}?`, options: [{ label: "yes", value: "yes" }, { label: "no", value: "no" }] };
+      const values = ["yes", "no"];
       on("onItemEvent", { toolCallId: tool, phase: "start", name: "ask_user", status: "running" });
-      on("onToolStart", { toolCallId: tool, name: "ask_user", phase: "start", args: { questions: [question] } });
-      await deliver({ text: question.question, channelData: { askUser: { questionId: id, optionValues: ["yes", "no"] } } }, { kind: "tool" });
+      on("onToolStart", { toolCallId: tool, name: "ask_user", phase: "start", args: { questions: [{ id: "q0", question: `${text}?`, options: values.map((label) => ({ label })) }] } });
+      const button = (label: string, value: Json) => ({ label, action: { type: "question", questionId: id, ...value } });
+      const buttons = [...values.map((optionValue) => button(optionValue, { optionValue })), button("Other…", { intent: "custom-input" })];
+      const presentation = { blocks: [{ type: "text", text: `${text}?` }, { type: "buttons", buttons }] };
+      await deliver({ text: `Question for you: ${text}?`, presentation, channelData: { askUser: { questionId: id, optionValues: values } } }, { kind: "tool" });
     }
     const value = await Promise.race([pressed, aborted]);
     if (value === "aborted") {

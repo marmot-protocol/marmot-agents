@@ -30,11 +30,15 @@ Write to it as you would to a person; it answers in the same chat.
   its session settings ("Answers in this group"): then each message from someone who may prompt there is for it
   too, and others' messages are passed over in silence.
 - **While it works,** a message goes to the harness at once. Codex, Claude Code, Pi, Hermes, OpenCode and
-  Antigravity (1.5.28 or newer) take it into the running work; OpenClaw holds it until the turn ends; another
-  ACP harness ends the turn and starts again with it.
+  Antigravity (1.5.28 or newer) take it into the running work; OpenClaw holds it until the turn ends, unless it
+  answers a question; another ACP harness ends the turn and starts again with it.
 - **Approvals and questions** appear in the chat with their choices. Tap one to answer. An answer from someone
   without the right is refused, with the reason. A secret answer is taken only in a chat of you and the agent
   alone.
+- **On OpenClaw you can also answer a question in words,** in the question's own field or as a message in the chat. So
+  while a question waits, what you write to the agent next is the answer. If you want something else, tap **Stop**
+  first. A command, or a message with a file, is no answer: it waits until the question is over, and the chat says so.
+  **New session** and a new model or thinking level are refused until then.
 - **To stop it,** tap **Stop** while it works. **New session**, in its session controls, starts over with an
   empty context. The session settings also hold what the harness offers, such as its model or mode. A message
   that starts with a slash goes to the harness as typed.

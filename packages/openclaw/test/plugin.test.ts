@@ -317,29 +317,38 @@ test("half of a character arrives as a replacement character, in the native mess
  */
 function loaded() {
   type Hook = (event: Json, context: Json) => Promise<Json | undefined>;
+  const checks: [string[], Hook][] = [];
   let ends = (_event: Json, _context: Json): unknown => assert.fail("the plugin registered no hook");
-  let runs = async (_from: string, _tool?: string, _params?: Json, _run?: string): Promise<boolean> => assert.fail("the plugin registered no hook");
   let serve = (_context: Json): void => assert.fail("the plugin registered no service");
   const register = entry["registerFull"] as (api: unknown) => void;
   register({
     on: (name: string, hook: Hook, { matcher }: { matcher: string[] } = { matcher: [] }) => {
       if (name === "session_end") return void (ends = hook);
       assert.equal(name, "before_tool_call");
-      runs = async (from, toolName = "sessions_list", params = {}, runId = "r-1") => {
-        assert.ok(matcher.includes(toolName), "OpenClaw calls a hook only for the tools its matcher names");
-        // OpenClaw takes every call here for its owner's.
-        const requester = { channel: "marmot", senderId: OWNER, senderIsOwner: true };
-        return (await hook({ toolName, params }, { sessionKey: from, runId, requester })) === undefined;
-      };
+      checks.push([matcher, hook]);
     },
     registerService: ({ start }: { start: (context: Json) => void }) => {
       serve = start;
     },
   });
+  const runs = async (from: string, toolName = "sessions_list", params: Json = {}, runId = "r-1", channel = "marmot"): Promise<boolean> => {
+    const [check, ...more] = checks.filter(([matcher]) => matcher.includes(toolName));
+    assert.ok(check !== undefined && more.length === 0, "OpenClaw calls a hook only for the tools its matcher names");
+    // OpenClaw takes every call here for its owner's.
+    const requester = { channel, senderId: OWNER, senderIsOwner: true };
+    return (await check[1]({ toolName, params }, { sessionKey: from, runId, requester })) === undefined;
+  };
   return { runs, ends, serve };
 }
 
 const chat = (id: string) => `agent:main:marmot:group:${id}`;
+
+/** What OpenClaw's reply dispatcher is given for a message. */
+interface Dispatch {
+  ctx: Json;
+  dispatcherOptions: { deliver(payload: Json, info: Json): Promise<unknown> };
+  replyOptions: { onPreparedAgentRunStart(start: Json): void; abortSignal: AbortSignal };
+}
 
 /**
  * OpenClaw's channel runtime. It starts a run for each message, here with the message's id, and it goes on until the core
@@ -357,7 +366,7 @@ const gateway = (given: unknown[] = []) => ({
     run: ({ adapter }: { adapter: { resolveTurn(): { runDispatch(): unknown } } }) => adapter.resolveTurn().runDispatch(),
   },
   reply: {
-    dispatchReplyWithBufferedBlockDispatcher: ({ ctx, replyOptions }: { ctx: Json; replyOptions: { onPreparedAgentRunStart(start: Json): void; abortSignal: AbortSignal } }) => {
+    dispatchReplyWithBufferedBlockDispatcher: ({ ctx, replyOptions }: Dispatch): Promise<unknown> => {
       replyOptions.onPreparedAgentRunStart({ runId: ctx["messageId"] });
       return new Promise((ends) => replyOptions.abortSignal.addEventListener("abort", ends, { once: true }));
     },
@@ -410,6 +419,64 @@ test("the agent looks its other chats up only while it answers the owner, in the
     abort.abort();
     await running;
     assert.equal(await looks("c-1", "m-4"), false, "the core has gone");
+    assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
+  } finally {
+    abort.abort();
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the agent gets OpenClaw's question tool, and its question is answered in the chat by a tap or in words", async () => {
+  delete process.env["MARMOT_AGENT_HOME"];
+  const { runs } = loaded();
+  const dir = mkdtempSync(join(tmpdir(), "marmot-openclaw-"));
+  const core = await fakeCore(dir);
+  const abort = new AbortController();
+  const questions = () => core.lines.map((m) => object(m["params"])).filter((e) => e["type"] === "question");
+  const call = { questions: [{ id: "colour", header: "Colour", question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] };
+  const given: unknown[] = [];
+  const openclaw = gateway(given);
+  openclaw.reply.dispatchReplyWithBufferedBlockDispatcher = async ({ ctx, dispatcherOptions, replyOptions }) => {
+    const runId = String(ctx["messageId"]);
+    replyOptions.onPreparedAgentRunStart({ runId });
+    // OpenClaw gives the agent the tool only in a channel that says it has buttons.
+    if (object(base["agentPrompt"])["questionInputMode"] !== "buttons") return;
+    assert.ok(await runs(chat("c-1"), "ask_user", call, runId));
+    const button = (label: string, what: Json) => ({ label, action: { type: "question", questionId: runId, ...what } });
+    const buttons = [button("Red", { optionValue: "Red" }), button("Blue", { optionValue: "Blue" }), button("Other…", { intent: "custom-input" })];
+    const blocks = [{ type: "text", text: "Which colour?" }, { type: "buttons", buttons }];
+    await dispatcherOptions.deliver({ text: "Question for you", presentation: { blocks }, channelData: { askUser: { questionId: runId } } }, { kind: "tool" });
+    // The turn goes on once its question is over. Each message starts one, and each turn asks once.
+    const turn = given.length;
+    await until(() => questions().filter((e) => e["state"] !== "waiting").length === turn);
+  };
+  // A job writes in the chat too, and nobody could tap an answer to it there. What runs for another channel is not ours.
+  const job = "agent:main:cron:report:run:r-1";
+  const jobs = async () => [await runs(job, "ask_user", call), await runs(job, "ask_user", call, "r-1", "telegram")];
+  try {
+    assert.deepEqual(await jobs(), [false, true], "no core is connected");
+    const running = startAccount({ cfg: { channels: { marmot: { home: dir } } }, accountId: "default", channelRuntime: openclaw, abortSignal: abort.signal });
+    await until(() => core.state.welcomed);
+    const by = { id: "u-1", name: "Alice" };
+    const says = (message: string, text: string) => core.ask("prompt", { message, chat: { id: "c-1", group: true }, sender: by, text, attachments: [] });
+    await says("m-1", "Paint the door");
+    await until(() => questions().length === 1);
+    await core.ask("answer", { request: "r-1", item: questions()[0]!["item"], by, given: { questions: [{ question: "colour", options: ["o1"], text: null }] } });
+    await says("m-2", "Paint the wall");
+    await until(() => questions().length === 3);
+    await says("m-3", "Green");
+    await until(() => questions().length === 4);
+    assert.deepEqual(questions().map((e) => [e["state"], object(e["body"])["answer"]]), [
+      ["waiting", undefined],
+      ["done", [{ question: "colour", options: ["o1"] }]],
+      ["waiting", undefined],
+      ["done", [{ question: "colour", text: "Green" }]],
+    ]);
+    assert.deepEqual(given, ["Paint the door", "Paint the wall"], "words that answer are no message of their own");
+    assert.deepEqual(await jobs(), [false, true]);
+    abort.abort();
+    await running;
     assert.deepEqual(core.invalid, [], "every line either way is as the core's types say");
   } finally {
     abort.abort();

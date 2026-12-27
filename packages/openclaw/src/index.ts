@@ -26,7 +26,7 @@ import { randomBytes } from "node:crypto";
 import { createChatChannelPlugin, defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { defineChannelMessageAdapter } from "openclaw/plugin-sdk/channel-outbound";
 import { PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
-import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
+import { hasControlCommand, shouldComputeCommandAuthorized } from "openclaw/plugin-sdk/command-detection";
 import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
 import { resolveApprovalOverGateway } from "openclaw/plugin-sdk/approval-gateway-runtime";
 import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
@@ -176,10 +176,12 @@ function port(gw: Gateway): Port {
     },
     resolveApproval: (params) => resolveApprovalOverGateway({ ...params, cfg }),
     resolveQuestion: (params) => questionGatewayRuntime.resolveOption({ ...params, cfg }),
+    onQuestionOver: (questionId, finalize) => questionGatewayRuntime.registerChannelDelivery({ questionId, deliveryId: ID, finalize }),
     sessionEntry: (params) => getSessionEntryAsync(params),
     jobMaker,
     forbidden,
     hasControlCommand: (text) => hasControlCommand(text, cfg),
+    mayHoldCommand: (text) => shouldComputeCommandAuthorized(text, cfg),
     // As OpenClaw's `resolveSessionResetCommand` does, which the SDK does not export: the message starts with one of the
     // words set as `session.resetTriggers`, in any case.
     startsSession: (text, agentId) => {
@@ -379,6 +381,15 @@ const chats: Chats = {
   maker: jobMaker,
 };
 
+/** The agent asks a question. OpenClaw offers the tool for that in every run for a Marmot chat, also where nobody could answer. */
+async function asks(event: unknown, context: unknown): Promise<Json | undefined> {
+  const { runId, requester } = object(context);
+  if (object(requester)["channel"] !== ID) return undefined;
+  const questions = object(object(event)["params"])["questions"];
+  const blockReason = current === null ? "Not connected to the core." : current.asks(runId, questions);
+  return blockReason === null ? undefined : { block: true, blockReason };
+}
+
 let outCount = 0;
 function receipt(kind: string): Json {
   outCount += 1;
@@ -467,7 +478,8 @@ function buildPlugin(): unknown {
         },
       },
     },
-    agentPrompt: { messageToolHints: () => [] },
+    // The chat can show choices to tap. Unless the channel says so, OpenClaw keeps its question tool from the agent (D-241).
+    agentPrompt: { messageToolHints: () => [], questionInputMode: "buttons" },
     // The plugin offers the agent's message tool no action until the socket's chat section is designed
     // (`docs/design/socket-protocol.md`). OpenClaw itself lets the tool send, through `message` above.
     actions: {
@@ -514,6 +526,7 @@ export default defineChannelPluginEntry({
     // Without this hook every chat would reach every other, so a plugin that cannot have it does not load.
     const host = api as Host;
     host.on("before_tool_call", (event, context) => scoped(event, context, chats), { matcher: SCOPED_TOOLS });
+    host.on("before_tool_call", asks, { matcher: ["ask_user"] });
     // Of a new session OpenClaw's replies tell only after a bare `/new` or `/reset`.
     host.on("session_end", (event, context) => current?.sessionEnded(event, context));
     host.registerService({ id: "marmot-jobs", start: ({ getCron }) => void (scheduler = getCron) });

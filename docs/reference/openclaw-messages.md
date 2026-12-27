@@ -293,8 +293,10 @@ one was requested.
 
 ## A question is structured, and must be answered through its own call
 
-The agent has an `ask_user` tool only when the plugin declares that it supports question buttons. Both
-question scenarios declare it.
+The agent has an `ask_user` tool only when the plugin declares that it supports question buttons
+(`agentPrompt.questionInputMode: "buttons"`). Both question scenarios declare it, and so does the plugin since
+2026-12-27
+([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)).
 
 The question arrives as a `tool` delivery with three forms of the same thing:
 
@@ -311,11 +313,56 @@ channelData   askUser: {questionId, optionValues: ["Hello", "Hi"]}
 - **Answered by a chat message** (`question_text_answer`): Alice sent `Hello` as an ordinary message. It was
   **not** taken as the answer. It waited behind the running turn for fifteen minutes, until the question
   expired with `no_answer`. The agent then guessed, and Alice's `Hello` ran as a new turn of its own.
-  OpenClaw's documentation says a plain reply can answer a question on supported channels; with this plugin it
-  did not. Whether a plugin must do something to enable that is not established.
+  OpenClaw's documentation says a plain reply can answer a question on supported channels; with the recorder it
+  did not. What it takes for that is [below](#how-a-question-is-answered-and-how-it-ends).
 
 In both runs the model's first `ask_user` call had the wrong arguments and was rejected, and its second
 succeeded. The rejection arrived like any failed tool.
+
+### How a question is answered, and how it ends
+
+Tried on 2026-12-27 in release 2026.11.5, with our plugin in a real gateway on a scripted model, except where it says
+read. Read means in OpenClaw's documentation (`docs/tools/ask-user.md`, `docs/plugins/message-presentation.md`,
+`docs/plugins/sdk-channel-plugins.md`), its published types or its bundled code.
+
+- **What the agent may ask.** One to three questions, each with two to four options and, if it wants, several
+  selections (read). Only one call can wait in a session at a time (read). An option has a label and a description.
+  OpenClaw drops any other field, and a press answers with the label.
+- **By default the question itself is all that a channel gets.** `onToolStart` and `onItemEvent` come only when tool
+  activity is on (`verboseDefault`). The delivery then holds the question, the labels, and the descriptions as lines of
+  text, and neither the question's own id nor its header.
+- **Buttons come only for one question that takes one option.** Several at once, or one with several selections, come as
+  text alone, and `resolveOption` refuses them with `question button resolution requires one tappable question`. Nobody
+  could answer, and the agent waited until its time was up.
+- **`resolveOption` takes words as well.** It checks only that `optionValue` is not empty, and the agent gets the text
+  as it is. The type calls the field "Rendered option value carried by the pressed control (reactions)", so this is not
+  promised. `customInput: true`, which the type offers for "a typed custom answer", answers nothing: it only says
+  whether the question takes words (read). `resolveOption` does not check who answers.
+- **When `resolveOption` fails, the answer may have been taken all the same** (read). Each of its two calls to the
+  gateway gives up after 10 seconds, and the gateway goes on with it. If the question was over already, `resolveOption`
+  does not fail and gives back `already-terminal`.
+- **OpenClaw's own way to take a chat message as the answer** works only for a message that the plugin hands over with
+  `replyOptions.turnAdoptionLifecycle`, which it [must not do](#controls-are-chat-messages). It counts only the words of
+  the person whose message started the turn, and if the question has just closed, they go into the running turn (read).
+- **How long it waits is the agent's to say**, with `timeoutSeconds`: 30 to 3,600, and 900 if left out. There is no
+  setting for it. After 30 seconds with no answer the agent got `No answer arrived; proceed with best judgment.`, and
+  its turn went on.
+- **How it ended, OpenClaw says to a function** that the plugin gives to `registerChannelDelivery` with the question's
+  id. It gets one line in words, whatever ended the question, and may be called before `resolveOption` has returned.
+- **A Stop ends it at once,** typed as `/stop` or `stop` or pressed in the app, with the turn. Every other command that
+  was tried waited behind the question: `/status`, `/help`, `/think`, `/model`, `/goal`, `/compact`, `/queue`, `/new`,
+  `/steer`, `/btw` and `/followup`, and a `/status` in the middle of a sentence.
+- **Outside an answer to a message there are no buttons.** The question came as a plain text through
+  `message.send.payload`, from a scheduled job in its own session, from one in the chat's (`sessionTarget: current`),
+  and from a further turn towards a goal. Nobody could answer there. A webhook's run was tried only with the plugin
+  refusing its question. A helper does not get the tool at all (read).
+- **The plugin can refuse the call in `before_tool_call`,** and the agent reads the reason as the call's result. The
+  hook has the arguments, and the `runId` that `onPreparedAgentRunStart` gave for the answer. A job's run has another.
+  Its `requester` names the channel for a job and for a webhook's run too, though the type says that it is missing in
+  runs that no message started.
+- **What else asks in this way.** The tool `secrets` sends the same `channelData.askUser` with a text only, and its
+  answer never comes from the chat. A native runtime such as Claude Code inside OpenClaw sends its own questions so too,
+  whatever the plugin declares, as a `block` and not as a `tool` delivery (both read, not tried).
 
 ## Controls are chat messages
 
@@ -1011,7 +1058,7 @@ kept. Not recorded: no session in `fixtures/` sent a file. What the plugin does 
 | A disallowed sender | Dropped inside Hermes, silently | A verdict with a reason; the plugin decides what to do |
 | Approval as text | `/approve`, no id | `/approve <id> <decision>`, only if the owner switched forwarding on |
 | Approval as a card | Structured, when the platform has buttons | Structured, when the plugin claims the capability; OpenClaw asks the plugin who may approve |
-| Question | Structured, and answered by a chat message | Structured, and answered through its own call; a chat message was not taken |
+| Question | Structured, and answered by a chat message | Structured, and answered through its own call; OpenClaw did not take a chat message |
 | Message during a turn | Folded into the running turn, with a notice | Held without a notice, then run as its own turn |
 | Stop | `/stop`; the turn ends as `cancelled` | `/stop`; the stopped run reports nothing |
 | Model failure | Reported as success | Reported as `failed`, with `isError` |
@@ -1794,3 +1841,15 @@ came with it, also:
 | That `session_end` comes before anything of the new session, and while the run of the command that starts one goes on. The hook and its reasons are documented | When the chat shows the new session, and that the app's New session is done | The gateway test, for `/new` alone and with a message. Nothing for the other ways to end a session |
 | That `inbound.run` returns with no `onAgentRunTerminalOutcome` before it when a run was cancelled | Closing a turn that somebody stopped from outside the chat | Nothing: the turn stays open, and the next answer shows in it |
 | That the agent's words in [a turn that no message started](#a-turn-that-no-message-started) come between its outcome and `onQueuedFollowupSettled`. The two calls around the turn are in the published type | Showing the words in their turn | The gateway test: the words are outside the turn |
+
+Since 2026-12-27, for
+[D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too), also
+([how a question is answered](#how-a-question-is-answered-and-how-it-ends)). No test notices a change in the first
+three. The gateway test can, once it asks a question, and answers one by a tap and one in words.
+
+| What | Read for | What happens when it changes |
+| --- | --- | --- |
+| That `resolveOption` takes words in `optionValue`. The call and the field are published, and this is not | Answers in words | They fail. For words typed into the question's field the chat says so. A message is not passed on, and the chat is told that it may not have reached the agent. A tap still works |
+| `channelData.askUser` in what OpenClaw delivers. The SDK publishes a function that reads the question's id from it, and not the field. The form of the buttons is documented | Which delivery is a question, and its id | The chat does not show the question, and the agent waits until its time is up |
+| `requester.channel` in the hook's context, for a run that no message started. The type says that `requester` is missing there | Refusing the question of a scheduled job, a webhook's run or a further turn towards a goal | It shows as plain text that nobody can answer, and the agent waits until its time is up |
+| That `onPreparedAgentRunStart` and the hook name an answer's run by the same id, [as above](#what-the-plugin-relies-on-outside-the-plugin-sdk) | Which run may ask, and whose words count | The plugin refuses every question. The gateway test fails, as the owner's own look into another chat is then refused too |
