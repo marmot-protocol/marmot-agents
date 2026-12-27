@@ -344,20 +344,17 @@ that is a link, which disabling its service would remove. A LaunchAgent that tak
 for, and one that never does stops the import after 10 seconds.
 
 A second test moves an install of each gateway plugin over: Hermes and OpenClaw
-(`crates/marmot-agent/tests/import_gateways.rs`). It needs Docker, so it runs only when asked, one scenario at a
-time (`cargo test -p marmot-agent --test import_gateways -- --ignored --test-threads=1`). Each scenario starts
-from a synthetic legacy home with the old `wn-agent` unit, legacy gateway config, and a minimal legacy plugin
-stub (since MDK #4329 removed `wn-agent` and `integrations/`), with a message stored in the chat before the
-move. Then it runs the import and the steps it prints: `install/hermes.sh` or `install/openclaw.sh` with
-`--replace-plugin`, against the real gateway in the repository's image (`python/hermes`,
-`packages/openclaw/container`), and the gateway's restart, which is only noted. It starts the core with the
-launcher the installer writes, and the gateway with the new plugin. The person's next message is sent once and
-answered, and no request the gateway makes to its model after the move holds anything said before it.
-Last, the agent tries to look into its other chats: from the owner's own two-person chat it can, and from a group it
-cannot, nor can a helper it sends from there. In Hermes, what somebody else started in the owner's chat before they left
-it cannot either.
-The model is a scripted one the test serves on the loopback address, and no systemd is touched: stand-ins note what
-the import stops and what the installer starts.
+(`crates/marmot-agent/tests/import_gateways.rs`). It needs Docker, so it runs only when asked (`cargo test -p
+marmot-agent --test import_gateways -- --ignored`). Each scenario starts from a synthetic legacy home with the
+old `wn-agent` unit, legacy gateway config, and a minimal legacy plugin stub (since MDK #4329 removed `wn-agent`
+and `integrations/`), with a message stored in the chat before the move. Then it runs the import and the steps
+it prints: `install/hermes.sh` or `install/openclaw.sh` with `--replace-plugin`, against the real gateway in the
+repository's image (`python/hermes`, `packages/openclaw/container`), and the gateway's restart, which is only
+noted. It starts the core with the launcher the installer writes, and the gateway with the new plugin. The
+person's next message is sent once and answered once, and no request the gateway makes to its model after the
+move holds anything said before it. What the new plugins do in their gateways is tested after a fresh install
+(`crates/marmot-agent/tests/gateways.rs`). The model is a scripted one the test serves on the loopback address,
+and no systemd is touched: stand-ins note what the import stops and what the installer starts.
 
 The installers' own tests (`install/test_install.py`, on stand-ins for Hermes and OpenClaw that keep their
 settings in files as the real ones do) stop a `--replace-plugin` run at each of its steps in turn, each call

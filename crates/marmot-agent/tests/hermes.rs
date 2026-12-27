@@ -345,7 +345,7 @@ async fn hermes_end_to_end() {
     //    (`agent.i18n.t`), which Hermes does not publish for plugins. The switch is to the model
     //    Hermes runs, named, since the endpoint may offer no other: Hermes takes it as a switch and
     //    keeps it as the session's own model, which the reset then clears (read in Hermes's source,
-    //    `gateway/slash_commands_model.py`; the scripted run in `import_gateways.rs` switches to
+    //    `gateway/slash_commands_model.py`; the scripted run in `gateways.rs` switches to
     //    another).
     for value in [model_name.as_str(), "reset"] {
         let asked = Asked::Set {

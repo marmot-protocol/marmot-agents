@@ -284,7 +284,7 @@ has all the commands, what they need and what they check. Read the section first
 | --- | --- |
 | [Rust code](docs/checks.md#rust-code) | The three commands above. The tests need `python3`, `codex`, and Node 24 with `npm ci` run in `packages/claude-code` |
 | [The core's run loop, conversation or Marmot side](docs/checks.md#the-cores-run-loop-conversation-or-marmot-side) | `MARMOT_AGENT_SIM_RUNS=200 cargo test --locked --profile simulator -p marmot-agent-sim --all-features` |
-| [The import or the install scripts](docs/checks.md#the-import-or-the-install-scripts) | With Docker: `cargo test --locked --all-features -p marmot-agent --test import_gateways -- --ignored --nocapture --test-threads=1` |
+| [A gateway plugin, the install scripts or the import](docs/checks.md#a-gateway-plugin-the-install-scripts-or-the-import) | With Docker: `cargo test --locked --all-features -p marmot-agent --test gateways --test import_gateways -- --ignored --nocapture` |
 | [A connector, the core's socket or the conformance suite](docs/checks.md#a-connector-the-cores-socket-or-the-conformance-suite) | `cargo test --locked --all-features -p marmot-agent --test conformance_socket -- --ignored` |
 | [A socket message](docs/checks.md#a-socket-message) | `MARMOT_AGENT_WRITE_SOCKET=1 cargo test -p marmot-agent --lib socket::corpus`, and commit what it writes |
 | [The MDK revision](docs/checks.md#the-mdk-revision) | It moves together with what `Cargo.toml` copies from MDK's |
@@ -308,7 +308,7 @@ mistake in the expected events too. Never write them again only to make the test
   ShellCheck, the recording tools, the TypeScript packages, Python and the links.
 - **From outside: also** Clippy, the Rust tests, the simulator, the install scripts, and the TLA+ models if they
   changed.
-- **With the label `ci:full`, or into any other branch: the full tier**, which adds the move-over tests and the Kani
+- **With the label `ci:full`, or into any other branch: the full tier**, which adds the gateway tests and the Kani
   proofs.
 
 [What CI runs, and when](docs/checks.md#what-ci-runs-and-when) has the whole table, with release branches, the hourly

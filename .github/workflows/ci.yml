@@ -16,7 +16,7 @@ name: CI
 #   looks for a full gate that passed on exactly the tag's commit.
 # - Hourly canary (`canary.yml`, D-163, #222) calls this workflow via `workflow_call` with
 #   `tier: full` and `save_caches: true` whenever `master` moves past `canary`: it runs the full
-#   gate (simulator at 200 runs, Docker move-over tests, Kani proofs, and the TLA+ models if they
+#   gate (simulator at 200 runs, Docker gateway tests, Kani proofs, and the TLA+ models if they
 #   changed since the commit `canary` points to), refreshes `master`'s Rust build caches once per
 #   batch, and fast-forwards `canary` on green.
 #   The revert-only bisect agent (D-168) watches canary and isolates regressions or activates
@@ -488,10 +488,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    # The full gate only. Today's Hermes and OpenClaw installs, each in the repository's gateway
-    # image with a scripted model the test serves on the loopback address: no key, no sign-in,
-    # nothing beyond the runner but the images' downloads (crates/marmot-agent/tests/
-    # import_gateways.rs). The other move-over tests need no Docker and run in the core's tests.
+    # The full gate only. Our plugins in a real Hermes and a real OpenClaw, each in the repository's
+    # gateway image with a scripted model the test serves on the loopback address: no key, no
+    # sign-in, nothing beyond the runner but downloads. After a fresh install (crates/marmot-agent/
+    # tests/gateways.rs), and after an old install moved over (import_gateways.rs); the other
+    # move-over tests need no Docker and run in the core's tests. The gate, the flaky job tracker and
+    # the bisect agent know this job by its name, so it keeps that until the import goes.
     # The socket conformance tests run in their own job. Every other ignored test needs a model key
     # or a signed-in harness, which CI does not have.
     timeout-minutes: 45
@@ -516,13 +518,17 @@ jobs:
       - uses: ./.github/actions/nextest
 
       - name: Build the tests
-        run: cargo nextest run --locked --all-features -p "${MOVE_OVER_PACKAGE}" --test import_gateways --no-run
+        run: >
+          cargo nextest run --locked --all-features -p "${MOVE_OVER_PACKAGE}"
+          --test gateways --test import_gateways --no-run
 
-      - name: Hermes and OpenClaw installs move over
-        # One scenario at a time: the gateways share the runner's network.
+      - name: Hermes and OpenClaw, installed afresh and moved over
+        # One scenario at a time, so that the log shows the steps of each as they happen. They do not
+        # get in each other's way: if this job gets too slow, run them side by side.
         run: >
           cargo nextest run --locked --all-features --profile ci -p "${MOVE_OVER_PACKAGE}"
-          --test import_gateways --run-ignored ignored-only --test-threads 1 --no-capture
+          --test gateways --test import_gateways
+          --run-ignored ignored-only --test-threads 1 --no-capture
 
       - name: Upload JUnit test results
         if: failure()
