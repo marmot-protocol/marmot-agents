@@ -45,7 +45,11 @@ class Refused(Exception):
 
 
 class HelloRefused(Exception):
-    """The core refused the hello, or the connection went before it answered."""
+    """The core refused the hello, with the code of its error, or the connection went before it answered."""
+
+    def __init__(self, kind: str, code=None):
+        super().__init__(kind)
+        self.code = code
 
 
 def line_of(message) -> bytes | None:
@@ -196,7 +200,8 @@ class CoreConnection:
             if "result" in m and "error" not in m:
                 self.welcome.set_result(m["result"] if isinstance(m["result"], dict) else {})
             else:
-                self.welcome.set_exception(HelloRefused("the core refused the hello"))
+                error = m.get("error") if isinstance(m.get("error"), dict) else {}
+                self.welcome.set_exception(HelloRefused("the core refused the hello", error.get("code")))
 
     async def answer_each(self, queue: asyncio.Queue) -> None:
         while True:

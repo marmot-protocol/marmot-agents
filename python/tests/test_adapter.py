@@ -778,6 +778,116 @@ class Hello(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((first, second), (0, 1))
 
 
+class Connecting(unittest.IsolatedAsyncioTestCase):
+    """The plugin while no core takes it (#585): what its log says, and how long it waits between two tries. The core
+    is a stand-in on a real Unix socket, which closes each connection once it has answered the hello. The waits take no
+    time: each is over once the test has seen it."""
+
+    async def asyncSetUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.token = Path(folder.name) / "connector.token"
+        self.socket = Path(folder.name) / "socket" / "marmot-agent.sock"
+        self.socket.parent.mkdir()
+        with mock.patch.dict("os.environ", {"HERMES_HOME": folder.name, "MARMOT_AGENT_HOME": folder.name}):
+            self.adapter = MarmotAdapter({})
+        self.waits = asyncio.Queue()
+
+        async def sleep(seconds):
+            self.waits.put_nowait(seconds)
+            await self.waits.join()
+
+        self.enterContext(mock.patch.object(adapter_module.asyncio, "sleep", sleep))
+        self.log = self.enterContext(self.assertLogs("marmot_hermes", "INFO")).output
+
+    async def asyncTearDown(self):
+        """The plugin stops, and a try it had under way is over."""
+        self.running.cancel()
+        await asyncio.wait([self.running])
+        self.server.close()
+        await self.server.wait_closed()
+
+    def plugin_starts(self):
+        self.running = asyncio.ensure_future(self.adapter.run_core())
+
+    async def wait(self):
+        """Lets the plugin's next wait go by, and returns how many seconds it is."""
+        seconds = await asyncio.wait_for(self.waits.get(), 5)
+        self.waits.task_done()
+        return seconds
+
+    async def core_starts(self):
+        async def serve(reader, writer):
+            await reader.readline()
+            if self.answer:
+                writer.write(json.dumps({"jsonrpc": "2.0", "id": 1, **self.answer}).encode() + b"\n")
+            writer.close()
+
+        self.server = await asyncio.start_unix_server(serve, self.socket)
+
+    async def fails(self, why):
+        """At least three more tries fail, and the log says why, once."""
+        for _ in range(4):
+            await self.wait()
+        self.assertEqual(self.log, [f"WARNING:marmot_hermes:marmot: could not connect to the core ({why})"])
+        self.log.clear()
+
+    async def test_the_log_says_why_by_kind_only_and_again_only_when_that_changes(self):
+        """In the OpenClaw plugin's words (`docs/design/drivers.md`)."""
+        self.plugin_starts()
+        await self.fails("its token could not be read: ENOENT")
+        self.token.write_text("a-token\n", encoding="utf-8")
+        await self.fails("its socket could not be opened: ENOENT")
+        self.answer = {"error": {"code": -32001, "message": "the core speaks marmot.agent-control.v3"}}
+        await self.core_starts()
+        await self.fails("it speaks another protocol version")
+        for answer, why in (({"error": {"code": -32002, "message": "not this agent's token"}}, "it refused the token"),
+                            ({"error": {"code": -32602, "message": "capabilities missing or invalid"}},
+                             "it refused the hello: -32602"),
+                            ({"error": "no code"}, "the core refused the hello"),
+                            ({}, "the connection closed")):
+            self.answer = answer
+            await self.fails(why)
+
+        # A connection that worked is over, and the next try fails as the last one did.
+        self.answer = {"result": {}}
+        await self.wait()
+        self.answer = {}
+        await self.wait()
+        self.assertEqual(self.log, ["INFO:marmot_hermes:marmot: connected to the core",
+                                    "WARNING:marmot_hermes:marmot: the core closed the socket",
+                                    "WARNING:marmot_hermes:marmot: could not connect to the core (the connection closed)"])
+
+    async def test_whatever_goes_wrong_is_a_reason_and_another_try_and_only_a_stop_ends_them(self):
+        self.answer = {"error": {"code": -32002, "message": "not this agent's token"}}
+        await self.core_starts()
+        self.token.write_bytes(b"\xff\xfe no text")
+        self.plugin_starts()
+        await self.fails("it refused the token")
+        for error in (OSError("AF_UNIX path too long"), RuntimeError(self.socket)):
+            with mock.patch.object(adapter_module.CoreConnection, "open", side_effect=error):
+                await self.fails(type(error).__name__)
+        self.running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.running
+
+    async def test_the_longer_the_core_is_away_the_less_often_the_plugin_tries(self):
+        """For two minutes every two seconds, so the agent is back as soon as the core is after an upgrade."""
+        self.plugin_starts()
+        waits = [await self.wait() for _ in range(1200)]
+        self.assertEqual(waits[:66], [2] * 60 + [4, 8, 16, 30, 30, 30])
+        self.assertEqual(set(waits[66:]), {30}, "also after a night")
+        # A connection that worked starts this again.
+        self.token.write_text("a-token\n", encoding="utf-8")
+        self.answer = {"result": {}}
+        await self.core_starts()
+        async with asyncio.timeout(5):
+            while "INFO:marmot_hermes:marmot: connected to the core" not in self.log:
+                wait = await self.wait()
+        self.answer = {}
+        self.assertEqual([wait, await self.wait(), await self.wait()], [2, 2, 2])
+
+
 class Reach(unittest.IsolatedAsyncioTestCase):
     """From where Hermes's own tools and commands reach the agent's other chats (D-222, D-230). Each prompt comes as
     the core sends it, and its run asks the hook the plugin registered, from a worker thread, as Hermes does. The

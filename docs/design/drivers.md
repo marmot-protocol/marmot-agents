@@ -991,7 +991,7 @@ the translator reads in use what it was tested on:
 - **While it cannot connect, the plugin's log says why**, by kind only: the system's error code for the socket or the
   token, or how the core refused its hello. It says so once, and again only when the reason changes. For two minutes it
   tries every 2 seconds, so the agent is back as soon as the core is after an upgrade. After that it tries less and less
-  often, up to 30 seconds apart.
+  often, up to 30 seconds apart. The Hermes plugin does all this too, in the same words.
 - **The session item lists OpenClaw's commands and the models** the agent may use, asked for through the
   plugin SDK when a chat first reaches OpenClaw, as the recorder asks for them. Each model has thinking levels of its
   own, so the plugin asks for the commands again, with their values for the model in use: after each command, with the
@@ -1152,6 +1152,8 @@ does, and feeds it to the chat's translator:
   (provisional). The session is held from before the command is handed to Hermes, however long that takes,
   until the first is settled, or until it has waited as long after the handoff as the core waits for a
   control's effect. An answer Hermes did not take can be given again.
+- While it cannot connect to the core, the plugin says why and tries again as [the OpenClaw plugin](#the-openclaw-plugin)
+  does.
 - The plugin keeps one connector while Hermes runs, across connections to the core. When a connection goes,
   that core closes the items open in the chat and settles the requests it handed over
   ([D-070](../decisions.md#d-070-a-restart-closes-the-turn-as-interrupted)); the plugin then sends nothing
