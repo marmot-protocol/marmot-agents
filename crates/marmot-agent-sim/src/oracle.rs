@@ -6,7 +6,7 @@ use crate::schedule::What;
 use crate::world::{CHAT, COMMENT, EDIT, Row, World};
 use marmot_agent::EventKey;
 use marmot_agent::carrier;
-use marmot_agent::conversation::EFFECT_LIMIT_SECS;
+use marmot_agent::conversation::{EFFECT_LIMIT_SECS, KEPT};
 use marmot_agent_events::State;
 use marmot_agent_events::body::Body;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ struct Version<'a> {
     seq: u64,
     turn: bool,
     started_by: Option<EventKey>,
+    settles: Vec<EventKey>,
     notice: Option<String>,
 }
 
@@ -56,6 +57,7 @@ fn versions(world: &World) -> Vec<Version<'_>> {
                 seq: header.seq,
                 turn: matches!(read.item.event.body(), Body::Turn(_)),
                 started_by: read.item.started_by.clone(),
+                settles: read.item.settles.clone(),
                 notice: match read.item.event.body() {
                     Body::Notice(n) => Some(n.reason.clone().unwrap_or_default()),
                     _ => None,
@@ -96,7 +98,7 @@ fn msg_of(world: &World, event: &EventKey) -> Option<usize> {
 }
 
 /// The safety properties, after a step: S1 (at most once, and by the right event), S3, S4, S5,
-/// S10, S12, S14 and S15. The first that fails.
+/// S10, S12, S14, S15 and S16. The first that fails.
 pub fn safety(world: &World) -> Option<Failure> {
     s1(world)
         .or_else(|| s3(world))
@@ -106,6 +108,7 @@ pub fn safety(world: &World) -> Option<Failure> {
         .or_else(|| s12(world))
         .or_else(|| s14(world))
         .or_else(|| s15(world))
+        .or_else(|| s16(world))
 }
 
 /// The earliest the core's `no_effect` net may settle a request after the harness took it, in
@@ -150,11 +153,7 @@ fn s1(world: &World) -> Option<Failure> {
     // Settled by the net although the harness named it before the net could fire.
     let net: BTreeSet<EventKey> = (versions(world).into_iter())
         .filter(|v| v.notice.as_deref() == Some("no_effect"))
-        .flat_map(|v| {
-            carrier::read_item(v.row.kind, &v.row.content, &v.row.tags)
-                .map(|r| r.item.settles)
-                .unwrap_or_default()
-        })
+        .flat_map(|v| v.settles)
         .collect();
     let h = &world.harness;
     for (request, (msg, taken)) in &h.requests {
@@ -472,6 +471,32 @@ fn s15(world: &World) -> Option<Failure> {
     ))
 }
 
+/// S16: the core never refuses an answer or a Stop as naming an item it does not know when the chat
+/// shows that item (D-028, #491). The harness here never refuses for that reason. Once more than
+/// [`KEPT`] items have ended, words among them, the core forgets the oldest by design. So this looks
+/// only until the agent has sent more events than that.
+fn s16(world: &World) -> Option<Failure> {
+    if world.rows.iter().filter(|r| r.from_agent).count() > KEPT {
+        return None;
+    }
+    let versions = versions(world);
+    let mut refusals = (versions.iter()).filter(|v| v.notice.as_deref() == Some("unknown_item"));
+    refusals.find_map(|refusal| {
+        let chat = refusal.row.chat;
+        refusal.settles.iter().find_map(|request| {
+            let msg = msg_of(world, request)?;
+            let tags = &world.msgs[msg].as_ref()?.tags;
+            let named = carrier::read_request(&world.agent, tags)?.0?;
+            let shown = (versions.iter()).find(|v| v.row.chat == chat && v.row.event == named)?;
+            let id = &shown.id;
+            Some(fail(
+                "S16",
+                format!("m{msg} names {id}, which c{chat} shows and the core did not know"),
+            ))
+        })
+    })
+}
+
 /// S12: a prompt names a session only to resume it: one the chat had, that has not ended, on the
 /// first prompt of a driver's life.
 fn s12(world: &World) -> Option<Failure> {
@@ -578,7 +603,7 @@ pub fn liveness(world: &World) -> Vec<Failure> {
             }
             let what = match m.posted.what {
                 What::Answer => "answer",
-                What::Interrupt => "interrupt",
+                What::Interrupt { .. } => "interrupt",
                 What::NewSession => "new session",
                 What::Set => "setting",
                 What::Prompt { .. } => "prompt",

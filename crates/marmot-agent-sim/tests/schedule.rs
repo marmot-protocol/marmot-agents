@@ -57,7 +57,7 @@ fn a_schedule_that_cannot_be_written_stops_the_campaign_before_it_runs() {
     std::fs::write(&file, b"").unwrap();
     let error = campaign(Family::Calm, 0, 0, 1, BugSet::default(), Some(&file), 0)
         .expect_err("a file is no folder");
-    assert!(error.contains("calm/v1/0/0"), "{error}");
+    assert!(error.contains("calm/v2/0/0"), "{error}");
 }
 
 /// One chat and one prompt, stored and heard, with `messages` and `steps` in place of those.

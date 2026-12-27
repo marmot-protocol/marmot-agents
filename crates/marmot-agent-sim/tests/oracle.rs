@@ -4,6 +4,7 @@
 
 use marmot_agent::EventKey;
 use marmot_agent::carrier::{self, Item};
+use marmot_agent::conversation::KEPT;
 use marmot_agent_events::body::{Approval, Body, Notice, NoticeKind, Turn};
 use marmot_agent_events::{AgentEvent, Header, State};
 use marmot_agent_sim::oracle::{self, Failure, NET_EARLIEST_MS};
@@ -640,4 +641,39 @@ fn history_handed_over_or_answered_fails_s15() {
         w.history_until = Some(w.secs());
         assert_eq!(property(oracle::safety(&w)).as_deref(), Some("S15"));
     }
+}
+
+// S16: an answer to an approval that the chat shows fails when it is refused as naming an item the
+// agent does not know, as #491 was. It may be refused for another reason, or when it names nothing,
+// or once the agent has said so much since that the core may have forgotten the approval.
+#[test]
+fn an_answer_to_a_shown_item_refused_as_unknown_fails_s16() {
+    let answered = |shown: bool, words: usize, reason: &str| {
+        let answer = Posted {
+            chat: 0,
+            what: What::Answer,
+        };
+        let mut w = World::new(1, vec![answer], true);
+        w.invite(0);
+        w.accepted(0);
+        if shown {
+            let approval = Body::Approval(no_choice());
+            let approval = item("appr-t1-2", 1, State::Waiting, approval, vec![]);
+            sent(&mut w, 0, &approval);
+        }
+        // Posted now, so it names the approval when the chat shows it.
+        w.store(0);
+        for n in 0..words {
+            said(&mut w, 0, &format!("w-{n}"), None);
+        }
+        let settles = vec![event(0, &w)];
+        let refusal = item("core-1", 1, State::Done, notice(reason), settles);
+        sent(&mut w, 0, &refusal);
+        property(oracle::safety(&w))
+    };
+    let fails = Some("S16".to_string());
+    assert_eq!(answered(true, 0, "unknown_item"), fails);
+    assert_eq!(answered(true, KEPT, "unknown_item"), None);
+    assert_eq!(answered(false, 0, "unknown_item"), None);
+    assert_eq!(answered(true, 0, "not_waiting"), None);
 }

@@ -61,7 +61,7 @@ pub const LATE_SECS: u64 = 5 * 60;
 const SEEN: usize = 4096;
 /// How many finished items are kept, beyond those still open and each chat's session item; and
 /// how many forgotten ones the core still knows where they stood.
-const KEPT: usize = 2048;
+pub const KEPT: usize = 2048;
 
 /// A chat as the Marmot side knows it.
 #[derive(Clone, PartialEq, Eq)]
@@ -825,6 +825,9 @@ pub struct Conversation {
     /// A bug put back for the simulator: what the agent's words settle is ignored.
     #[cfg(feature = "sim-bugs")]
     bug_settles_only_from_items: bool,
+    /// A bug put back for the simulator: an item is known only once its send went out.
+    #[cfg(feature = "sim-bugs")]
+    pub(crate) bug_known_once_sent: bool,
 }
 
 impl Conversation {
@@ -865,6 +868,8 @@ impl Conversation {
             seen_order: VecDeque::new(),
             #[cfg(feature = "sim-bugs")]
             bug_settles_only_from_items: false,
+            #[cfg(feature = "sim-bugs")]
+            bug_known_once_sent: false,
         }
     }
 
@@ -2761,6 +2766,8 @@ impl Conversation {
         let taken = (self.saved.outbox.iter())
             .find(|q| q.event.as_ref() == Some(first))
             .map(|q| q.what.key());
+        #[cfg(feature = "sim-bugs")]
+        let taken = taken.filter(|_| !self.bug_known_once_sent);
         (self.saved.items.iter())
             .filter(|(_, r)| r.group == *group)
             .find(|(key, r)| match &r.first {

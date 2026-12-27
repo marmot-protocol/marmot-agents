@@ -18,8 +18,8 @@ pub enum Family {
     Calm,
     /// Crashes between any two effects, failed saves, clean stops.
     Crash,
-    /// Sends MDK is busy for, whose outcome is not known, that it refuses, or that it takes and
-    /// drops before they go out.
+    /// Sends MDK is busy for, whose outcome is not known, that it refuses, that it takes and
+    /// drops before they go out, or that it still has queued while the chat shows them.
     Sends,
     /// A live stream that lags, live messages that come late, and reads of what arrived that fail
     /// for a moment.
@@ -98,13 +98,17 @@ impl Family {
     /// `live` and 5 of `mixed`, MDK's contract since #3606: a message heard live no longer has
     /// those stored before it heard with it, the ones still to be heard are heard in any order,
     /// MDK announces a stored message again (`Reannounce`), and no read of a live message's place
-    /// fails, since the core makes none.
+    /// fails, since the core makes none. Version 6 of `mixed`, 5 of `live`, 3 of `driver` and
+    /// `sends` and 2 of the others: a Stop can name an item ([`What::Interrupt`]), a send meets the
+    /// outcome armed last, and in `sends`, `mixed` and `late` MDK can say that it still has a send
+    /// queued which the chat shows ([`Outcome::Pending`]), and a person answers such an item at
+    /// once.
     pub fn version(self) -> u32 {
         match self {
-            Family::Mixed => 5,
-            Family::Live => 4,
-            Family::Driver | Family::Sends => 2,
-            _ => 1,
+            Family::Mixed => 6,
+            Family::Live => 5,
+            Family::Driver | Family::Sends => 3,
+            _ => 2,
         }
     }
 
@@ -136,6 +140,7 @@ impl Family {
                 ambiguous: 6,
                 refused: 1,
                 rejected: 3,
+                pending: 5,
                 crash: 2,
                 crash_after_send: 2,
                 ..none
@@ -165,6 +170,7 @@ impl Family {
                 ambiguous: 2,
                 refused: 1,
                 rejected: 1,
+                pending: 2,
                 lag: 1,
                 late_hear: 2,
                 reannounce: 1,
@@ -185,6 +191,7 @@ impl Family {
             Family::Late => Mix {
                 late: 5,
                 ambiguous: 2,
+                pending: 2,
                 crash_after_send: 2,
                 crash: 1,
                 ..none
@@ -275,7 +282,12 @@ pub enum What {
     /// An answer to the chat's latest approval, as the person's app has it when posting.
     Answer,
     /// Stop the running turn.
-    Interrupt,
+    Interrupt {
+        /// Whether it names the latest item the chat shows as running, as the person's app has it
+        /// when posting. One that names none is for whatever runs.
+        #[serde(default)]
+        item: bool,
+    },
     /// End the chat's session and start another.
     NewSession,
     /// Change a setting of the chat's session.
@@ -319,6 +331,12 @@ pub enum Outcome {
     /// ([`Family::Late`]).
     Late {
         /// How much later.
+        ms: u64,
+    },
+    /// MDK takes it, and the chat shows it at once, but for `ms` MDK says that it still has it
+    /// queued: until then the core does not learn that it went out.
+    Pending {
+        /// For how long.
         ms: u64,
     },
 }
@@ -455,6 +473,9 @@ pub struct BugSet {
     /// When the program started is saved only once its core runs, as before D-231.
     #[serde(default)]
     pub start_saved_late: bool,
+    /// The core knows an item only once it learned that its send went out, as before #533.
+    #[serde(default)]
+    pub known_once_sent: bool,
 }
 
 impl BugSet {
@@ -465,6 +486,7 @@ impl BugSet {
             || self.settles_only_from_items
             || self.mark_from_live
             || self.start_saved_late
+            || self.known_once_sent
     }
 }
 
@@ -577,6 +599,7 @@ struct Mix {
     ambiguous: u32,
     refused: u32,
     rejected: u32,
+    pending: u32,
     read: u32,
     lag: u32,
     late_hear: u32,
@@ -609,11 +632,54 @@ fn posting(rng: &mut Rng, chats: u8) -> Posted {
             approval: rng.one_in(3),
         },
         1 => What::Answer,
-        2 => What::Interrupt,
+        2 => What::Interrupt {
+            item: rng.one_in(2),
+        },
         3 => What::NewSession,
         _ => What::Set,
     };
     Posted { chat, what }
+}
+
+/// A prompt, and a person who at once answers or stops what the chat shows of its turn, before the
+/// core learns that it went out, as `outcome` has it. The turn can have got to any part by then. The
+/// core is up, and what earlier sends held up has a moment to go first. From then on no time passes,
+/// since the core asks MDK again after 10 or 100 ms.
+fn answered_at_once(
+    rng: &mut Rng,
+    chats: u8,
+    outcome: Outcome,
+    messages: &mut Vec<Posted>,
+    steps: &mut Vec<Action>,
+) {
+    let chat = rng.below(u64::from(chats)) as u8;
+    let (prompt, request) = (messages.len(), messages.len() + 1);
+    let posted = if rng.one_in(2) {
+        [What::Prompt { approval: true }, What::Answer]
+    } else {
+        [
+            What::Prompt { approval: false },
+            What::Interrupt { item: true },
+        ]
+    };
+    messages.extend(posted.map(|what| Posted { chat, what }));
+    let emit = Action::Emit {
+        pick: rng.next_u64() as u32,
+        force: false,
+    };
+    steps.extend([
+        Action::Restart,
+        Action::Tick { ms: 5_000 },
+        Action::Store { msg: prompt },
+        Action::Hear { msg: prompt },
+    ]);
+    steps.extend(vec![emit; rng.below(3) as usize]);
+    steps.extend([
+        Action::Send { outcome },
+        emit,
+        Action::Store { msg: request },
+        Action::Ask { msg: request },
+    ]);
 }
 
 /// How the run of an agent moved over begins: what people wrote in its chats before, then up to
@@ -733,6 +799,7 @@ pub fn generate(name: &RunName) -> Schedule {
             } else {
                 mix.reannounce
             },
+            mix.pending,
             2, // a restart, which does nothing while the core runs
         ];
         let mut down = |rng: &mut Rng| restart_in = Some(rng.below(4) as u32);
@@ -807,13 +874,16 @@ pub fn generate(name: &RunName) -> Schedule {
             8 => steps.push(Action::Send {
                 outcome: Outcome::Busy,
             }),
-            9 => steps.push(Action::Send {
-                outcome: if rng.one_in(2) {
-                    Outcome::Ambiguous
-                } else {
-                    Outcome::AmbiguousLanded
-                },
-            }),
+            9 => {
+                let landed = Outcome::AmbiguousLanded;
+                match rng.weighted(&[2, 1, 1]) {
+                    0 => steps.push(Action::Send {
+                        outcome: Outcome::Ambiguous,
+                    }),
+                    1 => steps.push(Action::Send { outcome: landed }),
+                    _ => answered_at_once(&mut rng, chats, landed, &mut messages, &mut steps),
+                }
+            }
             10 => steps.push(Action::Send {
                 outcome: Outcome::Refused,
             }),
@@ -866,6 +936,12 @@ pub fn generate(name: &RunName) -> Schedule {
             20 => steps.push(Action::Reannounce {
                 msg: rng.below(messages.len() as u64) as usize,
             }),
+            21 => {
+                let outcome = Outcome::Pending {
+                    ms: rng.pick(&[200, 2_000, 20_000]),
+                };
+                answered_at_once(&mut rng, chats, outcome, &mut messages, &mut steps);
+            }
             _ => steps.push(Action::Restart),
         }
     }

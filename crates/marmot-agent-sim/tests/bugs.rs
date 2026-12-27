@@ -83,3 +83,14 @@ fn start_saved_late_is_found() {
         "{property} at {index}"
     );
 }
+
+#[test]
+fn known_once_sent_is_found() {
+    let bugs = BugSet {
+        known_once_sent: true,
+        ..BugSet::default()
+    };
+    // As many runs as the gate makes of a family by default.
+    let (property, index) = found(Family::Sends, bugs, 20);
+    assert_eq!(property, "S16", "at {index}");
+}

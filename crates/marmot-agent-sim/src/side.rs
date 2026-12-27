@@ -17,6 +17,7 @@ use marmot_agent_events::body::{Body, NoticeKind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// The world, shared by the simulator, the core's Marmot side and its driver.
 pub type Shared = Arc<Mutex<World>>;
@@ -262,24 +263,25 @@ impl Side for SimSide {
         Err(FileFailed::Failed)
     }
 
-    /// What became of what MDK keeps under the token. Every chat of a simulation is the owner's
-    /// two-person chat, so the core never asks.
+    /// What became of what MDK keeps under the token.
     fn outcome(&self, group: &GroupKey, token: &Token) -> Result<Asked, NotNow> {
         let mut world = lock(&self.world);
         world.land();
         let Some(chat) = world.chat_of(group) else {
             return Ok(Asked::NotTaken);
         };
-        let Some(kept) = world.tokens.get(&(chat, token.mdk.clone())) else {
-            return Ok(Asked::NotTaken);
+        let (outcome, what) = match world.tokens.get(&(chat, token.mdk.clone())) {
+            None => (Asked::NotTaken, "NotTaken"),
+            Some(kept) if kept.rejected => (Asked::Dropped, "Dropped"),
+            Some(kept)
+                if kept.queued() || world.landings.iter().any(|l| l.row.event == kept.event) =>
+            {
+                (Asked::Queued(kept.event.clone()), "Queued")
+            }
+            Some(kept) => (Asked::Went(kept.event.clone()), "Went"),
         };
-        Ok(if kept.rejected {
-            Asked::Dropped
-        } else if (world.landings.iter()).any(|l| l.row.event == kept.event) {
-            Asked::Queued(kept.event.clone())
-        } else {
-            Asked::Went(kept.event.clone())
-        })
+        world.note(format!("Outcome(c{chat}): {what}"));
+        Ok(outcome)
     }
 }
 
@@ -287,8 +289,9 @@ impl Side for SimSide {
 /// outcome the schedule armed for it. The second value says the core crashes now. MDK keeps each
 /// send it took under its token ([`Token::mdk`]), as its `submit_*` calls do: a send tried again
 /// under a token it keeps meets no armed outcome, and is answered from what became of the first:
-/// the same event once it went out, an unknown outcome while it is still to land, and its drop
-/// when MDK dropped it. A token it keeps for other bytes is refused.
+/// the same event once it went out, the event it will be while MDK still has it queued, an unknown
+/// outcome while it is still to land, and its drop when MDK dropped it. A token it keeps for other
+/// bytes is refused.
 fn send(
     world: &mut World,
     group: &GroupKey,
@@ -420,10 +423,15 @@ fn send(
         Some(Outcome::Busy | Outcome::Ambiguous | Outcome::Refused)
     ) {
         let rejected = outcome == Some(Outcome::Rejected);
+        let queued_until = match outcome {
+            Some(Outcome::Pending { ms }) => Some(Instant::now() + Duration::from_millis(ms)),
+            _ => None,
+        };
         let kept = Kept {
             request,
             event,
             rejected,
+            queued_until,
         };
         world.tokens.insert((chat, token.mdk.clone()), kept);
     }
@@ -462,10 +470,15 @@ fn send(
             (Err(SendFailed::Unknown), true)
         }
         Some(Outcome::Late { ms }) => {
-            let at = tokio::time::Instant::now() + Duration::from_millis(ms);
+            let at = Instant::now() + Duration::from_millis(ms);
             world.landings.push(Landing { at, row });
             world.note(format!("Send({described}): Ambiguous, lands in {ms} ms"));
             (Err(SendFailed::Unknown), false)
+        }
+        Some(Outcome::Pending { ms }) => {
+            let event = world.keep(row);
+            world.note(format!("Send({described}): Queued for {ms} ms, shown"));
+            (Err(SendFailed::Pending(event)), false)
         }
     }
 }
@@ -487,6 +500,10 @@ fn answer_again(
     if kept.rejected {
         world.note(format!("Send(c{chat}): Rejected again"));
         return Err(SendFailed::Rejected);
+    }
+    if kept.queued() {
+        world.note(format!("Send(c{chat}): still queued, same token"));
+        return Err(SendFailed::Pending(kept.event.clone()));
     }
     if (world.rows.iter()).any(|r| r.event == kept.event) {
         world.note(format!("Send(c{chat}): Sent before, same token"));

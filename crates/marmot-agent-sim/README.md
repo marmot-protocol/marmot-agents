@@ -11,8 +11,8 @@ from a seed, and checks the properties after every step.
 | The run loop, the conversation, the outbox, the save points, the state file on disk (in `/dev/shm` when there is one), the carrier that writes and reads items | MDK, behind the core's `marmot::Side` trait: storage with insert order, read a page at a time after a place as MDK's `messages_after_insert_order` gives it, live events in any order and sometimes again (MDK #3606), invitations, sends and their outcomes, the checks MDK makes of an item it is sent, the token MDK keeps each send under (a send tried again under it gets the same event, or the same drop, and posts nothing), reads of what arrived |
 | The `no_effect` net, retries, how many dropped tries give a send up: production values, on a virtual clock | The harness, behind a `Driver`: sessions, turns, approvals, words, the effects of controls |
 
-Not simulated: MDK's own failures beyond what the core can tell apart (busy, outcome unknown, refused, dropped
-before it went out, a read that fails for a moment),
+Not simulated: MDK's own failures beyond what the core can tell apart (busy, still queued, outcome unknown, refused,
+dropped before it went out, a read that fails for a moment),
 files the agent sends, a person without rights, group chats with mentions, and the socket connector. A connector that
 drops mid-request needs real Unix sockets, whose readiness tokio's paused clock does not order, so it belongs to the
 conformance suite (layer 2), which owns the socket.
@@ -32,6 +32,7 @@ emitted (`src/oracle.rs`).
 | S12 | every step | A prompt names a session only on a driver's first prompt for the chat, only one the chat had, never one whose end was stored before the prompt reached the harness (by storage order) |
 | S14 | every step | A subagent's item, which every third scripted turn makes with a command and words, is in its thread or in the main chat: a first event with NIP-22's tags names, as its parent, the first event of its subagent's `task` item in the chat, stored before it, and that item's root as its root; an edit carries the root its first event carries |
 | S15 | every step | In a run of an agent moved over (`moved`), what arrived in its chats by the second its first start was saved in is history (D-111, D-231): it reaches no harness, and nothing the agent sends answers it |
+| S16 | every step | The core never refuses an answer or a Stop as naming an item it does not know (`unknown_item`) when the chat shows that item. The harness here never refuses for that reason. Checked until the agent has sent more than `KEPT` (2,048) events: once more items than that have ended, the core forgets the oldest by design |
 | L1, L2, L3 | at the end | Every chat joined and everything posted stored; every request settled once; every turn ended, the latest emission of each item of the running driver stored or refused, known by its `seq` (nothing waits in the outbox for good), no harness work left and no send still to land; every prompt handled; within 900 s of virtual time from the start of the fair part |
 | S2 | at the end | Before the last stop, nothing an earlier driver left is open; after it, nothing at all |
 
@@ -71,19 +72,28 @@ makes raises the family's version.
 | --- | --- | --- |
 | `calm` | none | yes |
 | `crash` | `Crash` before any effect (a save, a send, a request to the driver, an accept), `SaveFails`, `Stop`, a send that goes out just before a crash | yes |
-| `sends` | `Send` outcomes `Busy`, `Ambiguous` (gone out or not), `Refused`, `Rejected` (taken and dropped before it went out), crashes | yes |
+| `sends` | `Send` outcomes `Busy`, `Ambiguous` (gone out or not), `Refused`, `Rejected` (taken and dropped before it went out), `Pending` (still queued, and shown), a person who answers at once, crashes | yes |
 | `live` | `Lag`, live messages that come late and in any order, `Reannounce` (MDK announces a stored message again, as its recovery may), `ReadFails`: a read of what arrived that fails for a moment (where a message's group is, the groups a catch-up lists, a page of what it reads) | yes |
 | `driver` | `Refuse`, `Slow` (taken, and acted on, only after its time), `Hang` (the very next request, then a crash), `Ignore` (taken, never shown), `DriverStops` | yes |
 | `mixed` | all of the above | yes |
 | `disorder` | beyond MDK's contract: a message heard before it is stored | no: shows what the core does. Since the core reads every group from its mark on its tick, it loses nothing here (200 of 200 runs pass, seed 0, 2026-11-22) |
-| `late` | a send of unknown outcome that lands 20 to 90 s later, while the core tries it again under its token; it found the accepted duplicate while the core looked sends up instead | yes |
+| `late` | a send of unknown outcome that lands 20 to 90 s later, while the core tries it again under its token; it found the accepted duplicate while the core looked sends up instead. `Pending` too, and a person who answers at once | yes |
 | `moved` | an agent moved over: it is in its chats, with what people wrote there, before its core first starts. Up to three starts come to nothing, each with more written meanwhile: `StartFails` (the program ends before its core runs), or a core that ends while MDK cannot list its groups; the save of when it started can fail too. Then crashes, stops, failed reads and saves, late and repeated live messages, and more `StartFails` | yes |
+
+**Who answers at once.** People see an item a moment before the core learns that it went out (#491, #534). `Send` sets
+what the core's very next send meets. With `Pending`, MDK takes that send and the chat shows it, but for 0.2, 2 or 20 s
+MDK says that it still has it queued. An `Ambiguous` send that went out is the other way in: MDK's answer is lost. After
+each `Pending`, and after half of those `Ambiguous` ones, a person answers the approval that the chat shows, or stops
+the item that runs there, before any time passes. So a Stop (`interrupt`) names the latest item that the chat shows as
+running, or none, as `item` says.
 
 The steps are named as the shared vocabulary names them (`Hear`, `Store`, `Ask`, `Reannounce`, `Emit`, `Send`, `ReadFails`,
 `SaveFails`, `Crash`, `Restart`, `StartFails`, `DriverStops`, `Stop`, `Tick`), and so is the trace, which adds what the core did:
 `CatchUp`, `Deliver` with `Take` or `Refuse`, `Save`, the outcome of each `Send` (and, for a send tried again under a
-token MDK keeps, `Sent before, same token`, `still to land, same token` or `Rejected again`), and each read that failed
-(`Place`, `Groups` or `Stored`: `Error`). A read that finds nothing new, as most of the tick's do, is not traced.
+token MDK keeps, `Sent before, same token`, `still queued, same token`, `still to land, same token` or `Rejected
+again`), `Outcome` when the core asks MDK what became of a send, and each read that failed (`Place`, `Groups` or
+`Stored`: `Error`). A read that finds nothing new, as most of the tick's do, is not traced. `Names` says which item a
+person's answer or Stop names.
 
 ## Running it
 
@@ -130,7 +140,8 @@ With the `bugs` feature (which turns on `marmot-agent`'s `sim-bugs`), a schedule
 token, which MDK cannot know for the send it has), `settles_only_from_items`, `mark_from_live` (a live message moves
 the read mark to its place, as before MDK #3606, so one announced before a message stored earlier passes it),
 `start_saved_late` (when the program started is saved only once its core runs, as before D-231, so what came
-meanwhile is taken for history). `tests/bugs.rs` shows the simulator finds
+meanwhile is taken for history), `known_once_sent` (the core knows an item only once it learned that its send went out,
+as before #533, so an answer given before that is refused). `tests/bugs.rs` shows the simulator finds
 each. No release has the feature: the release builds `-p marmot-agent` alone, and nothing outside this crate calls
 `Core::with_bugs`.
 

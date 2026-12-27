@@ -134,6 +134,16 @@ pub struct Kept {
     pub event: EventKey,
     /// Whether MDK dropped it before it went out: then it never goes, and MDK refuses the token.
     pub rejected: bool,
+    /// Until when MDK says that it still has it queued ([`Outcome::Pending`]).
+    pub queued_until: Option<Instant>,
+}
+
+impl Kept {
+    /// Whether MDK still has it queued, as it says.
+    pub fn queued(&self) -> bool {
+        self.queued_until
+            .is_some_and(|until| Instant::now() < until)
+    }
 }
 
 /// A send that goes out long after it was handed over, while the core tries it again.
@@ -533,8 +543,8 @@ impl World {
 
     // ------------------------------------------------------------------------- people and MDK
 
-    /// The message numbered `msg`, posted now if it was not yet: its content, and for an answer
-    /// the chat's latest approval as the person's app has it now.
+    /// The message numbered `msg`, posted now if it was not yet: its content, and for an answer or
+    /// a Stop the item it names, as the person's app has it now.
     pub fn post(&mut self, msg: usize) -> Option<&mut Msg> {
         let posted = *self.posted.get(msg)?;
         if self.msgs[msg].is_none() {
@@ -555,7 +565,7 @@ impl World {
                     (text, Vec::new())
                 }
                 what => {
-                    let (target, asked) = match what {
+                    let (named, asked) = match what {
                         What::Answer => (
                             self.latest_approval(chat),
                             // The one choice the approval offers (D-028).
@@ -563,7 +573,11 @@ impl World {
                                 choice: "allow".into(),
                             },
                         ),
-                        What::Interrupt => (None, Asked::Interrupt),
+                        What::Interrupt { item: true } => (
+                            self.latest(chat, |e| e.header().state == State::Running),
+                            Asked::Interrupt,
+                        ),
+                        What::Interrupt { item: false } => (None, Asked::Interrupt),
                         What::NewSession => (None, Asked::NewSession),
                         _ => (
                             None,
@@ -573,6 +587,12 @@ impl World {
                             },
                         ),
                     };
+                    let target = named.map(|(item, first)| {
+                        let queued = (self.tokens.values()).any(|k| k.event == first && k.queued());
+                        let queued = if queued { ", still queued" } else { "" };
+                        self.note(format!("Names(m{msg}, {item}{queued})"));
+                        first
+                    });
                     let out = carrier::request(&self.agent, target.as_ref(), &asked, "asked");
                     (out.content, out.tags)
                 }
@@ -593,38 +613,40 @@ impl World {
         self.msgs[msg].as_mut()
     }
 
-    /// The first event of the latest approval the agent sent to a chat that waits, as its latest
-    /// version shows; with none waiting, of the latest approval, which the person's app may not
-    /// yet know stopped waiting.
-    fn latest_approval(&self, chat: usize) -> Option<EventKey> {
-        // Each approval by its item: when its first event was stored, the event, and its latest
-        // version and whether that waits.
-        let mut approvals: BTreeMap<String, (i64, EventKey, u64, bool)> = BTreeMap::new();
+    /// The latest approval the agent sent to a chat that waits; with none waiting, the latest
+    /// approval, which the person's app may not yet know stopped waiting.
+    fn latest_approval(&self, chat: usize) -> Option<(String, EventKey)> {
+        let approval = |e: &AgentEvent| matches!(e.body(), Body::Approval(_));
+        self.latest(chat, |e| approval(e) && e.header().state == State::Waiting)
+            .or_else(|| self.latest(chat, approval))
+    }
+
+    /// The latest item the agent sent to a chat for whose latest version `wanted` holds: its id,
+    /// and its first event, which a request names it by.
+    fn latest(
+        &self,
+        chat: usize,
+        wanted: impl Fn(&AgentEvent) -> bool,
+    ) -> Option<(String, EventKey)> {
+        // Each item: when its first event was stored, the event, and its latest version and
+        // whether that is wanted.
+        let mut items: BTreeMap<String, (i64, EventKey, u64, bool)> = BTreeMap::new();
         for row in self.rows.iter().filter(|r| r.chat == chat && r.from_agent) {
             let Some(read) = carrier::read_item(row.kind, &row.content, &row.tags) else {
                 continue;
             };
-            if !matches!(read.item.event.body(), Body::Approval(_)) {
-                continue;
-            }
             let id = read.item.event.header().item.as_str().to_string();
             let first = read.item.first.clone().unwrap_or_else(|| row.event.clone());
             let version = read.item.version;
-            let waits = read.item.event.header().state == State::Waiting;
-            let seen = approvals
-                .entry(id)
-                .or_insert((row.order, first, version, waits));
+            let seen = items.entry(id).or_insert((row.order, first, 0, false));
             if version > seen.2 {
-                (seen.2, seen.3) = (version, waits);
+                (seen.2, seen.3) = (version, wanted(&read.item.event));
             }
         }
-        let latest = |waiting: bool| {
-            (approvals.values())
-                .filter(|a| a.3 || !waiting)
-                .max_by_key(|a| a.0)
-                .map(|a| a.1.clone())
-        };
-        latest(true).or_else(|| latest(false))
+        (items.into_iter())
+            .filter(|(_, item)| item.3)
+            .max_by_key(|(_, item)| item.0)
+            .map(|(id, item)| (id, item.1))
     }
 
     /// MDK stores a message (`Store`). One for a chat not yet accepted waits for it.
