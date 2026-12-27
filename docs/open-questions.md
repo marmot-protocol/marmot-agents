@@ -154,7 +154,9 @@ on the owner's two-person chat, for the whole agent, never changed by the agent
 ([D-203](decisions.md#d-203-the-owner-controls-the-core-from-the-chat-through-owner-only-settings-on-the-session-item)).
 The owner sees the core's health in one status notice in their two-person chat
 ([D-199](decisions.md#d-199-the-core-reports-its-liveness-in-one-status-notice-in-the-owners-two-person-chat)).
-The rest, an administration section on the socket and the account itself, waits until after the swap.
+The rest, an administration section on the socket and the account itself, waited for the swap. That is done
+([D-238](decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)), and nobody has
+planned the rest yet.
 
 ### Q-32 What does the socket's chat section carry?
 
@@ -209,9 +211,9 @@ The rough shape, not decided:
 
 Still to work out:
 
-- **One program or several.** Until the swap, each identity has its own process
-  ([D-072](decisions.md#d-072-one-agent-identity-per-core-process-until-the-swap)). After it, one program on
-  the machine could hold every identity, which is easier to run and
+- **One program or several.** Today each identity has its own process
+  ([D-072](decisions.md#d-072-one-agent-identity-per-core-process-until-the-swap)), and that stays so until this is
+  decided. One program on the machine could hold every identity instead, which is easier to run and
   to set up, provided each identity's keys and storage are kept apart. Or each identity could have its own
   program, as today. Leaning to one program.
 

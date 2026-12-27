@@ -1363,7 +1363,8 @@ home and one configuration, as each connector is today. Several identities in on
 identity's keys stay in their own process. Several in one program is easier to run but needs product work, and
 it is not needed to replace what exists.
 
-Decided 2026-11-21.
+Decided 2026-11-21. Extended by [D-238](#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test): the swap is
+done, and this holds until Q-08 is decided.
 
 ## D-073 Standing settings live in a configuration file
 
@@ -6151,3 +6152,22 @@ prompt text matches Claude Code without changing the socket protocol or Codex's 
 the per-account inbox.
 
 Provisional, 2026-12-26, recommended by the builder for the project owner's review (#575).
+
+## D-238 The swap is done, and the agents in use count as its test
+
+**Decision.** M4 of [the plan](plan.md#m4-ready-to-swap) is done. Many agents have moved to the new core by now, and the
+project owner counts that as the swap test. The test itself, a rehearsal on a fresh machine, was planned on 2026-11-26
+and not run. Its guide, `docs/swap-test.md`, is removed.
+
+- **What waited for the swap waits for it no longer, and none of it starts by itself.** The project owner says which of
+  [those points](plan.md#after-the-swap) comes when. Until
+  [Q-08](open-questions.md#q-08-how-do-several-agent-identities-run-together) is decided, each run of the core stays one
+  agent identity ([D-072](#d-072-one-agent-identity-per-core-process-until-the-swap)).
+- **The import stays for now.** It goes once the project owner says that the last old install has moved
+  ([#518](https://github.com/marmot-protocol/marmot-agents/issues/518)).
+
+**Why.** The test was to show that an install of each old connector moves over and loses nothing, before anybody relied on
+it. People rely on the new core already, so a rehearsal would come too late to protect anything, and the guide was going
+out of date with every release.
+
+Decided 2026-12-27. The project owner decided.
