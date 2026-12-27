@@ -25,6 +25,7 @@ import { randomBytes } from "node:crypto";
 
 import { createChatChannelPlugin, defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { defineChannelMessageAdapter } from "openclaw/plugin-sdk/channel-outbound";
+import { PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
 import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
 import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
 import { resolveApprovalOverGateway } from "openclaw/plugin-sdk/approval-gateway-runtime";
@@ -40,7 +41,7 @@ import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 import { CAPABILITIES, Connector, type CoreEvent, type Port } from "./connector.ts";
 import { fitEvent } from "./fit.ts";
 import { redactor, secretsFrom } from "./redact.ts";
-import { type Chats, SCOPED_TOOLS, scoped } from "./scope.ts";
+import { type Chats, refused, SCOPED_TOOLS, scoped } from "./scope.ts";
 import { CoreConnection, HelloRefused, MAX_MESSAGE, notificationSize, type Hello } from "./socket.ts";
 import { chatOf } from "./translate.ts";
 
@@ -177,6 +178,7 @@ function port(gw: Gateway): Port {
     resolveQuestion: (params) => questionGatewayRuntime.resolveOption({ ...params, cfg }),
     sessionEntry: (params) => getSessionEntryAsync(params),
     jobMaker,
+    forbidden,
     hasControlCommand: (text) => hasControlCommand(text, cfg),
     // As OpenClaw's `resolveSessionResetCommand` does, which the SDK does not export: the message starts with one of the
     // words set as `session.resetTriggers`, in any case.
@@ -388,14 +390,34 @@ function receipt(kind: string): Json {
   };
 }
 
+/** See {@link Port.forbidden}. */
+const forbidden = (reason: string): Error => new PlatformMessageNotDispatchedError(reason, { cause: undefined, retryable: false });
+
+/**
+ * What OpenClaw is told of a send that finds no core, and of which nothing has gone to one. Only after an error of its own,
+ * which says so, does OpenClaw send it again. The send is judged all the same: what may never go is not tried again, and
+ * who made a job is known by the next try, also if OpenClaw has deleted the job by then.
+ */
+async function away({ to, sessionKey }: Json): Promise<Error> {
+  const key = String(sessionKey ?? "");
+  const reason = await refused(key, chatOf(to), [], chats).catch(() => null);
+  if (reason !== null) return forbidden(reason);
+  const message = "marmot: not connected to the core";
+  // What names no session fails as if a part of it may have gone, as it could come twice or too late: the notice of a failed
+  // job, which OpenClaw would send once for each try of its own, an approval, and what `openclaw message send` sends
+  // (`docs/reference/openclaw-messages.md`, "What OpenClaw does not send again").
+  return key === "" ? new Error(message) : new PlatformMessageNotDispatchedError(message, { cause: undefined });
+}
+
 /**
  * One of the channel's send calls, by which OpenClaw says what is not a reply. With no core connected, or a
  * file the core refuses, the send fails, and OpenClaw is told.
  */
 function sender(method: string, kind: string): (params: unknown) => Promise<Json> {
   return async (params) => {
-    if (current === null) throw new Error("marmot: not connected to the core");
-    return current.outbound(method, params, () => receipt(kind));
+    const sent = await current?.outbound(method, params, () => receipt(kind));
+    if (sent === undefined) throw await away(object(params));
+    return sent;
   };
 }
 

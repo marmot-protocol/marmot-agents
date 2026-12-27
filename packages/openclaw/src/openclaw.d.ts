@@ -17,6 +17,13 @@ declare module "openclaw/plugin-sdk/channel-outbound" {
   export function defineChannelMessageAdapter(params: Record<string, unknown>): unknown;
 }
 
+declare module "openclaw/plugin-sdk/error-runtime" {
+  export class PlatformMessageNotDispatchedError extends Error {
+    readonly retryable: boolean;
+    constructor(message: string, options: { cause: unknown; retryable?: boolean });
+  }
+}
+
 declare module "openclaw/plugin-sdk/command-detection" {
   export function hasControlCommand(text: string, cfg: unknown): boolean;
 }

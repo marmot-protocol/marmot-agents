@@ -19,6 +19,7 @@ export const defineChannelPluginEntry = (entry: Json): Json => entry;
 export const defineChannelMessageAdapter = (adapter: Json): Json => adapter;
 export const hasControlCommand = (text: string): boolean => text.startsWith("/");
 export const isAbortRequestText = (text: string): boolean => text === "/stop";
+export { PlatformMessageNotDispatchedError } from "./sdk-stub.ts";
 export const resolveApprovalOverGateway = (params: Json): Promise<unknown> => scripted().resolveApproval(params);
 export const questionGatewayRuntime = { resolveOption: (params: Json): Promise<unknown> => scripted().resolveQuestion(params) };
 export const getSessionEntryAsync = async (): Promise<unknown> => ({ sessionId: "s-1" });

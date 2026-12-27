@@ -484,9 +484,8 @@ What follows from it:
   `delivered: true`, and the command line said that the message was sent.
 - **A send that throws counts as failed.** With the core stopped, the job's record said `delivered: false` and
   `deliveryStatus: not-delivered`, with the error's words in `deliveryError`. OpenClaw did not try again, nor after a
-  restart, as it could not know that nothing had been sent. It does so only when the error is its own
-  `PlatformMessageNotDispatchedError`, from `openclaw/plugin-sdk/error-runtime`, which promises that (read). The plugin
-  does not use it.
+  restart, as it could not know that nothing had been sent. Since 2026-12-27 the plugin tells it so, where that is
+  certain ([below](#a-send-that-fails)).
 - **OpenClaw makes a scheduled job only for its owner.** When this was tried, no Marmot chat had one, and the agent's
   `automations` tool refused. Since 2026-12-26 it makes one in the owner's own two-person chat
   ([below](#the-owner-on-marmot)).
@@ -554,6 +553,100 @@ holds. The keys come from the tries, or from the code or documentation of the re
   the field. But OpenClaw's type declarations say that a missing value means the same, and that a plugin must use the
   field only to decide what may be read.
 - **This release makes no key that ends in `:heartbeat`** (read). Its code only reads such keys from old stores.
+
+### A send that fails
+
+Seen on 2026-12-27 in release 2026.11.5, in Docker on a scripted model, with our plugin and a core that was stopped and
+started again. What is marked "read" is from the release's code or documentation.
+
+OpenClaw writes each send into a queue on disk before it calls the channel. When the channel throws, it sends the text
+again only after its own `PlatformMessageNotDispatchedError`, from `openclaw/plugin-sdk/error-runtime`. With that error
+a channel promises that trying again cannot show the text twice (read, `docs/plugins/sdk-channel-outbound.md`). After
+any other error it gives the text up, also when it starts anew, since the text may have gone. The plugin throws:
+
+| What fails | Error | What OpenClaw does |
+| --- | --- | --- |
+| A send that [names a session](#what-openclaw-sends-that-is-not-a-reply), while no core is connected: what the agent says | `PlatformMessageNotDispatchedError` | It tries again, as below |
+| A send that names none, while no core is connected | A plain one | It gives up, [as the text could come twice, or too late](#what-openclaw-does-not-send-again) |
+| A send that names no chat, or [may not go to its chat](#which-session-a-send-names), with or without a core | `PlatformMessageNotDispatchedError` with `retryable: false` | It gives up at once. A job's record says `delivered: false`, with the plugin's words |
+| A send of which a part went to the core, or may have | A plain one | It gives up |
+
+**How often it tries, and for how long.** Five times at most, within 10 to 13 minutes:
+
+- **The queue waits 5 seconds, 25 seconds, 2 minutes and 10 minutes between its tries** (`RECOVERY_BACKOFF_MS`, in
+  `src/infra/delivery-recovery.shared.ts`). So the last one comes 12½ minutes after the first.
+- **A scheduled job and a hook first try by themselves**, 5, 15 and 35 seconds after the first time
+  (`src/cron/isolated-agent/delivery-dispatch-policy.ts`). These count too, so the queue has one try left, 10 minutes
+  later. When the queue gets to the text between two of them, the job leaves it to the queue, with the times above. Both
+  happened.
+- **OpenClaw does not notice that the core is back.** It keeps to its times, so a text can come up to 10 minutes later:
+
+  | The core was away for | The text went |
+  | --- | --- |
+  | 18 to 22 seconds | Up to 20 seconds after the core was back |
+  | 36 to 58 seconds | 1 to 14 seconds after it was back, or 10 minutes when only the last try was left |
+  | 80 to 84 seconds | 79 to 95 seconds after it was back, or 9 minutes when only the last try was left |
+  | 14 minutes | Not at all |
+
+- **When the core stays away longer, the text is lost.** After the fifth failure OpenClaw moves it to its failed
+  deliveries. Nothing sends it from there, also not when OpenClaw starts anew. `openclaw health` counts it under
+  `Delivery queue`.
+- **OpenClaw may start anew in between.** A text that waited was sent after that, with the tries that were left. At its
+  start OpenClaw tries at once what is due. That is before the plugin has connected, so this try fails.
+- **Each text came once**: the result of a job, of a helper and of a hook, what the agent said after a command in the
+  background had ended, and what `openclaw agent --deliver` made it say. The chats were watched for 10 minutes or more
+  after it, and most of them also after OpenClaw had started anew.
+- **OpenClaw also announces a helper's result again by itself**, first after 15 seconds and for at most half an hour
+  (read, `src/agents/subagents/registry/subagent-registry-helpers.ts`). That made no second text. For 5 minutes each
+  repeat fails with the first error, which OpenClaw remembers. The next one finds that the agent has answered already,
+  and asks the model nothing.
+- **When a person writes while a text waits**, the text still comes, after the answer. With the words about a background
+  command, OpenClaw first told the chat that it could not confirm whether its last reply had arrived, and would not send
+  it again. Then it did.
+- **A job's record can stay wrong.** When the queue sent the text and not the job itself, the record still said
+  `delivered: false`.
+
+What else was seen or read:
+
+- **A file does not come with a later try.** The first try names the agent's own file, and each later one a copy in
+  `<state folder>/delivery-queue-media`. The core sends no file from there
+  ([D-108](../decisions.md#d-108-how-an-agents-file-reaches-the-core-as-built)). So the chat gets the text, and the
+  core's notice that the file was not sent.
+- **A one-time job can be gone before its text goes.** OpenClaw deletes one with best-effort delivery as soon as its
+  run is over, also while its text waits. The plugin asks for the job's maker when the first try fails, and remembers
+  it, so the text still arrived. When OpenClaw itself started anew in between, nobody knew the maker any more, and the
+  plugin refused the text. Any other one-time job OpenClaw keeps, disabled, when its text did not go at once. Its text
+  arrived over such a restart too.
+- **A text just before the core goes can still be lost.** The core does not confirm an event, so what the plugin wrote
+  to the socket counts as sent.
+
+### What OpenClaw does not send again
+
+**What names no session.** The plugin throws a plain error for it when no core is connected, and the text is lost, as it
+was before:
+
+- **The notice that a job failed** (`src/gateway/server-cron-notifications.ts`). OpenClaw tries it twice by itself. With
+  `PlatformMessageNotDispatchedError` each try left an entry of its own in the queue, and the notice came twice.
+- **The result of a job that runs a command or a script.** It came once. But it has the same fields as that notice, so
+  the plugin cannot tell them apart.
+- **What `openclaw message send` sends.** It runs in a process of its own, where no core is connected, but shares the
+  gateway's queue. With `PlatformMessageNotDispatchedError` the command said that it had failed, and the gateway sent the
+  text when it next started.
+- **An approval.** It may be over by the next try. While another command waits, the chat could take the old words for
+  that one (not tried).
+
+**What OpenClaw does not repeat**, whatever the plugin throws:
+
+- **The result of a job that runs inside a conversation** (`session:<its key>`).
+- **The older of two texts of one session**, such as the results of two helpers of one chat. OpenClaw keeps one unsent
+  reply for each session, and the next one takes its place (`src/agents/pending-final-delivery-marker.ts`). When both
+  found the core away, only the later one came. By the code the older one is dropped too when the later one goes at once
+  (not tried). Each run of a job has a session of its own, so no job's result is dropped like this.
+- **What the message tool sends.** The agent is told that the send failed. When a job's agent tried again in the same
+  run with other words, they went. The same words OpenClaw refused as already queued, although it had given them up. A
+  plain error did the same.
+- **What an open turn would still have said**, also a further one towards a goal. The plugin ends it when the core goes
+  ([D-070](../decisions.md#d-070-a-restart-closes-the-turn-as-interrupted)).
 
 ## What the agent's tools reach
 
@@ -871,8 +964,7 @@ kept. Not recorded: no session in `fixtures/` sent a file. What the plugin does 
   `replyMediaSourceUrls`, a `Map` from the copy (normalized as `path.normalize`) to the paths the agent named.
   Neither the plugin SDK's exports nor any type declaration names it. Only the internal web chat
   (`mediaNormalizationOwner: "gateway"`) skips the copy. A durable send also copies queued media into
-  `<state folder>/delivery-queue-media` for a replay after a restart (read in `src/infra/outbound/deliver.ts`,
-  not seen).
+  `<state folder>/delivery-queue-media`, and names that copy when it [tries again](#a-send-that-fails).
 - **Where its files are.** The workspace is `agents.entries.<id>.workspace`, then `agents.defaults.workspace`,
   then `~/.openclaw/workspace` (`~/.openclaw-<profile>/workspace` with `OPENCLAW_PROFILE`).
   `resolveAgentWorkspaceDir(cfg, agentId)` from `openclaw/plugin-sdk/agent-runtime` gives it. Generated media

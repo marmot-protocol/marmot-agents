@@ -12,6 +12,14 @@ export const defineChannelPluginEntry = (entry: Json): Json => entry;
 export const defineChannelMessageAdapter = (adapter: Json): Json => adapter;
 export const hasControlCommand = (text: string): boolean => text.startsWith("/");
 export const isAbortRequestText = (text: string): boolean => /^\/?stop$/i.test(text);
+/** What tells OpenClaw that nothing of a send went out, and whether it may try again. */
+export class PlatformMessageNotDispatchedError extends Error {
+  readonly retryable: boolean;
+  constructor(message: string, options: { cause: unknown; retryable?: boolean }) {
+    super(message, { cause: options.cause });
+    this.retryable = options.retryable !== false;
+  }
+}
 export const resolveApprovalOverGateway = absent;
 export const questionGatewayRuntime = { resolveOption: absent };
 /** Every session asked for here is a helper that one chat started. The chat c-2 has switched to another model. */

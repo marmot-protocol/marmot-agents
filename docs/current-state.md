@@ -329,7 +329,10 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   outside any turn. Its message tool can send a message and do nothing else; that message shows in its turn. An agent
   sends only to its own chat, and so does a scheduled job that was made in a Marmot chat. Only another scheduled job, a
   hook and a send that names no session may send to any chat. Every other send is refused, such as one from the agent's
-  main session, and one made while no core is connected fails; OpenClaw is told either way
+  main session, and one made while no core is connected fails; OpenClaw is told either way. With no core it sends what
+  names a session again, such as a scheduled job's result or a helper's, for
+  [10 to 13 minutes](reference/openclaw-messages.md#a-send-that-fails). It does not do so for the notice that a job
+  failed, or for the result of a job that runs a command or a script
   ([D-219](decisions.md#d-219-what-openclaw-sends-without-being-asked-reaches-the-chat-outside-any-turn),
   [D-224](decisions.md#d-224-in-their-own-two-person-chat-the-owner-is-openclaws-owner-too-and-nowhere-else)).
 - Only in the owner's own two-person chat may the agent list, search and read its other chats. In every other Marmot
