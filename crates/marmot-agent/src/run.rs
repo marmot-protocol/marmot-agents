@@ -1945,9 +1945,21 @@ impl<D: Driver, M: Side> Core<D, M> {
         if old == new {
             return false;
         }
+        // MDK may have taken the chat's next send in the old group with the core not told yet. It is
+        // noted first, so the item is not taken for one that is still to come in the new group.
+        if let Some((token, what)) = self.conversation.next_send(old)
+            && let Ok(Outcome::Went(event)) = self.marmot.outcome(new, &token)
+        {
+            self.conversation.sent(what.key(), event);
+        }
         self.files.rebind(old, new);
         self.downloads.rebind(old, new);
-        self.conversation.rebind_group(old, new)
+        let moved = self.conversation.move_chat(old, new);
+        // What is queued now goes in the loop's next turn, whatever either group waited for.
+        let queued = self.conversation.next_send(new).is_some();
+        self.conversation.progress_mut(new).retry =
+            queued.then(|| (Instant::now(), Duration::ZERO));
+        moved
     }
 
     /// Reads what was stored for each group after its mark: what arrived while the core was down,

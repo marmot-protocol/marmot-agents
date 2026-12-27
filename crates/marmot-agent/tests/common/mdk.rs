@@ -48,6 +48,8 @@ pub fn config(more: &str) -> Config {
 pub enum Call<'a> {
     PublishName,
     Groups,
+    /// To say who is in a group.
+    Members(&'a GroupKey),
     TwoPeople(&'a GroupKey),
     /// To list the invitations. When MDK cannot, the core sees none.
     Invitations,
@@ -455,6 +457,7 @@ impl Side for Mdk {
     }
 
     async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
+        self.answers(Call::Members(group)).await?;
         Ok(self.state().chat(group).map(|chat| chat.members.clone()))
     }
 
