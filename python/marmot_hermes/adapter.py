@@ -170,6 +170,28 @@ def why(error: Exception) -> str:
     return f"its token could not be read: {code}" if error.filename else f"its socket could not be opened: {code}"
 
 
+def configured_home(config) -> Path | None:
+    """Where the core's socket and token are, from MARMOT_AGENT_HOME or the platform's home setting."""
+    extra = getattr(config, "extra", None)
+    setting = extra.get("home") if isinstance(extra, dict) else None
+    home = os.environ.get("MARMOT_AGENT_HOME") or (setting if isinstance(setting, str) else "")
+    return Path(home) if home else None
+
+
+def is_connected(config) -> bool:
+    """Whether Hermes should start the adapter, which retries until the core creates its token and socket."""
+    return configured_home(config) is not None
+
+
+def validate_config(config) -> bool:
+    if is_connected(config):
+        return True
+    kind = "no home is configured"
+    log.warning("marmot: could not connect to the core (%s)", kind)
+    diagnose(kind)
+    return False
+
+
 def local_file(url) -> str | None:
     """The path of a `file://` address, or None for any other."""
     parts = urlsplit(str(url))
@@ -244,9 +266,7 @@ def recorded(name, base_fn):
 class MarmotAdapter(BasePlatformAdapter):
     def __init__(self, config):
         super().__init__(config, Platform(PLATFORM))
-        extra = getattr(config, "extra", None)
-        setting = extra.get("home") if isinstance(extra, dict) else None
-        self.home = Path(os.environ.get("MARMOT_AGENT_HOME") or (setting if isinstance(setting, str) else ""))
+        self.home = configured_home(config)
         hermes_home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
         self.connector = Connector(self, self.send_to_core, os.environ.get("HERMES_VERSION") or VERSION,
                                    generations=hermes_home / "marmot" / "sessions.json", warn=self.warn)
@@ -317,6 +337,8 @@ class MarmotAdapter(BasePlatformAdapter):
 
     async def connect_once(self) -> None:
         """Connects to the core and serves it until the socket closes. Raises if it cannot connect."""
+        if self.home is None:
+            raise HelloRefused("no home is configured")
         # Bytes that are no text are a token that the core refuses, like any other wrong one.
         token = (self.home / "connector.token").read_text(encoding="utf-8", errors="replace").strip()
         core = await CoreConnection.open(str(self.home / "socket" / "marmot-agent.sock"))
@@ -705,8 +727,8 @@ def register(ctx):
         label="Marmot",
         adapter_factory=lambda config: MarmotAdapter(config),
         check_fn=lambda: True,
-        is_connected=lambda config: True,
-        validate_config=lambda config: True,
+        is_connected=is_connected,
+        validate_config=validate_config,
         allowed_users_env="MARMOT_ALLOWED_USERS",
         allow_all_env="MARMOT_ALLOW_ALL_USERS",
         max_message_length=0,

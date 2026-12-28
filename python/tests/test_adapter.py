@@ -702,6 +702,16 @@ class Diagnostics(unittest.TestCase):
             self.assertTrue(lines[0].endswith(" marmot: the core closed the socket"))
 
 
+def registered_platform():
+    """The platform callbacks the plugin registers with Hermes."""
+    platform = {}
+    adapter_module.register(types.SimpleNamespace(
+        register_hook=lambda name, hook: None,
+        register_platform=lambda **kwargs: platform.update(kwargs),
+        platform_actions=object()))
+    return platform
+
+
 class Home(unittest.TestCase):
     """Where the core's socket is: MARMOT_AGENT_HOME, as the container sets it, or else the platform's
     `home` setting, as the installer writes it into the person's own Hermes."""
@@ -720,6 +730,31 @@ class Home(unittest.TestCase):
     def test_the_environment_comes_first(self):
         config = types.SimpleNamespace(extra={"home": "/agents/a/home"})
         self.assertEqual(self.adapter(config, "/run/marmot-agent").home, Path("/run/marmot-agent"))
+
+    def test_the_registered_plugin_is_enabled_by_a_configured_home(self):
+        platform = registered_platform()
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict("os.environ", {"HERMES_HOME": folder}):
+            os.environ.pop("MARMOT_AGENT_HOME", None)
+            config = types.SimpleNamespace(extra={"home": folder})
+            self.assertTrue(platform["is_connected"](config))
+            self.assertTrue(platform["validate_config"](config))
+            (Path(folder) / "connector.token").write_text("a-token\n", encoding="utf-8")
+            self.assertTrue(platform["is_connected"](config))
+            self.assertTrue(platform["validate_config"](config))
+            os.environ["MARMOT_AGENT_HOME"] = folder
+            self.assertTrue(platform["validate_config"](types.SimpleNamespace(extra={})))
+
+    def test_the_registered_plugin_is_disabled_without_a_home(self):
+        platform = registered_platform()
+        with mock.patch.dict("os.environ", {"HERMES_HOME": "/"}):
+            os.environ.pop("MARMOT_AGENT_HOME", None)
+            config = types.SimpleNamespace(extra={})
+            with self.assertLogs("marmot_hermes", "WARNING") as logged:
+                self.assertFalse(platform["validate_config"](config))
+            self.assertEqual(logged.output,
+                             ["WARNING:marmot_hermes:marmot: could not connect to the core (no home is configured)"])
+            self.assertFalse(platform["is_connected"](config))
 
 
 class Hello(unittest.IsolatedAsyncioTestCase):
@@ -746,6 +781,49 @@ class Hello(unittest.IsolatedAsyncioTestCase):
                 server.close()
             self.assertEqual(hello["params"]["token"], "a-token")
             self.assertEqual(problems("FromConnector", hello), [])
+
+    async def test_a_registered_adapter_connects_when_the_core_starts_later(self):
+        """A missing token does not stop Hermes starting the adapter; its retry loop waits for the core."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            platform = registered_platform()
+            config = types.SimpleNamespace(extra={"home": folder})
+            with mock.patch.dict("os.environ", {"HERMES_HOME": folder}):
+                os.environ.pop("MARMOT_AGENT_HOME", None)
+                self.assertTrue(platform["validate_config"](config))
+                self.assertTrue(platform["is_connected"](config))
+                adapter = platform["adapter_factory"](config)
+            heard = asyncio.get_running_loop().create_future()
+            writers = []
+
+            async def core(reader, writer):
+                writers.append(writer)
+                heard.set_result(json.loads(await reader.readline()))
+
+            server = None
+            with mock.patch.object(adapter_module, "RECONNECT_SECONDS", 0.01), \
+                    self.assertLogs("marmot_hermes", "WARNING") as logged:
+                running = asyncio.ensure_future(adapter.run_core())
+                try:
+                    await asyncio.sleep(0.03)
+                    self.assertFalse(heard.done(), "the adapter retries before the core starts")
+                    (home / "socket").mkdir()
+                    server = await asyncio.start_unix_server(core, str(home / "socket" / "marmot-agent.sock"))
+                    (home / "connector.token").write_text("a-token\n", encoding="utf-8")
+                    hello = await asyncio.wait_for(heard, 5)
+                finally:
+                    running.cancel()
+                    await asyncio.wait([running])
+                    for writer in writers:
+                        writer.close()
+                        await writer.wait_closed()
+                    if server is not None:
+                        server.close()
+                        await server.wait_closed()
+            self.assertEqual(hello["params"]["token"], "a-token")
+            self.assertEqual(problems("FromConnector", hello), [])
+            self.assertEqual(logged.output, [
+                "WARNING:marmot_hermes:marmot: could not connect to the core (its token could not be read: ENOENT)"])
 
     async def test_each_connection_starts_from_what_its_core_knows(self):
         """When a connection goes, the connector forgets what that core was told, before the next hello."""
