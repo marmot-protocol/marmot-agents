@@ -6605,3 +6605,32 @@ turn, the Stop has failed, as before, and the next one asks Codex again.
 Decided 2026-12-28. The project owner accepted [#517](https://github.com/marmot-protocol/marmot-agents/issues/517) on
 2026-12-24, that a second Stop restarts Codex once the chat has been warned, and on 2026-12-25 that only the owner's
 does. The builder chose the 15 seconds, the words of the notices, and how the core and the driver share the work.
+
+## D-248 The installer starts Cursor with `--trust`
+
+**Decision.** `install/cursor.sh` writes `command = [".../cursor-agent", "--trust", "acp"]` into the settings of a new
+agent. Cursor then trusts the agent's work folder, and every folder in it, without asking. It remembers that, also when
+the option is taken out of the settings again.
+
+- **Only that folder.** The owner's settings can let a chat move to a folder outside of it
+  ([D-104](#d-104-how-a-chats-folder-works-as-built)). Such a folder has to be opened in Cursor once, and Cursor refuses
+  it until then.
+- **An agent that is here already keeps its settings**, as with every other harness. When the script runs again, it says
+  what to put in them.
+- **The person is told.** The install guide for agents has it in the plan that the person approves, and a line in the
+  settings says it too.
+
+**Why.** Cursor now opens a session only in a folder that it trusts (2026.12.23 does, 2026.11.22 did not ask yet), and
+asks about a new one at its own terminal. The core starts Cursor without a terminal. So an install went through, and
+every message got Cursor's error in place of an answer
+([#641](https://github.com/marmot-protocol/marmot-agents/issues/641)). The person names the work folder when they
+install the agent, for this agent to work in.
+
+**What else there was.** The script could refuse a folder that Cursor does not trust yet, and ask the person to open it
+in Cursor first. That is one more step for everybody, and one that is easy to miss when an agent does the install.
+
+**The cost.** Cursor no longer asks before it opens a work folder with files that somebody else wrote. Such a folder can
+bring rules and settings for Cursor along. What Cursor does with those only in a trusted folder, its pages do not say.
+It still asks in the chat before it runs a command, as its own settings say.
+
+Decided 2026-12-28 by the project owner.

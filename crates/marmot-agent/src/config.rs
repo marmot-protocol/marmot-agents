@@ -43,7 +43,7 @@
 //! ```toml
 //! [acp]
 //! name = "opencode"                    # what events call the agent until it names itself
-//! command = ["opencode", "acp"]        # or ["cursor-agent", "acp"], ["agy", "acp"], or Goose's container wrapper
+//! command = ["opencode", "acp"]        # or ["cursor-agent", "--trust", "acp"], ["agy", "acp"], or Goose's wrapper
 //! cwd = "/home/me/work"
 //! ```
 //!

@@ -592,7 +592,7 @@ The core is started with an `[acp]` section in place of `[codex]`:
 ```toml
 [acp]
 name = "opencode"                 # what events call the agent until it names itself; Cursor never does
-command = ["opencode", "acp"]     # or ["cursor-agent", "acp"], ["agy", "acp"], ["goose", "acp"], or Goose's container
+command = ["opencode", "acp"]     # or ["cursor-agent", "--trust", "acp"], ["agy", "acp"], ["goose", "acp"], or Goose's container
 cwd = "/home/me/work"
 # send_files = false              # the send_file tool is on unless this says false (D-110)
 ```
