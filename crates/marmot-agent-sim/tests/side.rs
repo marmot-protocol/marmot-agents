@@ -49,6 +49,11 @@ impl rules::Scene for SimSide {
         world.store(new);
     }
 
+    /// Nobody reacts in the simulated MDK.
+    async fn react(&self, _group: &GroupKey, _target: &EventKey, _emoji: &str) -> bool {
+        false
+    }
+
     async fn edited(&self, _group: &GroupKey, edit: &EventKey) -> EventKey {
         let world = lock(&self.world);
         let row = world.rows.iter().find(|row| row.event == *edit);
