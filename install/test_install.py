@@ -2739,7 +2739,7 @@ class Upgrade(unittest.TestCase):
                 ("Linux", {"FAKE_FAIL": "systemctl --user restart"}),
                 ("Linux", {"FAKE_FAIL": "systemctl"}),  # Out of reach, as in a shell without a login session.
                 ("Linux", {"FAKE_NOT_READY": "connector", "MARMOT_AGENT_READY_WAIT": "1"}),
-                ("Darwin", {"FAKE_FAIL": "launchctl bootstrap"}),
+                ("Darwin", {"FAKE_FAIL": "launchctl bootstrap", "MA_BOOTSTRAP_WAIT": "1"}),
                 ("Darwin", {"FAKE_NOT_READY": "start", "MARMOT_AGENT_READY_WAIT": "1"}),
                 ("Darwin", {"FAKE_NOT_READY": "connector", "MARMOT_AGENT_READY_WAIT": "1"})):
             with self.subTest(system=system, fail=fail):
@@ -3945,6 +3945,33 @@ exec {shutil.which("stat", path=SYSTEM_PATH)} "$@"
                 self.assertEqual((m.home / ".local/bin/marmot-agent").read_text(), FAKE_CORE)
                 self.assertIn("kept a copy of the agent's account home", out)
                 self.assertFalse((m.data / "upgrade").exists(), "the upgrade ended, its copy of the store with it")
+
+    def test_a_start_that_launchd_refuses_at_first_is_tried_again(self):
+        """#450: for a moment after `launchctl print` no longer shows a service that was stopped, launchd can still
+        refuse to start it. That must not undo the upgrade. One it goes on refusing is a failed start, whose reason
+        is said once."""
+        for refused, finished in ((2, True), (1000, False)):
+            with self.subTest(refused=refused):
+                m = Machine(self)
+                self.older(m, "claude-code", self.DARWIN)
+                launchd = m.dir / "launchd"
+                launchd.mkdir()
+                (m.bin / "launchctl").rename(launchd / "launchctl")
+                m.write(m.bin / "launchctl", f"""#!/bin/sh
+tries="{launchd}/tries-$(basename "$3")"
+if [ "$1" = bootstrap ] && echo >>"$tries" && [ "$(wc -l <"$tries")" -le {refused} ]; then
+    echo "Bootstrap failed: 5: Input/output error" >&2
+    exit 5
+fi
+exec "{launchd}/launchctl" "$@"
+""")
+                result = m.run("claude-code", *m.args("claude-code", "--binary", str(m.core)),
+                               env={**self.DARWIN, "MA_BOOTSTRAP_WAIT": "2"}, check=False)
+                self.assertEqual(result.returncode == 0, finished, result.stderr)
+                self.assertEqual((m.home / ".local/bin/marmot-agent").read_text(), FAKE_CORE if finished else OLDER_CORE)
+                self.assertEqual(result.stderr.count("Bootstrap failed"), 0 if finished else 1, result.stderr)
+                running = [service for service in m.services() if service.startswith("running ")]
+                self.assertEqual(len(running), 2 if finished else 0, "the core's service and the connector's")
 
     def test_a_core_or_a_connector_not_ready_in_time_is_a_failed_start(self):
         uid = os.getuid()

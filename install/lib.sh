@@ -1396,6 +1396,21 @@ launchd_bootout() {
     done
 }
 
+# Starts a macOS LaunchAgent. launchd can refuse one that has only just been stopped, with EIO (5), for a
+# moment after `launchctl print` no longer shows it (#450), so it is asked again for some seconds. What it
+# said is shown only if the last try failed too.
+launchd_bootstrap() {
+    local file="$MA_LAUNCHD_DIR/$1.plist" last=$((SECONDS + ${MA_BOOTSTRAP_WAIT:-10})) said
+    if [ "$DRY_RUN" -eq 1 ]; then
+        act launchctl bootstrap "gui/$(id -u)" "$file"
+        return 0
+    fi
+    while ! said=$(launchctl bootstrap "gui/$(id -u)" "$file" 2>&1 9>&-); do
+        [ "$SECONDS" -lt "$last" ] || die "launchd did not start $1: $said"
+        sleep 0.5 9>&-
+    done
+}
+
 # Takes services out of what starts at login: a new agent's (services_remove), and those of an agent moved
 # over, as they were before its first start, which is being put back (D-160): enabled, they would start a
 # core on the home as the import left it, uncopied, at the next login, before its installer runs again and
@@ -2421,10 +2436,10 @@ start_services() {
         done
         ready_reset
         # launchd orders nothing: the connector is started once the core's socket listens, as After= does.
-        act launchctl bootstrap "gui/$(id -u)" "$MA_LAUNCHD_DIR/$MA_LABEL.plist"
+        launchd_bootstrap "$MA_LABEL"
         wait_ready "$MA_AGENT_DIR/core.ready" ||
             die "the agent's core did not say it was ready within $MA_READY_WAIT seconds (its logs: $MA_AGENT_DIR/logs/core.log)"
-        [ "$HARNESS_KIND" != socket ] || act launchctl bootstrap "gui/$(id -u)" "$MA_LAUNCHD_DIR/$MA_LABEL.connector.plist"
+        [ "$HARNESS_KIND" != socket ] || launchd_bootstrap "$MA_LABEL.connector"
     fi
     [ "$HARNESS_KIND" = socket ] || return 0
     local logs="journalctl --user -u $MA_UNIT-connector"
