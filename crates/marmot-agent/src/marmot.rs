@@ -737,18 +737,19 @@ impl Marmot {
             .ok_or(AppError::UnknownGroup(String::new()))
     }
 
-    /// The invitations waiting for a decision, each with who sent it.
-    pub fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        self.app
+    /// The invitations waiting for a decision, each with who sent it; [`NotNow`] when MDK could not
+    /// list them, which is not an agent with none.
+    pub fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+        let pending = (self.app)
             .pending_group_invites(&self.label)
-            .unwrap_or_default()
-            .into_iter()
+            .map_err(|_| NotNow)?;
+        Ok((pending.into_iter())
             .map(|invite| {
                 let group = GroupKey(hex::encode(invite.group_id.as_slice()));
                 let welcomer = invite.welcomer.map(|w| PubKey(hex::encode(w.as_slice())));
                 (group, welcomer)
             })
-            .collect()
+            .collect())
     }
 
     /// Whether the agent has sent anything to `group`, by what MDK stored.
@@ -1039,8 +1040,9 @@ pub trait Side: Clone + Send + Sync + 'static {
         message: Message,
     ) -> impl Future<Output = Result<Option<Incoming>, NotNow>> + Send;
 
-    /// The invitations waiting for a decision, each with who sent it.
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)>;
+    /// The invitations waiting for a decision, each with who sent it; [`NotNow`] when they could not
+    /// be listed, which is not an agent with none.
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow>;
 
     /// Whether the agent has sent anything to `group`, also while its invitation there still waits,
     /// as the old connector of an agent that was moved over does. [`NotNow`] when MDK could not say.
@@ -1387,7 +1389,7 @@ impl Side for Marmot {
         Marmot::incoming(self, message)
     }
 
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
         Marmot::invitations(self)
     }
 

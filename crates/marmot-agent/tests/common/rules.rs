@@ -46,7 +46,8 @@ async fn joins_what_it_accepts(scene: &impl Scene) -> GroupKey {
     let (side, person) = (scene.side(), scene.person());
     let [group, declined] = scene.invite_twice().await;
     for (group, accept) in [(&group, true), (&declined, false)] {
-        let waits = || (side.invitations()).contains(&(group.clone(), Some(person.clone())));
+        let invited = (group.clone(), Some(person.clone()));
+        let waits = || side.invitations().unwrap().contains(&invited);
         let joined = || side.groups().unwrap().contains(group);
         assert!(waits() && !joined());
         assert_eq!(side.has_sent(group), Ok(false));
@@ -204,7 +205,7 @@ async fn decide(side: &impl Side, group: &GroupKey, accept: bool) {
         let _ = tokio::time::timeout(Duration::ZERO, side.decide(group, false)).await;
     }
     for _ in 0..300 {
-        let waits = side.invitations().iter().any(|(g, _)| g == group);
+        let waits = (side.invitations().unwrap().iter()).any(|(g, _)| g == group);
         if !waits || side.decide(group, accept).await {
             return;
         }

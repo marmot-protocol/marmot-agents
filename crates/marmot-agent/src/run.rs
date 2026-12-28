@@ -1258,16 +1258,21 @@ impl<D: Driver, M: Side> Core<D, M> {
         // First any group MDK replaced via ReInit while the core was stopped gets the marks of the
         // one it replaced, before anything is sent there. While MDK cannot say which those are, a
         // group with no mark may be one of them, and nothing is noted: the start stays kept, for
-        // the next catch-up to try again, or the next core (D-231).
+        // the next catch-up to try again, or the next core (D-231). The same goes for while it
+        // cannot list the invitations.
         let Some(groups) = self.reconcile_reinit()? else {
             return Ok(());
         };
-        let invited: Vec<GroupKey> = (self.marmot.invitations().into_iter())
-            .filter(|(_, by)| self.may_invite(by.as_ref()))
-            .map(|(group, _)| group)
-            .collect();
-        for group in groups.iter().chain(&invited) {
+        let Ok(invitations) = self.marmot.invitations() else {
+            return Ok(());
+        };
+        for group in &groups {
             self.note_history_of(group);
+        }
+        for (group, by) in &invitations {
+            if self.may_invite(by.as_ref()) {
+                self.note_history_before_joining(group);
+            }
         }
         self.first_start = None;
         self.save()
@@ -1279,6 +1284,14 @@ impl<D: Driver, M: Side> Core<D, M> {
         if chat.read.is_none() {
             chat.history.get_or_insert(self.since);
         }
+    }
+
+    /// The same for a group the agent has not joined yet. A mark of 0 is none there: a core saves it
+    /// before it joins a group it takes for new, and earlier ones took each for new.
+    fn note_history_before_joining(&mut self, group: &GroupKey) {
+        let chat = self.conversation.progress_mut(group);
+        chat.read = chat.read.filter(|read| *read != 0);
+        self.note_history_of(group);
     }
 
     /// Whether the agent joins a group that `by` invites it to.
@@ -1648,7 +1661,10 @@ impl<D: Driver, M: Side> Core<D, M> {
                 again.at = None;
             }
         }
-        let pending = self.marmot.invitations();
+        // While MDK cannot list them, all stays as it is, for the next tick.
+        let Ok(pending) = self.marmot.invitations() else {
+            return Ok(false);
+        };
         let listed: HashSet<&GroupKey> = pending.iter().map(|(group, _)| group).collect();
         for (group, chat) in self.conversation.each_progress_mut() {
             chat.invite = chat.invite.filter(|_| listed.contains(group));
@@ -1672,7 +1688,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         if !accepting.is_empty() {
             for group in accepting {
                 match self.marmot.has_sent(group) {
-                    Ok(true) => self.note_history_of(group),
+                    Ok(true) => self.note_history_before_joining(group),
                     Ok(false) => {
                         let chat = self.conversation.progress_mut(group);
                         (chat.read, chat.history) = (Some(0), None);
@@ -3255,8 +3271,8 @@ mod tests {
             unreachable!("only files are sent")
         }
 
-        fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-            Vec::new()
+        fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+            Ok(Vec::new())
         }
 
         fn has_sent(&self, _group: &GroupKey) -> Result<bool, NotNow> {
@@ -3341,9 +3357,9 @@ mod tests {
             Ok(None)
         }
 
-        fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
+        fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
             let invited = self.invited.lock().unwrap();
-            invited.iter().map(|(g, _)| (g.clone(), None)).collect()
+            Ok(invited.iter().map(|(g, _)| (g.clone(), None)).collect())
         }
 
         fn has_sent(&self, _group: &GroupKey) -> Result<bool, NotNow> {
@@ -4232,8 +4248,8 @@ mod tests {
             })))
         }
 
-        fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-            Vec::new()
+        fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+            Ok(Vec::new())
         }
 
         fn has_sent(&self, _group: &GroupKey) -> Result<bool, NotNow> {
@@ -6271,8 +6287,8 @@ mod tests {
                 })))
             }
 
-            fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-                Vec::new()
+            fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+                Ok(Vec::new())
             }
 
             fn has_sent(&self, _group: &GroupKey) -> Result<bool, NotNow> {

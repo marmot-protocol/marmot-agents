@@ -1284,7 +1284,7 @@ async fn an_edit_without_an_edits_token_is_mdks_plain_edit() {
 /// Waits until the account of `marmot` is invited to `group`.
 async fn invited(marmot: &Marmot, group: &GroupKey) {
     eventually(|| {
-        let waiting = marmot.invitations();
+        let waiting = marmot.invitations().unwrap();
         waiting.iter().any(|(g, _)| g == group).then_some(())
     })
     .await;
@@ -1380,12 +1380,12 @@ async fn an_invitation_from_someone_not_allowed_is_declined() {
         .unwrap();
     let group = GroupKey(hex::encode(group.as_slice()));
     eventually(|| {
-        let waiting = world.marmot.invitations();
+        let waiting = world.marmot.invitations().unwrap();
         waiting.iter().any(|(g, _)| *g == group).then_some(())
     })
     .await;
     let core = world.start(echo(Arc::new(AtomicUsize::new(0))));
-    eventually(|| world.marmot.invitations().is_empty().then_some(())).await;
+    eventually(|| (world.marmot.invitations() == Ok(vec![])).then_some(())).await;
     assert!(
         !world.marmot.groups().unwrap().contains(&group),
         "not joined"

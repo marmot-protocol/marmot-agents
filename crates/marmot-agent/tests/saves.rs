@@ -272,8 +272,8 @@ impl Side for Mdk {
         })))
     }
 
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        Vec::new()
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+        Ok(Vec::new())
     }
 
     fn has_sent(&self, _group: &GroupKey) -> Result<bool, NotNow> {
