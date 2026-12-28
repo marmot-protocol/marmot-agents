@@ -7,7 +7,7 @@ Usage:
 For Goose, in a container: --agent "tools/goose/goose-acp.sh <model-key-file>", with MODEL_BASE_URL and
 MODEL_NAME from the environment or from tests.env at the top of the repository (tests.env.example).
 For Cursor, on its own sign-in:
-    --agent "cursor-agent acp" --agent-auto "cursor-agent --force acp" --own-home
+    --agent "cursor-agent --trust acp" --agent-auto "cursor-agent --force acp" --own-home
     record_acp.py --list
 
 Each output line is {"t": <ms since start>, "dir": "out"|"in", "msg": <the JSON message>}.
