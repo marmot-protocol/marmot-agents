@@ -112,14 +112,27 @@ pub fn copy(home: &Path, to: &Path, wait: Duration) -> io::Result<()> {
 
 /// Puts `copy`, which [`copy()`] made of the account home `home`, in place of what the home holds now, once
 /// no core has the home open, which it waits for as long as `wait`. A home that is gone is made, and one that
-/// is in parts is first put together from what is in it. One that differs from the copy only in times is left
-/// as it is: what reads those only clears old logs and files that were left behind. If this fails, the home is
-/// whole, as it was before or as the copy, unless it is [`in_parts`].
+/// is in parts is first put together from what is in it. One that differs from the copy only in times, or in the
+/// set-user-ID, set-group-ID and sticky bits, is left as it is: what reads the times only clears old logs and files
+/// that were left behind. If this fails, the home is whole, as it was before or as the copy, unless it is
+/// [`in_parts`].
 pub fn restore(copy: &Path, home: &Path, wait: Duration) -> io::Result<()> {
     // Looked for first, as a link in the home may lead there, and that goes with the rest.
     let found = outside(home, copy);
     if found.is_err() && !in_parts(home)? {
         return found.map(drop);
+    }
+    // Nor can the home be in the copy, as it would be copied into itself. If it is gone, what is there of its path
+    // says where it would be.
+    let path = std::path::absolute(home)?;
+    let above = path
+        .ancestors()
+        .find_map(|folder| folder.canonicalize().ok());
+    if let (Ok(copy), Some(above)) = (&found, above)
+        && above.starts_with(copy)
+    {
+        let why = format!("the account home {} is in its own copy", home.display());
+        return Err(io::Error::other(why));
     }
     // The lock makes a home that is gone, and the folders above it, but puts none of their names on disk.
     let gone = home
@@ -156,15 +169,19 @@ pub fn restore(copy: &Path, home: &Path, wait: Duration) -> io::Result<()> {
     remove(aside).and(same_mode(copy, home))
 }
 
-/// Puts the copy in [`ASIDE`] in place of what the home holds, or goes on with that from where it was stopped.
+/// Puts the copy in [`ASIDE`] in place of what the home holds, or goes on with that from where it was stopped. Until
+/// the home is whole, each step is on disk before the next one begins, as not every file system keeps the renames in
+/// different folders in their order when the power goes.
 fn swap(home: &Path) -> io::Result<()> {
     let aside = &home.join(ASIDE);
     let [new, old, rest, done] = &[NEW, OLD, REST, DONE].map(|name| aside.join(name));
     if new.try_exists().map_err(at(new))? {
         sync(aside)?;
         move_all(home, old, &NO_PART)?;
+        sync(home)?;
         fs::rename(new, rest).map_err(at(new))?;
     }
+    sync(aside)?;
     move_all(rest, home, &[])?;
     sync(home)?;
     // In this one step the home becomes whole.
@@ -309,7 +326,7 @@ fn finish(copy: &File, from: &Metadata) -> io::Result<()> {
 }
 
 /// Walks a folder and a copy of it side by side, and gives what the copy holds when both hold the same:
-/// every file, link and folder of one in the other, with the same bytes and the same mode.
+/// every file, link and folder of one in the other, with the same bytes and the same permission bits.
 pub(crate) fn check(from: &Path, copy: &Path, without: &[&str]) -> io::Result<Copied> {
     let mut seen = Copied::default();
     check_folder(from, copy, without, &mut seen)?;

@@ -346,6 +346,23 @@ fn a_restore_that_cannot_have_the_whole_copy_changes_nothing() {
     assert_eq!(listing(&home), newer);
 }
 
+/// A home in its own copy would be copied into itself, over and over: that is refused, also for one that is not
+/// there yet, and the copy stays as it is.
+#[test]
+fn a_restore_into_the_copy_itself_is_refused() {
+    let (root, home) = a_home();
+    let copy = root.path().join("copy");
+    let copied = marmot_agent(&["home", "copy"], &[&home, &copy]);
+    assert!(copied.status.success(), "{copied:?}");
+    let before = listing(&copy);
+    for inside in ["accounts", "gone/too"] {
+        let refused = marmot_agent(&["home", "restore"], &[&copy, &copy.join(inside)]);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("is in its own copy"));
+    }
+    assert_eq!(listing(&copy), before);
+}
+
 /// Nor does anything go before there is a place for it: a restore that cannot make one ends with 1 too. Here
 /// something else takes the name of that place as soon as it can, unless the core is faster.
 #[test]
