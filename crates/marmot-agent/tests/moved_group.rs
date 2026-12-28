@@ -13,9 +13,10 @@ mod common;
 use common::Running;
 use common::driver::{Handed, Script, Takes, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
+use common::state_file::store_in;
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::{Live, Side};
-use marmot_agent::run::{Core, Store, say_stopped};
+use marmot_agent::run::{Core, say_stopped};
 use marmot_agent::{EventKey, GroupKey, PubKey, Sending};
 use marmot_agent_driver::{Action, Control, Emitted};
 use marmot_agent_events::body::{self, Body, Holders, LivenessStatus, Setting};
@@ -197,7 +198,7 @@ async fn start(mdk: &Mdk, state: &TempDir) -> (Running, Script) {
         "answers = \"every_message\"\nprompt = {{ people = [\"{}\"] }}\n",
         friend().as_str()
     );
-    let store = Store::new(state.path());
+    let store = store_in(state.path());
     let core = Core::new(mdk.clone(), driver, &config(&settings), store).unwrap();
     let core = Running::of(core, mdk.subscribe(1));
     goes_on().await;
@@ -605,7 +606,7 @@ async fn after_a_move_the_newest_status_says_that_an_agent_with_no_core_stopped(
         assert_eq!(mdk.statuses(), [(old(), old_shows), (new(), running)]);
 
         mdk.moves_chat();
-        let (config, store) = (config(""), Store::new(state.path()));
+        let (config, store) = (config(""), store_in(state.path()));
         let asked = Instant::now();
         let said = say_stopped(mdk.clone(), &config, store, async move { asked }).await;
 

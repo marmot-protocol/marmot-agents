@@ -9,9 +9,10 @@ mod common;
 use common::Running;
 use common::driver::{Handed, Takes, plain, scripted, turn};
 use common::mdk::{Mdk, config, group, owner, someone};
+use common::state_file::store_in;
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::Live;
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::Core;
 use marmot_agent::{EventKey, GroupKey, PubKey, Sending};
 use marmot_agent_codex::{Codex, Setup};
 use marmot_agent_conformance::fake::codex::{self, IGNORES_STOP};
@@ -56,7 +57,7 @@ impl Agent {
             "answers = \"every_message\"\nprompt = {{ people = [\"{}\"] }}\n",
             someone().as_str()
         );
-        let store = Store::new(self.state.path());
+        let store = store_in(self.state.path());
         let core = Core::new(self.mdk.clone(), driver, &config(&settings), store).unwrap();
         Running::of(core, self.mdk.subscribe(1))
     }

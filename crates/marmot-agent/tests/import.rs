@@ -9,7 +9,7 @@ mod old_connector;
 mod person;
 
 use common::driver::echo;
-use common::state_file::state_in;
+use common::state_file::{state_in, store_in};
 use common::{eventually, within};
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
@@ -17,7 +17,7 @@ use marmot_agent::config::Config;
 use marmot_agent::import::{self, Connector, Options};
 use marmot_agent::marmot::{self, Marmot};
 use marmot_agent::rights::Who;
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::Core;
 use old_connector::{Noted, follow, invited, places, write_allowlist};
 use person::{Invited, as_the_person, chat_messages, release, service, stand_in, systemd};
 use std::os::unix::fs::PermissionsExt;
@@ -191,7 +191,7 @@ async fn imported(answers: bool) {
         marmot,
         echo(prompts.clone()),
         &config,
-        Store::new(&config.home),
+        store_in(&config.home),
     )
     .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();

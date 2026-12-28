@@ -7,10 +7,10 @@ mod common;
 use common::Running;
 use common::driver::{plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
-use common::state_file::state_in;
+use common::state_file::{state_in, store_in};
 use marmot_agent::Sending;
 use marmot_agent::marmot::Live;
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::Core;
 use marmot_agent::welcome::{WELCOME_FILE, WELCOMED_FILE, Welcome};
 use std::time::Duration;
 
@@ -91,7 +91,7 @@ impl Running {
         let mut config = config("");
         config.welcome = welcome;
         let (quiet, _) = scripted("quiet", plain());
-        let store = Store::new(folder.state.path());
+        let store = store_in(folder.state.path());
         let core = Core::new(mdk.clone(), quiet, &config, store).unwrap();
         Self::of(core, mdk.subscribe(1))
     }

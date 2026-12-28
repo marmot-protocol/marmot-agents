@@ -1,8 +1,9 @@
-//! The state as the file of a core from before 0.3 has it, for tests that look at what is kept, and
-//! for those that start on what such a core left.
+//! The state in a folder, and as the file of a core from before 0.3 has it, for tests that look at
+//! what is kept, and for those that start on what such a core left.
 
-use marmot_agent::Saved;
-use marmot_agent::run::Store;
+use marmot_account::AccountHome;
+use marmot_agent::run::{StateKey, Store};
+use marmot_agent::{Saved, marmot};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -10,6 +11,16 @@ use std::path::Path;
 pub const STATE: &str = "marmot-agent-state.sqlite3";
 /// The one such a core has it in.
 const STATE_BEFORE: &str = "marmot-agent-state.json";
+
+/// The state in `dir`: its agent's if that is an agent's home, and else one with a key for tests.
+pub fn store_in(dir: &Path) -> Store {
+    let home = AccountHome::open(dir);
+    let key = match marmot::identity(&home) {
+        Ok(agent) => marmot::state_key(&home, &agent).expect("its key"),
+        Err(_) => StateKey::of(&[7; 32]),
+    };
+    Store::new(dir, &key)
+}
 
 /// `saved` as such a core wrote it. It goes by the rows of the state alone, and stops on one it does
 /// not know, so nothing that is kept can go unseen.
@@ -117,5 +128,5 @@ pub fn state_in(home: &Path) -> Value {
     if !before.is_ok_and(|file| serde_json::from_slice::<Value>(&file).is_err()) {
         return Value::Null;
     }
-    state_file(&Store::new(home).load().expect("a state"))
+    state_file(&store_in(home).load().expect("a state"))
 }

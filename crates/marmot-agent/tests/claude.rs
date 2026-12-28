@@ -19,6 +19,7 @@
 mod common;
 mod model_double;
 
+use common::state_file::store_in;
 use common::{Chat, TURN, World, files_sent, lines};
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::now;
@@ -237,13 +238,22 @@ async fn one_turn(model: &Model, work: &Path, wait_for_side: Option<&Double>) ->
     let (listener, token) = Endpoint::in_home(home.path()).listen().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (marmot, config) = (world.marmot.clone(), world.config.clone());
-    let store = world.state.path().to_path_buf();
+    let state = world.state.path().to_path_buf();
     let serving = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
             tokio::time::Instant::now()
         };
-        serve(marmot, &config, &store, listener, token, now(), stop).await
+        serve(
+            marmot,
+            &config,
+            || store_in(&state),
+            listener,
+            token,
+            now(),
+            stop,
+        )
+        .await
     });
     let mut claude = driver(home.path(), work, model);
     let group = world
@@ -298,13 +308,22 @@ async fn end_to_end(model: &Model) {
     let (listener, token) = Endpoint::in_home(home.path()).listen().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (marmot, config) = (world.marmot.clone(), world.config.clone());
-    let store = world.state.path().to_path_buf();
+    let state = world.state.path().to_path_buf();
     let serving = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
             tokio::time::Instant::now()
         };
-        serve(marmot, &config, &store, listener, token, now(), stop).await
+        serve(
+            marmot,
+            &config,
+            || store_in(&state),
+            listener,
+            token,
+            now(),
+            stop,
+        )
+        .await
     });
     let mut claude = driver(home.path(), work.path(), model);
 

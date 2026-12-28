@@ -10,13 +10,12 @@ mod common;
 
 use common::connector::send;
 use common::driver::plain;
-use common::state_file::{remove_state, state_in};
+use common::state_file::{remove_state, state_in, store_in};
 use common::{relay, within};
 use marmot_account::AccountHome;
 use marmot_agent::carrier::{EDIT_KIND, ITEM_KIND, read_item};
 use marmot_agent::config::Config;
 use marmot_agent::marmot::{self, Marmot};
-use marmot_agent::run::Store;
 use marmot_agent::socket::{Endpoint, PROTOCOL};
 use marmot_agent::stop::{LIMIT, Stop, leave};
 use marmot_agent::{Conversation, GroupKey, PubKey};
@@ -825,7 +824,7 @@ async fn what_arrived_before_any_connector_came_is_handed_to_the_first() {
 /// does not wait for.
 fn killed_as_it_said_running(dir: &Path, agent: &str, person: &str, group: &str) {
     let config = Config::read(&dir.join("settings.toml")).unwrap();
-    let store = Store::new(&config.home);
+    let store = store_in(&config.home);
     let saved = store.load().unwrap();
     let group = GroupKey(group.to_string());
     let both = [PubKey(agent.to_string()), PubKey(person.to_string())];

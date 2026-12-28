@@ -19,9 +19,10 @@ mod common;
 use common::Running;
 use common::driver::{Scripted, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
+use common::state_file::store_in;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND};
 use marmot_agent::marmot::Live;
-use marmot_agent::run::{Core, Store, say_stopped};
+use marmot_agent::run::{Core, say_stopped};
 use marmot_agent::stop::LIMIT;
 use marmot_agent::updates::{Failed, Release, Releases};
 use marmot_agent::{EventKey, GroupKey, Sending};
@@ -186,7 +187,7 @@ impl Running {
 
     /// A core with `extra` in its settings, listing releases from `releases`.
     fn checking(mdk: &Mdk, state: &Path, extra: &str, driver: Scripted, releases: &Listed) -> Self {
-        let core = Core::new(mdk.clone(), driver, &config(extra), Store::new(state))
+        let core = Core::new(mdk.clone(), driver, &config(extra), store_in(state))
             .unwrap()
             .checking_releases(Arc::new(releases.clone()));
         Self::of(core, mdk.subscribe(1))
@@ -295,7 +296,7 @@ async fn a_crash_leaves_the_running_status_stale_and_a_restart_edits_the_same_it
 /// `state`. It is done in the time a stop may take (D-220).
 async fn stopped_with_no_core(mdk: &Mdk, state: &Path) {
     let asked = tokio::time::Instant::now();
-    let (config, store) = (config(CHECK_ON), Store::new(state));
+    let (config, store) = (config(CHECK_ON), store_in(state));
     let saying = say_stopped(mdk.clone(), &config, store, async move { asked });
     assert_eq!(tokio::time::timeout(LIMIT, saying).await, Ok(Ok(())));
 }
@@ -330,7 +331,7 @@ async fn an_agent_with_no_core_says_stopped_once_where_it_showed_as_running() {
     let running = mdk.statuses();
     let (first, before) = (&running[0].0, running.last().unwrap());
     assert_eq!(before.4, "Running · claude-code-v0.5.0 available");
-    let (settings, store) = (config(CHECK_ON), Store::new(state.path()));
+    let (settings, store) = (config(CHECK_ON), store_in(state.path()));
     let failed = say_stopped(mdk.clone(), &settings, store, std::future::pending()).await;
     assert_eq!(failed, Ok(()));
     assert_eq!(mdk.statuses().len(), running.len(), "nobody stopped it");

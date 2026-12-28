@@ -5,7 +5,7 @@
 mod common;
 
 use common::connector::{self, Connection, Heard, Script, send};
-use common::state_file::STATE;
+use common::state_file::{STATE, store_in};
 use common::{World, eventually};
 use marmot_agent::marmot::now;
 use marmot_agent::run::serve;
@@ -46,14 +46,23 @@ async fn a_connector_on_the_socket_drives_the_agent() {
     let (listener, token) = endpoint.listen().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let (marmot, config) = (world.marmot.clone(), world.config.clone());
-    let store = world.state.path().to_path_buf();
+    let state = world.state.path().to_path_buf();
     let served_token = token.clone();
     let task = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
             tokio::time::Instant::now()
         };
-        serve(marmot, &config, &store, listener, served_token, now(), stop).await
+        serve(
+            marmot,
+            &config,
+            || store_in(&state),
+            listener,
+            served_token,
+            now(),
+            stop,
+        )
+        .await
     });
 
     // A wrong token is refused, and the core keeps listening.
@@ -298,7 +307,7 @@ impl Away {
         let (listener, token) = endpoint.listen().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let (marmot, config) = (world.marmot.clone(), world.config.clone());
-        let store = world.state.path().to_path_buf();
+        let state = world.state.path().to_path_buf();
         let served_token = token.clone();
         let task = tokio::spawn(async move {
             let _home = home;
@@ -306,7 +315,16 @@ impl Away {
                 let _ = stopped.await;
                 tokio::time::Instant::now()
             };
-            serve(marmot, &config, &store, listener, served_token, now(), stop).await
+            serve(
+                marmot,
+                &config,
+                || store_in(&state),
+                listener,
+                served_token,
+                now(),
+                stop,
+            )
+            .await
         });
 
         // A first connector joins the chat and answers, so the chat has its mark; then it goes.
@@ -450,7 +468,7 @@ async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
             serve(
                 world.marmot.clone(),
                 &world.config,
-                world.state.path(),
+                || store_in(world.state.path()),
                 listener,
                 token,
                 now(),
@@ -479,13 +497,13 @@ async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
         let (listener, token) = endpoint.listen().unwrap();
         let (_stop, stopped) = oneshot::channel::<()>();
         let (marmot, config) = (world.marmot.clone(), world.config.clone());
-        let store = world.state.path().to_path_buf();
+        let state = world.state.path().to_path_buf();
         let served_token = token.clone();
         let task = tokio::spawn(async move {
             serve(
                 marmot,
                 &config,
-                &store,
+                || store_in(&state),
                 listener,
                 served_token,
                 now(),

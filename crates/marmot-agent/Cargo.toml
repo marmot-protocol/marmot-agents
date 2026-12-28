@@ -26,6 +26,9 @@ getrandom = "0.3"
 # Those tokens are digests, as MDK takes at most 128 bytes; the stand-in Blossom server in the
 # file test names each blob by its hash.
 sha2 = "0.10"
+# The key of the agent's saved state, made from its secret key (D-249). Both are MDK's versions.
+hkdf = "0.12"
+zeroize = "1"
 # Opening a file the agent sends one part of its path at a time, from a folder held open, so no
 # link leads out of it (D-090).
 rustix = { version = "1", features = ["fs"] }
@@ -39,7 +42,8 @@ marmot-account = { git = "https://github.com/marmot-protocol/mdk.git", rev = "92
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "92218ec792fb602e07b869f4dd97d23fea2f255e" }
 # How MDK goes to an account home's folder: what `import` asks before it stops the old agent.
 fs-private = { git = "https://github.com/marmot-protocol/mdk.git", rev = "92218ec792fb602e07b869f4dd97d23fea2f255e" }
-# The databases of an account home, whose newest schemas `marmot-agent version` prints (D-226).
+# The databases of an account home, whose newest schemas `marmot-agent version` prints (D-226), and
+# the type that a database's key is in.
 storage-sqlite = { git = "https://github.com/marmot-protocol/mdk.git", rev = "92218ec792fb602e07b869f4dd97d23fea2f255e" }
 nostr-directory = { git = "https://github.com/marmot-protocol/mdk.git", rev = "92218ec792fb602e07b869f4dd97d23fea2f255e" }
 tempfile = "3"

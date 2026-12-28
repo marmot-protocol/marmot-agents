@@ -17,7 +17,7 @@ use crate::side::{Shared, SimEvents, SimSide, lock};
 use crate::world::{Kept, Move, Trace, World};
 use marmot_agent::config::Config;
 use marmot_agent::marmot::Subscribed;
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::{Core, StateKey, Store};
 use marmot_agent::stop;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -206,7 +206,8 @@ impl<'a> Sim<'a> {
             world.secs()
         };
         let saves = self.world.clone();
-        let (store, _) = Store::failing_when(self.dir.path(), move |_| {
+        let store = Store::new(self.dir.path(), &StateKey::of(&[7; 32]));
+        let (store, _) = store.failing_when(move |_| {
             let mut world = lock(&saves);
             if world.save_fails {
                 world.save_fails = false;

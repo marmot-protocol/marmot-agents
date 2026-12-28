@@ -26,6 +26,7 @@ use cgka_traits::engine::{GroupEvent, GroupStateChange};
 use cgka_traits::{EpochId, GroupId, MemberId, MessageId};
 use common::driver::{Handed, Script, Takes, plain, scripted, turn};
 use common::mdk::{Call, Goes, Mdk, owner, someone};
+use common::state_file::store_in;
 use common::taken::Taken;
 use futures_util::FutureExt;
 use marmot_agent::carrier::{Asked, Item};
@@ -287,7 +288,7 @@ async fn measure(backlog: usize, under: &Path) -> Measured {
     let state = tempfile::tempdir_in(under).unwrap();
     let saves = Arc::new(AtomicUsize::new(0));
     let counting = saves.clone();
-    let (store, _) = Store::failing_when(state.path(), move |_| {
+    let (store, _) = store_in(state.path()).failing_when(move |_| {
         counting.fetch_add(1, SeqCst);
         false
     });
@@ -473,7 +474,7 @@ async fn events_per_second() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let state = tempfile::tempdir_in(under).unwrap();
-    let (store, writes) = Store::new(state.path()).counting_writes();
+    let (store, writes) = store_in(state.path()).counting_writes();
     let mdk = Bench::new();
     let mut core = Started::on(&mdk, store);
     mdk.owner_says(&GroupKey::from(DIRECT), "start");
@@ -655,7 +656,7 @@ async fn a_message_reads_no_chats_members_and_a_change_of_them_edits_that_chat_a
     let mdk = Bench::new();
     let groups = mdk.in_groups(50);
     let group = &groups[7];
-    let mut core = Started::on(&mdk, Store::new(state.path()));
+    let mut core = Started::on(&mdk, store_in(state.path()));
     core.drained(&mdk.side.heard, 0).await;
     let at_start = mdk.looks.load(SeqCst);
     assert!(at_start >= 50, "each chat's are read once, at the start");
@@ -729,9 +730,9 @@ async fn one_message(chats: usize, finished: usize) -> Count {
         all_go(&mut talk, &mdk.side, group).await;
     }
     let mut saved = talk.saved().clone();
-    Store::new(state.path()).save(&mut saved).unwrap();
+    store_in(state.path()).save(&mut saved).unwrap();
 
-    let (store, writes) = Store::new(state.path()).counting_writes();
+    let (store, writes) = store_in(state.path()).counting_writes();
     let mut core = Started::on(&mdk, store);
     core.drained(&mdk.side.heard, 0).await;
     let at = mdk.owner_says(&direct, "start");

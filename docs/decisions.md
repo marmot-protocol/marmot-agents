@@ -6684,6 +6684,10 @@ Decided 2026-12-28. The project owner asked for it on 2026-12-24 in
 of chats or finished items, and the old file is taken over once. The builder chose SQLite, which saves could go, what an
 older core finds in the old file's place, and that a lost database stops the core.
 
+Replaced in part by
+[D-249](#d-249-the-core-encrypts-its-state-with-a-key-made-from-the-agents-secret-key): the database and the file beside
+it are encrypted now, and the form that `marmot-agent version` prints is 2.
+
 ## D-247 The owner's second Stop restarts a Codex that ignored the first
 
 **Decision.** When Codex has not ended a turn 15 seconds after a Stop, the chat is told so. From then on, a second Stop
@@ -6764,5 +6768,69 @@ in Cursor first. That is one more step for everybody, and one that is easy to mi
 **The cost.** Cursor no longer asks before it opens a work folder with files that somebody else wrote. Such a folder can
 bring rules and settings for Cursor along. What Cursor does with those only in a trusted folder, its pages do not say.
 It still asks in the chat before it runs a command, as its own settings say.
+
+Decided 2026-12-28 by the project owner.
+
+## D-249 The core encrypts its state with a key made from the agent's secret key
+
+**Decision.** The database with what the core has to know after a restart
+([D-246](#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed)) is encrypted, and so is the file
+that SQLite puts beside it. MDK's databases in the same home already were. A copy of these files alone no longer tells
+anyone anything.
+
+- **What is in there:** the agent's latest replies, plans and questions, what waits to be sent, and the public keys of
+  the people in its chats.
+- **There is no new secret.** The core makes the key from the agent's secret key, which MDK keeps in the same home. So
+  a home can be moved, copied and put back as before.
+- **This protects a copy of the state, not one of the whole home.** Whoever has the home has the secret key too, and can
+  open the state with it, as they can open MDK's databases. The records that a harness keeps of its sessions are no part
+  of this either. If a machine is stolen, only an encrypted disk helps.
+- **The core refuses a state that it cannot decrypt.** One changed byte is enough, which could go unnoticed before.
+  Another agent's state is refused too, such as one from a backup that was put into the wrong home. The core cannot tell
+  the two apart, so it names both.
+- **The fourth number of `marmot-agent version` is 2 now.** Form 1 was not encrypted. It was on `master` for a day and in
+  no release, so the core does not take it over. It still takes over the JSON file of a core from before 0.3. What that
+  one held can stay in the free space of the disk for a while, as with any deleted file.
+
+**Why.** Chats are encrypted on their way and in MDK's databases. This file was open to anyone who got a copy, such as
+from a backup, from a synced folder or with a report that it was attached to. The database is new in 0.3. If that had
+come out with the state in the clear, every agent's state would have to be converted later.
+
+**What else there was.** Leaving it as it was, and saying so in the guide, would have cost nothing and left the gap.
+Keeping the keys outside of the home, such as in the system's keychain, is all that helps when the whole home is copied.
+But an agent runs as a service, often on a server, where no keychain is open when it starts. And MDK would have to do it
+first.
+
+**The cost.** Nobody can look into the state with `sqlite3` any more to find a problem. And what the agent does reaches
+the chat a little later: an event took 5.4 ms on average, instead of 4.5 ms
+([The state encrypted](design/verification.md#the-state-encrypted-655)).
+
+Decided 2026-12-28. The project owner chose this in
+[#655](https://github.com/marmot-protocol/marmot-agents/issues/655). The builder chose how the key is made, and that
+form 1 is not taken over.
+
+## D-250 A harness's message goes out whole, also what it says about the owner's account
+
+**Decision.** A chat that is sent the agent's full activity gets each item with the harness's whole message
+([D-007](#d-007-one-shared-event-vocabulary),
+[D-136](#d-136-for-the-pilot-the-agents-full-activity-goes-only-to-the-owners-two-person-chat-unless-the-owner-lists-the-group)).
+Nothing is taken out because it is about the owner's account with the maker of the harness. The exceptions for a secret
+question ([D-056](#d-056-a-secret-question-carries-a-native-message-only-while-it-is-waiting)) and for an item over 64 KB
+([D-057](#d-057-the-core-applies-the-64-kb-limit)) stay.
+
+- **Where this comes up.** [#374](https://github.com/marmot-protocol/marmot-agents/pull/374) proposes a notice when a
+  Claude usage limit is close or reached. Claude Code's message about it also says whether the account uses paid credits
+  beyond its plan, why it cannot, whether it may buy some, and whether a payment method is saved. It has no amounts and
+  no card numbers. What a turn cost is in Claude Code's message about the end of each turn already.
+- **Who gets it.** Everyone in such a chat. The owner's own two-person chat with the agent is one, unless they set it to
+  less, and so is each chat that they set to everything
+  ([D-206](#d-206-the-owner-sets-each-chat-to-the-agents-full-activity-or-the-reduced-set-from-its-session-item)). All
+  other chats get neither such a notice nor any of the harness's messages.
+
+**Why.** The owner chooses which chats get everything, and then they do. To leave something out, the driver would need a
+list of fields for each harness, and whatever a new release adds would go out until somebody notices.
+
+**The cost.** Somebody who sets a group to everything may not think of this. So the guide says it
+([What each chat sees](using.md#what-each-chat-sees)).
 
 Decided 2026-12-28 by the project owner.

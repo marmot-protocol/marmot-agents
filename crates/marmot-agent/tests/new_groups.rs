@@ -10,10 +10,10 @@ mod common;
 
 use common::driver::{Script, Takes, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
-use common::state_file::state_in;
+use common::state_file::{state_in, store_in};
 use marmot_agent::GroupKey;
 use marmot_agent::marmot::{Live, Message};
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::Core;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -105,7 +105,7 @@ fn decides(call: &Call) -> Option<bool> {
 /// What the program does with its state in `state` before it waits for MDK or its harness, having
 /// subscribed in second `since`.
 fn begin(state: &tempfile::TempDir, since: u64) {
-    Store::new(state.path()).note_start(since).unwrap();
+    store_in(state.path()).note_start(since).unwrap();
 }
 
 /// The core running on a stand-in MDK, with no read mark for its group.
@@ -145,7 +145,7 @@ impl Running {
         let (driver, harness) = scripted("taker", plain());
         let driver = driver.takes(move |_| slow.map_or(Takes::Now, Takes::After));
         begin(&state, since);
-        let store = Store::new(state.path());
+        let store = store_in(state.path());
         let core = Core::new(mdk.clone(), driver, &config(more), store).unwrap();
         Self {
             core: common::Running::of(core, mdk.subscribe(since)),

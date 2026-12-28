@@ -12,9 +12,10 @@ mod common;
 use common::Running;
 use common::driver::{Handed, Takes, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner};
+use common::state_file::store_in;
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::Live;
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::Core;
 use marmot_agent::{GroupKey, Sending};
 use marmot_agent_events::body::{Body, Message, Session};
 use marmot_agent_events::{AgentEvent, Header, SessionId, State};
@@ -108,7 +109,7 @@ fn start(mdk: &Mdk, state: &TempDir) -> Running {
         }
         Takes::Now
     });
-    let store = Store::new(state.path());
+    let store = store_in(state.path());
     let core = Core::new(mdk.clone(), driver, &config(""), store).unwrap();
     Running::of(core, mdk.subscribe(1))
 }

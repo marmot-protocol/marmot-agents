@@ -288,7 +288,8 @@ dropped. Besides those:
   read as hex in either case or as an npub; anything else stops the core at start, naming the setting.
 - **A failed save stops the core**, as a crash would, and the next start takes up what is on disk.
 - **The state file** (`marmot-agent-state.sqlite3` in the home,
-  [D-246](../decisions.md#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed)) keeps, besides
+  [D-246](../decisions.md#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed), encrypted since
+  [D-249](../decisions.md#d-249-the-core-encrypts-its-state-with-a-key-made-from-the-agents-secret-key)) keeps, besides
   what it kept before: a random salt,
   made once, that is part of every token handed to MDK, so a core whose state file was lost never reuses a token
   MDK holds, and whose start is part of the ids of chats and people
@@ -811,6 +812,24 @@ The state then took 12 MB on the disk, where the old file took 7.4 MB.
 Since issue #503 this bench uses the stand-in for MDK that the other tests share. It writes out each send, as the real
 side does, so an event takes a little longer: 4.7 ms instead of 4.4 ms, run in turns on this disk, and 0.15 ms instead of
 0.12 ms with the state in memory. What the core writes is the same.
+
+### The state encrypted (#655)
+
+The database is encrypted now
+([D-249](../decisions.md#d-249-the-core-encrypts-its-state-with-a-key-made-from-the-agents-secret-key)), so each save
+encrypts the pages that it writes. Measured on 2026-12-28 by the same `events_per_second`, with a release build, on the
+machine and the disk of issue #155, at a load average of 12 to 21 from other work. The core before and the core after ran
+in turns, four times each on the disk and four times each with the state in memory. SQLCipher's protection of its memory
+was switched on by hand for both, because MDK switches it on for the whole program and the stand-in for MDK does not.
+
+| With 2,048 finished items | Before | After |
+| --- | --- | --- |
+| Per event | 3.3, 4.7, 4.9 and 5.0 ms | 5.0, 5.1, 5.6 and 5.8 ms |
+| Per event, with the state in memory | 0.33 to 0.38 ms | 0.73 to 0.78 ms |
+| Received message, with 62 chats | 2.5, 2.8, 2.8 and 3.0 ms | 2.8, 2.9, 3.0 and 3.2 ms |
+| Sent to the disk per event | 78 KB | 78 KB |
+
+The state takes as much room on the disk as before.
 
 ## In CI
 

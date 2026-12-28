@@ -16,6 +16,7 @@ use crate::files::{Folders, Outgoing};
 use crate::groups::Listed;
 use crate::home;
 use crate::keys::{EventKey, GroupKey, PubKey};
+use crate::store::StateKey;
 use cgka_traits::GroupId;
 use cgka_traits::engine::GroupEvent;
 use marmot_account::{AccountHome, AccountHomeError, AccountSummary};
@@ -30,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// The kind of a chat message.
 const CHAT: u64 = 9;
@@ -135,6 +137,17 @@ pub fn identity(home: &AccountHome) -> Result<AccountSummary, String> {
         (Some(account), None) => Ok(account),
         _ => Err("the home must hold exactly one identity; run `marmot-agent init` first".into()),
     }
+}
+
+/// The key of the state that `account`'s agent keeps, made from its secret key, which is in `home`
+/// (D-249).
+pub fn state_key(home: &AccountHome, account: &AccountSummary) -> Result<StateKey, String> {
+    let keys = home.load_signing_keys(&account.label).map_err(|error| {
+        let kind = kind(&AppError::AccountHome(error));
+        format!("the agent's secret key could not be read ({kind})")
+    })?;
+    let secret = Zeroizing::new(keys.secret_key().to_secret_bytes());
+    Ok(StateKey::of(&secret))
 }
 
 /// One message as the Marmot side gets it, live or from storage.
