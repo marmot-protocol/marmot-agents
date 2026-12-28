@@ -849,7 +849,7 @@ class DryRun(unittest.TestCase):
         expected = {
             "codex": ["[codex]", f'program = "{m.bin}/codex"'],
             "opencode": ["[acp]", 'name = "opencode"', f'command = ["{m.bin}/opencode", "acp"]'],
-            "cursor": ["[acp]", 'name = "cursor"', f'command = ["{m.bin}/cursor-agent", "acp"]'],
+            "cursor": ["[acp]", 'name = "cursor"', f'command = ["{m.bin}/cursor-agent", "--trust", "acp"]'],
             "antigravity": ["[acp]", 'name = "antigravity"', f'command = ["{m.bin}/agy", "acp"]'],
             "goose": ["[acp]", 'name = "goose"', f'command = ["{m.bin}/goose", "acp"]'],
             "pi": ["[pi]", f'program = "{m.bin}/pi"'],
@@ -1475,6 +1475,22 @@ class Install(unittest.TestCase):
         text = (m.data / "agents/hermes/welcome.md").read_text()
         self.assertIn("I'm your Hermes agent.", text)
         self.assertIn("Hermes may also send its tool steps as messages", text)
+
+    def test_a_cursor_agent_from_before_is_told_about_trust(self):
+        """Cursor opens only folders it trusts, and the settings of an agent installed before that are kept."""
+        m = Machine(self)
+        first = m.run("cursor", *m.args("cursor", "--binary", str(m.core), "--no-service")).stdout
+        self.assertNotIn("Workspace Trust Required", first)
+        settings = m.data / "agents/cursor/settings.toml"
+        self.assertIn("# With --trust, Cursor trusts the folder in cwd", settings.read_text())
+        command = next(line for line in settings.read_text().splitlines() if line.startswith("command = "))
+        self.assertIn('"--trust", ', command)
+        # The line with it that is only a comment starts nothing.
+        before = settings.read_text().replace(command, f"# {command}\n" + command.replace('"--trust", ', ""))
+        settings.write_text(before)
+        again = m.run("cursor", "--yes", "--binary", str(m.core), "--no-service").stdout
+        self.assertIn('put "--trust"\nbefore "acp" in the "command" of its settings', again)
+        self.assertEqual(settings.read_text(), before)
 
     def test_a_run_again_keeps_the_welcome(self):
         """The person's edit stays, and an agent installed before the welcome existed is not given one: it

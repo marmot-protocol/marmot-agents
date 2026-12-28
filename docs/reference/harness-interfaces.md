@@ -176,6 +176,13 @@ documentation in its npm package and the source of `pi-codes` 1.6.0. The recordi
 - **Run on 2026-11-21**: Cursor Agent CLI 2026.11.19 over ACP on the machine's sign-in. What it sent is in
   [`harness-messages.md`](harness-messages.md#acp-cursor). It does not name itself in `initialize`, declares
   only `loadSession` and session `list`, and keeps its to-do list with its own `cursor/update_todos`.
+- **It opens only folders that it trusts** (tried on 2026-12-28 with 2026.12.23; 2026.11.22 did not ask, and the
+  refusal's words are in 2026.12.15). `session/new` in a folder that was never opened in Cursor gets
+  `Invalid request: Workspace Trust Required`. `cursor-agent --trust acp` trusts the folder it is started in, with
+  every folder and repository in it, and remembers that for later starts without the option. It refuses a folder
+  outside of it all the same: that one has to be opened in Cursor once. 2026.08.11 and later take the option before
+  `acp`. `--force` opens a folder that is not trusted as well. What else Cursor does in a folder because it is
+  trusted, its pages did not say.
 
 ### Antigravity
 

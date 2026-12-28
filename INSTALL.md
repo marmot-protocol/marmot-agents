@@ -168,7 +168,7 @@ cannot know that yet, and says so.
 | Codex | `codex.sh` | `codex login` | Ask through Codex's approvals for network access to clone and download (or build), and to write outside the workspace, rather than switching the sandbox off. |
 | Claude Code | `claude-code.sh` | `claude`, then `/login`; on Linux, `~/.claude/.credentials.json` exists | An `ANTHROPIC_API_KEY` does not reach the service, and the script refuses to rely on one. Keep `--permission-mode default`, which asks in the chat. Needs Node 24. |
 | OpenCode | `opencode.sh` | `opencode auth login` | |
-| Cursor | `cursor.sh` | `cursor-agent login` | |
+| Cursor | `cursor.sh` | `cursor-agent login` | Cursor opens only folders that it trusts, so the script starts it with `--trust`: it then trusts the work folder, with what is in it, without asking, and remembers that. Say so in the plan. |
 | Antigravity | `antigravity.sh` | `agy acp --login`, or `agy` | Tested with `agy` 1.5.18; the script warns about an older one. |
 | Goose | `goose.sh` | `goose configure` | Its default mode asks nothing. Recommend `--goose-mode approve`: Goose then asks in the chat before each tool. Tested with Goose 1.59.2. `--container` (Linux on x86_64, and Docker) needs what Pi's does, and its key is handled the same way. |
 | Pi | `pi.sh` | Running `pi` once, to set up a model provider | Pi asks nobody before a tool runs. Uncontained, it acts with the user's rights, as when they run Pi. Tested with Pi 1.6.0. `--container` (Linux and Docker) needs `--model-url`, `--model` and `--model-key FILE`: the user writes the key into FILE themselves, outside the chat, readable only by them (`chmod 600`), and gives you only its path. Never ask for the key. |

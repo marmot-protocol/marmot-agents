@@ -128,7 +128,9 @@ keys, unless you allow it.
 - **Each chat has a folder.** Codex, Claude Code, OpenCode, Cursor, Antigravity, Goose and Pi work in the folder
   given at install. Someone who may approve can move a chat to another folder from its session settings; that
   starts a new session there. The `folders` setting lists where chats may go: `~` allows any folder in your
-  home, `/` anywhere. Hermes and OpenClaw keep their own workspace.
+  home, `/` anywhere. Cursor opens only folders that it trusts, which are the one given at install and those in
+  it: open any other in Cursor once before you move a chat there. An agent whose `command` has no `"--trust"`
+  before `"acp"` is an older one, and trusts none until you add it. Hermes and OpenClaw keep their own workspace.
 
 ## Its settings
 
