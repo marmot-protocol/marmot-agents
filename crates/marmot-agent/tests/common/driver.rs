@@ -12,7 +12,7 @@ use marmot_agent_events::body::{Body, Message, StartedBy, Turn};
 use marmot_agent_events::{AgentEvent, Header, State};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// A harness that takes prompts and can do nothing else, for a test to add to.
@@ -67,7 +67,9 @@ pub fn scripted(name: &str, capabilities: Capabilities) -> (Scripted, Script) {
         connector: None,
         restarts: false,
         exit: None,
+        arrived: None,
         ready: Box::new(|_| true),
+        not_ready: Vec::new(),
         takes: Box::new(|_| Takes::Now),
         first: None,
         outputs,
@@ -82,7 +84,10 @@ pub struct Scripted {
     connector: Option<Connector>,
     restarts: bool,
     exit: Option<Exit>,
+    arrived: Option<Instant>,
     ready: Box<dyn FnMut(Next) -> bool + Send>,
+    /// The chats it said no about, until the core has read that it may ask again.
+    not_ready: Vec<ChatId>,
     takes: Box<dyn FnMut(&Handed) -> Takes + Send>,
     first: Option<Box<dyn FnMut() -> BoxFuture<'static, ()> + Send>>,
     outputs: mpsc::UnboundedReceiver<Output>,
@@ -97,7 +102,7 @@ impl Scripted {
     }
 
     /// Asks `ready` whether it is ready for each thing. Once it is, after a no, the test has it say
-    /// so ([`Output::AskAgain`]).
+    /// so ([`Output::AskAgain`]), and until the core has read that, the answer stays no.
     pub fn ready_when(mut self, ready: impl FnMut(Next) -> bool + Send + 'static) -> Self {
         self.ready = Box::new(ready);
         self
@@ -124,6 +129,12 @@ impl Scripted {
     /// Once the harness has ended, this is how it went.
     pub fn exits(mut self, exit: Option<Exit>) -> Self {
         self.exit = exit;
+        self
+    }
+
+    /// All that it says reached it at `at` ([`Driver::arrived`]), however late the core reads it.
+    pub fn arrived_at(mut self, at: Instant) -> Self {
+        self.arrived = Some(at);
         self
     }
 
@@ -157,7 +168,11 @@ impl Driver for Scripted {
     }
 
     fn ready(&mut self, next: Next<'_>) -> bool {
-        (self.ready)(next)
+        let ready = (self.ready)(next) && !self.not_ready.contains(next.chat());
+        if !ready {
+            self.not_ready.push(next.chat().clone());
+        }
+        ready
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
@@ -192,7 +207,14 @@ impl Driver for Scripted {
             Err(_) => self.outputs.recv().await?,
         };
         self.script.taken.lock().unwrap().took_one();
+        if let Output::AskAgain(chat) = &output {
+            self.not_ready.retain(|no| no != chat);
+        }
         Some(output)
+    }
+
+    fn arrived(&self) -> Option<Instant> {
+        self.arrived
     }
 
     async fn exit(&mut self) -> Option<Exit> {

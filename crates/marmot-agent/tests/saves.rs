@@ -678,10 +678,10 @@ async fn a_message_reads_no_chats_members_and_a_change_of_them_edits_that_chat_a
         ),
         (&[owner(), guest()], removed, &[owner()]),
     ] {
-        let before = mdk.side.sent().len();
+        let before = mdk.side.answered().len();
         let at = mdk.members_change(group, others, change);
         core.drained(&mdk.side.heard, at).await;
-        let edited = mdk.side.sent().split_off(before);
+        let edited = mdk.side.answered().split_off(before);
         let shown: Vec<_> = (edited.iter())
             .filter_map(|sent| match &sent.what {
                 Sending::Item { item, .. } => Some((&sent.group, item)),
@@ -742,7 +742,7 @@ async fn one_message(chats: usize, finished: usize) -> Count {
     };
     say("turn", State::Running, turn(), "Working");
     core.drained(&core.harness.taken, 1).await;
-    let sends = mdk.side.sent().len();
+    let (sent, handed) = (mdk.side.sent().len(), mdk.side.answered().len());
     let (count, bytes) = (writes.count(), writes.bytes());
     say(
         "words",
@@ -751,7 +751,8 @@ async fn one_message(chats: usize, finished: usize) -> Count {
         "hello",
     );
     core.drained(&core.harness.taken, 2).await;
-    assert_eq!(mdk.side.sent().len() - sends, 1, "messages");
+    assert_eq!(mdk.side.sent().len() - sent, 1, "messages");
+    assert_eq!(mdk.side.answered().len() - handed, 1, "handed over once");
     let wrote = Count {
         saves: 0,
         writes: writes.count() - count,

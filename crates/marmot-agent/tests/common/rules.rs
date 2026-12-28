@@ -153,12 +153,14 @@ async fn sends_once(scene: &impl Scene, group: &GroupKey) {
         assert_eq!(other, refused, "a token is for one send");
     }
     let (edit, once, _) = &sent[2];
-    let elsewhere = Token {
-        edits: Some("shown".into()),
-        ..once.clone()
-    };
-    let other = send(&side, group, edit, &elsewhere).await;
-    assert_eq!(other, refused, "and an edit's is for one event");
+    for original in ["shown", "never used"] {
+        let elsewhere = Token {
+            edits: Some(original.into()),
+            ..once.clone()
+        };
+        let other = send(&side, group, edit, &elsewhere).await;
+        assert_eq!(other, refused, "and an edit's is for one event");
+    }
     assert_eq!(end(), before, "nothing went out again");
     let unreadable = send(&side, group, &item(0, None), &token("unreadable", None)).await;
     assert_eq!(unreadable, refused);

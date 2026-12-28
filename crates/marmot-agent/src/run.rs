@@ -2863,10 +2863,10 @@ mod common {
 #[cfg(test)]
 mod tests {
     use super::common::driver::{Handed, Script, Scripted, Takes, plain, scripted};
-    use super::common::mdk::{Call, Goes, Mdk, config, group, owner, someone, written};
+    use super::common::mdk::{Call, Goes, Mdk, Sent, config, group, owner, someone, written};
     use super::*;
     use crate::carrier::Asked;
-    use crate::conversation::{EFFECT_LIMIT_SECS, LATE_SECS};
+    use crate::conversation::LATE_SECS;
     use crate::keys::{EventKey, PubKey};
     use marmot_agent_events::State;
     use std::sync::Mutex;
@@ -2921,16 +2921,24 @@ mod tests {
         (read, harness.files().len())
     }
 
-    /// Runs a core on `side`, which it subscribed to in second `since`, until `stop`.
+    /// Runs a core on `side`, a [`backlog`] it subscribed to in second `since`, until `stop`. Nothing
+    /// there is for the agent: the core sends nothing, and its harness hears only how its files went,
+    /// none of which the core even reads.
     async fn run_behind(side: Mdk, driver: Scripted, since: u64, stop: impl Future<Output = ()>) {
+        let driver = driver.takes(|handed| match handed {
+            Handed::File(..) => Takes::Now,
+            _ => panic!("nothing is for the agent"),
+        });
         let dir = tempfile::tempdir().unwrap();
         let live = side.subscribe(since);
-        let core = Core::new(side, driver, &config(""), Store::new(dir.path())).unwrap();
+        let core = Core::new(side.clone(), driver, &config(""), Store::new(dir.path())).unwrap();
         let stop = async {
             stop.await;
             Instant::now()
         };
         core.run(live, stop).await.unwrap();
+        assert_eq!(side.posted_in("g"), [""; 0]);
+        assert_eq!(side.reads().all, 0);
     }
 
     /// A stop that comes the moment `begun` holds, though the core may wait for nothing then.
@@ -3057,8 +3065,13 @@ mod tests {
         let (_dir, mut core) = idle(side.clone());
         let [at_once, later, gone] = ["at once", "later", "gone"].map(GroupKey::from);
 
-        for group in [&at_once, &later, &gone] {
-            side.invite(group, &someone());
+        // MDK cannot say who sent the first.
+        for (group, by) in [
+            (&at_once, None),
+            (&later, Some(someone())),
+            (&gone, Some(someone())),
+        ] {
+            side.invite(group, by.as_ref());
         }
         let mut can = 1;
         side.goes(move |call| match call {
@@ -3079,6 +3092,8 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         core.reconcile_invitations().await.unwrap();
         assert!(side.invitations().is_empty());
+        assert_eq!(side.decided(false), [at_once, later]);
+        assert!(side.decided(true).is_empty());
         assert_eq!(core.conversation.each_progress().count(), 0);
     }
 
@@ -3240,29 +3255,28 @@ mod tests {
             });
         }
 
-        /// What was posted in `group`, in order, but the session item that the core makes itself.
+        /// What was posted in `group`, in order, and as often as the core sent it, but for the
+        /// session item that it makes itself, the first time.
         fn posted_in(&self, group: &str) -> Vec<String> {
-            let of_the_core = |item: &carrier::Item| {
-                let is_session = matches!(item.event.body(), marmot_agent_events::Body::Session(_));
-                is_session && item.event.header().session.is_none()
+            let of_the_core = |sent: &Sent| match &sent.what {
+                Sending::Item { item, .. } => {
+                    let session =
+                        matches!(item.event.body(), marmot_agent_events::Body::Session(_));
+                    session && item.event.header().session.is_none()
+                }
+                Sending::Words { .. } => false,
             };
-            (self.sent().iter())
+            let mut shown = false;
+            (self.answered().iter())
                 .filter(|sent| sent.group.as_str() == group)
-                .filter_map(|sent| match &sent.what {
-                    Sending::Item { item, .. } if of_the_core(item) => None,
-                    Sending::Item { item, .. } => {
-                        let header = item.event.header();
-                        let item = header.item.as_str();
-                        Some(format!("{item} {:?}: {}", header.state, header.text))
-                    }
-                    Sending::Words { text, .. } => Some(format!("words: {text}")),
-                })
+                .filter(|sent| !of_the_core(sent) || std::mem::replace(&mut shown, true))
+                .map(said)
                 .collect()
         }
 
-        /// The text of each notice that the chats were sent, in order.
+        /// The text of each notice that the chats were sent, in order, and as often.
         fn notices(&self) -> Vec<String> {
-            (self.sent().iter())
+            (self.answered().iter())
                 .filter_map(|sent| match &sent.what {
                     Sending::Item { item, .. } => Some(&item.event),
                     Sending::Words { .. } => None,
@@ -3290,6 +3304,18 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             panic!("no file is being read");
+        }
+    }
+
+    /// What a chat shows of `sent`.
+    fn said(sent: &Sent) -> String {
+        match &sent.what {
+            Sending::Item { item, .. } => {
+                let header = item.event.header();
+                let item = header.item.as_str();
+                format!("{item} {:?}: {}", header.state, header.text)
+            }
+            Sending::Words { text, .. } => format!("words: {text}"),
         }
     }
 
@@ -3836,7 +3862,8 @@ mod tests {
                 until(|| (desk.side.notices().len() == 2).then_some(())).await;
                 stopped(desk.stop, desk.running).await;
             }
-            let mut told = desk.side.notices();
+            // Each event once: a stop can come as one goes, which is then sent again.
+            let mut told: Vec<String> = desk.side.sent().iter().map(said).collect();
             told.retain(|said| said.contains("Your message was not passed"));
             assert_eq!(told.len(), 2, "{told:?}");
             let next = handed_next(&desk.side, &desk.config, desk.state.path()).await;
@@ -3969,6 +3996,9 @@ mod tests {
         side.moves(&old, &new);
         core.rebind_group(&old, &new);
         gate.lock().unwrap().shut.clear();
+        if let Some(chat) = gate.lock().unwrap().asked.get("words") {
+            harness.emit(Output::AskAgain(chat.clone()));
+        }
         open.send(true).unwrap();
         Moved {
             core,
@@ -4471,7 +4501,7 @@ mod tests {
     // ready, to read before it settled, and a stop that came then dropped the files among them:
     // the driver was never told how they went, nor the chat that they were not sent (D-145).
     // Here a control waits past its deadline while a prompt holds the core, the agent asks to
-    // send files after it, and the core is asked to stop a few of its waits after the prompt. The
+    // send files meanwhile, and the core is asked to stop a few of its waits after the prompt. The
     // prompts before shift where in the loop's turn the core comes out of the slow prompt, so the
     // tick, the driver's files and the stop meet in many orders: the core has none of the files
     // yet, or a few, with or without one it took to look at. Every file the driver handed over is
@@ -4549,13 +4579,15 @@ mod tests {
 
     // Review of #198: on a stop, the core reads the output the net held to look at, and a save that
     // failed then returned at once, before the files were ended, so a file being read went on after
-    // the core (D-145). Here a file is being read, a prompt holds the core until a control's deadline,
-    // the agent says something meanwhile, which is still in time, the disk fills, and the core is
-    // asked to stop a few of its waits after the prompt, in many orders as above. However it ends, it
-    // waits for the read, the read's file reaches no MDK, and the driver hears that it was not sent.
+    // the core (D-145). Here a file is being read, a control waits past its deadline while a prompt
+    // holds the core, the agent says something meanwhile, which reached the driver in time, the
+    // disk fills, and the core is asked to stop a few of its waits after the prompt, in many orders
+    // as above. However it ends, it waits for the read, the read's file reaches no MDK, and the
+    // driver hears that it was not sent. And the chat is not told that nothing came of the control:
+    // what reached the driver in time is read first.
     #[tokio::test(start_paused = true)]
     async fn a_failed_save_of_what_the_net_held_as_the_core_stops_still_ends_every_read() {
-        let slow = Duration::from_secs(EFFECT_LIMIT_SECS);
+        let slow = Duration::from_secs(150);
         let mut full = 0;
         for after in 0..2 * WAITS {
             let before = 1 + after % WAITS;
@@ -4564,8 +4596,14 @@ mod tests {
                 let rows = saved.rows().unwrap();
                 rows.iter().any(|(.., value)| value.contains("\"w1\""))
             };
-            let store = move |dir: &Path| Store::failing_when(dir, words_kept).0;
+            let mut failed = Arc::default();
+            let store = |dir: &Path| {
+                let (store, has) = Store::failing_when(dir, words_kept);
+                failed = has;
+                store
+            };
             let (driver, harness, mut seen) = slowed(slow);
+            let driver = driver.arrived_at(Instant::now().into_std());
             let desk = OnDesk::start_with(driver, store, None);
             desk.reads.send(false).unwrap();
             desk.side.say("hi 0");
@@ -4594,6 +4632,7 @@ mod tests {
             for _ in 0..after {
                 tokio::task::yield_now().await;
             }
+            let failed_before = failed.load(SeqCst);
             let _ = desk.stop.send(Instant::now());
             for _ in 0..100 {
                 tokio::task::yield_now().await;
@@ -4611,7 +4650,12 @@ mod tests {
                 ran.is_ok() || ran == Err(UNSAVED.to_string()),
                 "{before} before, {after} after: {ran:?}"
             );
-            full += usize::from(ran.is_err());
+            full += usize::from(ran.is_err() && !failed_before);
+            let no_effect = |told: &String| told.starts_with("The agent took this, but nothing");
+            assert!(
+                !desk.side.notices().iter().any(no_effect),
+                "{before} before, {after} after: what came in time is read first"
+            );
             assert_eq!(desk.side.reads().now, 0, "the read has returned");
             assert_eq!(desk.side.uploads().all, 0, "its file reaches no MDK");
             let told = harness.files();
@@ -4706,11 +4750,20 @@ mod tests {
     }
 
     /// What the next core on `side`, with its state in `dir`, hands its driver within a second. It
-    /// subscribes in second 9, after all that was said before.
+    /// subscribes in second 9, after all that was said before. MDK announces that once more, which
+    /// has nothing read again.
     async fn handed_next(side: &Mdk, config: &Config, dir: &Path) -> Vec<String> {
         let (driver, _, mut prompts, _) = hand();
         let core = Core::new(side.clone(), driver, config, Store::new(dir)).unwrap();
         let (stop, running) = run_core(core, 9);
+        for group in side.groups().unwrap() {
+            for message in side.stored(&group, 0, PAGE).unwrap().messages {
+                side.announce(Live::Message(Message {
+                    order: None,
+                    ..message
+                }));
+            }
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
         stopped(stop, running).await;
         let mut handed = Vec::new();
@@ -4779,6 +4832,9 @@ mod tests {
                     "{how:?}: each once, in order"
                 );
             }
+            let sent = desk.side.answered();
+            let tokens: HashSet<&str> = sent.iter().map(|sent| sent.token.mdk.as_str()).collect();
+            assert_eq!(tokens.len(), sent.len(), "{how:?}: no token twice");
         }
     }
 

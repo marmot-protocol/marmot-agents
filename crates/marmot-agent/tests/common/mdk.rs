@@ -166,7 +166,9 @@ pub struct Sent {
     pub at: Instant,
     /// As the core handed it over, but an edit names the event that its token stands for.
     pub what: Sending,
-    token: Token,
+    pub token: Token,
+    /// How many times the core handed it over and was told that it went.
+    answers: usize,
     bytes: carrier::Outgoing,
     fate: Fate,
 }
@@ -183,8 +185,8 @@ enum Fate {
 struct Chat {
     group: GroupKey,
     members: Vec<PubKey>,
-    /// Who invited the agent, until it decides.
-    invited_by: Option<PubKey>,
+    /// Until the agent decides on its invitation: who sent it, if MDK can name them.
+    invited_by: Option<Option<PubKey>>,
 }
 
 /// Something stored, at its place in the one order of all chats. What the agent sent has a place
@@ -203,6 +205,8 @@ struct State {
     sent: Vec<Sent>,
     /// Which of `sent` went under a token. Each group has tokens of its own.
     tokens: HashMap<String, Vec<usize>>,
+    /// How many sends MDK would never take.
+    refused: usize,
     /// Each group that MDK replaced, and the one in its place.
     replaced: HashMap<GroupKey, GroupKey>,
     /// Each invitation decided, and whether it was accepted.
@@ -257,8 +261,16 @@ impl State {
         under.find(|sent| self.head(&sent.group) == head)
     }
 
+    /// Keeps `sent` under its token.
+    fn keep(&mut self, sent: Sent) {
+        let under = self.tokens.entry(sent.token.mdk.clone()).or_default();
+        under.push(self.sent.len());
+        self.sent.push(sent);
+    }
+
     fn sent_as(&mut self, event: &EventKey) -> &mut Sent {
-        let sent = self.sent.iter_mut().find(|sent| sent.event == *event);
+        // Most often it is the last one.
+        let sent = self.sent.iter_mut().rfind(|sent| sent.event == *event);
         sent.expect("the agent sent it")
     }
 }
@@ -321,12 +333,13 @@ impl Mdk {
         state.replaced.insert(old.clone(), new.clone());
     }
 
-    /// `by` invites the agent to `group`, a chat of the two.
-    pub fn invite(&self, group: &GroupKey, by: &PubKey) {
+    /// `by` invites the agent to `group`, a chat of the two, or somebody whom MDK cannot name.
+    pub fn invite<'a>(&self, group: &GroupKey, by: impl Into<Option<&'a PubKey>>) {
+        let by = by.into().cloned();
         self.state().put(Chat {
             group: group.clone(),
-            members: vec![self.agent.clone(), by.clone()],
-            invited_by: Some(by.clone()),
+            members: vec![self.agent.clone(), by.clone().unwrap_or_else(someone)],
+            invited_by: Some(by),
         });
     }
 
@@ -397,6 +410,16 @@ impl Mdk {
         let mut sent = self.state().sent.clone();
         sent.retain(|sent| sent.fate != Fate::Queued || self.lets_go(sent));
         sent
+    }
+
+    /// As [`Mdk::sent`], with each as often as the core handed it over and was told that it went.
+    /// MDK posts it once, so more than once was for nothing, unless the core did not hear it before.
+    /// Nobody would see here that MDK refused a send, so that fails the test.
+    pub fn answered(&self) -> Vec<Sent> {
+        let refused = self.state().refused;
+        assert_eq!(refused, 0, "MDK refused a send");
+        let each = |sent: Sent| std::iter::repeat_n(sent.clone(), sent.answers.max(1));
+        self.sent().into_iter().flat_map(each).collect()
     }
 
     /// What the agent sent as `event` disappears.
@@ -498,6 +521,19 @@ impl Mdk {
         goes
     }
 
+    /// Tells the core that what it handed over went as `event`. The answer comes from MDK's engine,
+    /// and other tasks run meanwhile: the core can stop, and not hear that MDK has it.
+    async fn went(&self, event: EventKey) -> Result<EventKey, SendFailed> {
+        self.state().sent_as(&event).answers += 1;
+        tokio::task::yield_now().await;
+        Ok(event)
+    }
+
+    fn refuses(&self) -> SendFailed {
+        self.state().refused += 1;
+        SendFailed::Refused { gone: false }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
@@ -578,8 +614,7 @@ impl Side for Mdk {
             return Vec::new();
         }
         (self.state().chats.iter())
-            .filter(|chat| chat.invited_by.is_some())
-            .map(|chat| (chat.group.clone(), chat.invited_by.clone()))
+            .filter_map(|chat| Some((chat.group.clone(), chat.invited_by.clone()?)))
             .collect()
     }
 
@@ -648,8 +683,7 @@ impl Side for Mdk {
         what: &Sending,
         token: &Token,
     ) -> Result<EventKey, SendFailed> {
-        let refused = SendFailed::Refused { gone: false };
-        let bytes = bytes(what).ok_or(refused.clone())?;
+        let bytes = bytes(what).ok_or_else(|| self.refuses())?;
         let group = &self.state().head(group).clone();
         // MDK answers a token it took before anything can go wrong with the send.
         let taken = self.state().sent_under(group, &token.mdk).cloned();
@@ -658,39 +692,38 @@ impl Side for Mdk {
                 return Err(SendFailed::Forgotten);
             }
             if sent.bytes != bytes || sent.token.edits != token.edits {
-                return Err(refused);
+                return Err(self.refuses());
             }
             if sent.fate == Fate::Queued {
                 let goes = self.answers(Call::Queued).await;
                 goes.map_err(|NotNow| SendFailed::Pending(sent.event.clone()))?;
                 self.state().sent_as(&sent.event).fate = Fate::Out;
             }
-            return Ok(sent.event);
+            return self.went(sent.event).await;
         }
         let how = self.waited(Call::Send(group, what)).await;
         if matches!(how, Goes::NotNow) {
             return Err(SendFailed::Busy);
         }
-        let mut state = self.state();
-        if state.joined(group).is_none() {
-            return Err(refused);
+        if self.state().joined(group).is_none() {
+            return Err(self.refuses());
         }
         let mut what = what.clone();
         if let Some(edited) = edited(&mut what) {
             let first = token.edits.as_deref().expect("edits go by their token");
+            let state = self.state();
             let first = state.sent_under(group, first);
             let first = first.filter(|first| first.fate != Fate::Gone);
             *edited = first.ok_or(SendFailed::FirstGone)?.event.clone();
         }
-        let event = state.store(group, None);
-        let at = state.sent.len();
-        state.tokens.entry(token.mdk.clone()).or_default().push(at);
-        state.sent.push(Sent {
+        let event = self.state().store(group, None);
+        self.state().keep(Sent {
             group: group.clone(),
             event: event.clone(),
             at: Instant::now(),
             what,
             token: token.clone(),
+            answers: 0,
             bytes,
             fate: match how {
                 Goes::Queued => Fate::Queued,
@@ -700,7 +733,7 @@ impl Side for Mdk {
         match how {
             Goes::Lost => Err(SendFailed::Unknown),
             Goes::Queued => Err(SendFailed::Pending(event)),
-            _ => Ok(event),
+            _ => self.went(event).await,
         }
     }
 
