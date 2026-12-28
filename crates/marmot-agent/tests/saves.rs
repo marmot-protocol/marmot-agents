@@ -276,6 +276,10 @@ impl Side for Mdk {
         Vec::new()
     }
 
+    fn has_sent(&self, _group: &GroupKey) -> Result<bool, NotNow> {
+        unreachable!("no invitations")
+    }
+
     async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
         unreachable!("no invitations")
     }

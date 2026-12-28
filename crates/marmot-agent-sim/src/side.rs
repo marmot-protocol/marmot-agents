@@ -166,6 +166,12 @@ impl Side for SimSide {
             .collect()
     }
 
+    fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
+        let world = lock(&self.world);
+        let chat = world.chat_of(group);
+        Ok((world.rows.iter()).any(|r| r.from_agent && Some(r.chat) == chat))
+    }
+
     async fn decide(&self, group: &GroupKey, accept: bool) -> bool {
         let crash = {
             let mut world = lock(&self.world);

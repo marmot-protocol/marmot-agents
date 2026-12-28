@@ -271,6 +271,17 @@ impl Mdk {
         }
     }
 
+    /// The agent said something in `group` before the test's core ran, as its old connector.
+    pub fn agent_wrote(&self, group: &GroupKey) {
+        let mut state = self.state();
+        let (place, _) = state.next();
+        state.rows.push(Row {
+            place,
+            group: group.clone(),
+            message: None,
+        });
+    }
+
     /// What others sent to `group`, in the order MDK stored it.
     pub fn messages(&self, group: &GroupKey) -> Vec<Message> {
         (self.state().rows.iter())
@@ -427,6 +438,13 @@ impl Side for Mdk {
             .filter(|chat| chat.invited_by.is_some())
             .map(|chat| (chat.group.clone(), chat.invited_by.clone()))
             .collect()
+    }
+
+    fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
+        self.can(Call::Stored)?;
+        let state = self.state();
+        let group = state.head(group);
+        Ok((state.rows.iter()).any(|row| row.group == *group && row.message.is_none()))
     }
 
     async fn decide(&self, group: &GroupKey, accept: bool) -> bool {
