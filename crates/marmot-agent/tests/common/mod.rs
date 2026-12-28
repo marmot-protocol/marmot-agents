@@ -23,6 +23,7 @@ use marmot_app::{
     AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
 };
 use nostr_relay_builder::prelude::{BoxedFuture, Event, Kind, PolicyResult, WritePolicy};
+use state_file::store_in;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -168,7 +169,7 @@ impl World {
 
     /// Starts the core with `driver`, as a restart does: from the state it kept.
     pub fn start(&self, driver: impl Driver + 'static) -> Running {
-        self.start_with(driver, Store::new(self.state.path()))
+        self.start_with(driver, store_in(self.state.path()))
     }
 
     /// As [`World::start`], keeping the state in `store`.
@@ -190,7 +191,7 @@ impl World {
     /// start: what MDK emitted since reaches the core live, as an event emitted after the core
     /// started does, even for a message MDK stored before.
     pub fn start_on(&self, driver: impl Driver + 'static, live: Live) -> Running {
-        Running::of(self.core(driver, Store::new(self.state.path())), live)
+        Running::of(self.core(driver, store_in(self.state.path())), live)
     }
 
     /// Sends something to a group under `token` as the core does ([`rules::send`]).

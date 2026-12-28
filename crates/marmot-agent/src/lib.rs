@@ -9,7 +9,8 @@
 //! - [`carrier`]: how items, answers and controls travel in a group (D-076, D-112).
 //! - [`marmot`]: the Marmot side, through MDK.
 //! - [`run`]: the program loop that joins MDK, a driver and the conversation.
-//! - `store`: where what the core keeps is on disk, and `rows`: what of it a change writes (D-246).
+//! - `store`: where what the core keeps is on disk, encrypted (D-249), and `rows`: what of it a
+//!   change writes (D-246).
 //! - [`socket`]: a driver that is a separate program, on the local socket.
 //! - [`config`]: the standing settings (D-073).
 //! - [`groups`]: what `marmot-agent groups` prints, the groups the agent is in.

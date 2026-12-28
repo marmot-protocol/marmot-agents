@@ -61,7 +61,7 @@ use marmot_agent_driver::{
 use marmot_agent_events::body::LivenessStatus;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
@@ -69,7 +69,7 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 mod stopped;
-pub use crate::store::{Store, Writes};
+pub use crate::store::{StateKey, Store, Writes};
 pub use stopped::say_stopped;
 
 /// The longest a group's sends wait before the next try, after failing again and again.
@@ -2825,9 +2825,9 @@ pub async fn start_harness<D>(
 /// Serves connectors on the socket, one at a time, until `stop` resolves, which gives when the stop
 /// was asked for. Each connector that gives a good hello drives the agent until it goes; then the
 /// core closes what it left open, as for any driver that ends (D-058), and waits for the next. What
-/// arrives in between is stored by MDK, and read when the next connector has come. `since` is when
-/// the program subscribed to MDK ([`Subscribed`]), before any connector came: what arrives while
-/// one starts is not history.
+/// arrives in between is stored by MDK, and read when the next connector has come. Each core opens
+/// the state anew, from what `store` gives. `since` is when the program subscribed to MDK
+/// ([`Subscribed`]), before any connector came: what arrives while one starts is not history.
 ///
 /// The files being read are bounded across connectors: a read a connector's core left going, as
 /// one stalled on a slow folder, holds up no next connector, and keeps its permit until it
@@ -2836,7 +2836,7 @@ pub async fn start_harness<D>(
 pub async fn serve(
     marmot: Marmot,
     config: &Config,
-    store: &Path,
+    store: impl Fn() -> Store,
     listener: tokio::net::UnixListener,
     token: String,
     since: u64,
@@ -2861,7 +2861,7 @@ pub async fn serve(
 async fn serve_on(
     marmot: Marmot,
     config: &Config,
-    store: &Path,
+    store: impl Fn() -> Store,
     listener: tokio::net::UnixListener,
     token: String,
     since: u64,
@@ -2869,7 +2869,7 @@ async fn serve_on(
     stop: &mut Stopping<impl Future<Output = Instant> + Unpin>,
 ) -> Result<(), String> {
     let load = || {
-        let loaded = Prepared::load(config, Store::new(store));
+        let loaded = Prepared::load(config, store());
         loaded.inspect_err(|why| eprintln!("marmot-agent: {why}"))
     };
     // Reject bad config or saved state before accepting any connector.
@@ -2928,6 +2928,7 @@ async fn serve_on(
 mod common {
     pub mod driver;
     pub mod mdk;
+    pub mod state_file;
     pub mod taken;
 }
 
@@ -2935,11 +2936,13 @@ mod common {
 mod tests {
     use super::common::driver::{Handed, Script, Scripted, Takes, plain, scripted};
     use super::common::mdk::{Call, Goes, Mdk, Sent, config, group, owner, someone, written};
+    use super::common::state_file::store_in;
     use super::*;
     use crate::carrier::Asked;
     use crate::conversation::LATE_SECS;
     use crate::keys::{EventKey, PubKey};
     use marmot_agent_events::State;
+    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
     use tokio::sync::{mpsc, watch};
@@ -3002,7 +3005,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let live = side.subscribe(since);
-        let core = Core::new(side.clone(), driver, &config(""), Store::new(dir.path())).unwrap();
+        let core = Core::new(side.clone(), driver, &config(""), store_in(dir.path())).unwrap();
         let stop = async {
             stop.await;
             Instant::now()
@@ -3124,7 +3127,7 @@ mod tests {
     fn idle(side: Mdk) -> (tempfile::TempDir, Core<Scripted, Mdk>) {
         let dir = tempfile::tempdir().unwrap();
         let (driver, _) = scripted("idle", plain());
-        let core = Core::new(side, driver, &config(""), Store::new(dir.path())).unwrap();
+        let core = Core::new(side, driver, &config(""), store_in(dir.path())).unwrap();
         (dir, core)
     }
 
@@ -3492,7 +3495,7 @@ mod tests {
 
     impl OnDesk {
         fn start(driver: impl Driver + 'static) -> Self {
-            Self::start_with(driver, Store::new, None)
+            Self::start_with(driver, store_in, None)
         }
 
         /// A core as [`OnDesk::start`] starts one, keeping its state in the store `store` makes
@@ -3592,7 +3595,7 @@ mod tests {
 
     impl Desked {
         fn start() -> Self {
-            Self::start_with(Store::new, None)
+            Self::start_with(store_in, None)
         }
 
         /// A core as [`Desked::start`] starts one, keeping its state in the store `store` makes
@@ -3631,7 +3634,7 @@ mod tests {
         /// `reads`, as the next connector's is.
         fn again(self, reads: Arc<tokio::sync::Semaphore>) -> Self {
             let (driver, harness, prompts, gate) = hand();
-            let store = Store::new(self.state.path());
+            let store = store_in(self.state.path());
             let (stop, running) = run_on_desk(&self.side, &self.config, store, driver, Some(reads));
             Self {
                 harness,
@@ -4020,7 +4023,7 @@ mod tests {
                     stopped(desk.stop, desk.running).await;
                 }
                 desk.side.said_in("g", "second", 1);
-                let store = Store::new(desk.state.path());
+                let store = store_in(desk.state.path());
                 let (driver, _, mut prompts, _) = hand();
                 let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
                 let next = recv_in_time(&mut prompts).await;
@@ -4059,7 +4062,7 @@ mod tests {
         }
         let (driver, harness, prompts, gate) = hand();
         gate.lock().unwrap().shut = vec!["words"];
-        let mut core = Core::new(side.clone(), driver, &config, Store::new(state.path())).unwrap();
+        let mut core = Core::new(side.clone(), driver, &config, store_in(state.path())).unwrap();
         let [old, new] = ["old", "new"].map(GroupKey::from);
         core.catch_up_group(old.clone()).await.unwrap();
         core.catch_up_group(new.clone()).await.unwrap();
@@ -4130,7 +4133,7 @@ mod tests {
         moved.core.take(session).await.unwrap();
         drop(moved.core);
 
-        let store = Store::new(moved.state.path());
+        let store = store_in(moved.state.path());
         let (driver, _, mut prompts, _) = hand();
         let (stop, running) = run_on_desk(&moved.side, &moved.config, store, driver, None);
         let next = recv_in_time(&mut prompts).await;
@@ -4244,7 +4247,7 @@ mod tests {
     async fn a_failed_save_as_the_core_stops_still_answers_every_file() {
         let failing = Arc::new(AtomicBool::new(false));
         let fail = failing.clone();
-        let store = move |dir: &Path| Store::failing_when(dir, move |_| fail.load(SeqCst)).0;
+        let store = move |dir: &Path| store_in(dir).failing_when(move |_| fail.load(SeqCst)).0;
         let mut desk = Desked::start_with(store, None);
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
@@ -4315,7 +4318,7 @@ mod tests {
     async fn a_failed_save_still_ends_every_upload_and_read() {
         let failing = Arc::new(AtomicBool::new(false));
         let fail = failing.clone();
-        let store = move |dir: &Path| Store::failing_when(dir, move |_| fail.load(SeqCst)).0;
+        let store = move |dir: &Path| store_in(dir).failing_when(move |_| fail.load(SeqCst)).0;
         let mut desk = Desked::start_with(store, None);
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
@@ -4353,7 +4356,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_left_going_holds_up_no_next_connector() {
         let reads = Arc::new(tokio::sync::Semaphore::new(FILES_AT_ONCE));
-        let mut desk = Desked::start_with(Store::new, Some(reads.clone()));
+        let mut desk = Desked::start_with(store_in, Some(reads.clone()));
         desk.open.send(true).unwrap();
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
@@ -4669,7 +4672,7 @@ mod tests {
             };
             let mut failed = Arc::default();
             let store = |dir: &Path| {
-                let (store, has) = Store::failing_when(dir, words_kept);
+                let (store, has) = store_in(dir).failing_when(words_kept);
                 failed = has;
                 store
             };
@@ -4825,7 +4828,7 @@ mod tests {
     /// has nothing read again.
     async fn handed_next(side: &Mdk, config: &Config, dir: &Path) -> Vec<String> {
         let (driver, _, mut prompts, _) = hand();
-        let core = Core::new(side.clone(), driver, config, Store::new(dir)).unwrap();
+        let core = Core::new(side.clone(), driver, config, store_in(dir)).unwrap();
         let (stop, running) = run_core(core, 9);
         for group in side.groups().unwrap() {
             for message in side.stored(&group, 0, PAGE).unwrap().messages {
@@ -4846,7 +4849,7 @@ mod tests {
 
     /// How many sends the state in `dir` holds for the next start.
     fn left_on_disk(dir: &Path) -> usize {
-        let rows = Store::new(dir).load().unwrap().rows().unwrap();
+        let rows = store_in(dir).load().unwrap().rows().unwrap();
         rows.iter().filter(|(kind, ..)| *kind == "send").count()
     }
 
@@ -4885,7 +4888,7 @@ mod tests {
             );
 
             desk.side.recovers();
-            let store = Store::new(desk.state.path());
+            let store = store_in(desk.state.path());
             let (driver, ..) = hand();
             let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -4924,7 +4927,7 @@ mod tests {
         desk.side.said_in("b", "two", 1);
 
         desk.side.unreadable();
-        let store = Store::new(desk.state.path());
+        let store = store_in(desk.state.path());
         let (driver, _, mut prompts, _) = hand();
         let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -4950,7 +4953,7 @@ mod tests {
             }
 
             desk.side.unreadable();
-            let store = Store::new(desk.state.path());
+            let store = store_in(desk.state.path());
             let (driver, _, mut prompts, _) = hand();
             let core = Core::new(desk.side.clone(), driver, &desk.config, store).unwrap();
             let (stop, running) = run_core(core, 5);
@@ -5017,7 +5020,7 @@ mod tests {
             assert_eq!(told.iter().filter(|n| lost(n)).count(), told.len());
             assert_eq!(told.len(), usize::from(slow > moment), "{told:?}");
 
-            let store = Store::new(desk.state.path());
+            let store = store_in(desk.state.path());
             let (driver, _, mut prompts, _) = hand();
             let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
             assert_eq!(recv_in_time(&mut prompts).await.text, "next");
@@ -5098,14 +5101,14 @@ mod tests {
         assert!(desk.running.await.is_err(), "it crashed");
 
         desk.side.sends(Sends::Silent);
-        let store = Store::new(desk.state.path());
+        let store = store_in(desk.state.path());
         let (driver, ..) = hand();
         let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(stopped(stop, running).await, stop::CORE);
 
         desk.side.recovers();
-        let store = Store::new(desk.state.path());
+        let store = store_in(desk.state.path());
         let (driver, ..) = hand();
         let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -5187,7 +5190,7 @@ mod tests {
     async fn a_harness_that_goes_stays_the_reason_when_the_last_save_fails() {
         let failing = Arc::new(AtomicBool::new(false));
         let fail = failing.clone();
-        let store = move |dir: &Path| Store::failing_when(dir, move |_| fail.load(SeqCst)).0;
+        let store = move |dir: &Path| store_in(dir).failing_when(move |_| fail.load(SeqCst)).0;
         let (driver, harness, mut prompts, _) = hand();
         let desk = OnDesk::start_with(driver.exits(Some(Exit::GivenUp)), store, None);
         desk.side.say("go");
@@ -5510,7 +5513,7 @@ mod tests {
                     side.arrives(message);
                 }
                 let (driver, _, mut prompts_rx, _) = hand();
-                let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
+                let mut core = Core::new(side, driver, &config, store_in(state.path())).unwrap();
                 core.since = 100;
                 core.catch_up_group(group).await.unwrap();
                 let mut got = Vec::new();
@@ -5541,7 +5544,7 @@ mod tests {
         let side = Mdk::with(&[owner()]);
         side.owner_writes(&old, "before reinit", 110);
         let (driver, _, mut prompts_rx, _) = hand();
-        let mut core = Core::new(side.clone(), driver, &config, Store::new(state.path())).unwrap();
+        let mut core = Core::new(side.clone(), driver, &config, store_in(state.path())).unwrap();
         core.since = 100;
 
         // Establish read mark and chat_id on the classical predecessor group.

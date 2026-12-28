@@ -5,7 +5,7 @@
 mod common;
 
 use common::driver::{Handed, Script, Scripted, Takes, plain, scripted, turn};
-use common::state_file::{leave_state_file, state_file, state_in};
+use common::state_file::{leave_state_file, state_file, state_in, store_in};
 use common::{Chat, World, first, within};
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::{self, Fault, Subscribed, now};
@@ -112,7 +112,7 @@ type Armed = Arc<Mutex<Option<Box<dyn Fn(&serde_json::Value) -> bool + Send>>>>;
 fn armed_store(world: &World) -> (Store, Armed, Arc<AtomicBool>) {
     let armed: Armed = Arc::default();
     let check = armed.clone();
-    let (store, failed) = Store::failing_when(world.state.path(), move |saved| {
+    let (store, failed) = store_in(world.state.path()).failing_when(move |saved| {
         (check.lock().unwrap().as_ref()).is_some_and(|when| when(&state_file(saved)))
     });
     (store, armed, failed)
@@ -544,7 +544,7 @@ async fn a_send_mdk_keeps_is_not_handed_to_it_again_after_someone_joins() {
     .await;
     let target = first(&target, &read);
     let request = chat.ask(Some(&target), &Asked::Interrupt, "Stop").await;
-    let store = Store::new(world.state.path());
+    let store = store_in(world.state.path());
     let state = || state_file(&store.load().unwrap());
     let taken = within(20, || {
         let pending = state()["conversation"]["pending"].as_object().cloned();
@@ -1050,7 +1050,7 @@ async fn a_group_is_read_from_its_start_after_a_failed_save() {
     world.runtime.start().await.unwrap();
     let (driver, _) = stub();
     // The save that fails is the first that marks a group to be read from its start.
-    let (store, failed) = Store::failing_when(world.state.path(), |saved| {
+    let (store, failed) = store_in(world.state.path()).failing_when(|saved| {
         let state = state_file(saved);
         (state["read"].as_object().unwrap().values()).any(|mark| mark == 0)
     });
@@ -1210,7 +1210,7 @@ async fn a_send_mdk_refuses_does_not_hold_up_the_chat() {
 /// The conversation taken up from what the core kept when it stopped, to change as the core would
 /// have before a crash, and to [`save`].
 fn taken_up(world: &World) -> (Store, Conversation) {
-    let store = Store::new(world.state.path());
+    let store = store_in(world.state.path());
     let talk = Conversation::new(
         PubKey(world.agent.clone()),
         "stub",
@@ -1327,7 +1327,7 @@ async fn a_send_tried_is_not_taken_for_an_older_one_like_it() {
     .await;
     let target = first(&target, &read);
     let request = chat.ask(Some(&target), &Asked::Interrupt, "Stop").await;
-    let store = Store::new(world.state.path());
+    let store = store_in(world.state.path());
     let taken = within(20, || {
         let state = state_file(&store.load().unwrap());
         let pending = state["conversation"]["pending"].as_object().cloned();
@@ -1424,7 +1424,7 @@ async fn a_state_with_sends_tried_before_tokens_is_refused() {
     leave_state_file(world.state.path(), &file);
 
     let (driver, _) = stub();
-    let store = Store::new(world.state.path());
+    let store = store_in(world.state.path());
     let started = Core::new(world.marmot.clone(), driver, &world.config, store);
     let Err(why) = started else {
         panic!("the core starts on a state from before tokens");
@@ -1462,7 +1462,7 @@ async fn a_state_with_an_item_tried_before_kind_1201_is_refused() {
         let conversation = file["conversation"].as_object_mut().unwrap();
         conversation.remove("kind_1201");
         leave_state_file(world.state.path(), &file);
-        Store::new(world.state.path())
+        store_in(world.state.path())
     };
 
     let store = before_1201(false);
@@ -1564,7 +1564,7 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
     // The chat's own first sends, such as its session item, go out before the fault is set, so
     // the send MDK holds is `t`'s and not one of them (#365).
     world.nothing_queued().await;
-    let store = Store::new(world.state.path());
+    let store = store_in(world.state.path());
     let is_t = |q: &serde_json::Value| {
         let what = &q["what"];
         let key = what["Item"]["key"]
@@ -1752,7 +1752,7 @@ async fn closing_version_dropped(give_up: bool) {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
     let (driver, harness) = stub();
-    let core = world.core(driver, Store::new(world.state.path()));
+    let core = world.core(driver, store_in(world.state.path()));
     let core = world.run(core.rejected_sends(1));
     let (chat, id) = a_chat(&world, &harness).await;
     let emit = |state| harness.show(&id, event("t", state, turn()));
@@ -1806,7 +1806,7 @@ async fn the_last_dropped_try_is_saved_with_its_give_up() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
     let (driver, harness) = stub();
-    let (store, failed) = Store::failing_when(world.state.path(), |saved| {
+    let (store, failed) = store_in(world.state.path()).failing_when(|saved| {
         let state = state_file(saved);
         let outbox = state["conversation"]["outbox"].as_array().cloned();
         (outbox.unwrap_or_default().iter()).any(|q| q["rejected"].as_u64() >= Some(1))
@@ -1836,7 +1836,7 @@ async fn settling_notice_dropped(give_up: bool) {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
     let (driver, harness) = stub();
-    let core = world.core(driver, Store::new(world.state.path()));
+    let core = world.core(driver, store_in(world.state.path()));
     let core = world.run(core.rejected_sends(1));
     let (chat, _) = a_chat(&world, &harness).await;
     // A message of the person's, which is no item: an interrupt that names it is refused as for

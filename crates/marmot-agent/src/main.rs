@@ -241,12 +241,14 @@ async fn groups(config: &Config) -> Result<(), String> {
 async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
     let (home, app, runtime) = marmot::open(config)?;
     let account = marmot::identity(&home)?;
+    let key = marmot::state_key(&home, &account)?;
+    let store = || Store::new(&config.home, &key);
     // Subscribe before starting, so what MDK delivers while it starts is not missed, and before
     // the harness starts, so what arrives while it starts is not taken as history.
     let live = marmot::subscribe(&runtime);
     // Saved before anything is waited for: this start can end before the core runs, and what
     // arrived meanwhile is no history for the next one (D-231).
-    Store::new(&config.home).note_start(live.since)?;
+    store().note_start(live.since)?;
     let Some(started) = stop.unless_asked(runtime.start()).await else {
         stop.shut_down(async move { runtime.shutdown().await })
             .await;
@@ -268,7 +270,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
             let setup = config.setup().map_err(|e| e.to_string())?;
             match start_harness(stop, "Codex", Codex::start(&codex.program, setup)).await? {
                 Some(driver) => {
-                    let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?;
+                    let core = Core::new(marmot.clone(), driver, config, store())?;
                     ready();
                     core.run(live, stop.asked()).await
                 }
@@ -286,7 +288,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
             };
             match start_harness(stop, "the ACP agent", starting).await? {
                 Some(driver) => {
-                    let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?;
+                    let core = Core::new(marmot.clone(), driver, config, store())?;
                     ready();
                     core.run(live, stop.asked()).await
                 }
@@ -295,7 +297,7 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
         }
         (None, None, Some(setup)) => match start_harness(stop, "Pi", Pi::start(setup)).await? {
             Some(driver) => {
-                let core = Core::new(marmot.clone(), driver, config, Store::new(&config.home))?;
+                let core = Core::new(marmot.clone(), driver, config, store())?;
                 ready();
                 core.run(live, stop.asked()).await
             }
@@ -306,18 +308,18 @@ async fn run(config: &Config, stop: &Stop) -> Result<(), Option<String>> {
             drop(live);
             // Validate config and saved state before opening the socket or reporting readiness,
             // matching the built-in drivers (#284).
-            Prepared::load(config, Store::new(&config.home))?;
+            Prepared::load(config, store())?;
             let endpoint = Endpoint::in_home(&config.home);
             let (listener, token) = (endpoint.listen())
                 .map_err(|error| format!("the socket could not be opened ({})", error.kind()))?;
             // A connector can connect from now on: the core is ready, whether or not one has.
             ready();
             let (marmot, stop) = (marmot.clone(), stop.asked());
-            serve(marmot, config, &config.home, listener, token, since, stop).await
+            serve(marmot, config, store, listener, token, since, stop).await
         }
     };
     // A core that was still there when the stop came has said so by now.
-    let said = say_stopped(marmot, config, Store::new(&config.home), stop.asked()).await;
+    let said = say_stopped(marmot, config, store(), stop.asked()).await;
     stop.shut_down(async move { runtime.shutdown().await })
         .await;
     ran.and(said).map_err(|_said| None)

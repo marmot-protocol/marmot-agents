@@ -2,7 +2,7 @@
 //! compares two cores by, as the program prints them.
 
 use cgka_traits::storage::StorageError;
-use marmot_agent::run::Store;
+use marmot_agent::run::{StateKey, Store};
 use nostr_directory::{DirectoryCache, error::DirectoryError};
 use std::path::Path;
 use storage_sqlite::{
@@ -72,10 +72,15 @@ fn it_names_its_mdk_and_the_newest_stores_that_mdk_opens() {
         );
     }
 
-    let open = || Store::new(dir.path()).load();
+    let open = || Store::new(dir.path(), &StateKey::of(&[7; 32])).load();
     open().unwrap();
     let database = dir.path().join("marmot-agent-state.sqlite3");
     let database = rusqlite::Connection::open(database).unwrap();
+    // The state's key, made from 32 sevens by HKDF (RFC 5869) alone. An agent's state opens with no
+    // other, so the way it is made must never change.
+    let key = "ed8cc01ceb832f81ead8108be74f89b5d45bc31f315911af1e830ebdd5a2c542";
+    let key = SqlCipherKey::raw(hex::decode(key).unwrap().try_into().unwrap());
+    open_hardened_sqlcipher(&database, &key, SqlCipherHardening::cipher_only()).unwrap();
     let schema: i64 =
         (database.pragma_query_value(None, "user_version", |row| row.get(0))).unwrap();
     assert_eq!(schema, *state);

@@ -19,6 +19,7 @@
 
 mod common;
 
+use common::state_file::store_in;
 use common::{Chat, TestModel, World, files_sent, lines, within};
 use marmot_agent::carrier::{self, Asked};
 use marmot_agent::marmot::now;
@@ -188,13 +189,22 @@ async fn hermes_end_to_end() {
     let (listener, token) = Endpoint::in_home(home.path()).listen().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (marmot, config) = (world.marmot.clone(), world.config.clone());
-    let store = world.state.path().to_path_buf();
+    let state = world.state.path().to_path_buf();
     let serving = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
             tokio::time::Instant::now()
         };
-        serve(marmot, &config, &store, listener, token, now(), stop).await
+        serve(
+            marmot,
+            &config,
+            || store_in(&state),
+            listener,
+            token,
+            now(),
+            stop,
+        )
+        .await
     });
     let lap = |what: &str| println!("{what} after {}s", started.elapsed().as_secs());
     let model_name = model.name.clone();

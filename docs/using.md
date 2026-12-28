@@ -65,6 +65,9 @@ You can also change it from the chat: the session item's "Activity sent" setting
 requests" or "Default", which follows the settings file. Only you can change it, in any chat, your two-person chat
 included, which is how to send less on a metered connection.
 
+"Everything" is also what the harness says about your account with its maker, such as what a turn cost. In a group that
+is sent everything, everyone gets that.
+
 Codex's subagents each get a thread of their own: the agent sends a subagent's work under that subagent's row
 in the chat. Other harnesses' subagents appear in the main chat. A subagent's work is part of the full activity;
 its approvals and questions reach every chat.

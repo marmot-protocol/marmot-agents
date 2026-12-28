@@ -1,7 +1,8 @@
 //! Where what the core keeps is on disk (D-246): a SQLite database in the agent's home, with a row
 //! for each thing kept ([`crate::rows`]). A save is one transaction with the rows that changed, so
 //! what it writes does not grow with what is kept. Once it has returned they are on the disk, and
-//! a crash leaves the state from before it or from after it.
+//! a crash leaves the state from before it or from after it. All of it is encrypted, with a key made
+//! from the agent's secret key ([`StateKey`], D-249).
 //!
 //! A core from before 0.3 kept all of it in one JSON file, which each save wrote again. The first
 //! start takes that file over, in one transaction, and only then puts a few words in its place
@@ -10,18 +11,23 @@
 //! rather than start afresh.
 
 use crate::conversation::Saved;
+use hkdf::Hkdf;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+use sha2::Sha256;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
+use storage_sqlite::SqlCipherKey;
+use zeroize::Zeroizing;
 
 /// The form of the database, which it says of itself. Raise it for a new kind of row, a new single
 /// value, or whatever else a core from before could not go on from, and move a database in the form
 /// before forward as it is opened. `marmot-agent version` prints it, so the installer puts no core
-/// on a home whose form is newer than it knows (D-226).
-pub(crate) const SCHEMA: i64 = 1;
+/// on a home whose form is newer than it knows (D-226). Form 1 was not encrypted. No release had it,
+/// so there is none to move forward.
+pub(crate) const SCHEMA: i64 = 2;
 
 const FILE: &str = "marmot-agent-state.sqlite3";
 
@@ -37,7 +43,8 @@ state file is damaged. Do not move this file away then: the older one would star
 nothing of what it knew of its chats. Install version 0.3 or newer again.
 ";
 
-const DAMAGED: &str = "the state file marmot-agent-state.sqlite3 is damaged; \
+/// Or it is encrypted with another key. SQLCipher cannot tell the two apart.
+const DAMAGED: &str = "the state file marmot-agent-state.sqlite3 is damaged or another agent's; \
     move it and marmot-agent-state.json away to start afresh";
 const MISSING: &str = "the state file marmot-agent-state.sqlite3 is missing; \
     put it back, or move marmot-agent-state.json away to start afresh";
@@ -81,9 +88,28 @@ impl Writes {
     }
 }
 
+/// The key that an agent's state is encrypted with (D-249), wiped from memory with its last copy.
+#[derive(Clone)]
+pub struct StateKey(Arc<SqlCipherKey>);
+
+impl StateKey {
+    /// The key of the agent whose secret key is `secret`. It is made from that one, as MDK makes the
+    /// keys of its databases, so there is no other secret to keep, or to lose.
+    pub fn of(secret: &[u8; 32]) -> Self {
+        // What sets it apart from any other key made from the same secret. With other words here, no
+        // agent could open its state any longer.
+        const LABEL: &[u8] = b"marmot-agent/state-sqlcipher-key/v1";
+        let mut key = Zeroizing::new([0; 32]);
+        (Hkdf::<Sha256>::new(None, secret).expand(LABEL, key.as_mut()))
+            .expect("HKDF makes 32 bytes");
+        Self(Arc::new(SqlCipherKey::raw(*key)))
+    }
+}
+
 /// Where the kept state lives.
 pub struct Store {
     dir: PathBuf,
+    key: StateKey,
     /// The database, once it was used.
     database: Mutex<Option<Connection>>,
     /// What it wrote, if it counts it.
@@ -94,10 +120,11 @@ pub struct Store {
 }
 
 impl Store {
-    /// The state in `dir`, the agent's home.
-    pub fn new(dir: &Path) -> Self {
+    /// The state in `dir`, the agent's home, encrypted with `key`.
+    pub fn new(dir: &Path, key: &StateKey) -> Self {
         Self {
             dir: dir.into(),
+            key: key.clone(),
             database: Mutex::new(None),
             writes: None,
             fault: None,
@@ -112,18 +139,15 @@ impl Store {
         (self, writes)
     }
 
-    /// The state in `dir`, where the first save of a state `when` matches fails, as on a full disk,
-    /// and so does every save after it. The flag given back says whether it has.
+    /// This store, where the first save of a state `when` matches fails, as on a full disk, and so
+    /// does every save after it. The flag given back says whether it has.
     pub fn failing_when(
-        dir: &Path,
+        mut self,
         when: impl Fn(&Saved) -> bool + Send + Sync + 'static,
     ) -> (Self, Arc<AtomicBool>) {
         let failed = Arc::new(AtomicBool::new(false));
-        let store = Self {
-            fault: Some((Arc::new(when), failed.clone())),
-            ..Self::new(dir)
-        };
-        (store, failed)
+        self.fault = Some((Arc::new(when), failed.clone()));
+        (self, failed)
     }
 
     /// What was kept: nothing on a first start. A file that is there and cannot be read is an
@@ -207,7 +231,7 @@ impl Store {
     ) -> Result<T, String> {
         let mut database = self.database.lock().unwrap_or_else(PoisonError::into_inner);
         if database.is_none() {
-            *database = Some(open(&self.dir)?);
+            *database = Some(open(&self.dir, &self.key)?);
         }
         let database = database.as_mut().expect("opened");
         what(database).map_err(|error| failed(done, error))
@@ -234,7 +258,7 @@ fn failed(done: &str, error: rusqlite::Error) -> String {
 /// Opens the database in `dir`, and takes over the state file of a core from before 0.3 if there is
 /// one. Until the words are in its place nobody goes by the database, so after a crash on the way
 /// the next start takes the file over again.
-fn open(dir: &Path) -> Result<Connection, String> {
+fn open(dir: &Path, key: &StateKey) -> Result<Connection, String> {
     crate::marmot::start_sqlite();
     let old = match std::fs::read(dir.join(OLD_FILE)) {
         Ok(file) => Some(file),
@@ -248,10 +272,10 @@ fn open(dir: &Path) -> Result<Connection, String> {
         .as_ref()
         .is_some_and(|file| file.starts_with(MOVED.as_bytes()))
     {
-        return database(dir, true);
+        return database(dir, key, true);
     }
     let old = old.map(|file| Saved::from_state_file(&file)).transpose()?;
-    let mut database = database(dir, false)?;
+    let mut database = database(dir, key, false)?;
     if let Some(old) = old {
         let rows = old.rows().map_err(|_| NOT_JSON)?;
         put_all(&mut database, &rows).map_err(|error| failed("written", error))?;
@@ -278,7 +302,7 @@ fn put_all(
 
 /// The database in `dir`, made if there is none. If it `was_there` already, one that is missing or
 /// has nothing in it was lost. That is an error, and no first start.
-fn database(dir: &Path, was_there: bool) -> Result<Connection, String> {
+fn database(dir: &Path, key: &StateKey, was_there: bool) -> Result<Connection, String> {
     let path = dir.join(FILE);
     if was_there && !path.exists() {
         return Err(MISSING.into());
@@ -289,6 +313,10 @@ fn database(dir: &Path, was_there: bool) -> Result<Connection, String> {
     let opening = || {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let database = Connection::open_with_flags(&path, flags)?;
+        // First of all, as it changes how the file is read: both it and the log hold only encrypted
+        // pages. The version is what MDK's databases have, whichever one SQLCipher would take.
+        database.pragma_update(None, "key", key.0.as_secret_str())?;
+        database.pragma_update(None, "cipher_compatibility", 4)?;
         // A commit is one write and one sync, of the log beside the file.
         database.pragma_update(None, "journal_mode", "WAL")?;
         database.pragma_update(None, "synchronous", "FULL")?;
@@ -364,6 +392,15 @@ mod tests {
     /// A state file of version 0.2.0 with a value for each thing kept.
     const OLD: &str = include_str!("../tests/state_file.json");
 
+    fn key() -> StateKey {
+        StateKey::of(&[7; 32])
+    }
+
+    /// The store in `dir`, with that key.
+    fn store_in(dir: &Path) -> Store {
+        Store::new(dir, &key())
+    }
+
     /// The state in it. No store has it yet, so all of it is a change.
     fn old() -> Saved {
         Saved::from_state_file(OLD.as_bytes()).unwrap()
@@ -371,7 +408,7 @@ mod tests {
 
     /// The state in `dir` as the next start finds it.
     fn next_start(dir: &Path) -> Saved {
-        Store::new(dir).load().unwrap()
+        store_in(dir).load().unwrap()
     }
 
     // A save writes what changed, and nothing when that is on disk already, so a step that changed
@@ -379,7 +416,7 @@ mod tests {
     #[test]
     fn a_save_writes_only_what_changed() {
         let dir = tempfile::tempdir().unwrap();
-        let (store, writes) = Store::new(dir.path()).counting_writes();
+        let (store, writes) = store_in(dir.path()).counting_writes();
         let mut saved = Saved::default();
         store.save(&mut saved).unwrap();
         assert_eq!(writes.count(), 0, "nothing is kept yet");
@@ -407,8 +444,8 @@ mod tests {
     fn a_change_without_a_note_stops_the_tests() {
         let [here, elsewhere] = [(), ()].map(|()| tempfile::tempdir().unwrap());
         let mut saved = old();
-        Store::new(elsewhere.path()).save(&mut saved).unwrap();
-        let _ = Store::new(here.path()).save(&mut saved);
+        store_in(elsewhere.path()).save(&mut saved).unwrap();
+        let _ = store_in(here.path()).save(&mut saved);
     }
 
     // On a full disk a save says so, and nothing of it stays, though part of it was written. Once
@@ -416,7 +453,7 @@ mod tests {
     #[test]
     fn a_save_with_no_room_is_as_if_it_had_not_been() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
+        let store = store_in(dir.path());
         let mut saved = store.load().unwrap();
         assert!(saved == Saved::default());
         let room = |pages: i64| {
@@ -441,7 +478,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let armed = Arc::new(AtomicBool::new(false));
         let when = armed.clone();
-        let (store, failed) = Store::failing_when(dir.path(), move |_| when.load(SeqCst));
+        let (store, failed) = store_in(dir.path()).failing_when(move |_| when.load(SeqCst));
         let mut saved = Saved::default();
         store.save(&mut saved).unwrap();
         armed.store(true, SeqCst);
@@ -459,7 +496,7 @@ mod tests {
     fn a_take_over_that_was_cut_short_is_done_again() {
         type Cut = fn(&Path);
         let all_rows: Cut = |dir| {
-            let mut database = database(dir, false).unwrap();
+            let mut database = database(dir, &key(), false).unwrap();
             put_all(&mut database, &old().rows().unwrap()).unwrap();
         };
         let cuts: [(&str, Cut); 5] = [
@@ -468,7 +505,7 @@ mod tests {
                 std::fs::write(dir.join(FILE), "").unwrap();
             }),
             ("one with no rows", |dir| {
-                drop(database(dir, false).unwrap())
+                drop(database(dir, &key(), false).unwrap())
             }),
             ("one with every row", all_rows),
             ("half of the words, not in their place", |dir| {
@@ -479,7 +516,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(OLD_FILE), OLD).unwrap();
             happened(dir.path());
-            let store = Store::new(dir.path());
+            let store = store_in(dir.path());
             let mut saved = store.load().unwrap();
             assert!(saved == old(), "{cut}");
             saved.set_first_start(Some(7));
@@ -493,7 +530,7 @@ mod tests {
     #[test]
     fn a_state_file_that_is_there_again_is_taken_over_in_place_of_all() {
         let dir = tempfile::tempdir().unwrap();
-        Store::new(dir.path()).save(&mut old()).unwrap();
+        store_in(dir.path()).save(&mut old()).unwrap();
         let afresh = br#"{"conversation": {"chats": {"g": "c-1"}, "sessions": {}, "people": {},
             "items": {}, "finished": [], "pending": {}, "next": 2}, "read": {"g": 5}}"#;
         std::fs::write(dir.path().join(OLD_FILE), afresh).unwrap();
@@ -505,7 +542,7 @@ mod tests {
     #[test]
     fn an_older_core_finds_no_state_and_no_first_start() {
         let dir = tempfile::tempdir().unwrap();
-        Store::new(dir.path()).load().unwrap();
+        store_in(dir.path()).load().unwrap();
         let words = std::fs::read_to_string(dir.path().join(OLD_FILE)).unwrap();
         assert!(words.contains(FILE), "{words}");
         assert!(serde_json::from_str::<serde_json::Value>(&words).is_err());
@@ -520,11 +557,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let [database, log, words] =
             [FILE, &format!("{FILE}-wal"), OLD_FILE].map(|name| dir.path().join(name));
-        let store = Store::new(dir.path());
+        let store = store_in(dir.path());
         store.save(&mut old()).unwrap();
         let [without_its_log, its_log] = [&database, &log].map(|file| std::fs::read(file).unwrap());
         drop(store);
-        let start = || Store::new(dir.path()).load();
+        let start = || store_in(dir.path()).load();
         for lost in [&without_its_log[..], b""] {
             std::fs::write(&database, lost).unwrap();
             assert_eq!(start().unwrap_err(), DAMAGED);
@@ -538,24 +575,72 @@ mod tests {
         assert!(start().unwrap() == Saved::default());
     }
 
-    // A database that is damaged, or has a row that no core of its form wrote, is refused, and never
-    // taken for a first start.
+    // A database that is damaged, if only in one byte, or has a row that no core of its form wrote, is
+    // refused, and never taken for a first start.
     #[test]
     fn a_damaged_database_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(FILE), "no database".repeat(1000)).unwrap();
-        assert_eq!(Store::new(dir.path()).load().unwrap_err(), DAMAGED);
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, "no database".repeat(1000)).unwrap();
+        assert_eq!(store_in(dir.path()).load().unwrap_err(), DAMAGED);
+        std::fs::write(&path, "").unwrap();
+        store_in(dir.path()).save(&mut old()).unwrap();
+        let mut database = std::fs::read(&path).unwrap();
+        *database.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, database).unwrap();
+        assert_eq!(store_in(dir.path()).load().unwrap_err(), DAMAGED);
         for row in [
             "'a new kind', '1', '1'",
             "'value', '\"a new one\"', '1'",
             "'person', '1', '1'",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::new(dir.path());
+            let store = store_in(dir.path());
             let add = format!("INSERT INTO state VALUES ({row})");
             (store.with("written", |database| database.execute(&add, []))).unwrap();
             assert_eq!(store.load().unwrap_err(), DAMAGED, "{row}");
         }
+    }
+
+    // Whoever has a copy of the state's files, and not the agent's secret key, can read nothing of
+    // what is kept: neither while the core runs nor once it has stopped, when all of the log is in the
+    // database. The old file, which was not encrypted, is gone too.
+    #[test]
+    fn nothing_that_is_kept_can_be_read_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(OLD_FILE), OLD).unwrap();
+        let store = store_in(dir.path());
+        assert!(store.load().unwrap() == old());
+        let rows = old().rows().unwrap().into_iter();
+        let mut kept: Vec<_> = rows
+            .flat_map(|(kind, key, value)| [kind.into(), key, value])
+            .collect();
+        // Fewer bytes could be there by chance.
+        kept.retain(|part| part.len() > 5);
+        let assert_unreadable = |when| {
+            for file in std::fs::read_dir(dir.path()).unwrap() {
+                let file = std::fs::read(file.unwrap().path()).unwrap();
+                for part in &kept {
+                    let mut places = file.windows(part.len());
+                    let found = places.any(|bytes| bytes == part.as_bytes());
+                    assert!(!found, "{when}: {part}");
+                }
+            }
+        };
+        assert_unreadable("while the core runs");
+        drop(store);
+        assert_unreadable("once it has stopped");
+    }
+
+    // The state of another agent, as from a backup put into the wrong home, is refused. It stays as
+    // it is, and its own agent goes on with it.
+    #[test]
+    fn another_agents_state_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        store_in(dir.path()).save(&mut old()).unwrap();
+        let another = Store::new(dir.path(), &StateKey::of(&[8; 32]));
+        assert_eq!(another.load().unwrap_err(), DAMAGED);
+        assert!(next_start(dir.path()) == old());
     }
 
     // What is kept names chats and people, and holds what was said there. If a copy was put back
@@ -565,7 +650,7 @@ mod tests {
     fn only_the_owner_can_read_what_is_kept() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
+        let store = store_in(dir.path());
         store.save(&mut old()).unwrap();
         let files = || {
             let mut files = Vec::new();

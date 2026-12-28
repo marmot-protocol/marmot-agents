@@ -6,8 +6,9 @@ mod common;
 
 use common::driver::{Script, Scripted, Takes, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
+use common::state_file::store_in;
 use common::{Running, rules};
-use marmot_agent::run::{Core, Store};
+use marmot_agent::run::Core;
 use marmot_agent::{EventKey, PubKey};
 use marmot_agent_driver::{Output, Reason, Refusal};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ impl Chat {
 
     async fn start_with(&self, driver: Scripted, settings: &str) -> Running {
         let config = config(&format!("answers = \"every_message\"\n{settings}"));
-        let store = Store::new(self.state.path());
+        let store = store_in(self.state.path());
         let core = Core::new(self.mdk.clone(), driver, &config, store).unwrap();
         let core = Running::of(core, self.mdk.subscribe(1));
         goes_on().await;
