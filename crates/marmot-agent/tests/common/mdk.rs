@@ -84,7 +84,7 @@ pub enum Call<'a> {
     /// To say who is in a group.
     Members(&'a GroupKey),
     TwoPeople(&'a GroupKey),
-    /// To list the invitations. When MDK cannot, the core sees none.
+    /// To list the invitations.
     Invitations,
     /// Whether to accept an invitation.
     Decide(bool),
@@ -614,13 +614,11 @@ impl Side for Mdk {
         })))
     }
 
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        if self.can(Call::Invitations).is_err() {
-            return Vec::new();
-        }
-        (self.state().chats.iter())
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+        self.can(Call::Invitations)?;
+        Ok((self.state().chats.iter())
             .filter_map(|chat| Some((chat.group.clone(), chat.invited_by.clone()?)))
-            .collect()
+            .collect())
     }
 
     fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
