@@ -159,12 +159,12 @@ impl Side for SimSide {
         })))
     }
 
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
         let world = lock(&self.world);
-        (world.chats.iter())
+        Ok((world.chats.iter())
             .filter(|c| c.invited && !c.accepted)
             .map(|c| (c.group.clone(), Some(world.owner.clone())))
-            .collect()
+            .collect())
     }
 
     fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
