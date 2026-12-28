@@ -6452,7 +6452,9 @@ has to end first. The message waits in the core, every other chat goes on, and t
   turn shows, for 20 seconds at most, because a message can start no turn.
 - **The harness has a minute for each step**, as before, and counts as broken after that. The driver watches the time
   itself while the other chats go on. A harness may open one session after the other, so once a session is open, the
-  chats that were asked about after it have a whole minute again.
+  chats that were asked about after it have a whole minute again. A cancelled turn may end only once the file it is
+  sending has gone, which is up to the core, so its minute begins with that. A harness that still writes when its time
+  is over has up to a minute more, because what it wrote in time is read first.
 - **Who is told.** When a session does not open, the driver refuses the message as it is handed it, and the chat is
   told, once for each message. When the harness ends or is given up, a message that waits is told only if the next
   harness could fail on it in the same way: while its own session was being opened, or a run of Goose's own was being

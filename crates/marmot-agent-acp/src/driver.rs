@@ -512,7 +512,10 @@ impl Acp {
         if self.gone {
             return;
         }
-        let due = self.waits.iter().map(|wait| wait.due).min();
+        // A cancelled turn can go on until its file has gone, which is not up to the agent.
+        let due = (self.waits.iter().filter(|wait| !self.filing(&wait.chat)))
+            .map(|wait| wait.due)
+            .min();
         // What the agent wrote in time is read first, as the core may have been busy since. But one
         // that writes without a pause is given up all the same, after as long again.
         if due.is_some_and(|due| now() > due + self.patience) {
@@ -1601,8 +1604,9 @@ impl Driver for Acp {
 
     async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
         // The agent hears it as the tool's result. One that has gone hears nothing.
-        if let Some((_, reply)) = self.files.remove(&id) {
+        if let Some((chat, reply)) = self.files.remove(&id) {
             let _ = reply.send(result);
+            self.waits.renew(&chat, now() + self.patience);
         }
     }
 }
