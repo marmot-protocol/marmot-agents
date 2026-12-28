@@ -91,8 +91,9 @@ const GOOSE: Agent = Agent {
 
 const CURSOR: Agent = Agent {
     name: "cursor",
-    // The host's own sign-in. Cursor asks before every command that is not on its allow-list.
-    command: |_work, _home| vec!["cursor-agent".into(), "acp".into()],
+    // The host's own sign-in. Cursor asks before every command that is not on its allow-list, and opens
+    // only a folder that it trusts.
+    command: |_work, _home| vec!["cursor-agent".into(), "--trust".into(), "acp".into()],
     files: Some("marmot-send_file"),
 };
 

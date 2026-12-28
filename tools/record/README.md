@@ -213,9 +213,10 @@ say so there: what a harness does instead is the useful part.
   [above](#before-you-start). Approval scenarios run Goose in its `approve` mode; the others in Goose's own
   default, `auto`.
 - Cursor runs on the machine's own sign-in (`--own-home`; no credential is copied), so its sessions go into
-  your Cursor history. It asks before every command unless started with `--force`, so scenarios that need no
-  approval use `--agent-auto "cursor-agent --force acp"`. Its command list names your own skills and entries
-  synced from the account; the scrubber keeps only Cursor's built-in commands
+  your Cursor history. It opens only folders that it trusts, hence `--agent "cursor-agent --trust acp"`. It asks
+  before every command unless started with `--force`, so scenarios that need no approval use
+  `--agent-auto "cursor-agent --force acp"`, which needs no trust either. Its command list names your own skills
+  and entries synced from the account; the scrubber keeps only Cursor's built-in commands
   ([D-085](../../docs/decisions.md#d-085-cursor-recordings-keep-only-cursors-built-in-commands)). Read the
   scrubbed output by hand all the same: a model that goes looking can read files outside the project.
 - Antigravity runs on the machine's own Google sign-in (`--own-home`), with `--agent "agy acp"` and
