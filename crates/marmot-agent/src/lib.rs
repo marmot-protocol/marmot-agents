@@ -21,6 +21,8 @@
 //! - [`stop`]: how long the program's stop may take (D-220).
 //! - [`version`]: which core this is, and how new the stores are that it opens (D-226).
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 pub mod activity;
 pub mod answers;
 pub mod carrier;

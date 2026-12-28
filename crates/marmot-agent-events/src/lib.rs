@@ -10,6 +10,8 @@
 //! change. This crate knows nothing about any harness, about Marmot, or about how an event is
 //! carried.
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 /// Implements `Debug` to print a type's name and nothing it holds (D-071).
 macro_rules! opaque_debug {
     ($($name:ident),* $(,)?) => {

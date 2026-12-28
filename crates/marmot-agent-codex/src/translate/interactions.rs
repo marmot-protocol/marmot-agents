@@ -345,6 +345,7 @@ impl Translator {
     }
 
     /// The client answered a request from Codex.
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     pub(super) fn answer(&mut self, m: &Envelope<'_>, out: &mut Vec<AgentEvent>) {
         let Some(asked) = m.id.as_ref().and_then(|id| self.asked.remove(id)) else {
             return;

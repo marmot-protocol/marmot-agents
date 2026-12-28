@@ -14,6 +14,8 @@
 //!                                     take over one of today's connector installs (D-089)
 //! ```
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
 use marmot_agent::config::Config;

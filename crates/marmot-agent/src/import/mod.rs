@@ -441,6 +441,7 @@ fn within_reach(home: &Path) -> Result<(), String> {
 }
 
 /// Reads the old install, changing nothing, and works out what the import will do.
+#[expect(clippy::too_many_lines, reason = "#518: it goes with the import")]
 fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> {
     let home = &options.home;
     if !home.is_dir() {
@@ -1086,6 +1087,7 @@ fn hermes_policy(env: &[(String, String)]) -> Result<Allowed, &'static str> {
 
 /// Who the old install let write to the agent. What cannot be read for certain allows nobody,
 /// and names what to check (D-135).
+#[expect(clippy::too_many_lines, reason = "#518: it goes with the import")]
 fn read_senders(
     connector: Connector,
     home: &Path,
@@ -1328,6 +1330,7 @@ const OPENCLAW_GATEWAY_POLICY: &str = "`MARMOT_ALLOWED_USERS` and `MARMOT_ALLOW_
 /// may every account when the settings include another file with `$include`. Only one account
 /// certainly on this home, and none that may be, gives that account's setting and its own
 /// sender policy, if it has one.
+#[expect(clippy::too_many_lines, reason = "#518: it goes with the import")]
 fn openclaw_account<'a>(
     config: &'a serde_json::Value,
     here: &OpenClawHere,
@@ -1774,6 +1777,7 @@ impl Plan {
 /// home's runtime lease, reads the old install again and checks it still makes the same plan,
 /// backs up the home and writes the settings, saying what it did as it goes. Stops at the first
 /// step that fails, and says what was done.
+#[expect(clippy::too_many_lines, reason = "#518: it goes with the import")]
 pub fn carry_out(
     options: &Options,
     plan: &Plan,

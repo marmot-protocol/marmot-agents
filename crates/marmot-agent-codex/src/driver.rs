@@ -523,6 +523,7 @@ impl Codex {
 
     /// Gives a message from Codex to the chat it is for: to the translator of the thread it names,
     /// the chat's session or one of its subagents'.
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn route(&mut self, line: &str) {
         let message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if message.get("method").is_some() {

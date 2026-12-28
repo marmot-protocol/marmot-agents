@@ -1425,6 +1425,7 @@ impl Conversation {
     }
 
     /// The driver request a request becomes, or why it cannot be one.
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn translate(
         &self,
         heard: &HeardRequest,
@@ -1611,6 +1612,7 @@ impl Conversation {
     }
 
     /// An event from the driver.
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     pub fn emitted(&mut self, emitted: Emitted) -> Vec<Act> {
         let header = emitted.event.header().clone();
         let chat = emitted

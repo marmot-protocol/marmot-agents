@@ -467,6 +467,7 @@ impl Translator {
             .push(json!({"id": id, "error": error}).to_string());
     }
 
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn codex_said(&mut self, m: &Envelope<'_>, out: &mut Vec<AgentEvent>) {
         let Some(method) = m.method.as_deref() else {
             return self.response(m, out);

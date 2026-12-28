@@ -10,6 +10,8 @@
 //! `codex app-server`, gives each chat a translator, and implements the driver trait. It is tested
 //! against a stand-in for Codex, and against a real one when asked for.
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 mod driver;
 mod messages;
 mod send;

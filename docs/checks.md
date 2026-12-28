@@ -41,6 +41,12 @@ cargo test --locked --workspace --all-features
 `rustup` installs the pinned compiler the first time. `--locked` fails when `Cargo.lock` is out of date: update
 it on purpose, with `cargo update` or by building once without the flag, and commit it.
 
+In the crates that ship, Clippy also refuses a function of more than 100 lines, not counting blank lines and comments
+(`too_many_lines`). Those that were longer already carry an `#[expect]` for it. Whoever has to change one of them splits
+it first, in a commit that changes nothing else, and takes the mark away: Clippy says so when a mark is no longer
+needed. Do not add new marks. Tests, the simulator, the conformance suite and the fuzz targets may have longer
+functions.
+
 The workspace's tests include the driver conformance suite (`crates/marmot-agent-conformance`), which runs every
 built-in driver on fakes of its harness in about 30 seconds; its Pi tests need `python3`, as Pi's own do. For a
 change to a driver, run it alone with `cargo test -p marmot-agent-conformance`.
