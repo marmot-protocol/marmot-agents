@@ -184,9 +184,11 @@ async fn messages_sent_one_after_the_other_reach_the_agent_in_that_order() {
         .await
         .unwrap();
     let hex = world.joined(&group).await;
-    // The agent has answered in the chat, so its MDK follows it. In a new chat messages can swap.
+    // The agent has answered in the chat, and its MDK has caught up with it. Until then messages can
+    // swap.
     world.say(&group, "hello").await;
     world.words(&hex, "echo: hello").await;
+    world.caught_up(&hex).await;
 
     let mut sent = vec!["hello".to_string()];
     for n in 1..=10 {

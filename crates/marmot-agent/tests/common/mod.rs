@@ -234,6 +234,28 @@ impl World {
             .await
     }
 
+    /// Waits until the agent's MDK has read a new group's history from the relay. What it reads there
+    /// it sorts by the second each message was sent in and then by event id, so until then messages
+    /// of one second can swap. For a group in which the agent has answered: right after it joined, MDK
+    /// may not say yet that it has to read.
+    pub async fn caught_up(&self, group_hex: &str) {
+        let read = async {
+            loop {
+                let status = (self.runtime)
+                    .account_recovery_status(&self.marmot.label)
+                    .await
+                    .unwrap();
+                let reading = status.catching_up_group_ids_hex;
+                if !reading.iter().any(|group| group == group_hex) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+        read.expect("the group's history read within 60 seconds");
+    }
+
     /// Waits until the agent's MDK has stored what was sent to a group as `event`, and gives the
     /// id back. The core reads a group in the order its MDK stored it, and that is not always the
     /// order it was sent in: the first messages to a new group often swap. On a busy machine the
