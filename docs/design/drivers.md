@@ -9,6 +9,8 @@ libraries ([D-006](../decisions.md#d-006-prefer-official-interfaces-and-librarie
 the capability flags ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)), and so is how
 the Codex driver splits its work ([D-060](../decisions.md#d-060-a-codex-translator-follows-one-thread-and-the-transport-routes)),
 that opening a session delays only its own chat ([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)),
+that the owner's second Stop restarts a Codex that ignored the first
+([D-247](../decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)),
 and how it shows Codex's subagents ([D-117](../decisions.md#d-117-codexs-subagents-are-switched-on-and-shown-flat-in-the-chat-that-started-them),
 in threads since [D-142](../decisions.md#d-142-how-subagent-threads-are-built)).
 So is how drivers are tested
@@ -110,7 +112,7 @@ message in the commentary phase, which is how Hermes shows it on every platform 
 Every Rust driver implements one trait. A first version exists as code, in
 [`crates/marmot-agent-driver`](../../crates/marmot-agent-driver). It has the operations of
 [the socket's driver section](socket-protocol.md#the-driver-section), because a program on the socket does the same job
-as messages, and one more, the second:
+as messages, and two more, the second and the last:
 
 - say what the harness is, and what it can do (capabilities);
 - say whether it is ready for what comes next in a chat ([getting a chat ready](#getting-a-chat-ready));
@@ -118,7 +120,10 @@ as messages, and one more, the second:
 - take an answer to a waiting request;
 - take a control: interrupt, new session, change a setting, or one of the harness's own actions;
 - hand back the next agent event, or a file the agent asks to send, and hear how that file went
-  ([sending a file](#sending-a-file)).
+  ([sending a file](#sending-a-file));
+- say whether only a restart ends a turn that the harness does not stop (`restart_ends_turns`), and give the harness up
+  when the core tells it to (`give_up`). Only Codex's driver says yes, and only then does the core tell it to, once the
+  owner has asked for it ([D-247](../decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)).
 
 Three things a driver does are not operations of their own. A prompt goes to its chat's session, and names
 one only to resume it, so a driver opens or resumes one when the core has a prompt for the chat
@@ -174,7 +179,9 @@ that is in each driver.
   ([D-098](../decisions.md#d-098-a-harness-that-stops-reading-ends-its-connection)), or has not done in time what it is
   waited for: after twice that time at the latest if it writes without a pause, and at once if it fills 64 MiB with what
   cannot be handed on, because one of the core's requests waits, or, with an ACP agent, because no chat has yet the
-  session it is about. Nothing reaches it from then on, neither the rest of the message nor one behind it
+  session it is about. Codex is given up too when the core tells its driver to
+  ([D-247](../decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)). Nothing reaches a harness
+  from then on, neither the rest of the message nor one behind it
   ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).
 - **Codex and an ACP agent are killed in the end.** Pi gets SIGTERM, and SIGKILL ten seconds later: a script that runs it in
   a container cleans up on the first.
@@ -485,14 +492,19 @@ the last, or as failed by Codex's refusal to stop one that runs on. A Stop in a 
 subagent, and the driver says it can stop one (`stop_subagent`): it interrupts that subagent's turn and those of
 the subagents it started, and nothing else
 ([D-149](../decisions.md#d-149-stop-in-a-subagents-thread-stops-that-subagent-alone)). A turn is interrupted once however many
-Stops wait for it: a later Stop joins the interrupt already sent. A message sent during a turn is added to it
+Stops wait for it: a later Stop joins the interrupt already sent. If Codex goes on all the same, the owner's second Stop
+restarts it: the core tells the driver to give Codex up, and the driver does what it does when Codex has stopped working.
+It closes what is open in every chat, and says which messages may be lost
+([D-247](../decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)).
+A message sent during a turn is added to it
 (`turn/steer`). One that Codex refuses, as while it compacts the chat, waits in the driver until that turn has ended
 and then gets a turn of its own. What is sent after it waits behind it, and the chat is told of a message that is lost
 ([D-218](../decisions.md#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)). Item ids the driver makes up name a
 subagent's thread, since every translator of a chat counts from 0. When the chat's session is replaced, its
 subagents are interrupted; their open items close then, and when Codex stops. One that a Stop is waiting for
 is followed until Codex says whether it stopped, which settles the Stop, and its items close then
-([D-132](../decisions.md#d-132-a-stop-waiting-for-a-subagent-is-settled-by-codex-after-a-new-session)). Every session it starts gets the driver's `send_file` tool
+([D-132](../decisions.md#d-132-a-stop-waiting-for-a-subagent-is-settled-by-codex-after-a-new-session)). Until then
+another Stop for it joins that one. Every session it starts gets the driver's `send_file` tool
 ([sending a file](#sending-a-file)); a call becomes a `tool` item, of kind `other`, like any tool. Codex has a
 minute to open a chat's session, or to answer what was sent there before, and only that chat waits
 ([getting a chat ready](#getting-a-chat-ready)). It has a minute to read what the driver writes for a request, too. A

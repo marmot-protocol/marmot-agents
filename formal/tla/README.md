@@ -12,7 +12,10 @@ stop that waits for nothing
 ([D-220](../../docs/decisions.md#d-220-the-core-ends-a-stop-by-itself-within-4-seconds)). On 2026-12-27, when a message
 began to wait in the core until the driver is ready for its chat
 ([D-244](../../docs/decisions.md#d-244-opening-a-session-delays-only-its-own-chat)), it was read once more and needed no
-change: the model has such a wait already, as `ReadFails`.
+change: the model has such a wait already, as `ReadFails`. Nor did it on 2026-12-28 for the owner's second Stop, which
+restarts Codex ([D-247](../../docs/decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)): a
+Stop that is told sooner is a `Tick`, which has no clock here, and a restart is a `Tick` for each Stop that waits and then
+`DriverStops`.
 
 This folder holds five models: `CoreLifecycle`, the core, which this page is about; `SocketProtocol`, the socket
 between the core and a connector, which [its own page](SocketProtocol.md) is about; `DriverTransport`, one

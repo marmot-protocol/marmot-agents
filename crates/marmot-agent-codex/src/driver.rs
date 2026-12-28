@@ -216,6 +216,14 @@ impl Chat {
         self.interrupts.get(part).is_some_and(|i| !i.refused)
     }
 
+    /// The subagents that a Stop can be for, each after the one that started it. One of a session that
+    /// the chat has left can still work, as Codex can ignore the Stop that waits for it (D-247).
+    fn stoppable(&self) -> Vec<(&String, &Translator)> {
+        let mut subagents: Vec<_> = self.subagents.iter().chain(&self.leaving).collect();
+        subagents.sort_by_key(|(thread, _)| (self.depth(thread), thread.to_string()));
+        subagents
+    }
+
     /// How many threads up a subagent's thread is from the chat's session.
     fn depth(&self, thread: &str) -> usize {
         let mut depth = 0;
@@ -1742,10 +1750,7 @@ impl Codex {
                 parts.push((None, turn.to_string()));
                 stopping.extend(c.translator.session().map(String::from));
             }
-            let mut threads: Vec<&String> = c.subagents.keys().collect();
-            threads.sort_by_key(|t| (c.depth(t), t.to_string()));
-            for thread in threads {
-                let translator = &c.subagents[thread];
+            for (thread, translator) in c.stoppable() {
                 let Some(own) = translator.turn() else {
                     continue;
                 };
@@ -1780,17 +1785,16 @@ impl Codex {
     /// before the subagents it started. Nothing else: not the person's turn, nor another subagent.
     fn under_subagent(&self, task: &str) -> Option<(ChatId, Stopping)> {
         for (chat, c) in &self.chats {
-            let Some(top) = (c.subagents.iter())
+            let subagents = c.stoppable();
+            let Some(top) = (subagents.iter())
                 .find(|(_, t)| t.task_item().as_deref() == Some(task))
-                .map(|(thread, _)| thread.clone())
+                .map(|(thread, _)| thread.to_string())
             else {
                 continue;
             };
-            let mut threads: Vec<&String> = c.subagents.keys().collect();
-            threads.sort_by_key(|t| (c.depth(t), t.to_string()));
             let mut stopping = vec![top];
             let mut parts = Vec::new();
-            for thread in threads {
+            for (thread, translator) in subagents {
                 let own = *thread == stopping[0];
                 let started = (c.parents.get(thread)).is_some_and(|p| stopping.contains(p));
                 if !own && !started {
@@ -1799,7 +1803,7 @@ impl Codex {
                 if !own {
                     stopping.push(thread.clone());
                 }
-                if let Some(turn) = c.subagents[thread].turn() {
+                if let Some(turn) = translator.turn() {
                     parts.push((Some(thread.clone()), turn.to_string()));
                 }
             }
@@ -1980,6 +1984,18 @@ impl Driver for Codex {
             Purpose::Control(request.clone(), Some(effect))
         };
         self.ask(&chat, None, purpose, build).await
+    }
+
+    /// Codex has nothing but `turn/interrupt` to end a turn with.
+    fn restart_ends_turns(&self) -> bool {
+        true
+    }
+
+    fn give_up(&mut self) {
+        if self.link.exit().is_none() {
+            self.link.give_up();
+            self.stopped(Exit::GivenUp); // nobody asks the link again, so nothing else calls it
+        }
     }
 
     async fn next_event(&mut self) -> Option<Output> {

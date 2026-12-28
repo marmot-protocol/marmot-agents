@@ -6,7 +6,7 @@ use crate::schedule::What;
 use crate::world::{CHAT, COMMENT, EDIT, Row, World};
 use marmot_agent::EventKey;
 use marmot_agent::carrier;
-use marmot_agent::conversation::{EFFECT_LIMIT_SECS, KEPT};
+use marmot_agent::conversation::{EFFECT_LIMIT_SECS, KEPT, STOP_LIMIT_SECS};
 use marmot_agent_events::State;
 use marmot_agent_events::body::Body;
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,9 @@ pub fn safety(world: &World) -> Option<Failure> {
 /// before this was shown in time.
 pub const NET_EARLIEST_MS: u64 = (EFFECT_LIMIT_SECS - 1) * 1000;
 
+/// The same for a Stop, which it settles sooner with this harness (D-247).
+pub const STOP_EARLIEST_MS: u64 = (STOP_LIMIT_SECS - 1) * 1000;
+
 /// S1: every answer and control is settled at most once, in its own chat (S5), and not by the
 /// core's `no_effect` net when the harness showed its effect in time.
 fn s1(world: &World) -> Option<Failure> {
@@ -154,21 +157,29 @@ fn s1(world: &World) -> Option<Failure> {
             }
         }
     }
-    // Settled by the net although the harness named it before the net could fire.
-    let net: BTreeSet<EventKey> = (versions(world).into_iter())
-        .filter(|v| v.notice.as_deref() == Some("no_effect"))
-        .flat_map(|v| v.settles)
-        .collect();
+    // Settled by the net although the harness named it before the net could fire. One notice can
+    // answer several Stops of a turn: the net fires for the first of them (D-247).
     let h = &world.harness;
-    for (request, (msg, taken)) in &h.requests {
-        let named = (h.emissions.iter())
-            .any(|e| e.settles.contains(request) && e.ms < taken + NET_EARLIEST_MS);
-        let event = world.msgs[*msg].as_ref().map(|m| m.event.clone());
-        if named && event.is_some_and(|e| net.contains(&e)) {
-            return Some(fail(
-                "S1",
-                format!("m{msg} is settled as having no effect, though the harness showed it"),
-            ));
+    for net in (versions(world).iter()).filter(|v| v.notice.as_deref() == Some("no_effect")) {
+        let answered: Vec<_> = (h.requests.iter())
+            .filter_map(|(request, (msg, taken))| {
+                let asked = world.msgs[*msg].as_ref()?;
+                let earliest = match asked.posted.what {
+                    What::Interrupt { .. } => taken + STOP_EARLIEST_MS,
+                    _ => taken + NET_EARLIEST_MS,
+                };
+                (net.settles.contains(&asked.event)).then_some((request, msg, earliest))
+            })
+            .collect();
+        let fires = answered.iter().map(|(_, _, earliest)| *earliest).min();
+        for (request, msg, _) in &answered {
+            let mut shown = h.emissions.iter().filter(|e| e.settles.contains(request));
+            if shown.any(|e| Some(e.ms) < fires) {
+                return Some(fail(
+                    "S1",
+                    format!("m{msg} is settled as having no effect, though the harness showed it"),
+                ));
+            }
         }
     }
     None

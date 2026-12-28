@@ -521,6 +521,13 @@ impl<D: Driver> Driven<D> {
         self.driver.as_ref()?.arrived()
     }
 
+    /// Has the driver give its harness up (D-247): what it closes then is still taken from it.
+    fn restart(&mut self) {
+        if let Some(driver) = &mut self.driver {
+            driver.give_up();
+        }
+    }
+
     /// Gives up the driver with the request it has not answered, if there is one: that request.
     fn give_up(&mut self) -> Option<Request> {
         let request = self.under_way.lock().take()?;
@@ -580,8 +587,9 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     members_again: bool,
     /// The welcome the owner is to be sent in their two-person chat, until it is queued (D-192).
     welcome: Option<Welcome>,
-    /// Whether the driver refused a prompt as one that has ended: nothing more is read for it,
-    /// and what it still has is taken until it ends (D-139, D-180).
+    /// Whether the driver refused a prompt as one that has ended, or had to give its harness up
+    /// (D-247): nothing more is read for it, and what it still has is taken until it ends (D-139,
+    /// D-180).
     gone: bool,
     /// Where the update check lists the releases: GitHub, unless a test stands in (D-210).
     releases: Arc<dyn Releases>,
@@ -665,6 +673,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         .with_activity(config.full_activity.clone())
         .with_chat_rights(config.allow_chat_rights)
         .with_answers(config.answers)
+        .with_restarts(driver.restart_ends_turns())
         .with_update_check(
             config.update_check,
             updates::running(driver.connector().as_ref()),
@@ -2095,6 +2104,8 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.marks_mut(&group).read = Some(order);
                 // Saved before the first act, or at the end when there is none.
                 self.carry_out(acts).await?;
+                // The owner's second Stop is not to wait for its effect (D-247).
+                self.settle_overdue().await?;
                 return Ok(true);
             }
         };
@@ -2234,6 +2245,15 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.inbox.clear_chat(&chat);
                 }
                 self.conversation.requested(&request, result, self.clock())
+            }
+            // The loop takes what the driver still has, and then its end.
+            Act::GiveUp => {
+                eprintln!(
+                    "marmot-agent: a turn did not stop, so the owner had the harness restarted"
+                );
+                self.driver.restart();
+                self.gone = true;
+                Vec::new()
             }
             // Sent once everything is closed and saved.
             Act::Send { .. } if self.closing => Vec::new(),
@@ -4337,12 +4357,16 @@ mod tests {
             "it holds up its own chat alone"
         );
         desk.outputs.send(running(&second, "t2", 3)).unwrap();
-        until(|| (!desk.gate.lock().unwrap().controls.is_empty()).then_some(())).await;
-        let stopped = desk.gate.lock().unwrap().controls.remove(0).action;
-        assert!(
-            matches!(&stopped, Action::Interrupt { turn, .. } if turn.as_str() == "t2"),
-            "{stopped:?}"
-        );
+        desk.side.say("third");
+        assert_eq!(desk.prompted().await.text, "third");
+        let controls = std::mem::take(&mut desk.gate.lock().unwrap().controls);
+        let stopped: Vec<_> = (controls.iter())
+            .map(|control| match &control.action {
+                Action::Interrupt { turn, .. } => turn.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(stopped, ["t2"], "that turn, once");
         assert!(desk.side.notices.lock().unwrap().is_empty());
     }
 
@@ -4575,6 +4599,27 @@ mod tests {
             stopped(stop, running).await;
             assert!(moved.prompts.recv().await.is_none(), "each once");
         }
+    }
+
+    // The chat moved while the older message waited for its file and the other for the driver. A session
+    // that shows now, as one that somebody asked for before both, has had no turn: after a crash the
+    // next driver is not told to resume it (D-244). Catches one saved as the chat's because the first
+    // message that waits is not the one that waits for the driver.
+    #[tokio::test]
+    async fn a_session_that_shows_as_two_messages_wait_is_not_resumed() {
+        let mut moved = moved([("old", "/file"), ("new", "words")]).await;
+        let waits = moved.core.conversation.progress(&GroupKey::from("new"));
+        let chat = waits.unwrap().held[0].prompt.chat.id.clone();
+        let session = session_shown(&chat, 1, "opened", Vec::new());
+        moved.core.take(session).await.unwrap();
+        drop(moved.core);
+
+        let store = Store::new(moved.state.path());
+        let (driver, _outputs, mut prompts, _) = hand();
+        let (stop, running) = run_on_desk(&moved.side, &moved.config, store, driver, None);
+        let next = recv_in_time(&mut prompts).await;
+        stopped(stop, running).await;
+        assert_eq!((next.text.as_str(), next.session), ("words", None));
     }
 
     // The group that a chat moves to can have been read past a message that still waits in the old

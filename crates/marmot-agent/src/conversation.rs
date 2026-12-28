@@ -28,7 +28,11 @@
 //!   item has gone out; with none sent, it goes in the main chat (D-121, D-122, D-133, D-142);
 //! - a chat is sent a session item as soon as the agent is in it, and every session item shows
 //!   who of the chat's members may prompt and approve; a member that sent a session item is an
-//!   agent, whose messages are never prompts unless the owner listed it (D-175, D-176).
+//!   agent, whose messages are never prompts unless the owner listed it (D-175, D-176);
+//! - where only a restart ends a turn that ignores a Stop, the owner's second Stop restarts the
+//!   harness, once the chat has been told that it does ([`stops`], D-247).
+
+mod stops;
 
 use crate::activity::{self, ACTIVITY, FullActivity, Level};
 use crate::answers::{ANSWERS, Answers};
@@ -56,6 +60,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
+pub use stops::STOP_LIMIT_SECS;
+use stops::Stop;
 use tokio::time::Instant;
 
 mod old_file;
@@ -187,6 +193,9 @@ pub enum Act {
     Answer(Answer),
     /// Hand a control to the driver, then call [`Conversation::requested`].
     Control(Control),
+    /// Have the driver give its harness up, which ends the driver, and the core with it. What runs
+    /// the core starts both again (D-247).
+    GiveUp,
     /// Something to send to a group is queued. The program sends what
     /// [`Conversation::next_send`] gives for the group, in order, calling
     /// [`Conversation::sent`] with each event's id. Before each it calls
@@ -811,6 +820,10 @@ pub struct Conversation {
     /// The new sessions the driver took and the core settled before they showed, by request,
     /// until each shows or the driver stops: only a running driver can still show one.
     late: HashMap<String, Late>,
+    /// Whether only a restart ends a turn that the harness does not stop (D-247).
+    restarts: bool,
+    /// If so, the Stops the driver was handed, by request, until each has its effect.
+    stops: BTreeMap<String, Stop>,
     /// The core's id for each prompt, back to its event, so a turn can name what started it.
     messages: HashMap<String, EventKey>,
     /// A bug put back for the simulator: what the agent's words settle is ignored.
@@ -849,6 +862,8 @@ impl Conversation {
             programs: Vec::new(),
             saved,
             late: HashMap::new(),
+            restarts: false,
+            stops: BTreeMap::new(),
             messages: HashMap::new(),
             #[cfg(feature = "sim-bugs")]
             bug_settles_only_from_items: false,
@@ -1365,6 +1380,7 @@ impl Conversation {
             Ok(act) => act,
             Err(refusal) => return self.refuse_now(&heard, &chat, refusal),
         };
+        self.note_stop(&heard, &chat.id.0, &act);
         let moving = matches!(&asked, Asked::Set { setting, .. } if self.moves_folder(setting));
         let new_session = matches!(asked, Asked::NewSession) || moving;
         let folder = match &act {
@@ -1535,11 +1551,12 @@ impl Conversation {
     ) -> Vec<Act> {
         match result {
             Ok(()) => {
+                let limit = self.effect_limit(&request.0);
                 if let Some(pending) = self.saved.pending.get_mut(&request.0) {
                     // An answer keeps its place until its item stops waiting, so a second answer
                     // is still refused (D-028); only a control is settled for want of an effect.
                     if pending.answers.is_none() {
-                        pending.deadline = Some(now + EFFECT_LIMIT_SECS);
+                        pending.deadline = Some(now + limit);
                     }
                     if pending.new_session {
                         let chat = pending.chat.clone();
@@ -1548,30 +1565,37 @@ impl Conversation {
                 }
                 Vec::new()
             }
-            Err(refusal) => self.refuse(&request.0, refusal),
+            Err(refusal) => {
+                self.stops.remove(&request.0);
+                self.refuse(&request.0, refusal)
+            }
         }
     }
 
     /// Whether a control the driver took waits past its deadline at `now`, so that
     /// [`Self::overdue`] would settle one.
     pub fn is_overdue(&self, now: u64) -> bool {
-        (self.saved.pending.values()).any(|p| p.deadline.is_some_and(|deadline| now >= deadline))
+        (self.saved.pending.iter()).any(|(request, p)| self.is_due(request, p.deadline, now))
     }
 
     /// The time is `now` on the core's clock, in seconds: settles with a notice one control the
     /// driver took whose effect has not shown by its deadline, as when a setting is set to the
     /// value it already had and the harness shows nothing (D-087). One at a time, so each is saved
-    /// as settled before the next: call again until it gives nothing.
+    /// as settled before the next: call again until it gives nothing. A Stop can be different: its
+    /// chat may be told more, or the harness restarted ([`stops`], D-247).
     pub fn overdue(&mut self, now: u64) -> Vec<Act> {
         let late = self
             .saved
             .pending
             .iter()
-            .find(|(_, p)| p.deadline.is_some_and(|deadline| now >= deadline))
+            .find(|(request, p)| self.is_due(request, p.deadline, now))
             .map(|(request, _)| request.clone());
         let Some(request) = late else {
             return Vec::new();
         };
+        if let Some(acts) = self.not_stopped(&request) {
+            return acts;
+        }
         // A new session the harness starts after all is still the chat's, in its folder: it is
         // kept, to be known when it shows (D-101).
         if let Some(pending) = self.saved.pending.get(&request)
@@ -1598,6 +1622,9 @@ impl Conversation {
             return Vec::new();
         };
         self.moved(&chat, &emitted);
+        for request in &emitted.settles {
+            self.stops.remove(&request.0);
+        }
         let emitted = self.show_folder(&chat, emitted);
         let Some(group) = self.group_of(&chat) else {
             return Vec::new();
@@ -1623,8 +1650,7 @@ impl Conversation {
                 // One that shows while a message waits for the driver has held none, and a harness
                 // need not keep such a one, also if somebody asked for it (D-244).
                 _ => {
-                    let first = known.progress.held.first();
-                    let unused = first.is_some_and(|held| !held.fetching);
+                    let unused = known.progress.held.iter().any(|held| !held.fetching);
                     known.set_session(header.session.clone(), unused);
                 }
             }
@@ -2653,6 +2679,7 @@ impl Conversation {
                 record.closed_in_chat = closed;
             }
         }
+        self.stop_told(key);
         self.forget_old();
     }
 

@@ -2258,6 +2258,37 @@ async fn incoming_places_accepted_groups_and_skips_pending_archived_and_unknown(
     world.runtime.shutdown().await;
 }
 
+// A Stop that comes late is at least as old as it has been here, though the clock of its sender is
+// ahead. Catches one that is taken for new, so that a Stop from before the chat was told that the first
+// had no effect counts as one after it (D-247).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_stop_from_a_clock_that_is_ahead_is_not_taken_for_new() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    let group = a_quiet_chat(&world).await;
+    let agent = PubKey(world.agent.clone());
+    let stop = marmot_agent::carrier::request(&agent, None, &Asked::Interrupt, "Stop");
+    let now = unix_second();
+    let late = marmot_agent::marmot::Message {
+        group,
+        event: EventKey("e-stop".into()),
+        sender: PubKey(world.person.clone()),
+        sender_name: None,
+        kind: stop.kind,
+        content: stop.content,
+        tags: stop.tags,
+        recorded_at: now + 3_600,
+        received_at: now - 60,
+        order: None,
+        source_epoch: None,
+    };
+    let heard = world.marmot.incoming(late).await.unwrap();
+    let Some(marmot_agent::marmot::Incoming::Asked(stop)) = heard else {
+        panic!("a Stop for the agent");
+    };
+    assert!(stop.age_secs >= 60, "{} seconds old", stop.age_secs);
+    world.runtime.shutdown().await;
+}
+
 // Issue #290 / D-175 through MDK: when the core opens an existing chat with no saved read mark
 // and `prompt = "everyone"`, a peer agent whose session item is already in local storage is
 // recognized during history scan, so its first new mention stays out of the harness while the

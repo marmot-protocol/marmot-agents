@@ -106,12 +106,14 @@ impl Family {
     /// once. Version 7 of `mixed`, 4 of `driver` and 3 of `crash`: the harness can take a while to
     /// get ready for a chat ([`Action::Unready`]). Version 8 of `mixed`, 6 of `live`, 4 of `crash`
     /// and `sends` and 3 of `disorder`, `late` and `moved`: the core saves less often (D-246), so a
-    /// crash before its nth effect comes at another place.
+    /// crash before its nth effect comes at another place. Version 9 of `mixed` and 5 of `driver`: a
+    /// person stops a turn twice whose harness ignores the first Stop ([`stopped_twice`]).
     pub fn version(self) -> u32 {
         match self {
-            Family::Mixed => 8,
+            Family::Mixed => 9,
             Family::Live => 6,
-            Family::Crash | Family::Sends | Family::Driver => 4,
+            Family::Driver => 5,
+            Family::Crash | Family::Sends => 4,
             Family::Disorder | Family::Late | Family::Moved => 3,
             Family::Calm => 2,
         }
@@ -697,6 +699,34 @@ fn answered_at_once(
     ]);
 }
 
+/// A prompt, and a person who stops its turn twice. The harness ignores the first Stop, and the second
+/// comes once the core has told the chat so, for which it takes 25 seconds at most (D-247).
+fn stopped_twice(rng: &mut Rng, chats: u8, messages: &mut Vec<Posted>, steps: &mut Vec<Action>) {
+    let chat = rng.below(u64::from(chats)) as u8;
+    let prompt = messages.len();
+    let stop = What::Interrupt { item: false };
+    let approval = rng.one_in(2);
+    messages.extend([What::Prompt { approval }, stop, stop].map(|what| Posted { chat, what }));
+    let emit = Action::Emit {
+        pick: rng.next_u64() as u32,
+        force: false,
+    };
+    steps.extend([
+        Action::Store { msg: prompt },
+        Action::Hear { msg: prompt },
+        emit,
+        emit,
+        Action::Ignore,
+    ]);
+    for msg in [prompt + 1, prompt + 2] {
+        steps.extend([
+            Action::Store { msg },
+            Action::Ask { msg },
+            Action::Tick { ms: 26_000 },
+        ]);
+    }
+}
+
 /// How the run of an agent moved over begins: what people wrote in its chats before, then up to
 /// three starts that come to nothing, each with more written after it. Such a start ends before
 /// its core runs, or its core ends while MDK cannot list its groups, and the save of when it
@@ -931,6 +961,10 @@ pub fn generate(name: &RunName) -> Schedule {
                 }
                 steps.push(Action::Crash { after: 0 });
                 restart_in = Some(0);
+            }
+            16 if rng.one_in(3) => {
+                stopped_twice(&mut rng, chats, &mut messages, &mut steps);
+                down(&mut rng);
             }
             16 => steps.push(Action::Ignore),
             17 => {

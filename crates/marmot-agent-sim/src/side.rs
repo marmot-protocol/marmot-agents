@@ -132,12 +132,13 @@ impl Side for SimSide {
             // The core hands on what this request becomes before it reads another.
             world.reading = (world.msgs.iter())
                 .position(|m| m.as_ref().is_some_and(|m| m.event == message.event));
+            let age_secs = message.age(world.secs());
             return Ok(Some(Incoming::Asked(HeardRequest {
                 chat: place,
                 event: message.event,
                 author: message.sender,
                 author_name: "Owner".into(),
-                age_secs: world.secs().saturating_sub(message.recorded_at),
+                age_secs,
                 target,
                 asked,
             })));

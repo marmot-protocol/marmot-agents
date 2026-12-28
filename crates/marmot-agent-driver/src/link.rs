@@ -209,7 +209,7 @@ impl<T> Link<T> {
         self.input.is_some() && !self.messages.is_empty()
     }
 
-    /// How the harness went, once [`LinkEvent::Over`] has said so.
+    /// How the harness went, once [`LinkEvent::Over`] has said so or the driver gave it up.
     pub fn exit(&self) -> Option<Exit> {
         self.over
     }
@@ -387,8 +387,9 @@ impl<T> Link<T> {
         timer.as_mut().poll(cx)
     }
 
-    /// Ends a harness that has stopped working.
-    fn give_up(&mut self) {
+    /// Ends a harness that has stopped working. [`Link::next`] does it when the time is over. A driver
+    /// that does it by itself sees to what follows, as for [`LinkEvent::Over`].
+    pub fn give_up(&mut self) {
         if self.over.is_none() {
             self.end(Exit::GivenUp);
         }

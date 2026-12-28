@@ -143,6 +143,14 @@ pub struct Message {
     pub source_epoch: Option<u64>,
 }
 
+impl Message {
+    /// How old it is at `now`, in seconds: as its sender's clock says, but at least as long as it has
+    /// been here, since that clock can be ahead.
+    pub fn age(&self, now: u64) -> u64 {
+        now.saturating_sub(self.recorded_at.min(self.received_at))
+    }
+}
+
 /// Prints the kind and nothing else (D-071).
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -376,12 +384,13 @@ impl Marmot {
             let Some((target, asked)) = carrier::read_request(&self.agent, &message.tags) else {
                 return Ok(None);
             };
+            let age_secs = message.age(now());
             return Ok(Some(Incoming::Asked(HeardRequest {
                 chat,
                 event: message.event,
                 author: message.sender,
                 author_name,
-                age_secs: now().saturating_sub(message.recorded_at),
+                age_secs,
                 target,
                 asked,
             })));
@@ -1526,6 +1535,31 @@ mod tests {
     use super::*;
     use cgka_traits::engine::GroupStateChange;
     use cgka_traits::{EpochId, MemberId, MessageId};
+
+    // Contract (D-028, D-247): a message is at least as old as it has been here, whatever its sender's
+    // clock says. Regression: one that arrived a while ago is taken for a new one, for as long as that
+    // clock is ahead.
+    #[test]
+    fn a_message_is_at_least_as_old_as_it_has_been_here() {
+        let age = |recorded_at, received_at| {
+            let message = Message {
+                group: GroupKey::from("g"),
+                event: EventKey::from("e"),
+                sender: PubKey::from("0e"),
+                sender_name: None,
+                kind: REQUEST_KIND,
+                content: String::new(),
+                tags: Vec::new(),
+                recorded_at,
+                received_at,
+                order: None,
+                source_epoch: None,
+            };
+            message.age(1_000)
+        };
+        assert_eq!(age(970, 995), 30, "sent before it arrived");
+        assert_eq!(age(1_030, 995), 5, "a clock that is ahead");
+    }
 
     // Contract (#469): MDK announces each message it receives twice, as itself and among its
     // group's events, and the second is no change of the group, which has the core look at every

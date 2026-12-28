@@ -17,6 +17,7 @@
 //! | the notification `event` | [`Driver::next_event`], as [`Output::Event`] |
 //! | the request `send_file`, from the connector | [`Driver::next_event`], as [`Output::SendFile`] |
 //! | the core's response to `send_file` | [`Driver::file_sent`] |
+//! | nothing: no connector needs it yet | [`Driver::restart_ends_turns`], [`Driver::give_up`] |
 //!
 //! The trait and the capabilities are decided (`docs/decisions.md`, D-058). Sending a file
 //! (D-090) is built on it, and is a proposal until the project owner accepts it. Nothing here
@@ -325,6 +326,22 @@ pub trait Driver: Send {
 
     /// Carry out a control.
     fn control(&mut self, control: Control) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+    /// Whether only starting the harness again ends a turn that it does not stop when it is told to
+    /// (D-247). When a Stop has had no effect for a while, the core then tells the chat so, and
+    /// that a second Stop from the owner restarts the harness, with all that it does in other
+    /// chats. `false`, the default, for a driver that has another way to end such a turn, or
+    /// cannot start its harness again.
+    fn restart_ends_turns(&self) -> bool {
+        false
+    }
+
+    /// Gives the harness up, as the driver itself does with one that stopped working: ends it,
+    /// closes what is open in every chat, and says which messages may be lost.
+    /// [`next_event`](Driver::next_event) gives all that, and then `None`. The core asks this only
+    /// of a driver that says yes to [`restart_ends_turns`](Driver::restart_ends_turns), with no
+    /// request under way.
+    fn give_up(&mut self) {}
 
     /// The next event, the next file the agent asks to send, or the next chat to ask about again,
     /// in the order the driver produced them. It waits while there is nothing to report, however

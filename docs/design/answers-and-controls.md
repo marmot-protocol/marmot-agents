@@ -109,6 +109,14 @@ exactly one event that points back at it ([D-028](../decisions.md#d-028-an-answe
   deadline, so an effect shown in time while the core was busy, as when it waited on the driver, still settles
   it. Output that arrives after the deadline does not hold the notice up
   ([D-156](../decisions.md#d-156-the-no_effect-net-counts-when-output-reached-the-core-not-when-the-core-read-it)).
+- **If it was a Stop, and the harness is Codex**, that notice comes after 15 seconds already. It says that the agent has
+  not stopped yet, and that a second Stop from its owner restarts it, which also ends what it is doing in other chats
+  ([D-247](../decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)).
+  Codex has no other way to end such a turn.
+
+The second Stop counts only once the chat has that notice, so a double tap restarts nothing. It counts only from the
+owner, whoever sent the first. Each chat in which the restart ends something gets a notice that says why, and its next
+message goes on in its session. If the turn has ended meanwhile, nothing is restarted.
 
 So there is one place to look for the truth: the agent's own items. An app shows a press as pending until the
 agent's reply arrives. If the agent's machine is off, the press stays pending and nothing is assumed.
@@ -232,7 +240,7 @@ and there is no third right ([D-032](../decisions.md#d-032-every-action-needs-on
 | --- | --- | --- |
 | Send a prompt or a slash command | Prompt | Except a command on the connector's list, which needs the right to approve |
 | Answer a question | Prompt | The answer is information for the agent, like a prompt. On OpenClaw, in a turn with the owner's rights, only the owner may answer in words ([D-241](../decisions.md#d-241-an-agent-on-openclaw-can-ask-a-question-with-choices-and-words-answer-it-too)) |
-| Interrupt | Prompt | Anyone who can start work can stop it |
+| Interrupt | Prompt | Anyone who can start work can stop it. Only the owner's second Stop restarts a Codex that ignored the first ([D-247](../decisions.md#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first)) |
 | Start a new session | Prompt | |
 | Change a setting other than the permission mode, or use a harness's own action | Prompt | |
 | Answer an approval | Approve | |

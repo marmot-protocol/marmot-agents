@@ -24,7 +24,7 @@ emitted (`src/oracle.rs`).
 
 | Id | Checked | How |
 | --- | --- | --- |
-| S1 | every step | Each request is settled at most once, only in its own chat, and never by the `no_effect` net when the harness showed its effect before the net could first fire: 119 s after it took the request, which is when the driver answered the core (after a `Slow` move's time) and the core set its deadline, since the core waits `EFFECT_LIMIT_SECS` (120 s) on a clock of whole seconds and looks on a 10 s tick |
+| S1 | every step | Each request is settled at most once, only in its own chat, and never by the `no_effect` net when the harness showed its effect before the net could first fire: 119 s after it took the request, which is when the driver answered the core (after a `Slow` move's time) and the core set its deadline, since the core waits `EFFECT_LIMIT_SECS` (120 s) on a clock of whole seconds and looks on a 10 s tick. For a Stop it is 14 s, since this harness is one that only a restart stops and the core waits `STOP_LIMIT_SECS` (15 s); one notice can answer several Stops of a turn, and then the first of them counts (D-247) |
 | S3 | every step | Each item's stored versions rise by one from v1, skipping only versions MDK refused (before the first stored one too); every later version is an edit naming the first; MDK's reading of an item (`cgka_traits::agent_events`) takes every version the core sends, and the simulated MDK refuses one it would not; the agent's words go out as a new message once |
 | S4 | every step | No prompt reaches the harness twice, across every crash |
 | S5 | every step | A chat id stands for one chat; an item, the agent's words (a subagent's are a thread comment, D-122) and a settle reach only their own chat, and an edit of the agent's words edits their own message there |
@@ -77,7 +77,7 @@ makes raises the family's version.
 | `crash` | `Crash` before any effect (a save, a send, a request to the driver, an accept), `SaveFails`, `Stop`, a send that goes out just before a crash, `Unready` | yes |
 | `sends` | `Send` outcomes `Busy`, `Ambiguous` (gone out or not), `Refused`, `Rejected` (taken and dropped before it went out), `Pending` (still queued, and shown), a person who answers at once, crashes | yes |
 | `live` | `Lag`, live messages that come late and in any order, `Reannounce` (MDK announces a stored message again, as its recovery may), `ReadFails`: a read of what arrived that fails for a moment (where a message's group is, the groups a catch-up lists, a page of what it reads) | yes |
-| `driver` | `Refuse`, `Slow` (taken, and acted on, only after its time), `Unready` (not ready for the chat of the next message or control the driver is asked about, for 0.2, 5 or 40 s), `Hang` (the very next request, then a crash), `Ignore` (taken, never shown), `DriverStops` | yes |
+| `driver` | `Refuse`, `Slow` (taken, and acted on, only after its time), `Unready` (not ready for the chat of the next message or control the driver is asked about, for 0.2, 5 or 40 s), `Hang` (the very next request, then a crash), `Ignore` (taken, never shown; at times for the first of two Stops of one turn, and at the second the core has the harness given up, `GivesUp`, D-247), `DriverStops` | yes |
 | `mixed` | all of the above | yes |
 | `disorder` | beyond MDK's contract: a message heard before it is stored | no: shows what the core does. Since the core reads every group from its mark on its tick, it loses nothing here (200 of 200 runs pass, seed 0, 2026-11-22) |
 | `late` | a send of unknown outcome that lands 20 to 90 s later, while the core tries it again under its token; it found the accepted duplicate while the core looked sends up instead. `Pending` too, and a person who answers at once | yes |
@@ -100,7 +100,7 @@ running, or none, as `item` says.
 The steps are named as the shared vocabulary names them (`Hear`, `Store`, `Ask`, `Reannounce`, `Emit`, `Send`, `ReadFails`,
 `SaveFails`, `Crash`, `Restart`, `StartFails`, `DriverStops`, `Stop`, `Tick`, `Unready`), and so is the trace, which adds
 what the core did:
-`CatchUp`, `Deliver` with `Take` or `Refuse`, `Save`, the outcome of each `Send` (and, for a send tried again under a
+`CatchUp`, `Deliver` with `Take` or `Refuse`, `GivesUp`, `Save`, the outcome of each `Send` (and, for a send tried again under a
 token MDK keeps, `Sent before, same token`, `still queued, same token`, `still to land, same token` or `Rejected
 again`), `Outcome` when the core asks MDK what became of a send, `AskAgain` when the harness has got ready for a chat,
 and each read that failed (`Place`, `Groups` or

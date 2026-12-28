@@ -335,7 +335,7 @@ pub struct Harness {
     pub emissions: Vec<Emission>,
     /// Messages whose delivery a crash cut off: they never reached the harness.
     pub lost: Vec<usize>,
-    /// For an answer or a setting taken: the message it came from, and when it was taken, which
+    /// For an answer, a setting or a Stop taken: the message it came from, and when it was taken, which
     /// is when the driver answered the core (after a `Slow` move's time) and the core set the
     /// deadline of its `no_effect` net.
     pub requests: BTreeMap<String, (usize, u64)>,
@@ -1161,7 +1161,10 @@ impl World {
                 {
                     Some(script) => {
                         if !ignore {
-                            script.interrupt = Some(request);
+                            script.interrupt = Some(request.clone());
+                        }
+                        if let Some(msg) = take.msg {
+                            h.requests.insert(request, (msg, ms));
                         }
                         Ok(())
                     }
@@ -1594,6 +1597,12 @@ impl World {
         if self.harness.out.take().is_some() {
             self.note("DriverStops");
         }
+    }
+
+    /// The core has the driver give the harness up (`GivesUp`), as a second Stop asks (D-247).
+    pub fn gives_up(&mut self) {
+        self.note("GivesUp");
+        self.driver_stops();
     }
 }
 
