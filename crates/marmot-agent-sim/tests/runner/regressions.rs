@@ -229,3 +229,35 @@ fn an_approval_is_answered_although_mdks_answer_to_its_send_was_lost() {
         .collect();
     assert_eq!(done, ["Outcome(c0): Went", "Deliver(answer m1), Take"]);
 }
+
+// `mixed/v6/52216555667/4336` (#644). The driver ended while MDK had a notice queued. A core that
+// ends asks MDK every half second what became of such a send. The last stop came between two of
+// these, right after the notice had gone out, and the runner gave the core only 10 ms to end. It has
+// the time that every stop has (D-220).
+#[test]
+fn a_core_that_waits_for_mdk_at_the_last_stop_has_its_time() {
+    let messages = vec![Posted {
+        chat: 0,
+        what: What::Answer,
+    }];
+    let mut waited = false;
+    // The runner looks every 5 s whether all is done, so its last stop comes at about 20 s. By then
+    // the core has asked for the notice after it went out, or it is still to ask.
+    for ms in (19_400..=20_000).step_by(200) {
+        let steps = vec![
+            Action::Invite { chat: 0 },
+            Action::Send {
+                outcome: Outcome::Pending { ms },
+            },
+            // Nothing waits for this answer, and the core's notice says so.
+            Action::Store { msg: 0 },
+            Action::Ask { msg: 0 },
+            Action::DriverStops,
+        ];
+        let report = run(&schedule(messages.clone(), steps));
+        assert_eq!(property(&report), None, "{ms} ms\n{:#?}", report.trace);
+        let mut stopped = report.trace.iter().skip_while(|t| t.what != "Stop");
+        waited |= stopped.any(|t| t.what.starts_with("Send("));
+    }
+    assert!(waited, "every core had asked before its last stop");
+}
