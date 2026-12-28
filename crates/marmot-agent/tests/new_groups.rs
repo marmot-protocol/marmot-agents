@@ -443,6 +443,71 @@ async fn a_name_that_cannot_be_published_is_tried_again_later_each_time() {
     core.stop().await;
 }
 
+// An agent that was moved over can find an invitation open to a chat in which it has talked: its old
+// connector answers there before MDK has its yes. That chat is not new to the agent, so what came by
+// the start is history there as well (D-111). In a chat where nobody has answered, it is for the
+// agent.
+#[tokio::test(start_paused = true)]
+async fn an_open_invitation_to_a_chat_the_agent_has_talked_in_repeats_nothing() {
+    let mdk = Mdk::new();
+    let (talked, silent) = (group(2), group(3));
+    for invite in [&talked, &silent] {
+        mdk.invite(invite, &owner());
+        mdk.owner_writes(invite, "before the move", SINCE - 5);
+    }
+    mdk.agent_wrote(&talked);
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(mdk.decided(true), [talked.clone(), silent]);
+    assert_eq!(core.prompts(), ["before the move"], "in one of them");
+    core.announce(mdk.owner_writes(&talked, "after it", SINCE + 1));
+    core.settle().await;
+    assert_eq!(core.prompts(), ["before the move", "after it"]);
+    core.stop().await;
+}
+
+// The first start counts there too (D-231), also when MDK did not take the agent's yes in it, or
+// the core was stopped before it could give one.
+#[tokio::test(start_paused = true)]
+async fn what_comes_to_such_a_chat_after_the_first_start_is_answered_by_the_next() {
+    for stopped_at_once in [true, false] {
+        let mdk = Mdk::new();
+        let talked = group(2);
+        mdk.invite(&talked, &owner());
+        mdk.owner_writes(&talked, "before the move", SINCE - 5);
+        mdk.agent_wrote(&talked);
+        let tries = mdk.fail(0..usize::MAX, decides);
+        let first = Running::start(mdk.clone());
+        if !stopped_at_once {
+            first.settle().await;
+        }
+        mdk.owner_writes(&talked, "after it", SINCE + 1);
+        let state = first.stop().await;
+        assert_eq!(tries.lock().unwrap().is_empty(), stopped_at_once);
+        mdk.recovers();
+        let next = Running::start_in(mdk, state, SINCE + 100, None);
+        next.settle().await;
+        assert_eq!(next.prompts(), ["after it"], "{stopped_at_once}");
+        next.stop().await;
+    }
+}
+
+// While MDK cannot say whether the agent has talked in a chat, the agent does not join it. Taken for
+// one in which it has, a new chat would lose its first message.
+#[tokio::test(start_paused = true)]
+async fn an_invitation_waits_until_mdk_can_say_whether_the_chat_is_new() {
+    let mdk = Mdk::new();
+    let new = group(2);
+    mdk.invite(&new, &owner());
+    mdk.owner_writes(&new, "hello", SINCE - 5);
+    mdk.fail(0..2, reads);
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(mdk.decided(true), [new]);
+    assert_eq!(core.prompts(), ["hello"]);
+    core.stop().await;
+}
+
 // #289: A pending invitation whose group notification was missed during lag is reconciled on
 // `Live::Lagged`, without waiting for another group event or a restart, and messages in the
 // joined group are caught up.
