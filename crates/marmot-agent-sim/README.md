@@ -59,7 +59,8 @@ harness finishes its turns, a send that lands late lands, and the clock runs. By
   it. Sends whose outcome is unknown are retried under their token and never given up.
 
 A run also fails, with its schedule and trace, when the core's task panics, ends when no stop, driver end or failed
-save explains it, or does not end cleanly after the last stop.
+save explains it, or does not end cleanly after the last stop, within the 4 seconds that every stop has
+([D-220](../../docs/decisions.md#d-220-the-core-ends-a-stop-by-itself-within-4-seconds)).
 
 A schedule written by hand, or kept in a capsule, that names a chat or a message it does not have fails at once as the
 property `schedule`, naming the step, before anything runs: the world would otherwise skip that step, and the run could

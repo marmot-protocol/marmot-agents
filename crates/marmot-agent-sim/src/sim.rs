@@ -18,6 +18,7 @@ use crate::world::{Kept, Move, Trace, World};
 use marmot_agent::config::Config;
 use marmot_agent::marmot::Subscribed;
 use marmot_agent::run::{Core, Store};
+use marmot_agent::stop;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -535,17 +536,17 @@ impl<'a> Sim<'a> {
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
-        // The last stop: the core ends cleanly, and everything is closed and sent.
+        // The last stop: the core ends cleanly, and everything is closed and sent. It has the time
+        // that every stop has (D-220). It nearly always ends at once, but one whose driver ended may
+        // still have to ask MDK what became of a send that was queued.
         if self.core.is_none() {
             self.start();
             self.settle().await;
         }
         self.stop();
-        for _ in 0..10 {
+        let asked = tokio::time::Instant::now();
+        while self.core.is_some() && asked.elapsed() < stop::LIMIT {
             self.settle().await;
-            if self.core.is_none() {
-                break;
-            }
         }
         if self.core.is_some() && self.broken.is_none() {
             self.broken = Some(fail("exit", "the core did not end after the last stop"));
