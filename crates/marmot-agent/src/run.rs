@@ -45,7 +45,7 @@ use crate::conversation::{
     Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
 };
 use crate::files::{Folders, Inbox, MAX_INBOUND_FILE, MAX_INBOUND_MESSAGE, StageError};
-use crate::keys::{EventKey, GroupKey};
+use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::marmot::{
     FileFailed, Incoming, Live, Marmot, MediaDownloadFailed, Message, NotNow, Outcome, SendFailed,
     Side, Subscribed,
@@ -964,7 +964,9 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// core subscribed, or by the earlier start the state file still kept, unless an earlier core
     /// noted a time of its own. It is saved before the core waits for anything, as a stop or a
     /// crash can come at any wait: the next core subscribes later, and would take what arrived in
-    /// between as history too (D-111, D-220). From then on the state file keeps no start.
+    /// between as history too (D-111, D-220). From then on the state file keeps no start. A group
+    /// it will join gets one as well: it need not be new to the agent
+    /// ([`Core::reconcile_invitations`]).
     fn note_history(&mut self) -> Result<(), Unsaved> {
         // First any group MDK replaced via ReInit while the core was stopped gets the marks of the
         // one it replaced, before anything is sent there. While MDK cannot say which those are, a
@@ -973,14 +975,28 @@ impl<D: Driver, M: Side> Core<D, M> {
         let Some(groups) = self.reconcile_reinit()? else {
             return Ok(());
         };
-        for group in groups {
-            let marks = self.conversation.marks_mut(&group);
-            if marks.read.is_none() {
-                marks.history.get_or_insert(self.since);
-            }
+        let invited: Vec<GroupKey> = (self.marmot.invitations().into_iter())
+            .filter(|(_, by)| self.may_invite(by.as_ref()))
+            .map(|(group, _)| group)
+            .collect();
+        for group in groups.iter().chain(&invited) {
+            self.note_history_of(group);
         }
         self.conversation.saved_mut().set_first_start(None);
         self.save()
+    }
+
+    /// Notes for `group`, if it has no read mark, that what arrived by the start is its history.
+    fn note_history_of(&mut self, group: &GroupKey) {
+        let marks = self.conversation.marks_mut(group);
+        if marks.read.is_none() {
+            marks.history.get_or_insert(self.since);
+        }
+    }
+
+    /// Whether the agent joins a group that `by` invites it to.
+    fn may_invite(&self, by: Option<&PubKey>) -> bool {
+        by.is_some_and(|by| self.config.may_invite(by))
     }
 
     /// The second by which what arrived in `group`, which has no read mark, is its history.
@@ -1324,7 +1340,11 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// A group the agent has just joined is read from its start: the agent cannot read anything
     /// sent before it joined, so everything stored is for it. The mark that says so is saved
     /// before the agent accepts, so a crash in between never leaves a group accepted with no mark,
-    /// which would take what arrived meanwhile as history.
+    /// which would take what arrived meanwhile as history. A group in which the agent has sent
+    /// something already is not new to it: the old connector of an agent that was moved over
+    /// answers there before MDK has its yes. What arrived there by the start is history, as in any
+    /// group with no mark (D-111). While MDK cannot say whether it has, the invitation waits: once
+    /// the agent is in the group, it sends there itself.
     async fn reconcile_invitations(&mut self) -> Result<bool, Unsaved> {
         let now = Instant::now();
         for (_, chat) in self.conversation.each_progress_mut() {
@@ -1346,7 +1366,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                 (chat.and_then(|chat| chat.invite)).is_none_or(|a| a.at.is_none())
             })
             .map(|(group, welcomer)| {
-                let allowed = welcomer.as_ref().is_some_and(|w| self.config.may_invite(w));
+                let allowed = self.may_invite(welcomer.as_ref());
                 (group, allowed)
             })
             .collect();
@@ -1354,12 +1374,21 @@ impl<D: Driver, M: Side> Core<D, M> {
             .filter(|(_, allowed)| *allowed)
             .map(|(group, _)| group)
             .collect();
+        let mut unsure = HashSet::new();
         if !accepting.is_empty() {
             for group in accepting {
-                *self.conversation.marks_mut(group) = Marks {
-                    read: Some(0),
-                    history: None,
-                };
+                match self.marmot.has_sent(group) {
+                    Ok(true) => self.note_history_of(group),
+                    Ok(false) => {
+                        *self.conversation.marks_mut(group) = Marks {
+                            read: Some(0),
+                            history: None,
+                        };
+                    }
+                    Err(NotNow) => {
+                        unsure.insert(group.clone());
+                    }
+                }
             }
             self.save()?;
         }
@@ -1370,7 +1399,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             let decided = if allowed {
                 // Waited for to its end: MDK would go through with it all the same, and the core
                 // would not know.
-                self.marmot.decide(&group, true).await
+                !unsure.contains(&group) && self.marmot.decide(&group, true).await
             } else {
                 // Given up when the time is over: MDK then lets it be, or goes through with it if
                 // it had begun. One that comes too late is not even asked for, as MDK's queue is

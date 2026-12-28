@@ -1358,6 +1358,37 @@ async fn an_invitation_mdk_is_busy_for_is_put_off_and_accepted_later() {
     world.runtime.shutdown().await;
 }
 
+// The old connector of an agent that is moved over answers in a chat before MDK has its yes to the
+// invitation. The core that takes over says yes, and asks nothing again that came by its start
+// (D-111).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_answered_in_before_the_yes_is_not_new_to_the_core() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let group = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    let invite = GroupKey(hex::encode(group.as_slice()));
+    invited(&world.marmot, &invite).await;
+    world.say(&group, "before").await;
+    (world.runtime)
+        .send_message(&world.agent, &group, b"answered".to_vec())
+        .await
+        .unwrap();
+    invited(&world.marmot, &invite).await;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let core = world.start(echo(prompts.clone()));
+    let hex = world.joined(&group).await;
+    at_a_new_second().await;
+    world.say(&group, "after").await;
+    world.words(&hex, "echo: after").await;
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
 // An invitation from someone who may not add the agent is declined: the agent never joins the
 // group, and the invitation waits no more (D-010).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
