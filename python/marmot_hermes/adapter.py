@@ -63,6 +63,7 @@ from .translate import VERSION, usable_settings
 PLATFORM = "marmot"
 PLUGIN_VERSION = __version__
 RECONNECT_SECONDS = 2.0
+HELLO_TIMEOUT_SECONDS = 30.0  # the core's own limit for a connector that stops answering
 # How much sooner than Hermes's limit the plugin stops answering a request to confirm a command, so that
 # one it answers is one Hermes runs, even after a stall of a few seconds between the plugin's look and
 # Hermes's (`MarmotAdapter.resolve_confirm`).
@@ -343,12 +344,16 @@ class MarmotAdapter(BasePlatformAdapter):
         token = (self.home / "connector.token").read_text(encoding="utf-8", errors="replace").strip()
         core = await CoreConnection.open(str(self.home / "socket" / "marmot-agent.sock"))
         try:
-            await core.hello({
-                "connector": {"name": "marmot-agent-hermes", "version": PLUGIN_VERSION},
-                "harness": {"name": "hermes", "version": self.connector.version},
-                "token": token,
-                "capabilities": CAPABILITIES,
-            }, self.connector.serve)
+            try:
+                async with asyncio.timeout(HELLO_TIMEOUT_SECONDS):
+                    await core.hello({
+                        "connector": {"name": "marmot-agent-hermes", "version": PLUGIN_VERSION},
+                        "harness": {"name": "hermes", "version": self.connector.version},
+                        "token": token,
+                        "capabilities": CAPABILITIES,
+                    }, self.connector.serve)
+            except TimeoutError:
+                raise HelloRefused("the core did not answer the hello") from None
             self.core = core
             log.info("marmot: connected to the core")
             diagnose("connected to the core")
