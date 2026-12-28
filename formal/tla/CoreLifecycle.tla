@@ -94,12 +94,13 @@ NoAct == [k |-> "none", x |-> "none", sess |-> "none"]
 NoSession == "none"
 
 (***************************************************************************)
-(* What the core keeps across a restart (run.rs `Kept`): for each group    *)
-(* its read mark, the requests pending, each item's version, first event  *)
-(* and whether it is open, each chat's session, and the outbox. Two      *)
-(* monitors are kept with them, so a crash takes them back as it takes    *)
-(* back the rest; the code has no such fields: `h`, how many times each   *)
-(* message was handled, and `ends`, the sessions the core saw end.        *)
+(* What the core keeps across a restart (conversation.rs `Saved`): for     *)
+(* each group its read mark, the requests pending, each item's version,    *)
+(* first event and whether it is open, each chat's session, and the        *)
+(* outbox. Two monitors are kept with them, so a crash takes them back as  *)
+(* it takes back the rest; the code has no such fields: `h`, how many      *)
+(* times each message was handled, and `ends`, the sessions the core saw   *)
+(* end.                                                                    *)
 (*                                                                         *)
 (* An outbox entry: its token (an item's id and version, or what a notice *)
 (* is for), group, item ("notice" for a notice the core makes up), version,*)
@@ -397,8 +398,8 @@ CatchUpDone ==
     /\ UNCHANGED <<mdk, cv, sv, taken, deadline, unread, acts, inflight, drv, ghost>>
 
 -----------------------------------------------------------------------------
-(* Carrying out acts: run.rs `carry_out`. The conversation is saved before *)
-(* each act.                                                               *)
+(* Carrying out acts: run.rs `carry_out`. What the core keeps is saved     *)
+(* before each act that the driver gets.                                   *)
 
 Save ==
     /\ Up /\ Dirty

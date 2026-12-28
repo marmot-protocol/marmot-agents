@@ -2,6 +2,10 @@
 //! in a group, and what the driver does, are handed to the conversation, and the acts it answers
 //! with are checked.
 
+#[path = "common/state_file.rs"]
+#[allow(dead_code)]
+mod state_file;
+
 use marmot_agent::carrier::{self, Asked, AskedReply, Item, Unreadable};
 use marmot_agent::chat_folder::FolderRule;
 use marmot_agent::conversation::EFFECT_LIMIT_SECS;
@@ -17,6 +21,7 @@ use marmot_agent_events::body::{
     self, Approval, Body, Choice, Effect, Message, NoticeKind, Setting, StartedBy, Task, Turn,
 };
 use marmot_agent_events::{AgentEvent, Header, SessionId, State};
+use state_file::read_again;
 use std::path::PathBuf;
 
 const AGENT: &str = "agent-key";
@@ -291,7 +296,7 @@ fn an_install_from_before_keeps_its_ids_and_gives_none_an_earlier_agent_had() {
     let mut before = saved_json(&started().0);
     before["chats"] = serde_json::json!({ direct().group.0: "c-1" });
     before["people"] = serde_json::json!({ OWNER: "u-2" });
-    let mut talk = conversation(serde_json::from_value(before).unwrap());
+    let mut talk = conversation(from_before(before));
     assert_eq!(ids(&mut talk, direct(), "e2", OWNER), ["c-1", "u-2"]);
     for id in ids(&mut talk, group(), "e3", FRIEND) {
         let (_, rest) = id.split_once('-').unwrap();
@@ -1810,7 +1815,7 @@ fn ack_all(talk: &mut Conversation) {
 
 /// The names of the items the conversation keeps a record of.
 fn kept_items(talk: &Conversation) -> Vec<String> {
-    let saved = serde_json::to_value(talk.saved()).unwrap();
+    let saved = saved_json(talk);
     saved["items"]
         .as_object()
         .unwrap()
@@ -1934,9 +1939,20 @@ fn a_sessions_last_number_outlives_its_items() {
     assert_eq!(talk.saved().last_numbers().get("earlier"), Some(&40));
 }
 
+// The status notice is of no session and has a number like every item, so what a connector sends of
+// no session is numbered after it (D-059).
+#[test]
+fn the_status_notice_counts_among_what_is_of_no_session() {
+    let mut talk = conversation(Saved::default());
+    let g = direct().group;
+    talk.members_now(&g, Some(&[PubKey::from(AGENT), PubKey::from(OWNER)]));
+    talk.liveness(&g, body::LivenessStatus::Running, 1000, false);
+    assert_eq!(talk.saved().last_numbers().get(""), Some(&1));
+}
+
 // A state file from before the core kept each session's number apart from its items still has
-// those numbers in its items: they are taken up when the conversation starts, so forgetting the
-// items afterwards loses none of them (D-059).
+// those numbers in its items: they are taken up with the file, so forgetting the items afterwards
+// loses none of them (D-059).
 #[test]
 fn a_state_file_from_before_keeps_its_items_numbers() {
     let (mut talk, prompt) = started();
@@ -1959,9 +1975,9 @@ fn a_state_file_from_before_keeps_its_items_numbers() {
         "e-early",
     );
     ack_all(&mut talk);
-    let mut before = serde_json::to_value(talk.saved()).unwrap();
+    let mut before = saved_json(&talk);
     before.as_object_mut().unwrap().remove("numbers");
-    let mut talk = conversation(serde_json::from_value(before).unwrap());
+    let mut talk = conversation(from_before(before));
     finish_many(&mut talk, &chat, 3000);
     assert!(
         !kept_items(&talk).contains(&format!("{chat}/early")),
@@ -2020,15 +2036,19 @@ fn with_text(event: AgentEvent, text: &str) -> AgentEvent {
     AgentEvent::new(header, event.body().clone(), None).unwrap()
 }
 
-/// The state as the core saves it.
+/// What the core keeps of `talk`, as the state file of a core from before 0.3 has it.
 fn saved_json(talk: &Conversation) -> serde_json::Value {
-    serde_json::to_value(talk.saved()).unwrap()
+    state_file::state_file(talk.saved())["conversation"].take()
+}
+
+/// What a core takes up from the state file of one from before, which had `conversation` in it.
+fn from_before(conversation: serde_json::Value) -> Saved {
+    state_file::taken_up(&serde_json::json!({ "conversation": conversation, "read": {} }))
 }
 
 // What a finished tool printed, ran or changed, and what a finished reasoning said, is not kept:
-// every save writes every item kept, and with them a state file grew to tens of megabytes, so
-// each event's saves held up the core. The state stays small however much they printed; an open
-// item keeps all of it, since closing it sends it again.
+// with them the state of a busy agent grew to tens of megabytes. It stays small however much they
+// printed; an open item keeps all of it, since closing it sends it again.
 #[test]
 fn finished_items_keep_no_output() {
     let (mut talk, prompt) = started();
@@ -2099,45 +2119,9 @@ fn a_finished_items_next_version_goes_out_whole() {
     assert_eq!(tool.output.as_deref(), Some("again"));
 }
 
-// The state number moves with every change to what is saved, and only reading it leaves the
-// number as it is: the core saves a state whose number is unchanged without making it again
-// (#461).
-#[test]
-fn the_saved_state_number_moves_with_a_change() {
-    let (mut talk, prompt) = started();
-    let chat = prompt.chat.id.0.clone();
-    let before = talk.saved_state();
-    let _ = (talk.saved().clone(), talk.queued_groups());
-    assert_eq!(talk.saved_state(), before, "reading changes nothing");
-    talk.emitted(emitted(&chat, event("cmd", State::Running, shell(""))));
-    assert_ne!(talk.saved_state(), before, "a new item is a change");
-}
-
-// Contract (#469, #461): what the core does again when nothing is new, for every chat after a
-// change of one group and on each tick with the update check off, leaves the state number as it
-// is, so no save makes the state again. Someone who may prompt joining moves it. Regression: a
-// write of what is there already, which counts as a change.
-#[test]
-fn doing_again_what_changes_nothing_leaves_the_saved_state_number() {
-    let mut talk = conversation(Saved::default());
-    let g = group().group;
-    let read_again = |talk: &mut Conversation, members: &[&str]| {
-        talk.members_now(&g, None);
-        talk.chat_members(&g, keys(members)).len()
-    };
-    assert_eq!(read_again(&mut talk, &[AGENT, OWNER]), 1, "its first item");
-    let before = talk.saved_state();
-    assert_eq!(read_again(&mut talk, &[AGENT, OWNER]), 0);
-    assert_eq!(talk.saved_state(), before, "the same members");
-    talk.forget_releases();
-    assert_eq!(talk.saved_state(), before, "no release to forget");
-    assert_eq!(read_again(&mut talk, &[AGENT, OWNER, FRIEND]), 1);
-    assert_ne!(talk.saved_state(), before, "someone who may prompt joined");
-}
-
-// A state file from before kept finished items whole: they are made small as the conversation
-// starts, so its first save is small too, and what the core goes by is as it was. An item left
-// open is closed by the restart with all it showed (D-070).
+// A state file from before kept finished items whole: they are made small as it is taken up, and
+// what the core goes by is as it was. An item left open is closed by the restart with all it
+// showed (D-070).
 #[test]
 fn a_state_file_with_whole_finished_items_is_taken_up() {
     let (mut talk, prompt) = started();
@@ -2164,7 +2148,7 @@ fn a_state_file_with_whole_finished_items_is_taken_up() {
     before["items"][&key]["last"] = whole;
     let whole_size = serde_json::to_vec(&before).unwrap().len();
 
-    let mut talk = conversation(serde_json::from_value(before.clone()).unwrap());
+    let mut talk = conversation(from_before(before.clone()));
     let after = saved_json(&talk);
     let size = serde_json::to_vec(&after).unwrap().len();
     assert!(
@@ -3164,7 +3148,7 @@ fn a_send_keeps_its_token_until_mdk_drops_a_try() {
     // Another state file can name a send the same, and its token is another.
     let mut lost = saved_json(&talk);
     lost["salt"] = "another".into();
-    let lost = conversation(serde_json::from_value(lost).unwrap());
+    let lost = conversation(from_before(lost));
     let (anew, _) = lost.next_send(&group).unwrap();
     assert_eq!(anew.send, first.send);
     assert_ne!(anew.mdk, first.mdk, "another state file, other tokens");
@@ -3313,9 +3297,9 @@ fn an_item_from_before_kind_1201_goes_on_as_a_new_first_event() {
     );
     talk.emitted(emitted(&chat, words(State::Running)));
     talk.sent(&format!("{chat}/w1"), EventKey::from("e-words"));
-    let mut before = serde_json::to_value(talk.saved()).unwrap();
+    let mut before = saved_json(&talk);
     before.as_object_mut().unwrap().remove("kind_1201");
-    let mut talk = conversation(serde_json::from_value(before).unwrap());
+    let mut talk = conversation(from_before(before));
 
     let mut running = event("cmd", State::Running, turn());
     running = AgentEvent::new(
@@ -3880,9 +3864,9 @@ fn a_chat_from_before_has_its_session_item_edited() {
     let (mut talk, prompt) = started();
     let real = event("s", State::Running, Body::Session(session_item(false)));
     sent(&mut talk, &prompt.chat.id.0, real, "es");
-    let mut before = serde_json::to_value(talk.saved()).unwrap();
+    let mut before = saved_json(&talk);
     before.as_object_mut().unwrap().remove("current");
-    let mut talk = conversation(serde_json::from_value(before).unwrap());
+    let mut talk = conversation(from_before(before));
     let g = GroupKey::from("g-direct");
     let (_, key, edit) = the_item(&mut talk, |t| t.chat_members(&g, keys(&[AGENT, OWNER])));
     assert_eq!(
@@ -4780,7 +4764,7 @@ fn an_items_thread_is_kept_across_a_restart() {
     );
     let running = of_subagent(event("cmd", State::Running, command()), "task:s1");
     sent(&mut talk, &chat, running, &hex_id(2).0);
-    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    let saved = read_again(talk.saved());
     let mut restarted = conversation(saved);
     let acts = restarted.recover();
     let closed = items_of(&restarted, acts);
@@ -4874,7 +4858,7 @@ fn a_subagents_words_with_no_thread_left_go_in_the_main_chat() {
         }
     ));
     talk.thread_gone(&token.send);
-    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    let saved = read_again(talk.saved());
     let mut talk = conversation(saved);
     let (token, what) = talk.next_send(&group).expect("tried again");
     let Sending::Words {
@@ -4934,7 +4918,7 @@ fn a_subagents_words_keep_their_place_when_the_task_item_is_forgotten_between_tr
     // Past what the core keeps of forgotten items too.
     finish_many(&mut talk, &chat, 5000);
     let task = format!("{chat}/task:s1");
-    let saved = serde_json::to_value(talk.saved()).unwrap();
+    let saved = saved_json(&talk);
     let forgotten = saved["forgotten"].as_array().unwrap();
     assert!(
         !kept_items(&talk).contains(&task) && !forgotten.iter().any(|f| f["key"] == task.as_str()),
@@ -6355,16 +6339,8 @@ fn held_context_edit_survives_restart_and_folds_into_members_and_stop() {
         .is_empty()
     );
 
-    // Round-trip `Saved` through JSON: the held edit survives.
-    let saved_json = serde_json::to_string(talk.saved()).unwrap();
-    let restored: Saved = serde_json::from_str(&saved_json).unwrap();
-    let mut talk = Conversation::new(
-        PubKey::from(AGENT),
-        "codex",
-        rights(),
-        capabilities(),
-        restored,
-    );
+    // Read again as a restart reads it: the held edit survives.
+    let mut talk = conversation(read_again(talk.saved()));
 
     // A membership/rights change folds the held 2% context into the rights edit and clears it.
     let (_, key, edited) = the_item(&mut talk, |t| {
@@ -6582,7 +6558,7 @@ fn only_the_owner_turns_the_update_check_on_in_their_own_chat() {
     assert_eq!(shown.value.as_deref(), Some("on"));
     assert!(talk.checks_updates());
 
-    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    let saved = read_again(talk.saved());
     assert!(
         conversation(saved).checks_updates(),
         "kept across a restart"
@@ -6917,8 +6893,7 @@ fn chat_rights_persist_across_restart_and_respect_allow_chat_rights_flag() {
             "everyone",
         ))
     });
-    let saved_json = serde_json::to_string(talk.saved()).unwrap();
-    let saved: Saved = serde_json::from_str(&saved_json).unwrap();
+    let saved = read_again(talk.saved());
 
     // Restart with chat rights enabled: override survives, no spurious edit on chat_members.
     let mut restarted = conversation(saved.clone());
@@ -7265,7 +7240,7 @@ fn answers_survive_a_restart_and_default_follows_the_settings_file() {
     };
     answers_group(&mut talk, &g, "es1");
     set_answers(&mut talk, &g, "r-every", "every_message");
-    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    let saved = read_again(talk.saved());
 
     let mut restarted = conversation(saved.clone());
     assert!(
@@ -7600,7 +7575,7 @@ fn a_chats_activity_level_survives_a_restart() {
     ask.target = Some(EventKey::from("es1"));
     let (_, edited, edit) = the_item(&mut talk, |t| t.asked(ask));
     assert_eq!((edited, edit.version), (key, 2));
-    let saved: Saved = serde_json::from_str(&serde_json::to_string(talk.saved()).unwrap()).unwrap();
+    let saved = read_again(talk.saved());
 
     let mut again = conversation(saved);
     assert!(again.chat_members(&group().group, members_all).is_empty());

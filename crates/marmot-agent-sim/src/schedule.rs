@@ -104,14 +104,16 @@ impl Family {
     /// outcome armed last, and in `sends`, `mixed` and `late` MDK can say that it still has a send
     /// queued which the chat shows ([`Outcome::Pending`]), and a person answers such an item at
     /// once. Version 7 of `mixed`, 4 of `driver` and 3 of `crash`: the harness can take a while to
-    /// get ready for a chat ([`Action::Unready`]).
+    /// get ready for a chat ([`Action::Unready`]). Version 8 of `mixed`, 6 of `live`, 4 of `crash`
+    /// and `sends` and 3 of `disorder`, `late` and `moved`: the core saves less often (D-246), so a
+    /// crash before its nth effect comes at another place.
     pub fn version(self) -> u32 {
         match self {
-            Family::Mixed => 7,
-            Family::Live => 5,
-            Family::Driver => 4,
-            Family::Crash | Family::Sends => 3,
-            _ => 2,
+            Family::Mixed => 8,
+            Family::Live => 6,
+            Family::Crash | Family::Sends | Family::Driver => 4,
+            Family::Disorder | Family::Late | Family::Moved => 3,
+            Family::Calm => 2,
         }
     }
 

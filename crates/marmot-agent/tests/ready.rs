@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::state_file::STATE;
 use common::{acp_agent, relay};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -142,7 +143,7 @@ async fn a_socket_core_with_invalid_state_exits_without_becoming_ready() {
         .output()
         .unwrap();
     assert!(init.status.success(), "the agent's identity is made");
-    std::fs::write(home.join("marmot-agent-state.json"), b"{not valid json").unwrap();
+    std::fs::write(home.join(STATE), "no database").unwrap();
 
     let notify = dir.path().join("notify");
     let socket = UnixDatagram::bind(&notify).unwrap();

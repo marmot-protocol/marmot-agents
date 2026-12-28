@@ -108,7 +108,7 @@ pub fn run(schedule: &Schedule) -> Report {
     runtime.block_on(async { Sim::new(schedule).run().await })
 }
 
-/// A folder for the core's state file: in memory where the system has one, since every save is
+/// A folder for the core's state: in memory where the system has one, since every save is
 /// flushed to disk.
 fn state_dir() -> tempfile::TempDir {
     let shm = std::path::Path::new("/dev/shm");

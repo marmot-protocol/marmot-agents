@@ -16,9 +16,9 @@
 //! - [`sim`]: running a schedule.
 //! - [`capsule`]: failure capsules, replay and shrinking.
 
-// The core skips a save when its state's number has not changed. Only with debug checks does it make
-// sure that the state has not changed either (`Store::save_now`). Without them every run here would
-// pass over a change that no save kept.
+// The core saves what it noted as changed, and nothing else. Only with debug checks does it make
+// sure that this is all of the change (`Store::save`). Without them every run here would pass over
+// a change that no save kept.
 #[cfg(not(debug_assertions))]
 compile_error!(
     "build the simulator with `--profile simulator`: `--release` leaves out the core's debug checks"

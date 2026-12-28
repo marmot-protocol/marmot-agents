@@ -18,15 +18,16 @@
 //! then the message waits in its chat's own state ([`Held`]), its group's mark stays before it, and
 //! nothing more is read in the group, so what comes after it keeps its place.
 //!
-//! What the core keeps across a restart is one file: the conversation's state, what it means to
-//! send, and for each group how far it has read, in the order messages arrived on this machine.
-//! It is written before anything leaves the core: a message is marked read before it reaches the
-//! driver, so a crash never hands the driver the same prompt twice (D-037); a request is pending
-//! on disk before the driver gets it, so a crash leaves it to be settled (D-070); and a version
-//! of an item is queued on disk, with what it settles and the token MDK keeps it under, before it
-//! is sent, so a crash leaves it to be sent again as it was, and MDK, which knows the token,
-//! sends nothing twice (S1, S3). When the file cannot be written the core stops where it is,
-//! as a crash would, and the next start takes up what is on disk. A group is only ever read from
+//! What the core keeps across a restart is in its [`Store`]: the conversation's state, what
+//! it means to send, and for each group how far it has read, in the order messages arrived
+//! on this machine. What changed of it is written before anything leaves the core: a
+//! message is marked read before it reaches the driver, so a crash never hands the driver
+//! the same prompt twice (D-037); a request is pending on disk before the driver gets it,
+//! so a crash leaves it to be settled (D-070); and a version of an item is queued on disk,
+//! with what it settles and the token MDK keeps it under, right before it is sent, so a
+//! crash leaves it to be sent again as it was, and MDK, which knows the token, sends
+//! nothing twice (S1, S3). When it cannot be written the core stops where it is, as a crash
+//! would, and the next start takes up what is on disk. A group is only ever read from
 //! its mark, page by page, in the order MDK stored its messages, a few in each turn of the loop,
 //! and its mark moves as each is handled. MDK's live notice of a message only wakes its group's reader: MDK may announce a
 //! message again, or one before another stored earlier, or store one without a notice, so a
@@ -38,7 +39,7 @@
 
 use crate::carrier;
 use crate::chat_folder::FolderRule;
-use crate::chats::{Held, Pairs, Progress, as_map};
+use crate::chats::{Held, Marks, Progress};
 use crate::config::Config;
 use crate::conversation::{
     Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
@@ -58,19 +59,17 @@ use marmot_agent_driver::{
     SendFile, Unstarted,
 };
 use marmot_agent_events::body::LivenessStatus;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 mod stopped;
+pub use crate::store::{Store, Writes};
 pub use stopped::say_stopped;
 
 /// The longest a group's sends wait before the next try, after failing again and again.
@@ -115,18 +114,6 @@ const START_GRACE: Duration = Duration::from_secs(60);
 /// How many tries of one send MDK may take and drop before it went out, before the core gives
 /// it up as refused. Each such try sent nothing, so the next is made under a new token.
 pub const REJECTED_TRIES: u32 = 10;
-
-/// Why the core does not start on a state file an older core left with sends it handed to MDK
-/// before MDK kept tokens: sent again under a token, any of them could go out twice. No such core
-/// was released.
-const TRIED_WITHOUT_TOKENS: &str = "the state file was left by an older marmot-agent with sends \
-    that may have gone out; move it away to start afresh";
-
-/// Why the core does not start on a state file whose outbox has an item handed to MDK by a core
-/// from before kind 1201: MDK keeps that try's token bound to the event in the old shape, and
-/// refuses it in the new one, though it may have gone out. No such core was released.
-const TRIED_BEFORE_KIND_1201: &str = "the state file was left by an older marmot-agent, from \
-    before kind 1201, with an agent item that may have gone out; move it away to start afresh";
 
 /// How many stored rows the core reads from MDK at a time.
 const PAGE: usize = 100;
@@ -382,278 +369,6 @@ impl Downloads {
     }
 }
 
-/// What the core keeps across a restart.
-#[derive(Default, Serialize, Deserialize)]
-pub struct Kept {
-    /// The conversation's state.
-    pub conversation: Saved,
-    /// For each group, the place in storage order of the last message read.
-    pub read: BTreeMap<GroupKey, i64>,
-    /// For each group the core had no mark for when it started, the second it had subscribed in
-    /// then: what arrived by then is the group's history (D-111). Saved before the core waits for
-    /// anything, so it holds after a restart too, also one that comes before the group is read.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub history: BTreeMap<GroupKey, u64>,
-    /// The second a start subscribed in, kept until each group has a mark or a time in `history`:
-    /// what arrived by then is the history of a group with neither, for every start after it too
-    /// (D-231).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_start: Option<u64>,
-}
-
-/// The core's state as a save writes it, borrowed: the same JSON as [`Kept`], without copying the
-/// state first (#461).
-#[derive(Serialize)]
-struct KeptNow<'a> {
-    conversation: &'a Saved,
-    #[serde(serialize_with = "as_map")]
-    read: Pairs<'a, GroupKey, i64>,
-    #[serde(serialize_with = "as_map", skip_serializing_if = "Vec::is_empty")]
-    history: Pairs<'a, GroupKey, u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    first_start: Option<u64>,
-}
-
-impl KeptNow<'_> {
-    fn of(kept: &Kept) -> KeptNow<'_> {
-        KeptNow {
-            conversation: &kept.conversation,
-            read: kept.read.iter().collect(),
-            history: kept.history.iter().collect(),
-            first_start: kept.first_start,
-        }
-    }
-
-    fn to_kept(&self) -> Kept {
-        Kept {
-            conversation: self.conversation.clone(),
-            read: owned(&self.read),
-            history: owned(&self.history),
-            first_start: self.first_start,
-        }
-    }
-}
-
-/// The marks in `marks`, copied.
-fn owned<T: Copy>(marks: &Pairs<'_, GroupKey, T>) -> BTreeMap<GroupKey, T> {
-    let marks = marks.iter().copied();
-    marks.map(|(group, mark)| (group.clone(), *mark)).collect()
-}
-
-/// The bytes the last save wrote, and the core's state they were made from, when known.
-struct Written {
-    bytes: Vec<u8>,
-    /// What the bytes were made from, when known: a save of the same writes the same bytes.
-    from: Option<MadeFrom>,
-}
-
-/// The conversation's state number ([`Conversation::saved_state`]), the read marks, the history
-/// and the start still kept, as a save found them.
-type MadeFrom = (
-    u64,
-    BTreeMap<GroupKey, i64>,
-    BTreeMap<GroupKey, u64>,
-    Option<u64>,
-);
-
-/// Which save fails: one that would write a state it matches.
-type FailWhen = dyn Fn(&Kept) -> bool + Send + Sync;
-
-/// How many times a [`Store`] that counts them wrote its file, and how many bytes in all,
-/// counted once each write is synced: what a save costs is measured by them (#155). Only the
-/// store adds to them.
-#[derive(Clone, Debug, Default)]
-pub struct Writes(Arc<(AtomicU64, AtomicU64)>);
-
-impl Writes {
-    /// The writes so far.
-    pub fn count(&self) -> u64 {
-        self.0.0.load(SeqCst)
-    }
-
-    /// The bytes they wrote.
-    pub fn bytes(&self) -> u64 {
-        self.0.1.load(SeqCst)
-    }
-
-    fn add(&self, bytes: usize) {
-        self.0.0.fetch_add(1, SeqCst);
-        self.0.1.fetch_add(bytes as u64, SeqCst);
-    }
-}
-
-/// Where the kept state lives.
-pub struct Store {
-    path: PathBuf,
-    /// The bytes on disk, as the last save wrote them, so a save of the same state writes
-    /// nothing (#155). `None` while the store does not know: before its first save, and after
-    /// one that failed partway.
-    written: std::sync::Mutex<Option<Written>>,
-    /// What it wrote, if it counts it.
-    writes: Option<Writes>,
-    /// A fault for the tests of a failed save, as the simulator will put one
-    /// (`docs/design/verification.md`): none in use.
-    fault: Option<(Arc<FailWhen>, Arc<AtomicBool>)>,
-    /// A fault for the tests at the last step of a save, the folder's sync, once the new file is
-    /// in place.
-    #[cfg(test)]
-    folder_sync_fails: AtomicBool,
-}
-
-impl Store {
-    /// The state file in `dir`.
-    pub fn new(dir: &Path) -> Self {
-        Self {
-            path: dir.join("marmot-agent-state.json"),
-            written: std::sync::Mutex::new(None),
-            writes: None,
-            fault: None,
-            #[cfg(test)]
-            folder_sync_fails: AtomicBool::new(false),
-        }
-    }
-
-    /// This store, counting how many times it writes its file and how many bytes, which the
-    /// count given back shows.
-    pub fn counting_writes(mut self) -> (Self, Writes) {
-        let writes = Writes::default();
-        self.writes = Some(writes.clone());
-        (self, writes)
-    }
-
-    /// The state file in `dir`, where the first save of a state `when` matches fails, as on a
-    /// full disk, and so does every save after it. The flag given back says whether it has.
-    pub fn failing_when(
-        dir: &Path,
-        when: impl Fn(&Kept) -> bool + Send + Sync + 'static,
-    ) -> (Self, Arc<AtomicBool>) {
-        let failed = Arc::new(AtomicBool::new(false));
-        let store = Self {
-            fault: Some((Arc::new(when), failed.clone())),
-            ..Self::new(dir)
-        };
-        (store, failed)
-    }
-
-    /// What was kept: nothing on a first start. A file that is there and cannot be read is an
-    /// error, not a first start, since starting afresh would leave the chat's open items open.
-    pub fn load(&self) -> Result<Kept, String> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| "the state file is damaged; move it away to start afresh".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
-            Err(error) => Err(format!(
-                "the state file could not be read ({})",
-                error.kind()
-            )),
-        }
-    }
-
-    /// Saves `since`, the second this start subscribed to MDK in, unless an earlier start's is
-    /// still kept ([`Kept::first_start`]). The program does this before it waits for MDK or its
-    /// harness: a start can end there, and what arrived meanwhile is no history for the next one
-    /// (D-231).
-    pub fn note_start(&self, since: u64) -> Result<(), String> {
-        let mut kept = self.load()?;
-        if kept.first_start.is_some() {
-            return Ok(());
-        }
-        kept.first_start = Some(since);
-        self.save(&kept).map_err(|error| {
-            let kind = error.kind();
-            format!("the state file could not be written ({kind})")
-        })
-    }
-
-    /// Writes the state whole: to a file only its owner can read, flushed to disk, then put in
-    /// place of the old one, so a crash leaves the old file or the new one and never half of one.
-    /// A state the same as the last one this store wrote is on disk already, so nothing is
-    /// written: what is durable is the same either way (#155).
-    pub fn save(&self, kept: &Kept) -> std::io::Result<()> {
-        self.save_now(&KeptNow::of(kept), None)
-    }
-
-    /// Saves the core's state as [`Self::save`] does, its conversation in state `state`
-    /// ([`Conversation::saved_state`]). A conversation in the state the last save was made from,
-    /// with the same marks, is the state on disk already: it is neither copied nor made into
-    /// JSON again, which on a large state cost more than the write (#461). Tests and the
-    /// simulator run with debug checks, which make the JSON anyway and stop on a state that
-    /// changed without its number.
-    fn save_core(&self, kept: &KeptNow<'_>, state: u64) -> std::io::Result<()> {
-        self.save_now(kept, Some(state))
-    }
-
-    fn save_now(&self, kept: &KeptNow<'_>, state: Option<u64>) -> std::io::Result<()> {
-        // A fault meets every save, written or not, so a crash can be put at any of them.
-        if let Some((when, failed)) = &self.fault
-            && (failed.load(SeqCst) || when(&kept.to_kept()))
-        {
-            failed.store(true, SeqCst);
-            return Err(std::io::Error::other("a save made to fail"));
-        }
-        let from = state.map(|state| (state, kept.first_start));
-        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(last), Some(from)) = (written.as_ref(), from)
-            && (last.from.as_ref()).is_some_and(|(state, read, history, start)| {
-                (*state, *start) == from
-                    && kept.read.iter().copied().eq(read)
-                    && kept.history.iter().copied().eq(history)
-            })
-        {
-            #[cfg(debug_assertions)]
-            assert!(
-                serde_json::to_vec(kept).is_ok_and(|bytes| bytes == last.bytes),
-                "the state changed without a new state number"
-            );
-            return Ok(());
-        }
-        let from =
-            from.map(|(state, start)| (state, owned(&kept.read), owned(&kept.history), start));
-        let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
-        if let Some(last) = written.as_mut()
-            && last.bytes == bytes
-        {
-            last.from = from;
-            return Ok(());
-        }
-        // Until this save has ended well, what is on disk may be the old state or the new one.
-        *written = None;
-        let temporary = self.path.with_extension("json.new");
-        let mut file = private_file(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &self.path)?;
-        if let Some(dir) = self.path.parent() {
-            #[cfg(test)]
-            if self.folder_sync_fails.load(SeqCst) {
-                return Err(std::io::Error::other("the folder's sync made to fail"));
-            }
-            std::fs::File::open(dir)?.sync_all()?;
-        }
-        if let Some(writes) = &self.writes {
-            writes.add(bytes.len());
-        }
-        *written = Some(Written { bytes, from });
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(path)
-}
-
 /// What woke the core's loop: one of the things it waits for. One lives at a time, briefly, so
 /// its size does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -843,9 +558,6 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     /// the state file still kept, by the machine's clock, in whole seconds as MDK gives the time
     /// a message arrived; zero until it runs.
     since: u64,
-    /// The start the state file keeps ([`Kept::first_start`]), until [`Core::note_history`] has
-    /// noted it for each group.
-    first_start: Option<u64>,
     /// When to list the groups again, for a catch-up that MDK could not list them for.
     listing: Option<Again>,
     /// How many tries of a send MDK may drop before it is given up: [`REJECTED_TRIES`].
@@ -908,7 +620,7 @@ pub struct Bugs {
 /// Validated startup configuration and saved state for a [`Core`].
 pub struct Prepared {
     folders: Folders,
-    kept: Kept,
+    saved: Saved,
     store: Store,
 }
 
@@ -920,16 +632,10 @@ impl Prepared {
         // one in the wrong place; whatever the folders, no file inside the home is sent unless
         // the owner allows it (D-099).
         let folders = Folders::from_config(config)?;
-        let kept = store.load()?;
-        if kept.conversation.tried_without_tokens() {
-            return Err(TRIED_WITHOUT_TOKENS.into());
-        }
-        if kept.conversation.tried_before_kind_1201() {
-            return Err(TRIED_BEFORE_KIND_1201.into());
-        }
+        let saved = store.load()?;
         Ok(Self {
             folders,
-            kept,
+            saved,
             store,
         })
     }
@@ -946,7 +652,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     fn from_prepared(marmot: M, driver: D, config: &Config, prepared: Prepared) -> Self {
         let Prepared {
             folders,
-            kept,
+            saved,
             store,
         } = prepared;
         let mut conversation = Conversation::new(
@@ -954,7 +660,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             driver.harness().name,
             config.rights(),
             driver.capabilities(),
-            kept.conversation,
+            saved,
         )
         .with_activity(config.full_activity.clone())
         .with_chat_rights(config.allow_chat_rights)
@@ -974,12 +680,6 @@ impl<D: Driver, M: Side> Core<D, M> {
             let rule = FolderRule::new(folder, config.folders.as_deref(), &config.home);
             conversation = conversation.with_folders(rule);
         }
-        for (group, mark) in kept.read {
-            conversation.progress_mut(&group).read = Some(mark);
-        }
-        for (group, by) in kept.history {
-            conversation.progress_mut(&group).history = Some(by);
-        }
         // Files come from the folders listed, or else the harness's working folder, which a
         // connector states in its hello (D-090).
         let folders = if config.files_from.is_none() && config.file_folders().is_empty() {
@@ -991,7 +691,6 @@ impl<D: Driver, M: Side> Core<D, M> {
             marmot,
             driver: Driven::new(driver),
             conversation,
-            first_start: kept.first_start,
             store,
             folders,
             inbox: Inbox::for_home(Some(&config.home)),
@@ -1063,7 +762,8 @@ impl<D: Driver, M: Side> Core<D, M> {
         live: Subscribed<M::Events>,
         stop: impl Future<Output = Instant>,
     ) -> Result<(), String> {
-        self.since = self.first_start.unwrap_or(live.since);
+        let kept = self.conversation.saved().first_start();
+        self.since = kept.unwrap_or(live.since);
         let stop = pin!(stop);
         let mut stop = Stopping::new(stop);
         match self.run_until(live.events, &mut stop).await {
@@ -1247,6 +947,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             for group in queued {
                 self.flush(&group).await?;
             }
+            self.save()?;
         }
     }
 
@@ -1264,24 +965,24 @@ impl<D: Driver, M: Side> Core<D, M> {
             return Ok(());
         };
         for group in groups {
-            let chat = self.conversation.progress_mut(&group);
-            if chat.read.is_none() {
-                chat.history.get_or_insert(self.since);
+            let marks = self.conversation.marks_mut(&group);
+            if marks.read.is_none() {
+                marks.history.get_or_insert(self.since);
             }
         }
-        self.first_start = None;
+        self.conversation.saved_mut().set_first_start(None);
         self.save()
     }
 
     /// The second by which what arrived in `group`, which has no read mark, is its history.
     fn history_until(&self, group: &GroupKey) -> u64 {
-        let known = self.conversation.progress(group);
-        known.and_then(|chat| chat.history).unwrap_or(self.since)
+        let noted = self.conversation.marks(group).history;
+        noted.unwrap_or(self.since)
     }
 
     /// The read mark of `group`, once it has one.
     fn mark(&self, group: &GroupKey) -> Option<i64> {
-        self.conversation.progress(group)?.read
+        self.conversation.marks(group).read
     }
 
     /// Runs until the driver or MDK ends, or a save fails. A stop drops it at what it waits for.
@@ -1645,8 +1346,10 @@ impl<D: Driver, M: Side> Core<D, M> {
             .collect();
         if !accepting.is_empty() {
             for group in accepting {
-                let chat = self.conversation.progress_mut(group);
-                (chat.read, chat.history) = (Some(0), None);
+                *self.conversation.marks_mut(group) = Marks {
+                    read: Some(0),
+                    history: None,
+                };
             }
             self.save()?;
         }
@@ -1921,9 +1624,8 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             match self.marmot.lineage_head(&old) {
                 Ok(Some(new)) if new != old => {
-                    if self.rebind_group(&old, &new)? {
-                        migrated = true;
-                    }
+                    self.rebind_group(&old, &new);
+                    migrated = true;
                 }
                 Ok(_) => {}
                 Err(NotNow) => complete = false,
@@ -1936,26 +1638,25 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Moves all core and conversation state from `old` to `new` after a `ReInit` ciphersuite
-    /// upgrade.
-    fn rebind_group(&mut self, old: &GroupKey, new: &GroupKey) -> Result<bool, Unsaved> {
+    /// upgrade. The caller saves it.
+    fn rebind_group(&mut self, old: &GroupKey, new: &GroupKey) {
         if old == new {
-            return Ok(false);
+            return;
         }
         // MDK may have taken the chat's next send in the old group with the core not told yet. It is
         // noted first, so the item is not taken for one that is still to come in the new group.
         if let Some((token, what)) = self.conversation.next_send(old)
             && let Ok(Outcome::Went(event)) = self.marmot.outcome(new, &token)
         {
-            self.went(old, &what, event)?;
+            self.went(old, &what, event);
         }
         self.files.rebind(old, new);
         self.downloads.rebind(old, new);
-        let moved = self.conversation.move_chat(old, new);
+        self.conversation.move_chat(old, new);
         // What is queued now goes in the loop's next turn, whatever either group waited for.
         let queued = self.conversation.next_send(new).is_some();
         self.conversation.progress_mut(new).retry =
             queued.then(|| (Instant::now(), Duration::ZERO));
-        Ok(moved)
     }
 
     /// Reads what was stored for each group after its mark: what arrived while the core was down,
@@ -1964,7 +1665,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// cannot list the groups, the whole catch-up is tried again later: a failed list is not an
     /// account with no groups.
     async fn catch_up(&mut self) -> Result<(), Unsaved> {
-        if self.first_start.is_some() {
+        if self.conversation.saved().first_start().is_some() {
             // MDK could not say yet which groups there are, or which it replaced.
             self.note_history()?;
         } else {
@@ -2050,9 +1751,8 @@ impl<D: Driver, M: Side> Core<D, M> {
         // advances the mark past undelivered messages.
         match self.marmot.lineage_head(&group) {
             Ok(Some(head)) if head != group => {
-                if self.rebind_group(&group, &head)? {
-                    self.save()?;
-                }
+                self.rebind_group(&group, &head);
+                self.save()?;
                 group = head;
                 self.conversation.progress_mut(&group).behind = false;
             }
@@ -2138,7 +1838,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
         // Past the rows the core does not read too, so the next page starts after them. Not
         // saved now: read again after a crash, they are passed again.
-        let read = &mut self.conversation.progress_mut(&group).read;
+        let read = &mut self.conversation.marks_mut(&group).read;
         *read = (*read).max(Some(last));
         self.read_through(&group);
         if page.more {
@@ -2274,8 +1974,10 @@ impl<D: Driver, M: Side> Core<D, M> {
         for member in agents {
             self.conversation.agent_seen(group, &member);
         }
-        let chat = self.conversation.progress_mut(group);
-        (chat.read, chat.history) = (Some(start), Some(since));
+        *self.conversation.marks_mut(group) = Marks {
+            read: Some(start),
+            history: Some(since),
+        };
         self.save()?;
         Ok(Some(start))
     }
@@ -2333,12 +2035,12 @@ impl<D: Driver, M: Side> Core<D, M> {
         if order <= read {
             return Ok(true);
         }
-        let history = (self.conversation.progress(&group)).and_then(|chat| chat.history);
+        let history = self.conversation.marks(&group).history;
         if history.is_some_and(|since| message.received_at <= since) {
             if carrier::is_session_item(message.kind, &message.tags) {
                 self.conversation.agent_seen(&group, &message.sender);
             }
-            self.conversation.progress_mut(&group).read = Some(order);
+            self.conversation.marks_mut(&group).read = Some(order);
             self.save()?;
             return Ok(true);
         }
@@ -2390,7 +2092,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             Some(Act::PromptWithFiles { prompt, files, .. }) => (prompt, files),
             last => {
                 acts.extend(last);
-                self.conversation.progress_mut(&group).read = Some(order);
+                self.conversation.marks_mut(&group).read = Some(order);
                 // Saved before the first act, or at the end when there is none.
                 self.carry_out(acts).await?;
                 return Ok(true);
@@ -2436,9 +2138,9 @@ impl<D: Driver, M: Side> Core<D, M> {
             if held.fetching || !(nothing || self.driver.ready(Next::Prompt(&prompt))) {
                 return Ok(None);
             }
-            let chat = self.conversation.progress_mut(group);
-            let before = chat.read;
-            chat.read = before.max(Some(held.order));
+            let marks = self.conversation.marks_mut(group);
+            let before = marks.read;
+            marks.read = before.max(Some(held.order));
             self.save()?;
             let mut result = None;
             if !nothing {
@@ -2447,7 +2149,7 @@ impl<D: Driver, M: Side> Core<D, M> {
             if matches!(&result, Some(Err(refusal)) if refusal.ended) {
                 self.gone = true;
                 if before < Some(held.order) {
-                    self.conversation.progress_mut(group).read = before;
+                    self.conversation.marks_mut(group).read = before;
                     self.save()?;
                     return Ok(None);
                 }
@@ -2493,13 +2195,13 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Carries out acts one at a time, and those that follow from each. The conversation is
-    /// saved before each act, so what led to it is on disk first: a request is pending before the
-    /// driver gets it (D-070), and a send is queued with its version and what it settles before
-    /// it goes (S1, S3). It is saved again at the end.
+    /// saved before each act, so what led to it is on disk first, as a request that is pending
+    /// before the driver gets it (D-070). [`Core::flush`] does it for a send. It is saved again at
+    /// the end.
     async fn carry_out(&mut self, acts: Vec<Act>) -> Result<(), Unsaved> {
         let mut queue: VecDeque<Act> = acts.into();
         while let Some(act) = queue.pop_front() {
-            if !(matches!(act, Act::Send { .. }) && self.bug_save_after_send()) {
+            if !matches!(act, Act::Send { .. }) {
                 self.save()?;
             }
             let next = self.carry_out_one(act).await?;
@@ -2657,14 +2359,16 @@ impl<D: Driver, M: Side> Core<D, M> {
         for group in groups {
             self.flush(&group).await?;
         }
-        Ok(())
+        self.save()
     }
 
-    /// Sends what is queued for a group, oldest first, each marked sent and saved once it has
-    /// gone, a few in each turn of the loop so other work and other groups go on between. Each
-    /// send is handed to MDK under its token, which MDK keeps: a send tried again under it, after
-    /// an answer that was lost or a restart, gives back the event it made, so nothing goes out
-    /// twice (S3). A send MDK is busy for, or whose outcome is not known, stays queued, and the
+    /// Sends what is queued for a group, oldest first, a few in each turn of the loop so other work
+    /// and other groups go on between. Each send is handed to MDK under its token, which MDK keeps:
+    /// a send tried again under it, after an answer that was lost or a restart, gives back the event
+    /// it made, so nothing goes out twice (S3). So one save is enough, directly before MDK gets it:
+    /// the send is on disk then, marked as handed over, with its version, its token and what it
+    /// settles. What came of it is saved with the next one, or else by the caller, before it waits
+    /// for anything. A send MDK is busy for, or whose outcome is not known, stays queued, and the
     /// group waits, longer each time, before it is tried again under the same token; the other
     /// groups go on meanwhile. A send MDK took and dropped before it went out sent nothing, and
     /// is tried again under a new token, up to [`REJECTED_TRIES`] times. A send MDK refuses, or
@@ -2705,20 +2409,18 @@ impl<D: Driver, M: Side> Core<D, M> {
             if self.conversation.handed_otherwise(&token.send) {
                 match self.marmot.outcome(group, &token) {
                     Ok(Outcome::Went(event)) => {
-                        self.went(group, &what, event)?;
+                        self.went(group, &what, event);
                         continue;
                     }
                     // MDK names the event while it keeps the send: kept, should MDK later let go
                     // of the token, the send is known to have been taken (#203).
                     Ok(Outcome::Queued(event)) => {
-                        if self.conversation.took(&token.send, event) {
-                            self.save()?;
-                        }
+                        self.conversation.took(&token.send, event);
                         self.wait_queued(group);
                         return Ok(());
                     }
                     Ok(Outcome::Dropped) => {
-                        if self.dropped_try(group, &token.send)? {
+                        if self.dropped_try(group, &token.send) {
                             continue;
                         }
                         return Ok(());
@@ -2727,16 +2429,15 @@ impl<D: Driver, M: Side> Core<D, M> {
                     // its token means it let go of it since, as under a disappearing time made
                     // longer after, and it may have gone out (D-109).
                     Ok(Outcome::NotTaken) if self.conversation.event_of(&token.send).is_some() => {
-                        self.forgotten(&token.send)?;
+                        self.forgotten(&token.send);
                         continue;
                     }
                     Ok(Outcome::NotTaken) => {
                         self.conversation.not_kept(&token.send);
-                        self.save()?;
                         continue;
                     }
                     Ok(Outcome::Forgotten) => {
-                        self.forgotten(&token.send)?;
+                        self.forgotten(&token.send);
                         continue;
                     }
                     Err(NotNow) => {
@@ -2762,27 +2463,21 @@ impl<D: Driver, M: Side> Core<D, M> {
             }
             chat.drained += 1;
             // Saved before MDK has it, so the token MDK keeps it under is on disk first.
-            if self.conversation.attempting(&token.send, unix_now()) && !self.bug_save_after_send()
-            {
+            self.conversation.attempting(&token.send, unix_now());
+            if !self.bug_save_after_send() {
                 self.save()?;
             }
             match self.marmot.send(group, &what, &token).await {
-                Ok(event) => self.went(group, &what, event)?,
+                Ok(event) => self.went(group, &what, event),
                 Err(failed) => match self.bug_new_token(&token.send, failed) {
-                    SendFailed::Refused { gone } => self.give_up(&token.send, gone)?,
-                    SendFailed::FirstGone => {
-                        // Saved before the send is tried again, as a new first event or message.
-                        self.conversation.first_gone(&token.send);
-                        self.save()?;
-                    }
-                    SendFailed::ThreadGone => {
-                        // Saved before the words are tried again, in the main chat.
-                        self.conversation.thread_gone(&token.send);
-                        self.save()?;
-                    }
-                    SendFailed::Forgotten => self.forgotten(&token.send)?,
+                    SendFailed::Refused { gone } => self.give_up(&token.send, gone),
+                    // Tried again as a new first event or message.
+                    SendFailed::FirstGone => self.conversation.first_gone(&token.send),
+                    // Tried again in the main chat.
+                    SendFailed::ThreadGone => self.conversation.thread_gone(&token.send),
+                    SendFailed::Forgotten => self.forgotten(&token.send),
                     SendFailed::Rejected => {
-                        if self.dropped_try(group, &token.send)? {
+                        if self.dropped_try(group, &token.send) {
                             continue;
                         }
                         return Ok(());
@@ -2791,9 +2486,7 @@ impl<D: Driver, M: Side> Core<D, M> {
                     // core goes on meanwhile. The event MDK named is kept, should the send be
                     // asked after without being handed to MDK again.
                     SendFailed::Pending(event) => {
-                        if self.conversation.took(&token.send, event) {
-                            self.save()?;
-                        }
+                        self.conversation.took(&token.send, event);
                         self.wait_queued(group);
                         return Ok(());
                     }
@@ -2820,47 +2513,43 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// The send named `token` will not go out: the conversation drops it with a notice and what
     /// stands in for it (`Conversation::refused`), or sends an edit whose message is `gone` as a
     /// new message.
-    fn give_up(&mut self, token: &str, gone: bool) -> Result<(), Unsaved> {
+    fn give_up(&mut self, token: &str, gone: bool) {
         // MDK's own words can name a group, so they are not printed (D-071).
         eprintln!("marmot-agent: a send was refused; the chat is told");
         self.conversation.refused(token, gone);
-        self.save()
     }
 
     /// The oldest send queued for `group`, `what`, went out as `event`.
-    fn went(&mut self, group: &GroupKey, what: &Sending, event: EventKey) -> Result<(), Unsaved> {
+    fn went(&mut self, group: &GroupKey, what: &Sending, event: EventKey) {
         self.sends_go_on(group);
         if what.begins_session() {
             self.conversation.progress_mut(group).session_at = Some(Instant::now());
         }
         self.conversation.sent(what.key(), event);
-        self.save()
     }
 
     /// MDK took the send named `token` and dropped it before it went out: nothing went, and the
-    /// next try is under a new token, saved first, after a wait. The last try is saved with the
-    /// give-up and what stands in for it, in one write. Whether the group's sends go on now, as
-    /// the send was given up.
-    fn dropped_try(&mut self, group: &GroupKey, token: &str) -> Result<bool, Unsaved> {
+    /// next try is under a new token, after a wait. The last try is given up at once, so it is never
+    /// saved without what stands in for it (D-097). Whether the group's sends go on now, as the send
+    /// was given up.
+    fn dropped_try(&mut self, group: &GroupKey, token: &str) -> bool {
         let tries = self.conversation.rejected(token);
         if tries >= self.rejected_tries {
-            self.give_up(token, false)?;
-            return Ok(true);
+            self.give_up(token, false);
+            return true;
         }
-        self.save()?;
         eprintln!("marmot-agent: a send was dropped by MDK; it will be tried again");
         self.wait_longer(group);
-        Ok(false)
+        false
     }
 
     /// The send named `token` is given up without knowing whether it went out, as MDK no longer
     /// knows it, or may let go of it before it could be handed to it again: the chat is told it
     /// may not have been delivered (D-109).
-    fn forgotten(&mut self, token: &str) -> Result<(), Unsaved> {
+    fn forgotten(&mut self, token: &str) {
         // MDK's own words can name a group, so they are not printed (D-071).
         eprintln!("marmot-agent: a send's outcome can no longer be known; the chat is told");
         self.conversation.lost(token);
-        self.save()
     }
 
     /// The group's sends wait before they are tried again, longer each time.
@@ -2933,22 +2622,9 @@ impl<D: Driver, M: Side> Core<D, M> {
         failed
     }
 
-    fn save(&self) -> Result<(), Unsaved> {
-        // The marks are borrowed, not copied: many a save finds nothing new and writes nothing.
-        let chats = self.conversation.each_progress();
-        let room = chats.size_hint().0;
-        let mut kept = KeptNow {
-            conversation: self.conversation.saved(),
-            read: Vec::with_capacity(room),
-            history: Vec::with_capacity(room),
-            first_start: self.first_start,
-        };
-        for (group, chat) in chats {
-            kept.read.extend(chat.read.iter().map(|m| (group, m)));
-            kept.history.extend(chat.history.iter().map(|h| (group, h)));
-        }
+    fn save(&mut self) -> Result<(), Unsaved> {
         (self.store)
-            .save_core(&kept, self.conversation.saved_state())
+            .save(self.conversation.saved_mut())
             .map_err(|_| Unsaved)
     }
 }
@@ -3121,7 +2797,7 @@ async fn serve_on(
         // the core cannot serve any connector and should fail fast on the next accept.
         let prepared = load()?;
         // A session goes on across connectors, and so do its numbers.
-        let last = prepared.kept.conversation.last_numbers();
+        let last = prepared.saved.last_numbers();
         let greeted = tokio::select! {
             greeted = SocketDriver::greet(stream, &token, &agent) => greeted,
             _ = stop.asked() => return Ok(()),
@@ -3162,6 +2838,7 @@ mod tests {
     use crate::marmot::Page;
     use marmot_agent_events::State;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
     use tokio::sync::mpsc;
 
     /// How each file went, as a driver was told, in order.
@@ -3589,8 +3266,8 @@ mod tests {
         };
         let mut core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
         let group = GroupKey::from("g");
-        let chat = core.conversation.progress_mut(&group);
-        (chat.read, chat.behind) = (Some(0), true);
+        core.conversation.marks_mut(&group).read = Some(0);
+        core.conversation.progress_mut(&group).behind = true;
         core.listing = Again::after(None);
         tokio::time::advance(Duration::from_secs(1)).await;
         core.read_again().await.unwrap();
@@ -3670,7 +3347,7 @@ mod tests {
             (core.downloads.active).insert(under_way.id(), (group, event));
         }
 
-        core.rebind_group(&old, &new).unwrap();
+        core.rebind_group(&old, &new);
 
         let uploads: Vec<_> = core.files.waiting.iter().map(|f| &f.group).collect();
         assert_eq!(uploads, [&new, &other]);
@@ -3734,153 +3411,6 @@ mod tests {
         assert_eq!(refusal.reason, Reason::Failed);
         assert!(!refusal.detail.unwrap_or_default().contains('/'));
         assert_eq!(side.offers(), 1);
-    }
-
-    // A save of the state already on disk writes nothing, so a step that changed nothing costs no
-    // write and no sync; a state that changed is written whole, as before (#155).
-    #[test]
-    fn a_save_of_the_state_on_disk_writes_nothing() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let file = dir.path().join("marmot-agent-state.json");
-        let inode = || std::fs::metadata(&file).unwrap().ino();
-        let mut kept = Kept::default();
-        store.save(&kept).unwrap();
-        let first = inode();
-        store.save(&kept).unwrap();
-        assert_eq!(inode(), first, "the same state again is not written");
-        kept.read.insert(GroupKey::from("g"), 7);
-        store.save(&kept).unwrap();
-        assert_ne!(inode(), first, "a changed state is written");
-        assert_eq!(store.load().unwrap().read, kept.read);
-    }
-
-    // A conversation in the state the last save was made from, with the same marks, is not made
-    // into JSON again; new marks, or a conversation in a new state, are written. The same bytes
-    // under a new state number write nothing, as before (#155, #461).
-    #[test]
-    fn a_save_of_the_state_it_was_made_from_is_skipped() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (store, writes) = Store::new(dir.path()).counting_writes();
-        let file = dir.path().join("marmot-agent-state.json");
-        let inode = || std::fs::metadata(&file).unwrap().ino();
-        let mut kept = Kept::default();
-        let save = |kept: &Kept, state| store.save_core(&KeptNow::of(kept), state).unwrap();
-        save(&kept, 1);
-        let first = inode();
-        save(&kept, 1);
-        save(&kept, 2);
-        assert_eq!(
-            (inode(), writes.count()),
-            (first, 1),
-            "nothing new is written"
-        );
-        kept.read.insert(GroupKey::from("g"), 7);
-        save(&kept, 2);
-        assert_eq!(writes.count(), 2, "new marks are written");
-        kept.history.insert(GroupKey::from("g"), 3);
-        save(&kept, 2);
-        assert_eq!(writes.count(), 3, "a new history is written");
-        assert_eq!(store.load().unwrap().history, kept.history);
-        kept.first_start = Some(5);
-        save(&kept, 2);
-        assert_eq!(writes.count(), 4, "a first start is written");
-        let mut changed = serde_json::to_value(&kept).unwrap();
-        changed["conversation"]["kind_1201"] = serde_json::json!(true);
-        let kept: Kept = serde_json::from_value(changed).unwrap();
-        save(&kept, 3);
-        assert_eq!(
-            writes.count(),
-            5,
-            "a conversation in a new state is written"
-        );
-        let loaded = serde_json::to_value(store.load().unwrap()).unwrap();
-        assert_eq!(loaded["conversation"]["kind_1201"], true);
-    }
-
-    // The checks that tests and the simulator run with stop on a state that changed under the
-    // number of the last save, so a change the number misses cannot pass them unsaved (#461).
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "the state changed without a new state number")]
-    fn a_change_without_a_new_state_number_stops_the_tests() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let a = Kept::default();
-        let mut changed = serde_json::to_value(&a).unwrap();
-        changed["conversation"]["kind_1201"] = serde_json::json!(true);
-        let b: Kept = serde_json::from_value(changed).unwrap();
-        store.save_core(&KeptNow::of(&a), 1).unwrap();
-        let _ = store.save_core(&KeptNow::of(&b), 1);
-    }
-
-    // The borrowed state a save writes is the same JSON as the state the store loads.
-    #[test]
-    fn a_save_of_the_core_writes_what_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let mut kept = Kept::default();
-        kept.read.insert(GroupKey::from("g"), 7);
-        kept.history.insert(GroupKey::from("g"), 3);
-        kept.first_start = Some(5);
-        let made = serde_json::to_vec(&kept).unwrap();
-        store.save_core(&KeptNow::of(&kept), 1).unwrap();
-        let file = dir.path().join("marmot-agent-state.json");
-        assert_eq!(std::fs::read(&file).unwrap(), made);
-        kept.history.clear();
-        kept.first_start = None;
-        let made = serde_json::to_vec(&kept).unwrap();
-        store.save_core(&KeptNow::of(&kept), 2).unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), made);
-    }
-
-    // A save that failed once the new file was in place leaves the store not knowing what is on
-    // disk: the next save is written whole, even of the state saved before, so a save that
-    // returns well always leaves its own state on disk (#155).
-    #[test]
-    fn a_save_after_one_that_failed_is_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path());
-        let a = Kept::default();
-        let mut b = Kept::default();
-        b.read.insert(GroupKey::from("g"), 7);
-        store.save(&a).unwrap();
-        // The new file goes in place, and the folder's sync, the last step, fails.
-        store.folder_sync_fails.store(true, SeqCst);
-        let failed = store.save(&b);
-        store.folder_sync_fails.store(false, SeqCst);
-        assert!(failed.is_err(), "the folder's sync failed");
-        assert_eq!(
-            store.load().unwrap().read,
-            b.read,
-            "the new file is in place"
-        );
-        store.save(&a).unwrap();
-        assert_eq!(
-            store.load().unwrap().read,
-            a.read,
-            "the state saved is on disk"
-        );
-    }
-
-    // A fault meets a save whose state is the one on disk too, so the simulator can put a crash
-    // at any save, the end of a step that changed nothing included.
-    #[test]
-    fn a_fault_fails_a_save_that_would_write_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let armed = Arc::new(AtomicBool::new(false));
-        let when = armed.clone();
-        let (store, failed) = Store::failing_when(dir.path(), move |_| when.load(SeqCst));
-        let kept = Kept::default();
-        store.save(&kept).unwrap();
-        armed.store(true, SeqCst);
-        assert!(
-            store.save(&kept).is_err(),
-            "the same state again still fails"
-        );
-        assert!(failed.load(SeqCst));
     }
 
     /// A stand-in for MDK whose groups, one unless the test says otherwise, are each the owner's
@@ -4997,7 +4527,7 @@ mod tests {
         core.catch_up_group(old.clone()).await.unwrap();
         core.catch_up_group(new.clone()).await.unwrap();
 
-        assert!(core.rebind_group(&old, &new).unwrap());
+        core.rebind_group(&old, &new);
         *side.groups.lock().unwrap() = vec!["new"];
         gate.lock().unwrap().shut.clear();
         open.send(true).unwrap();
@@ -5637,7 +5167,10 @@ mod tests {
         for after in 0..2 * WAITS {
             let before = 1 + after % WAITS;
             // The disk fills as the agent's words are kept: only taking them fails.
-            let words_kept = |kept: &Kept| serde_json::to_string(kept).unwrap().contains("\"w1\"");
+            let words_kept = |saved: &Saved| {
+                let rows = saved.rows().unwrap();
+                rows.iter().any(|(.., value)| value.contains("\"w1\""))
+            };
             let store = move |dir: &Path| Store::failing_when(dir, words_kept).0;
             let (outputs, outputs_in) = mpsc::unbounded_channel();
             let (seen_out, mut seen) = mpsc::unbounded_channel();
@@ -5807,8 +5340,8 @@ mod tests {
 
     /// How many sends the state in `dir` holds for the next start.
     fn left_on_disk(dir: &Path) -> usize {
-        let kept = serde_json::to_value(Store::new(dir).load().unwrap()).unwrap();
-        kept["conversation"]["outbox"].as_array().unwrap().len()
+        let rows = Store::new(dir).load().unwrap().rows().unwrap();
+        rows.iter().filter(|(kind, ..)| *kind == "send").count()
     }
 
     // #472. The core ends in its part of the stop's time though MDK takes none of its sends,

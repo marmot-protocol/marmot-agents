@@ -8,17 +8,17 @@
 //! The core runs on a stand-in for MDK with two chats: a group, whose sends MDK is busy for, so
 //! everything the agent says there waits in the outbox, and the owner's two-person chat, where an
 //! approval waits. For each backlog the agent says that many things in the group, then the owner
-//! answers the approval, then the core stops. It prints, for each backlog: how big the state file
-//! is, how many saves each step asked for and the writes and bytes the store made of them, the
-//! time from the owner's answer reaching the core to the driver getting it, the time a stop
-//! takes, once the answer's step has ended, and what one save of that state takes alone. The
-//! state is saved in `MARMOT_AGENT_SAVES_DIR` (by default the system's temporary folder), so it
-//! can be run on the file system to be measured; `MARMOT_AGENT_SAVES_BACKLOGS` lists the backlogs
-//! (by default `0,50,500`). Results, with the machine they came from, are in
-//! `docs/design/verification.md` ("What a save costs"). A second measurement,
-//! [`events_per_second`], times how fast the core takes driver events once it keeps many
-//! finished items (#461), and then how long a received message holds it up in many chats (#469).
-//! That a message looks at no other chat is a check too, which runs with the rest.
+//! answers the approval, then the core stops. It prints, for each backlog: how much the state takes
+//! on the disk, how many saves each step asked for and the writes and bytes the store made of them,
+//! the time from the owner's answer reaching the core to the driver getting it, and the time a stop
+//! takes, once the answer's step has ended. The state is saved in `MARMOT_AGENT_SAVES_DIR` (by
+//! default the system's temporary folder), so it can be run on the file system to be measured;
+//! `MARMOT_AGENT_SAVES_BACKLOGS` lists the backlogs (by default `0,50,500`). Results, with the
+//! machine they came from, are in `docs/design/verification.md` ("What a save costs"). A second
+//! measurement, [`events_per_second`], times how fast the core takes driver events once it keeps
+//! many finished items (#461, #499), and then how long a received message holds it up in many chats
+//! (#469). That a message looks at no other chat, and what an event writes, are checks too, which
+//! run with the rest.
 
 use cgka_traits::engine::{GroupEvent, GroupStateChange};
 use cgka_traits::{EpochId, GroupId, MemberId, MessageId};
@@ -28,8 +28,11 @@ use marmot_agent::marmot::{
     FileFailed, Incoming, Live, Marmot, Message, NotNow, Outcome, Page, SendFailed, Side,
     Subscribed,
 };
-use marmot_agent::run::{Core, Kept, Store, Writes};
-use marmot_agent::{EventKey, GroupKey, Heard, HeardRequest, PubKey, Sending, Token, Where};
+use marmot_agent::run::{Core, Store, Writes};
+use marmot_agent::{
+    Act, Conversation, EventKey, GroupKey, Heard, HeardRequest, PubKey, Saved, Sending, Token,
+    Where,
+};
 use marmot_agent_driver::{
     Answer, Capabilities, Control, Driver, Emitted, FilesIn, Harness, MidTurn, Output, Prompt,
     Refusal, Sessions,
@@ -43,6 +46,7 @@ use marmot_app::{
     RuntimeMessageReceived,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -226,6 +230,21 @@ fn place(group: &GroupKey) -> Where {
     }
 }
 
+/// The owner's message `event` in `group`, for the agent.
+fn heard(group: &GroupKey, event: EventKey, text: &str) -> Heard {
+    Heard {
+        chat: place(group),
+        event,
+        author: PubKey::from(OWNER),
+        author_name: "Owner".into(),
+        text: text.into(),
+        reply_to: None,
+        mentions_agent: true,
+        attachments: Vec::new(),
+        incoming_files: Vec::new(),
+    }
+}
+
 impl Side for Mdk {
     type Events = broadcast::Receiver<MarmotAppEvent>;
 
@@ -245,10 +264,9 @@ impl Side for Mdk {
     }
 
     async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
-        let chat = place(&message.group);
         if message.kind == 1202 {
             return Ok(Some(Incoming::Asked(HeardRequest {
-                chat,
+                chat: place(&message.group),
                 event: message.event,
                 author: message.sender,
                 author_name: "Owner".into(),
@@ -259,17 +277,8 @@ impl Side for Mdk {
                 }),
             })));
         }
-        Ok(Some(Incoming::Heard(Heard {
-            chat,
-            event: message.event,
-            author: message.sender,
-            author_name: "Owner".into(),
-            text: message.content,
-            reply_to: None,
-            mentions_agent: true,
-            attachments: Vec::new(),
-            incoming_files: Vec::new(),
-        })))
+        let heard = heard(&message.group, message.event, &message.content);
+        Ok(Some(Incoming::Heard(heard)))
     }
 
     fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
@@ -397,6 +406,20 @@ struct Harnessed {
     writes: Writes,
 }
 
+fn capabilities() -> Capabilities {
+    Capabilities {
+        interrupt: false,
+        mid_turn: MidTurn::Queue,
+        sessions: Sessions::Core,
+        resume: false,
+        approvals: true,
+        files_in: FilesIn::None,
+        approval_commands: Vec::new(),
+        subagents: false,
+        stop_subagent: false,
+    }
+}
+
 impl Driver for Harnessed {
     fn harness(&self) -> Harness {
         Harness {
@@ -406,17 +429,7 @@ impl Driver for Harnessed {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            interrupt: false,
-            mid_turn: MidTurn::Queue,
-            sessions: Sessions::Core,
-            resume: false,
-            approvals: true,
-            files_in: FilesIn::None,
-            approval_commands: Vec::new(),
-            subagents: false,
-            stop_subagent: false,
-        }
+        capabilities()
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
@@ -518,17 +531,28 @@ struct Measured {
     answer_handoff: Duration,
     stop: Count,
     stop_time: Duration,
-    one_save: Duration,
-    serialize: Duration,
+}
+
+/// How many bytes the files in `state` take.
+fn size(state: &Path) -> u64 {
+    let files = std::fs::read_dir(state).unwrap();
+    files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
+}
+
+/// The bytes this process has sent to the disk, where the system says so.
+fn to_disk() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let bytes = io.lines().find_map(|l| l.strip_prefix("write_bytes: "));
+    bytes.map_or(0, |bytes| bytes.parse().unwrap())
 }
 
 /// Measures one backlog. The hook that counts the saves never fails one; the store counts the
 /// writes it makes of them.
-async fn measure(backlog: usize, under: &std::path::Path) -> Measured {
+async fn measure(backlog: usize, under: &Path) -> Measured {
     let state = tempfile::tempdir_in(under).unwrap();
     let saves = Arc::new(AtomicUsize::new(0));
     let counting = saves.clone();
-    let (store, _) = Store::failing_when(state.path(), move |_: &Kept| {
+    let (store, _) = Store::failing_when(state.path(), move |_| {
         counting.fetch_add(1, SeqCst);
         false
     });
@@ -640,8 +664,7 @@ async fn measure(backlog: usize, under: &std::path::Path) -> Measured {
         last_event = drained(at).await - started;
     }
     let build = count() - before;
-    let state_file = state.path().join("marmot-agent-state.json");
-    let state_bytes = std::fs::metadata(&state_file).unwrap().len();
+    let state_bytes = size(state.path());
 
     // The owner answers the approval: from the message reaching the core to the driver's answer.
     let before = count();
@@ -661,29 +684,6 @@ async fn measure(backlog: usize, under: &std::path::Path) -> Measured {
     let stop_time = started.elapsed();
     let stop = count() - before;
 
-    // One save of the state the core stopped with, alone, the median of a few.
-    let kept = Store::new(state.path()).load().unwrap();
-    let alone = tempfile::tempdir_in(under).unwrap();
-    let mut times: Vec<Duration> = (0..9)
-        .map(|_| {
-            // A store of its own each time, which has written nothing, so each save is written.
-            let store = Store::new(alone.path());
-            let started = Instant::now();
-            store.save(&kept).unwrap();
-            started.elapsed()
-        })
-        .collect();
-    times.sort();
-    // Of which making the bytes, without writing them.
-    let mut made: Vec<Duration> = (0..9)
-        .map(|_| {
-            let started = Instant::now();
-            std::hint::black_box(serde_json::to_vec(&kept).unwrap());
-            started.elapsed()
-        })
-        .collect();
-    made.sort();
-
     Measured {
         backlog,
         state_bytes,
@@ -693,8 +693,6 @@ async fn measure(backlog: usize, under: &std::path::Path) -> Measured {
         answer_handoff,
         stop,
         stop_time,
-        one_save: times[times.len() / 2],
-        serialize: made[made.len() / 2],
     }
 }
 
@@ -710,13 +708,13 @@ async fn what_a_save_costs_under_an_outbox_backlog() {
         .map(|n| n.trim().parse().unwrap())
         .collect();
     println!(
-        "backlog | state file | saves (writes, bytes) building it | per backlog event | last backlog event | saves (writes, bytes) before answer | answer to driver | saves (writes, bytes) in stop | stop | one save alone | of which serializing"
+        "backlog | state on disk | saves (writes, bytes) building it | per backlog event | last backlog event | saves (writes, bytes) before answer | answer to driver | saves (writes, bytes) in stop | stop"
     );
     for backlog in backlogs {
         let m = measure(backlog, &under).await;
         let per = |n: f64| n / m.backlog.max(1) as f64;
         println!(
-            "{} | {} B | {} | {:.2} ({:.2}) | {:?} | {} | {:?} | {} | {:?} | {:?} | {:?}",
+            "{} | {} B | {} | {:.2} ({:.2}) | {:?} | {} | {:?} | {} | {:?}",
             m.backlog,
             m.state_bytes,
             m.build,
@@ -727,8 +725,6 @@ async fn what_a_save_costs_under_an_outbox_backlog() {
             m.answer_handoff,
             m.stop,
             m.stop_time,
-            m.one_save,
-            m.serialize,
         );
     }
 }
@@ -804,9 +800,8 @@ async fn events_per_second() {
     }
     core.drained(&core.taken, at).await;
     let warm_time = started.elapsed();
-    let state_file = state.path().join("marmot-agent-state.json");
-    let size = std::fs::metadata(&state_file).unwrap().len();
-    let (w0, b0) = (writes.count(), writes.bytes());
+    let size_before = size(state.path());
+    let (w0, b0, d0) = (writes.count(), writes.bytes(), to_disk());
     let small = "o".repeat(out / 5);
     let started = Instant::now();
     for n in 0..items {
@@ -828,13 +823,14 @@ async fn events_per_second() {
     core.drained(&core.taken, at).await;
     let took = started.elapsed();
     let events = 2 * items;
-    let size_after = std::fs::metadata(&state_file).unwrap().len();
+    let size_after = size(state.path());
     println!(
-        "{warm} finished items of {out} B taken in {warm_time:?}; state file {size} B, then {size_after} B; {events} events in {took:?}: {:.1} events/s, {:.2} ms each, {:.2} writes and {:.2} MB written each",
+        "{warm} finished items of {out} B taken in {warm_time:?}; state on disk {size_before} B, then {size_after} B; {events} events in {took:?}: {:.1} events/s, {:.2} ms each, {:.2} writes of {:.0} B in all each, {:.0} B sent to the disk each",
         events as f64 / took.as_secs_f64(),
         took.as_secs_f64() * 1000.0 / events as f64,
         (writes.count() - w0) as f64 / events as f64,
-        (writes.bytes() - b0) as f64 / events as f64 / 1e6,
+        (writes.bytes() - b0) as f64 / events as f64,
+        (to_disk() - d0) as f64 / events as f64,
     );
 
     // The agent is in many more groups, each sent its session item. Then one of them gets
@@ -850,31 +846,41 @@ async fn events_per_second() {
     };
     let at = epoch();
     core.drained(&mdk.heard, at).await;
-    let size = std::fs::metadata(&state_file).unwrap().len();
-    println!("{chats} more chats, each sent its session item; state file {size} B");
+    let size = size(state.path());
+    println!("{chats} more chats, each sent its session item; state on disk {size} B");
     let message = || mdk.owner_says(group.as_str(), 9, "hello");
     let events: [(&str, &dyn Fn() -> usize); 2] = [
         ("received message", &message),
         ("change of a group", &epoch),
     ];
     for (what, announce) in events {
-        let mut each: Vec<(Duration, usize, u64)> = Vec::new();
+        let mut each: Vec<(Duration, usize, u64, u64)> = Vec::new();
         for _ in 0..messages {
-            let (looks, wrote) = (mdk.looks.load(SeqCst), writes.count());
+            let (looks, wrote, sent) = (mdk.looks.load(SeqCst), writes.count(), to_disk());
             // From MDK announcing it to the core waiting for the next live event.
             let started = Instant::now();
             let at = announce();
             let held = core.drained(&mdk.heard, at).await - started;
-            each.push((held, mdk.looks.load(SeqCst) - looks, writes.count() - wrote));
+            let looks = mdk.looks.load(SeqCst) - looks;
+            each.push((held, looks, writes.count() - wrote, to_disk() - sent));
         }
         // The median, as the core's own tick falls into one now and then.
         each.sort();
-        let (held, looks, wrote) = each[messages / 2];
+        let (held, looks, wrote, sent) = each[messages / 2];
         println!(
-            "the median {what} of {messages} held the core up for {held:.2?}, with {looks} reads of who is in a chat and {wrote} writes"
+            "the median {what} of {messages} held the core up for {held:.2?}, with {looks} reads of who is in a chat, {wrote} writes and {sent} B sent to the disk"
         );
     }
     core.stop().await;
+}
+
+/// The agent's settings, in which its owner lets [`FRIEND`] prompt.
+fn settings() -> Config {
+    let settings = format!(
+        "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{OWNER}\"\n\
+         prompt = {{ people = [\"{FRIEND}\"] }}\n[connector]\n"
+    );
+    Config::parse(&settings).unwrap()
 }
 
 /// The core running on a stand-in, and the bench's side of its harness.
@@ -889,11 +895,6 @@ struct Started {
 
 impl Started {
     fn on(mdk: &Mdk, store: Store) -> Self {
-        let settings = format!(
-            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{OWNER}\"\n\
-             prompt = {{ people = [\"{FRIEND}\"] }}\n[connector]\n"
-        );
-        let config = Config::parse(&settings).unwrap();
         let (outputs, outputs_in) = mpsc::unbounded_channel();
         let (prompts_out, prompts) = mpsc::unbounded_channel();
         let taken = Arc::new(Mutex::new(Taken::none()));
@@ -905,7 +906,7 @@ impl Started {
             saves: Arc::default(),
             writes: Writes::default(),
         };
-        let core = Core::new(mdk.clone(), driver, &config, store).unwrap();
+        let core = Core::new(mdk.clone(), driver, &settings(), store).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let live = Subscribed {
             events: mdk.live.subscribe(),
@@ -987,6 +988,97 @@ async fn a_message_reads_no_chats_members_and_a_change_of_them_edits_that_chat_a
         assert_eq!(shown, [(group, Some(may_prompt))]);
     }
     core.stop().await;
+}
+
+/// What the store writes for one event of the harness that ends in one message, the agent's words,
+/// when the core keeps `finished` finished items and the agent is in `chats` more chats.
+async fn one_message(chats: usize, finished: usize) -> Count {
+    let mdk = Mdk::new();
+    let groups = mdk.in_groups(chats);
+    let state = tempfile::tempdir().unwrap();
+    // An agent that has been at work, and whose chats have all that it sent them. Saved in one go,
+    // as with debug checks each save compares all that is kept.
+    let (agent, rights) = (PubKey::from(AGENT), settings().rights());
+    let mut talk = Conversation::new(agent, "bench", rights, capabilities(), Saved::default());
+    let direct = GroupKey::from(DIRECT);
+    let heard = heard(&direct, EventKey::from("m0"), "earlier");
+    let Some(Act::Prompt(prompt)) = talk.heard(heard).pop() else {
+        panic!("the owner may prompt");
+    };
+    for n in 0..finished {
+        let item = format!("earlier-{n}");
+        let Output::Event(done) = event(&prompt, &item, State::Done, tool("ok"), "ok") else {
+            unreachable!("an event");
+        };
+        talk.emitted(done);
+        all_went(&mut talk, &direct);
+    }
+    for group in &groups {
+        talk.chat_members(group, [AGENT, OWNER].map(PubKey::from).to_vec());
+        all_went(&mut talk, group);
+    }
+    let mut saved = talk.saved().clone();
+    Store::new(state.path()).save(&mut saved).unwrap();
+
+    let (store, writes) = Store::new(state.path()).counting_writes();
+    let mut core = Started::on(&mdk, store);
+    core.drained(&mdk.heard, 0).await;
+    let at = mdk.owner_says(DIRECT, 9, "start");
+    core.drained(&mdk.heard, at).await;
+    let prompt = core.prompts.try_recv().unwrap();
+    let say = |item, state, body, text| {
+        (core.outputs)
+            .send(event(&prompt, item, state, body, text))
+            .unwrap();
+    };
+    say("turn", State::Running, turn(), "Working");
+    core.drained(&core.taken, 1).await;
+    let sends = mdk.sends.load(SeqCst);
+    let (count, bytes) = (writes.count(), writes.bytes());
+    say(
+        "words",
+        State::Done,
+        Body::Message(Words::default()),
+        "hello",
+    );
+    core.drained(&core.taken, 2).await;
+    assert_eq!(mdk.sends.load(SeqCst) - sends, 1, "messages");
+    let wrote = Count {
+        saves: 0,
+        writes: writes.count() - count,
+        bytes: writes.bytes() - bytes,
+    };
+    core.stop().await;
+    wrote
+}
+
+/// MDK took all that is queued for `group`.
+fn all_went(talk: &mut Conversation, group: &GroupKey) {
+    while let Some((token, what)) = talk.next_send(group) {
+        let (Sending::Item { key, .. } | Sending::Words { key, .. }) = &what;
+        talk.sent(key, EventKey::from(token.mdk.as_str()));
+    }
+}
+
+// Contract (#499): what one event of the harness writes does not grow with the chats the agent is
+// in, nor with the finished items it keeps. Only the digits of what counts them differ. Regression:
+// a save that writes all that is kept, or a list that is written whole.
+#[tokio::test]
+async fn an_event_writes_no_more_however_much_is_kept() {
+    let few = one_message(1, 10).await;
+    let many = one_message(100, 1000).await;
+    assert!(
+        many.bytes.abs_diff(few.bytes) < 32,
+        "{few} with little kept, {many} with much"
+    );
+}
+
+// Contract (#499): an event that ends in one message is written twice: the send before MDK gets it
+// (S1, S3), and that it went. Regression: a write for each step in between, as there was one before
+// the act and one more when the send was marked as handed over.
+#[tokio::test]
+async fn an_event_that_ends_in_one_message_is_written_twice() {
+    assert_eq!(one_message(1, 0).await.writes, 2);
 }
 
 /// Who a chat's session item shows may prompt there, when it is not everyone.

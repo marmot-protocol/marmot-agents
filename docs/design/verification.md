@@ -287,7 +287,9 @@ dropped. Besides those:
 - **The settings refuse a key they cannot read.** `owner`, `invite`, and the people in `prompt` and `approve` are
   read as hex in either case or as an npub; anything else stops the core at start, naming the setting.
 - **A failed save stops the core**, as a crash would, and the next start takes up what is on disk.
-- **The state file** (`marmot-agent-state.json` in the home) keeps, besides what it kept before: a random salt,
+- **The state file** (`marmot-agent-state.sqlite3` in the home,
+  [D-246](../decisions.md#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed)) keeps, besides
+  what it kept before: a random salt,
   made once, that is part of every token handed to MDK, so a core whose state file was lost never reuses a token
   MDK holds, and whose start is part of the ids of chats and people
   ([D-233](../decisions.md#d-233-no-agent-is-given-the-ids-of-one-before-it)); the sends not yet made, oldest
@@ -413,7 +415,10 @@ MDK's insertion order (version 4 of `live`, 5 of `mixed`, and `Reannounce`): 17,
 that the core does not know yet (`Pending`, S16, and a new version of every family), on 2026-12-27: 90,000 runs (all 9
 families, 5,000 runs each, seeds 2 and 3), all passing. After a message could wait for the harness (`Unready`, S11, and
 a new version of `crash`, `driver` and `mixed`), the same day: 120,000 runs (those 3 families, 10,000 runs each, seeds
-2712, 4417, 6283 and 9031), all passing. Not yet: the connector that
+2712, 4417, 6283 and 9031), all passing. After the core saved less often, which moves the places of the crashes
+([D-246](../decisions.md#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed), and a new
+version of `crash`, `sends`, `live`, `late`, `moved`, `mixed` and `disorder`), on 2026-12-28: 24,000 runs (the 8
+families of the gate, 3,000 runs each, seed 7), all passing. Not yet: the connector that
 drops mid-request and the one that reconnects (left to the conformance suite, which owns the socket), files, and
 the second lane on MDK's real relay.
 
@@ -540,8 +545,9 @@ each asserting more than not failing where it can: the socket's line reader (lin
 limit), the hello (one taken has the token and the protocol), everything a connector writes after its hello,
 through the real socket reader (each event carries the harness and the next `seq`), a kind 1202 against MDK's
 reader, a kind 1201 or an edit read, written again and read back, the settings file (every key lowercase hex),
-the state file (written back as read, and started on), Codex's, the ACP agents' and Pi's translators (D-007 and
-`seq`), and the import's readers of env files and unit lines. The seeds are the socket's examples, every
+the saved state (its rows, or the file of a core before 0.3; written back as read, and started on), Codex's, the
+ACP agents' and Pi's translators (D-007 and `seq`), and the import's readers of env files and unit lines. The
+seeds are the socket's examples, every
 recording, the expected events as the core writes them, and settings and state files; a stable test runs every
 check over them on each pull request. Nightly, each target runs five minutes from its seeds and what earlier
 nights found.
@@ -667,7 +673,7 @@ MARMOT_AGENT_SAVES_DIR="/var/tmp" MARMOT_AGENT_SAVES_BACKLOGS=0,50,500,2000 \
 The workload: the real core on a stand-in for MDK with two chats. In a group, MDK is busy for every send, so each
 thing the agent says there, a 1 KB message, waits in the outbox; in the owner's two-person chat an approval waits.
 For each backlog the agent says that many things in the group, the owner answers the approval, and the core
-stops. A save is `Core::save` and `Store::save`: the state cloned, made into JSON, written to a new file, synced,
+stops. A save was then `Core::save` and `Store::save`: the state cloned, made into JSON, written to a new file, synced,
 renamed over the old one, and the folder synced.
 
 The machine: an Intel i9-10850K (20 threads), 62 GB of memory, Linux 6.12, the state on ext4 (`relatime`) on a
@@ -720,9 +726,10 @@ its one write, as it must. A stop writes 7 times of the 11 saves it asks for. It
 each write is of the whole state. One save alone of the largest state took 73 ms here and 34 ms in an earlier run
 at the same load, so a single run's times on this shared machine move by up to twice.
 
-Not built, and proposed only if backlogs of thousands turn out to happen: a state written without its whole
+Not built then, and proposed only if backlogs of thousands turn out to happen: a state written without its whole
 outbox each time, such as an outbox kept as a file appended to, so a save's cost no longer grows with what
-waits; and one write for everything a stop closes, not one for each.
+waits; and one write for everything a stop closes, not one for each. Issue #499 has
+[built the first](#rows-instead-of-one-file-499), for everything that the core keeps.
 
 ### Many finished items (#461)
 
@@ -771,6 +778,35 @@ from other work. The state, 1.1 to 1.4 MB, was in memory (`/dev/shm`), so a busy
 
 What a message still costs is one write of the state. On a busy disk, two runs with 62 chats took 96 and 185 ms
 before, and 17 and 28 ms after.
+
+### Rows instead of one file (#499)
+
+Each save still wrote the whole state, so what an event cost grew with the finished items and the chats that the core
+keeps. Now the state is a database with a row for each thing kept, and a save writes the rows that changed
+([D-246](../decisions.md#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed)). The state notes
+by itself which rows those are, in place of the number of issue #461. An event that ends in one message in the chat is
+saved twice, not three times. Two tests that run with the rest hold both: `an_event_writes_no_more_however_much_is_kept`
+and `an_event_that_ends_in_one_message_is_written_twice`.
+
+Measured on 2026-12-28 by the same `events_per_second`, with a release build, on the machine and the disk of issue
+#155, at a load average of 8 to 16 from other work. The core before and the core after ran in turns, three times each:
+
+| With 2,048 finished items | Before | After |
+| --- | --- | --- |
+| Writes per event | 3 | 2 |
+| Written per event | 3.5 MB | 9.8 KB |
+| Sent to the disk per event | 3.5 MB | 79 KB |
+| Per event | 21, 28 and 31 ms | 4.1, 6.2 and 7.6 ms |
+| Events per second | 47, 36 and 32 | 242, 161 and 132 |
+| Received message, with 62 chats | 8.0, 8.8 and 13 ms | 2.9, 2.6 and 3.8 ms |
+
+More goes to the disk than the rows take, because SQLite writes whole pages of 4 KB, first to a file beside the
+database and later into the database itself. A change of a group that no chat shows writes nothing, as before, and
+takes 0.3 to 0.5 ms with 62 chats in both (the median of 1,000).
+
+With 2,000 messages waiting in the outbox, as for issue #155, building that backlog wrote 7.5 MB in all, and 7.4 GB
+before. The answer reached the driver after 2.7 ms, and after 31 ms before, and a stop took 18 ms, and 249 ms before.
+The state then took 12 MB on the disk, where the old file took 7.4 MB.
 
 ## In CI
 

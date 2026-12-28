@@ -7,6 +7,7 @@ pub mod connector;
 pub mod driver;
 pub mod mdk;
 pub mod rules;
+pub mod state_file;
 
 use cgka_traits::GroupId;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND, Read};
@@ -328,9 +329,8 @@ impl World {
     /// MDK keeps queued for a moment is asked after again, later, so what a test does to MDK
     /// meanwhile — a fault or a retention sweep — can meet that send in place of the next one.
     pub async fn nothing_queued(&self) {
-        let store = Store::new(self.state.path());
         let queued = || {
-            let state = serde_json::to_value(store.load().unwrap()).unwrap();
+            let state = state_file::state_in(self.state.path());
             state["conversation"]["outbox"].as_array().map(Vec::len)
         };
         within(20, || (queued() == Some(0)).then_some(())).await;

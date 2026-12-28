@@ -1,6 +1,6 @@
 //! The starting corpus of each target, made from what the repository holds: the socket's examples
 //! (`fixtures/socket/examples.json`), every recording of Codex, the ACP agents and Pi, the drivers'
-//! expected events as the core writes them, and settings and state files the core takes. Nothing
+//! expected events as the core writes them, and settings and a state the core takes. Nothing
 //! binary is committed: the nightly job writes these out with `examples/seeds.rs` before it
 //! fuzzes, and `tests/seeds.rs` runs every check over them.
 
@@ -66,7 +66,7 @@ pub fn of(target: &str) -> Vec<Vec<u8>> {
         "carrier_request" => requests(),
         "carrier_item" => items(),
         "settings" => settings(),
-        "saved_state" => vec![b"{}".to_vec(), saved()],
+        "saved_state" => saved().into(),
         "codex" => recordings(&["recordings/codex"]),
         "acp" => recordings(&[
             "recordings/acp/opencode",
@@ -223,57 +223,15 @@ fn settings() -> Vec<Vec<u8>> {
     .collect()
 }
 
-/// A state file with a chat, an item, and a send queued.
-fn saved() -> Vec<u8> {
-    use marmot_agent::{Conversation, GroupKey, Heard, Rights, Where, Who};
-    use marmot_agent_driver::{Capabilities, ChatId, Emitted, FilesIn, MidTurn, Sessions};
-    let rights = Rights {
-        owner: PubKey::from("owner"),
-        prompt: Who::Owner,
-        approve: Who::Owner,
-    };
-    let capabilities = Capabilities {
-        interrupt: true,
-        mid_turn: MidTurn::Fold,
-        sessions: Sessions::Core,
-        resume: true,
-        approvals: true,
-        files_in: FilesIn::Images,
-        approval_commands: Vec::new(),
-        subagents: false,
-        stop_subagent: false,
-    };
-    let saved = marmot_agent::Saved::default();
-    let mut talk = Conversation::new(PubKey::from("agent"), "codex", rights, capabilities, saved);
-    let acts = talk.heard(Heard {
-        chat: Where {
-            group: GroupKey::from("g"),
-            name: None,
-            direct: true,
-            members: 2,
-        },
-        event: id(1),
-        author: PubKey::from("owner"),
-        author_name: "Owner".into(),
-        text: "hello".into(),
-        reply_to: None,
-        mentions_agent: false,
-        attachments: Vec::new(),
-        incoming_files: Vec::new(),
-    });
-    let chat = acts.into_iter().find_map(|a| match a {
-        marmot_agent::Act::Prompt(p) => Some(p.chat.id),
-        _ => None,
-    });
-    if let (Some(chat), Some(event)) = (chat, expected_events().into_iter().next()) {
-        talk.emitted(Emitted {
-            event,
-            chat: Some(ChatId(chat.0)),
-            prompts: Vec::new(),
-            settles: Vec::new(),
-        });
-    }
-    serde_json::to_vec(talk.saved()).expect("writes")
+/// The state file that a core of version 0.2.0 wrote, with a value in each field, and the same state
+/// as this core keeps it.
+fn saved() -> [Vec<u8>; 2] {
+    let file = fixtures().join("../crates/marmot-agent/tests/state_file.json");
+    let file = std::fs::read(file).expect("a state file");
+    let saved = marmot_agent::Saved::from_state_file(&file).expect("a state");
+    let rows = saved.rows().expect("writes").into_iter();
+    let rows: Vec<String> = (rows.map(|row| [row.0, &row.1, &row.2].join("\t"))).collect();
+    [file, rows.join("\n").into_bytes()]
 }
 
 /// Each recording in `folders`, as the translator targets read one: a line for each message,

@@ -2,6 +2,7 @@
 //! compares two cores by, as the program prints them.
 
 use cgka_traits::storage::StorageError;
+use marmot_agent::run::Store;
 use nostr_directory::{DirectoryCache, error::DirectoryError};
 use std::path::Path;
 use storage_sqlite::{
@@ -9,8 +10,9 @@ use storage_sqlite::{
     open_hardened_sqlcipher,
 };
 
-/// Each number is the newest schema of one of an account home's databases that this core's MDK
-/// opens, whatever MDK is pinned: it refuses one a step newer, and names the same number.
+/// Each number is the newest schema of one of an account home's databases that this core opens,
+/// whatever MDK is pinned: it refuses one a step newer. MDK names the same number then, and the
+/// last is the one of the core's own state.
 #[test]
 fn it_names_its_mdk_and_the_newest_stores_that_mdk_opens() {
     let said = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
@@ -50,8 +52,9 @@ fn it_names_its_mdk_and_the_newest_stores_that_mdk_opens() {
         ("shared_schema_migrations", None, &shared),
         ("app_cache_schema_migrations", Some(&key), &cache),
     ];
+    let (state, stores) = stores.split_last().unwrap();
     assert_eq!(stores.len(), databases.len());
-    for (newest, (ledger, key, open)) in stores.into_iter().zip(databases) {
+    for (&newest, (ledger, key, open)) in stores.iter().zip(databases) {
         let path = dir.path().join(ledger);
         open(&path).unwrap();
         let database = rusqlite::Connection::open(&path).unwrap();
@@ -68,4 +71,15 @@ fn it_names_its_mdk_and_the_newest_stores_that_mdk_opens() {
             "{ledger}: {refused:?}"
         );
     }
+
+    let open = || Store::new(dir.path()).load();
+    open().unwrap();
+    let database = dir.path().join("marmot-agent-state.sqlite3");
+    let database = rusqlite::Connection::open(database).unwrap();
+    let schema: i64 =
+        (database.pragma_query_value(None, "user_version", |row| row.get(0))).unwrap();
+    assert_eq!(schema, *state);
+    (database.pragma_update(None, "user_version", schema + 1)).unwrap();
+    let refused = open().unwrap_err();
+    assert!(refused.contains("a newer marmot-agent's"), "{refused}");
 }
