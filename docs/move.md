@@ -40,10 +40,10 @@ tar -xzf marmot-agent-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 The program is then `marmot-agent-x86_64-unknown-linux-gnu/bin/marmot-agent`, and the installers beside it, in
-`install/`, install that one. The installers of `v0.1.0` take no `--channel`: for the staging channel, unpack the
-newest release candidate instead, with `download/TAG` in place of `latest/download`, TAG being its tag, such as
-`v0.2.0-rc.7`. From a checkout, `cargo build --locked --release -p marmot-agent` makes
-`target/release/marmot-agent`. The steps below call it `marmot-agent`.
+`install/`, install that one. For the staging channel, unpack the newest release candidate instead, with
+`download/TAG` in place of `latest/download`, TAG being its tag, such as `v0.3.0-rc.1`. From a checkout,
+`cargo build --locked --release -p marmot-agent` makes `target/release/marmot-agent`. The steps below call it
+`marmot-agent`.
 
 1. See what the import would do. It reads the home, its services and its allow-lists, and changes nothing:
 
@@ -373,13 +373,12 @@ No test in this repository moves an install over on a real machine, with systemd
 project owner has moved many agents, and counts them as that test
 ([D-238](decisions.md#d-238-the-swap-is-done-and-the-agents-in-use-count-as-its-test)).
 
-By hand, on 27 December 2026, real releases of the old connectors were put in by their own installers, used, and moved over
-to `v0.2.0-rc.12` by the steps above, on Linux with systemd and a scripted model: Codex and Claude Code from `wn-agent`
-0.14.0, 0.19.0, 0.23.0 and 0.24.0-rc.1, and the plugins for Hermes and OpenClaw, in the repository's images of the two, from
-the same releases, and for Hermes from 0.17.0 as well. Each agent went on in its chat, under its identity, and nothing said
-before the move reached it a second time. OpenClaw 2026.11.5 cannot load the plugin of 0.14.0 any more: that agent had fallen
-silent before the move, and answered after it. Its move needs an installer newer than `v0.2.0-rc.12`, or the gateway stopped
-while the installer runs.
+By hand, on 27 and 28 December 2026, real releases of the old connectors were put in by their own installers, used, and
+moved over to 0.2.0 or a release candidate of it by the steps above, on Linux with systemd and a scripted model: Codex and
+Claude Code from `wn-agent` 0.14.0, 0.19.0, 0.23.0 and 0.24.0-rc.1, and the plugins for Hermes and OpenClaw, in the
+repository's images of the two, from the same releases, and for Hermes from 0.17.0 as well. Each agent went on in its chat,
+under its identity, and with 0.2.0 nothing said before the move reached it a second time. OpenClaw 2026.11.5 cannot load the
+plugin of 0.14.0 any more: that agent had fallen silent before the move, and answered after it.
 
 ## Going back
 
