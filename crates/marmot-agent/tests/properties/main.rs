@@ -13,3 +13,6 @@ mod events;
 mod lines;
 mod requests;
 mod rights;
+#[path = "../common/state_file.rs"]
+#[allow(dead_code)]
+mod state_file;

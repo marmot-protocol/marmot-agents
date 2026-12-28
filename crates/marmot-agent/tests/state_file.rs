@@ -1,14 +1,22 @@
-//! The state file with everything in it filled: what a core before wrote is the same when it is
-//! written again, and a chat that moves to another group takes along all that names its group.
+//! The state with everything in it filled: what a core from before 0.3 wrote is taken over whole,
+//! and a chat that moves to another group takes along all that names its group.
 
-use marmot_agent::run::Kept;
-use marmot_agent::{Conversation, GroupKey, PubKey, Rights, Who};
+#[path = "common/state_file.rs"]
+#[allow(dead_code)]
+mod old_form;
+
+use marmot_agent::{Conversation, GroupKey, PubKey, Rights, Saved, Who};
 use marmot_agent_driver::{Capabilities, FilesIn, MidTurn, Sessions};
+use old_form::{read_again, state_file, taken_up};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// A state file that version 0.2.0 wrote after a scripted run in which each field got a value
 /// somewhere. Nothing in it is real.
 const FILLED: &str = include_str!("state_file.json");
+
+/// A row or two of each kind, as version 0.3 writes them for that state: kind, key and value.
+const ROWS: &str = include_str!("state_rows.json");
 
 fn read(file: &str) -> Value {
     serde_json::from_str(file).expect("JSON")
@@ -16,7 +24,6 @@ fn read(file: &str) -> Value {
 
 /// A conversation that starts on the state in `file`.
 fn started_on(file: &str) -> Conversation {
-    let kept: Kept = serde_json::from_str(file).expect("a state file");
     let rights = Rights {
         owner: PubKey::from("owner-key"),
         prompt: Who::Owner,
@@ -34,22 +41,46 @@ fn started_on(file: &str) -> Conversation {
         stop_subagent: true,
     };
     let agent = PubKey::from("agent-key");
-    Conversation::new(agent, "codex", rights, capabilities, kept.conversation)
+    let saved = taken_up(&read(file));
+    Conversation::new(agent, "codex", rights, capabilities, saved)
 }
 
-/// What `talk` keeps, as the state file has it.
-fn kept_by(talk: &Conversation) -> Value {
-    serde_json::to_value(talk.saved()).expect("JSON")
-}
-
-// A core reads the state file of the one before it, and loses nothing: the file is the same when it
-// is written again, also once the core has started on it. Catches a field that is no longer read,
-// or that is written otherwise, which an older core would then not read.
+// A core goes on from the state file of one from before 0.3, and loses nothing: all that the file
+// had is in the rows, also once the core has started on it, and is there when they are read again.
+// Catches a field that is not taken over, or that a restart loses.
 #[test]
-fn a_state_file_from_before_is_the_same_when_it_is_written_again() {
-    let kept: Kept = serde_json::from_str(FILLED).expect("a state file");
-    assert_eq!(serde_json::to_value(kept).expect("JSON"), read(FILLED));
-    assert_eq!(kept_by(&started_on(FILLED)), read(FILLED)["conversation"]);
+fn a_state_file_from_before_is_taken_over_whole() {
+    let before = read(FILLED);
+    let saved = taken_up(&before);
+    assert_eq!(state_file(&saved), before);
+    assert_eq!(state_file(&read_again(&saved)), before);
+    assert_eq!(state_file(started_on(FILLED).saved()), before);
+}
+
+// A later core reads the rows that version 0.3 wrote, and means the same by them. Catches a kind or
+// a field that gets another name, with which every agent would lose that part of its state or not
+// start any more. Such a change needs the next form (`SCHEMA`), and a move to it.
+#[test]
+fn the_rows_of_the_first_form_are_read_and_written_as_they_were() {
+    let rows: Vec<(String, Value, Value)> = serde_json::from_str(ROWS).unwrap();
+    let texts = rows
+        .iter()
+        .map(|(kind, key, value)| (kind, key.to_string(), value.to_string()));
+    let saved = Saved::from_rows(texts).expect("rows");
+    let written = saved.rows().unwrap().into_iter();
+    let written: Vec<_> = written
+        .map(|(kind, key, value)| (kind.to_string(), read(&key), read(&value)))
+        .collect();
+    assert_eq!(written, rows);
+    let kinds = |saved: &Saved| {
+        let rows = saved.rows().unwrap().into_iter();
+        rows.map(|(kind, ..)| kind).collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        kinds(&saved),
+        kinds(&taken_up(&read(FILLED))),
+        "one of each"
+    );
 }
 
 // When MDK replaces a chat's group with a new one (`ReInit`), the state is as if the chat had been
@@ -60,7 +91,7 @@ fn a_chat_moved_to_a_new_group_is_as_if_it_had_been_there_all_along() {
         let mut talk = started_on(FILLED);
         assert!(talk.rebind_group(&GroupKey::from(old), &GroupKey::from("g-new")));
         let renamed = FILLED.replace(&format!("\"{old}\""), "\"g-new\"");
-        assert_eq!(kept_by(&talk), read(&renamed)["conversation"], "{old}");
+        assert_eq!(state_file(talk.saved()), read(&renamed), "{old}");
         assert!(!talk.rebind_group(&GroupKey::from(old), &GroupKey::from("g-new")));
     }
 }
@@ -98,6 +129,7 @@ fn a_chat_moved_to_a_group_known_already_joins_what_is_there() {
         let mut joined = read(&renamed)["conversation"].take();
         joined["chats"][new] = before["conversation"]["chats"][whose_id].clone();
         joined["agents"][new] = json!(both);
-        assert_eq!(kept_by(&talk), joined, "{old} to {new}");
+        let kept = state_file(talk.saved())["conversation"].take();
+        assert_eq!(kept, joined, "{old} to {new}");
     }
 }

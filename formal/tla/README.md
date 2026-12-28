@@ -38,7 +38,7 @@ drive it.
 | `Hear(p)`, `Ask(r)` | `run.rs` `live` for a live chat message or request, taken off the stream in any order (MDK #3606): it only wakes its chat's reader (`catch_up_group`), which handles the oldest message stored after the mark, if any (`handle`: `conversation.rs` `heard` or `asked`, and the read mark). Without `LiveAfterStore`, MDK may hand a message over before storing it, and the reader finds nothing new |
 | `CatchUp(c)`, `CatchUpDone` | `run.rs` `catch_up`: what was stored after the mark, oldest first, at start (skipping chats waiting to be read again); with `TickCatchUp` also at any idle moment while the core runs, as on its tick and when the event stream lags (`RecvError::Lagged`) |
 | `ReadFails(m)`, `ReadAgain(c)` | `run.rs` `handle`, `catch_up_group`, `read_later`, `read_again` (#88): when MDK cannot read a message for a moment (`NotNow`), the core leaves the mark and the message alone and puts the chat in `unread` (up to `MaxReadFails` times). While a chat waits, `Handle` and `CatchUp` do nothing for it; fair `ReadAgain(c)` reads it again from its mark until nothing after the mark remains. A message that waits for its files or for the driver (`Held`, D-197, D-244) is the same to the model: the mark stays before it, nothing after it is read, and only its chat waits |
-| `Save`, `SaveFails` | `Store::save`, before each act and after a step; a failed save stops the core |
+| `Save`, `SaveFails` | `Store::save`, before each act for the driver, before each send and after a step; a failed save stops the core |
 | `Deliver` | `hand_on` for a prompt, `carry_out_one` for a request: to the driver, only once what led to it is saved |
 | `Take`, `Refuse` | the driver's answer to the request it was handed (`prompted`, `requested`). A new-session control the driver takes marks the chat taken, as a prompt does, so a prompt after it names no session (D-065) |
 | `Emit(i, S, fin)` | `emitted`: the driver's event for item `i`, settling `S`, closing it when `fin`; the core counts the version and queues it. A session item makes its session the chat's to resume at once. The code waits with one that was opened for a message, until a turn shows in it (D-244): the prompts that name a session are fewer there, so S12 holds in it as in the model |
@@ -95,7 +95,7 @@ tries a send again is not modelled: a send may be tried again at once.
 | `LiveAfterStore` | MDK hands a live message over only once it has stored it | a message read only when the core starts again (`CoreLifecycle.livestore.cfg`), unless the core's tick reads it (`TickCatchUp`) |
 | `LastResortTaken` | MDK never refuses a last-resort send to a live group: the core's close of an item, or a `failed` notice in place of a dropped one, is as small as the core makes anything | an item left open in the chat, the accepted limit (`last-resort-refused`, below) |
 
-Besides the switches: a save is atomic (`Store::save` writes a new file and renames it); the driver goes when the
+Besides the switches: a save is atomic (`Store::save` writes in one transaction); the driver goes when the
 core goes (a built-in driver is its child; a socket connector need not go, and
 [`SocketProtocol`](SocketProtocol.md) checks what each kind does across a connection instead: one that outlives it
 starts from what the new core knows); MDK keeps what

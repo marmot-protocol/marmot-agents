@@ -29,6 +29,7 @@ mod model_double;
 mod person;
 mod real_gateway;
 
+use common::state_file::{remove_state, state_in};
 use marmot_agent::EventKey;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND};
 use marmot_agent::rights::{Right, needed_for};
@@ -268,8 +269,7 @@ impl Invited {
 
     /// What the core keeps of its conversations.
     fn kept(&self) -> Value {
-        let state = std::fs::read(self.home.join("marmot-agent-state.json")).unwrap();
-        serde_json::from_slice::<Value>(&state).unwrap()["conversation"].take()
+        state_in(&self.home)["conversation"].take()
     }
 
     /// The core's own id for a chat, which is what the gateway knows it by (D-036).
@@ -588,7 +588,7 @@ impl Invited {
     /// nothing that was said before (D-233). Gives the core that runs now.
     async fn starts_afresh(&self, harness: &str, model: &Model, mut core: Child) -> Child {
         core.kill().await.unwrap();
-        std::fs::remove_file(self.home.join("marmot-agent-state.json")).unwrap();
+        remove_state(&self.home);
         let core = launch(self.root(), harness, &self.home).await;
         self.marked(&self.group_hex).await;
         self.exchange_after(&self.group, &self.group_hex, ANEW, OTHER_ANSWER)

@@ -7,11 +7,11 @@ mod common;
 use common::driver::{Script, echo, plain, scripted, turn};
 use common::mdk::{self, Mdk};
 use common::rules::{self, Scene};
+use common::state_file::state_in;
 use common::{World, eventually, found_within};
 use marmot_agent::carrier::Asked;
 use marmot_agent::groups::Listed;
 use marmot_agent::marmot::{Fault, Marmot};
-use marmot_agent::run::Store;
 use marmot_agent::{EventKey, FullActivity, GroupKey, PubKey};
 use marmot_agent_events::State;
 use marmot_agent_events::body::Body;
@@ -252,7 +252,9 @@ async fn a_named_group_of_two_is_a_group_and_a_restart_repeats_nothing() {
 
     core.stop().await;
     let group = GroupKey::from(direct_hex.as_str());
-    let mark = Store::new(world.state.path()).load().unwrap().read[&group];
+    let mark = state_in(world.state.path())["read"][group.as_str()]
+        .as_i64()
+        .unwrap();
     let mut arrivals = world.runtime.subscribe();
     world.say(&direct, "while away").await;
     // MDK can store the row before it broadcasts the notification. Observe both while the

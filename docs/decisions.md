@@ -5909,6 +5909,9 @@ Decided 2026-12-26. The project owner gave the go-ahead to build
 naming the other agents. The builder chose the rest, such as what the command prints, that older means older stores, and
 what happens when neither core says which it opens.
 
+Extended by [D-246](#d-246-the-core-keeps-its-state-in-a-database-and-writes-only-what-changed): the second line has a
+fourth number, for the database of the core's own state.
+
 ## D-227 A first install that fails takes its service out again and keeps the agent's folder
 
 **Decision.** When an agent's first install fails or is stopped, the installer stops the agent's service, takes it out
@@ -6492,3 +6495,52 @@ driver whose harness is slow at something has to start it when it is asked, and 
 Decided 2026-12-27. The project owner accepted [#466](https://github.com/marmot-protocol/marmot-agents/issues/466) on
 2026-12-24: only the chat waits that a session is opened for. The builder chose this way to do it, how long a Stop
 waits, and who is told when a harness ends.
+
+## D-246 The core keeps its state in a database and writes only what changed
+
+**Decision.** What the core has to know after a restart, such as its chats, their items and what waits to be sent, is
+now in a SQLite database in the agent's home, `marmot-agent-state.sqlite3`. Until now it was one JSON file,
+`marmot-agent-state.json`, and every save wrote all of it again. In the database each thing is a row of its own, and a
+save writes the rows that changed.
+
+- **It is as safe as before.** When a save has returned, it is on the disk. A crash or a power cut leaves the state from
+  before a save or from after it. What led to something is still on disk before the core does it
+  ([D-037](#d-037-a-prompt-is-delivered-at-most-once), [D-070](#d-070-a-restart-closes-the-turn-as-interrupted)). Only
+  the account that the agent runs under can read the database and the two files that SQLite puts beside it.
+- **The old file is taken over once, when a newer core first starts.** All of it goes into the database in one step.
+  Then a few words take its place, which say where the state is now. As long as the old file is there, the core goes by
+  it, and by the database once the words are. So a crash on the way loses nothing: the next start takes the file over
+  again.
+- **An older core does not start afresh.** It cannot read the words, so it stops and says that the state file is
+  damaged. The words tell a person who looks to install version 0.3 or newer again, and not to move them away. An agent
+  that starts for the first time gets the words too.
+- **A lost database is no first start either.** If the words are there and the database is missing or empty, as when only
+  a part of a backup was put back, the core stops and says so. Until now it started afresh without its state file, and
+  the agent knew nothing of its chats. To start afresh, a person moves both files away.
+- **`marmot-agent version` prints a fourth number,** the form of this database, such as `stores 268 9 7 1`. The
+  installer refuses a core with a lower one, or with none
+  ([D-226](#d-226-an-older-core-is-refused-over-a-newer-one-unless-the-person-asks-for-it)). An upgrade that is put back
+  has the old file again, because the copy of the home is from before the new core first started
+  ([D-159](#d-159-an-upgrade-keeps-a-copy-of-the-agents-account-store-and-puts-it-back-with-the-old-core)).
+- **The core saves less often.** An event that ends in one message in the chat now takes two writes, not three: one
+  right before MDK gets the message, and one with what came of it. If the core crashes between the two, it hands MDK
+  the same message under the same token, and MDK sends it only once
+  ([D-109](#d-109-how-the-cores-sends-survive-a-crash-as-built)).
+
+**Why.** The core does one thing at a time, so every chat waits while it saves. A busy agent keeps its last 2,048
+finished items, which made about 1.2 MB, and wrote all of that three times for each event. One event then took 21 to
+31 ms and wrote 3.5 MB. It now takes 4 to 8 ms and writes 10 KB
+([measured](design/verification.md#rows-instead-of-one-file-499)).
+
+**What else there was.** One file for each chat would still be written whole, and a change that touches two chats would
+no longer be one step. A log of the core's own would need code for everything that SQLite does already: finding its end
+after a crash, and getting shorter again. SQLite is in the core anyway, because MDK brings it.
+
+**The cost.** The state can no longer be read in a text editor, and a busy agent's takes about 5 MB more on the disk
+while the core runs. It is not encrypted, as it was not before. SQLite overwrites in the database what the core keeps no
+longer, but the file beside it, `marmot-agent-state.sqlite3-wal`, can hold it until the core stops.
+
+Decided 2026-12-28. The project owner asked for it on 2026-12-24 in
+[#499](https://github.com/marmot-protocol/marmot-agents/issues/499): what one event writes must not grow with the number
+of chats or finished items, and the old file is taken over once. The builder chose SQLite, which saves could go, what an
+older core finds in the old file's place, and that a lost database stops the core.

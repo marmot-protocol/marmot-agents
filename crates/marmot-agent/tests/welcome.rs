@@ -7,6 +7,7 @@ mod common;
 use common::Running;
 use common::driver::{plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
+use common::state_file::state_in;
 use marmot_agent::Sending;
 use marmot_agent::marmot::Live;
 use marmot_agent::run::{Core, Store};
@@ -75,8 +76,7 @@ impl Folder {
 
     /// The saved state, as JSON.
     fn saved(&self) -> serde_json::Value {
-        let path = self.state.path().join("marmot-agent-state.json");
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        state_in(self.state.path())
     }
 }
 

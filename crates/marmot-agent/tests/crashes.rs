@@ -5,10 +5,11 @@
 mod common;
 
 use common::driver::{Handed, Script, Scripted, Takes, plain, scripted, turn};
+use common::state_file::{leave_state_file, state_file, state_in};
 use common::{Chat, World, first, within};
 use marmot_agent::carrier::Asked;
 use marmot_agent::marmot::{self, Fault, Subscribed, now};
-use marmot_agent::run::{Core, Kept, Store};
+use marmot_agent::run::{Core, Store};
 use marmot_agent::{Conversation, EventKey, GroupKey, Heard, PubKey, Sending, Where};
 use marmot_agent_driver::{Capabilities, ChatId, Emitted};
 use marmot_agent_events::body::{Approval, Body, Choice, Effect, Message, NoticeKind};
@@ -102,11 +103,6 @@ fn unix_now() -> u64 {
     now.unwrap().as_secs()
 }
 
-/// The state as a save would write it, as JSON, to look into.
-fn json(kept: &Kept) -> serde_json::Value {
-    serde_json::to_value(kept).unwrap()
-}
-
 /// What picks the save that fails, once a test has set it.
 type Armed = Arc<Mutex<Option<Box<dyn Fn(&serde_json::Value) -> bool + Send>>>>;
 
@@ -116,10 +112,15 @@ type Armed = Arc<Mutex<Option<Box<dyn Fn(&serde_json::Value) -> bool + Send>>>>;
 fn armed_store(world: &World) -> (Store, Armed, Arc<AtomicBool>) {
     let armed: Armed = Arc::default();
     let check = armed.clone();
-    let (store, failed) = Store::failing_when(world.state.path(), move |kept| {
-        (check.lock().unwrap().as_ref()).is_some_and(|when| when(&json(kept)))
+    let (store, failed) = Store::failing_when(world.state.path(), move |saved| {
+        (check.lock().unwrap().as_ref()).is_some_and(|when| when(&state_file(saved)))
     });
     (store, armed, failed)
+}
+
+/// How far the core has read `group`, as is on disk.
+fn read_mark(world: &World, group: &GroupKey) -> Option<i64> {
+    state_in(world.state.path())["read"][group.as_str()].as_i64()
 }
 
 /// Whether a state queues a send whose token starts with `prefix`.
@@ -186,8 +187,7 @@ async fn a_prompt_whose_read_mark_cannot_be_saved_is_not_delivered() {
     let (chat, _) = a_chat(&world, &harness).await;
     // The save that fails is the one that marks "second" read: past the mark "hello" left.
     let group = GroupKey(chat.hex.clone());
-    let kept = Store::new(world.state.path()).load().unwrap();
-    let mark = kept.read[&group];
+    let mark = read_mark(&world, &group).unwrap();
     *armed.lock().unwrap() = Some(Box::new(move |state| {
         state["read"][group.as_str()].as_i64() > Some(mark)
     }));
@@ -240,15 +240,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
 
     // As the core left it, had it stopped after saving the turn's second version and before
     // sending it.
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = Conversation::new(
-        PubKey(world.agent.clone()),
-        "stub",
-        world.config.rights(),
-        capabilities(),
-        kept.conversation,
-    );
+    let (store, mut talk) = taken_up(&world);
     let place = Where {
         group: GroupKey(chat.hex.clone()),
         name: None,
@@ -276,12 +268,7 @@ async fn a_version_saved_but_not_sent_goes_out_after_a_restart() {
     talk.emitted(emitted(State::Running));
     let first = send_queued(&world, &mut talk, &GroupKey(chat.hex.clone())).await;
     talk.emitted(emitted(State::Done));
-    store
-        .save(&Kept {
-            conversation: talk.saved().clone(),
-            ..kept
-        })
-        .unwrap();
+    save(&store, &talk);
 
     let (driver, _) = stub();
     let core = world.start(driver);
@@ -325,7 +312,7 @@ async fn an_answer_is_marked_read_only_with_its_request() {
     // it: only one at the answer's place in storage, or after it, marks the answer read.
     let group = GroupKey(chat.hex.clone());
     let marmot = world.marmot.clone();
-    let mark = Store::new(world.state.path()).load().unwrap().read[&group];
+    let mark = read_mark(&world, &group).unwrap();
     let marked = AtomicBool::new(false);
     *armed.lock().unwrap() = Some(Box::new(move |state| {
         if marked.load(SeqCst) {
@@ -418,10 +405,7 @@ async fn a_message_that_arrives_while_a_new_group_cannot_be_read_is_read() {
         since: now(),
     };
     // The core has never seen the group, and MDK cannot give what it stored for about six seconds.
-    let store = Store::new(world.state.path());
-    let mut kept = store.load().unwrap();
-    kept.read.remove(&group);
-    store.save(&kept).unwrap();
+    forget_mark(&world, &group);
     for _ in 0..6 {
         world.marmot.faults.push(Fault::StoredFails);
     }
@@ -452,10 +436,7 @@ async fn a_message_that_arrives_while_the_harness_starts_is_read() {
     let (chat, _) = a_chat(&world, &harness).await;
     core.stop().await;
     let group = GroupKey(chat.hex.clone());
-    let store = Store::new(world.state.path());
-    let mut kept = store.load().unwrap();
-    kept.read.remove(&group);
-    store.save(&kept).unwrap();
+    forget_mark(&world, &group);
     let live = marmot::subscribe(&world.runtime);
     let subscribed = live.since;
     // The harness is slow to start. MDK gives the time a message arrived in whole seconds, so
@@ -532,28 +513,12 @@ async fn someone_joins(world: &World, chat: &Chat<'_>) {
     .await;
 }
 
-/// The state the core left, as a conversation to add to, which knows the chat is the owner's.
-fn conversation_of(world: &World, kept: &Kept, group: &GroupKey) -> Conversation {
-    let mut talk = Conversation::new(
-        PubKey(world.agent.clone()),
-        "stub",
-        world.config.rights(),
-        capabilities(),
-        kept.conversation.clone(),
-    );
+/// The same as [`taken_up`], for a conversation that knows `group`'s chat is the owner's.
+fn taken_up_with_owner(world: &World, group: &GroupKey) -> (Store, Conversation) {
+    let (store, mut talk) = taken_up(world);
     let owners = [PubKey(world.agent.clone()), PubKey(world.person.clone())];
     talk.members_now(group, Some(&owners));
-    talk
-}
-
-/// Saves `talk` in place of the state's conversation.
-fn save_conversation(store: &Store, kept: Kept, talk: &Conversation) {
-    store
-        .save(&Kept {
-            conversation: talk.saved().clone(),
-            ..kept
-        })
-        .unwrap();
+    (store, talk)
 }
 
 // A send MDK was handed while the chat was the owner's, and still keeps, is not handed to MDK again
@@ -580,7 +545,7 @@ async fn a_send_mdk_keeps_is_not_handed_to_it_again_after_someone_joins() {
     let target = first(&target, &read);
     let request = chat.ask(Some(&target), &Asked::Interrupt, "Stop").await;
     let store = Store::new(world.state.path());
-    let state = || json(&store.load().unwrap());
+    let state = || state_file(&store.load().unwrap());
     let taken = within(20, || {
         let pending = state()["conversation"]["pending"].as_object().cloned();
         pending.and_then(|p| p.keys().next().cloned())
@@ -653,9 +618,7 @@ async fn a_send_mdk_no_longer_knows_is_told_as_not_known_after_someone_joins() {
     // As the core left it, had it handed the tool to MDK two minutes ago and stopped before it
     // learnt what became of it. MDK has no record of it now.
     let group = GroupKey(chat.hex.clone());
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = conversation_of(&world, &kept, &group);
+    let (store, mut talk) = taken_up_with_owner(&world, &group);
     talk.emitted(Emitted {
         event: a_tool(),
         chat: Some(id),
@@ -664,7 +627,7 @@ async fn a_send_mdk_no_longer_knows_is_told_as_not_known_after_someone_joins() {
     });
     let (token, _) = talk.next_send(&group).unwrap();
     talk.attempting(&token.send, unix_now() - 120);
-    save_conversation(&store, kept, &talk);
+    save(&store, &talk);
 
     // The group's messages last a minute, and someone joins.
     (world.runtime)
@@ -715,9 +678,7 @@ async fn a_send_whose_event_was_saved_is_told_as_not_known_when_mdk_no_longer_kn
     // As the core left it, had MDK taken the tool a moment ago and named its event, which the core
     // saved, and let go of it since. MDK has no record of it now.
     let group = GroupKey(chat.hex.clone());
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = conversation_of(&world, &kept, &group);
+    let (store, mut talk) = taken_up_with_owner(&world, &group);
     talk.emitted(Emitted {
         event: a_tool(),
         chat: Some(id),
@@ -727,7 +688,7 @@ async fn a_send_whose_event_was_saved_is_told_as_not_known_when_mdk_no_longer_kn
     let (token, _) = talk.next_send(&group).unwrap();
     talk.attempting(&token.send, unix_now());
     talk.took(&token.send, EventKey("ab".repeat(32)));
-    save_conversation(&store, kept, &talk);
+    save(&store, &talk);
     someone_joins(&world, &chat).await;
 
     let (driver, _) = stub();
@@ -766,9 +727,7 @@ async fn a_send_an_older_core_handed_over_goes_on_as_mdk_took_it_after_someone_j
     // As an older core left it: the turn's first version, with its native message, handed to and
     // taken by MDK in the owner's chat, and the core stopped before it learnt so.
     let group = GroupKey(chat.hex.clone());
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = conversation_of(&world, &kept, &group);
+    let (_, mut talk) = taken_up_with_owner(&world, &group);
     let native = marmot_agent_events::Native {
         kind: "turn/started".into(),
         payload: serde_json::value::RawValue::from_string(r#"{"id":"t1"}"#.into()).unwrap(),
@@ -784,25 +743,11 @@ async fn a_send_an_older_core_handed_over_goes_on_as_mdk_took_it_after_someone_j
     let (token, what) = talk.next_send(&group).unwrap();
     talk.attempting(&token.send, unix_now());
     let went = world.send(&group, &what, &token).await.unwrap();
-    let mut old = json(&Kept {
-        conversation: talk.saved().clone(),
-        ..Kept::default()
-    });
+    let mut old = state_file(talk.saved());
     for queued in old["conversation"]["outbox"].as_array_mut().unwrap() {
         queued.as_object_mut().unwrap().remove("bare");
     }
-    let old: Kept = serde_json::from_value(old).unwrap();
-    save_conversation(
-        &store,
-        kept,
-        &Conversation::new(
-            PubKey(world.agent.clone()),
-            "stub",
-            world.config.rights(),
-            capabilities(),
-            old.conversation,
-        ),
-    );
+    leave_state_file(world.state.path(), &old);
     someone_joins(&world, &chat).await;
 
     let (driver, harness) = stub();
@@ -860,9 +805,7 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
     someone_joins(&world, &chat).await;
 
     let group = GroupKey(chat.hex.clone());
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = conversation_of(&world, &kept, &group);
+    let (store, mut talk) = taken_up_with_owner(&world, &group);
     talk.emitted(Emitted {
         event: a_tool(),
         chat: Some(id.clone()),
@@ -883,7 +826,7 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
         Ok(event) | Err(marmot_agent::marmot::SendFailed::Pending(event)) => event,
         Err(failed) => panic!("MDK took it: {failed:?}"),
     };
-    save_conversation(&store, kept, &talk);
+    save(&store, &talk);
     // Were the tool handed to MDK again, this would meet it, and it would be given up.
     // Scoped to the tool's key so the legitimate session edit from the 3rd-member join (D-200)
     // passes through untouched.
@@ -896,7 +839,7 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
     let core = world.start(driver);
     if queued {
         within(10, || {
-            let state = json(&store.load().unwrap());
+            let state = state_file(&store.load().unwrap());
             let queue = state["conversation"]["outbox"].as_array().cloned()?;
             queue
                 .iter()
@@ -907,7 +850,7 @@ async fn engine_has_it(keep: u64, queued: bool) -> Vec<String> {
         world.marmot.faults.engine_takes(&token.mdk);
     }
     within(20, || {
-        let state = json(&store.load().unwrap());
+        let state = state_file(&store.load().unwrap());
         (state["conversation"]["outbox"].as_array())
             .is_some_and(|q| q.is_empty())
             .then_some(())
@@ -967,15 +910,7 @@ async fn a_send_of_unknown_form_is_never_handed_again() {
     // As an older core left it: the turn's first version handed to and taken by MDK without its
     // native message, as the chat of three is sent, and the core stopped before it learnt so.
     let group = GroupKey(chat.hex.clone());
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = Conversation::new(
-        PubKey(world.agent.clone()),
-        "stub",
-        world.config.rights(),
-        capabilities(),
-        kept.conversation.clone(),
-    );
+    let (_, mut talk) = taken_up(&world);
     talk.members_now(&group, None);
     let native = marmot_agent_events::Native {
         kind: "turn/started".into(),
@@ -996,35 +931,15 @@ async fn a_send_of_unknown_form_is_never_handed_again() {
         owned: Duration::from_secs(3600),
     });
     let went = world.send(&group, &what, &token).await.unwrap();
-    let mut old = json(&Kept {
-        conversation: talk.saved().clone(),
-        ..Kept::default()
-    });
+    let mut old = state_file(talk.saved());
     for queued in old["conversation"]["outbox"].as_array_mut().unwrap() {
         queued.as_object_mut().unwrap().remove("bare");
     }
-    let old: Kept = serde_json::from_value(old).unwrap();
-    save_conversation(
-        &store,
-        kept,
-        &Conversation::new(
-            PubKey(world.agent.clone()),
-            "stub",
-            world.config.rights(),
-            capabilities(),
-            old.conversation,
-        ),
-    );
+    leave_state_file(world.state.path(), &old);
 
     let (driver, _) = stub();
     let core = world.start(driver);
-    within(20, || {
-        let state = json(&store.load().unwrap());
-        (state["conversation"]["outbox"].as_array())
-            .is_some_and(|q| q.is_empty())
-            .then_some(())
-    })
-    .await;
+    world.nothing_queued().await;
     // The person's side receives the post a moment later.
     within(10, || (!versions(&chat, "t").is_empty()).then_some(())).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1059,15 +974,7 @@ async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
 
     // As the core left it, had it crashed after MDK sent the turn's first version and before the
     // core saved that it went.
-    let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
-    let mut talk = Conversation::new(
-        PubKey(world.agent.clone()),
-        "stub",
-        world.config.rights(),
-        capabilities(),
-        kept.conversation,
-    );
+    let (store, mut talk) = taken_up(&world);
     talk.emitted(Emitted {
         event: event("t", State::Running, turn()),
         chat: Some(id),
@@ -1080,12 +987,7 @@ async fn a_send_that_went_out_before_a_crash_is_not_sent_again() {
     let went = world.send(&group, &what, &token).await.unwrap();
     // A second send of the same event in the same second would be the same event, so a later one.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    store
-        .save(&Kept {
-            conversation: talk.saved().clone(),
-            ..kept
-        })
-        .unwrap();
+    save(&store, &talk);
 
     // Starting again closes the open turn: its second version names the first that went out.
     let (driver, _) = stub();
@@ -1148,8 +1050,9 @@ async fn a_group_is_read_from_its_start_after_a_failed_save() {
     world.runtime.start().await.unwrap();
     let (driver, _) = stub();
     // The save that fails is the first that marks a group to be read from its start.
-    let (store, failed) = Store::failing_when(world.state.path(), |kept| {
-        kept.read.values().any(|&m| m == 0)
+    let (store, failed) = Store::failing_when(world.state.path(), |saved| {
+        let state = state_file(saved);
+        (state["read"].as_object().unwrap().values()).any(|mark| mark == 0)
     });
     let core = world.start_with(driver, store);
     let group = world
@@ -1304,19 +1207,30 @@ async fn a_send_mdk_refuses_does_not_hold_up_the_chat() {
     world.runtime.shutdown().await;
 }
 
-/// What the core kept when it stopped, and the conversation taken up from it, to change as the
-/// core would have before a crash.
-fn taken_up(world: &World) -> (Store, Kept, Conversation) {
+/// The conversation taken up from what the core kept when it stopped, to change as the core would
+/// have before a crash, and to [`save`].
+fn taken_up(world: &World) -> (Store, Conversation) {
     let store = Store::new(world.state.path());
-    let kept = store.load().unwrap();
     let talk = Conversation::new(
         PubKey(world.agent.clone()),
         "stub",
         world.config.rights(),
         capabilities(),
-        kept.conversation.clone(),
+        store.load().unwrap(),
     );
-    (store, kept, talk)
+    (store, talk)
+}
+
+fn save(store: &Store, talk: &Conversation) {
+    store.save(&mut talk.saved().clone()).unwrap();
+}
+
+/// Leaves the state as if the core had never seen `group`.
+fn forget_mark(world: &World, group: &GroupKey) {
+    let mut state = state_in(world.state.path());
+    let marks = state["read"].as_object_mut().unwrap();
+    marks.remove(group.as_str()).expect("a mark");
+    leave_state_file(world.state.path(), &state);
 }
 
 /// The agent's words `text`, done, in the turn `t1`, settling `settles`.
@@ -1382,17 +1296,9 @@ async fn a_send_never_tried_is_sent_and_not_taken_for_an_older_one() {
         .unwrap();
     // A second send of the same event in the same second would be the same event.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let (store, kept, mut talk) = taken_up(&world);
+    let (store, mut talk) = taken_up(&world);
     talk.emitted(words_done(text, &id, Vec::new()));
-    let read = kept.read;
-    let conversation = talk.saved().clone();
-    store
-        .save(&Kept {
-            conversation,
-            read,
-            ..Kept::default()
-        })
-        .unwrap();
+    save(&store, &talk);
 
     let (driver, _) = stub();
     let core = world.start(driver);
@@ -1422,12 +1328,12 @@ async fn a_send_tried_is_not_taken_for_an_older_one_like_it() {
     let target = first(&target, &read);
     let request = chat.ask(Some(&target), &Asked::Interrupt, "Stop").await;
     let store = Store::new(world.state.path());
-    let pending = |kept: Kept| {
-        let state = json(&kept);
+    let taken = within(20, || {
+        let state = state_file(&store.load().unwrap());
         let pending = state["conversation"]["pending"].as_object().cloned();
         pending.and_then(|p| p.keys().next().cloned())
-    };
-    let taken = within(20, || pending(store.load().unwrap())).await;
+    })
+    .await;
     core.crash().await;
 
     let group = GroupKey(chat.hex.clone());
@@ -1437,22 +1343,14 @@ async fn a_send_tried_is_not_taken_for_an_older_one_like_it() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let (store, kept, mut talk) = taken_up(&world);
+    let (store, mut talk) = taken_up(&world);
     let request_id = marmot_agent_driver::RequestId(taken);
     talk.emitted(words_done(text, &id, vec![request_id]));
     let (token, what) = talk.next_send(&group).unwrap();
     assert!(matches!(what, Sending::Words { .. }));
     // Tried just before the crash, and it did not go out.
     talk.attempting(&token.send, unix_now());
-    let read = kept.read;
-    let conversation = talk.saved().clone();
-    store
-        .save(&Kept {
-            conversation,
-            read,
-            ..Kept::default()
-        })
-        .unwrap();
+    save(&store, &talk);
 
     let (driver, _) = stub();
     let core = world.start(driver);
@@ -1482,7 +1380,7 @@ async fn an_edit_that_went_out_before_a_crash_is_not_sent_again() {
     // As the core left it, had it crashed after MDK sent the edit and before it saved that it
     // went.
     let group = GroupKey(chat.hex.clone());
-    let (store, kept, mut talk) = taken_up(&world);
+    let (store, mut talk) = taken_up(&world);
     talk.emitted(words_done("second words", &id, Vec::new()));
     let (token, what) = talk.next_send(&group).unwrap();
     assert!(matches!(what, Sending::Words { edit: Some(_), .. }));
@@ -1490,23 +1388,11 @@ async fn an_edit_that_went_out_before_a_crash_is_not_sent_again() {
     world.send(&group, &what, &token).await.unwrap();
     // The same edit made again in the same second would be the same event, so a later one.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let read = kept.read;
-    let conversation = talk.saved().clone();
-    store
-        .save(&Kept {
-            conversation,
-            read,
-            ..Kept::default()
-        })
-        .unwrap();
+    save(&store, &talk);
 
     let (driver, _) = stub();
     let core = world.start(driver);
-    let sent = |kept: Kept| (json(&kept)["conversation"]["outbox"].as_array()).map(Vec::len);
-    within(20, || {
-        (sent(store.load().unwrap()) == Some(0)).then_some(())
-    })
-    .await;
+    world.nothing_queued().await;
     // Edits of the agent's words, not the later versions of items, which are edits too.
     let edits = (sent_by_core(&chat, marmot_agent::carrier::EDIT_KIND).into_iter())
         .filter(|m| marmot_agent::carrier::read_item(m.kind, &m.plaintext, &m.tags).is_none());
@@ -1528,26 +1414,17 @@ async fn a_state_with_sends_tried_before_tokens_is_refused() {
     let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
     let group = GroupKey(chat.hex.clone());
-    let (store, kept, mut talk) = taken_up(&world);
+    let (_, mut talk) = taken_up(&world);
     talk.emitted(words_done("the words", &id, Vec::new()));
     let (token, _) = talk.next_send(&group).unwrap();
     talk.attempting(&token.send, unix_now());
-    let read = kept.read;
-    let conversation = talk.saved().clone();
-    store
-        .save(&Kept {
-            conversation,
-            read,
-            ..Kept::default()
-        })
-        .unwrap();
     // As an older core left it: no salt.
-    let mut file = json(&store.load().unwrap());
+    let mut file = state_file(talk.saved());
     file["conversation"].as_object_mut().unwrap().remove("salt");
-    let path = world.state.path().join("marmot-agent-state.json");
-    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    leave_state_file(world.state.path(), &file);
 
     let (driver, _) = stub();
+    let store = Store::new(world.state.path());
     let started = Core::new(world.marmot.clone(), driver, &world.config, store);
     let Err(why) = started else {
         panic!("the core starts on a state from before tokens");
@@ -1569,9 +1446,8 @@ async fn a_state_with_an_item_tried_before_kind_1201_is_refused() {
     let (chat, id) = a_chat(&world, &harness).await;
     core.stop().await;
     let group = GroupKey(chat.hex.clone());
-    let path = world.state.path().join("marmot-agent-state.json");
     let before_1201 = |attempted: bool| {
-        let (store, kept, mut talk) = taken_up(&world);
+        let (_, mut talk) = taken_up(&world);
         talk.emitted(Emitted {
             event: event("t", State::Done, turn()),
             chat: Some(id.clone()),
@@ -1582,22 +1458,11 @@ async fn a_state_with_an_item_tried_before_kind_1201_is_refused() {
         if attempted {
             talk.attempting(&token.send, unix_now());
         }
-        let read = kept.read;
-        let conversation = talk.saved().clone();
-        store
-            .save(&Kept {
-                conversation,
-                read,
-                ..Kept::default()
-            })
-            .unwrap();
-        let mut file = json(&store.load().unwrap());
-        file["conversation"]
-            .as_object_mut()
-            .unwrap()
-            .remove("kind_1201");
-        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        store
+        let mut file = state_file(talk.saved());
+        let conversation = file["conversation"].as_object_mut().unwrap();
+        conversation.remove("kind_1201");
+        leave_state_file(world.state.path(), &file);
+        Store::new(world.state.path())
     };
 
     let store = before_1201(false);
@@ -1707,7 +1572,7 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
             .or(what["Words"]["key"].as_str());
         key.is_some_and(|k| k.ends_with("/t"))
     };
-    let outbox = || json(&store.load().unwrap())["conversation"]["outbox"].clone();
+    let outbox = || state_file(&store.load().unwrap())["conversation"]["outbox"].clone();
     let t_queued = || (outbox().as_array().into_iter().flatten()).any(is_t);
     world
         .marmot
@@ -1733,7 +1598,7 @@ async fn a_send_mdk_keeps_queued_holds_up_nothing_else() {
             .is_some_and(is_t),
         "still queued, and the one MDK holds"
     );
-    let (_, _, talk) = taken_up(&world);
+    let (_, talk) = taken_up(&world);
     let (token, _) = talk.next_send(&GroupKey(chat.hex.clone())).unwrap();
     world.marmot.faults.engine_takes(&token.mdk);
     within(20, || (!t_queued()).then_some(())).await;
@@ -1769,7 +1634,7 @@ async fn a_chats_backlog_does_not_hold_up_another() {
     core.stop().await;
 
     // As the core left it: twenty items open in the direct chat, then one in the team's.
-    let (store, kept, mut talk) = taken_up(&world);
+    let (store, mut talk) = taken_up(&world);
     let place = Where {
         group: GroupKey(team_hex.clone()),
         name: None,
@@ -1812,15 +1677,7 @@ async fn a_chats_backlog_does_not_hold_up_another() {
     send_queued(&world, &mut talk, &GroupKey(chat.hex.clone())).await;
     open(&mut talk, &team_id, "b");
     send_queued(&world, &mut talk, &GroupKey(team_hex.clone())).await;
-    let read = kept.read;
-    let conversation = talk.saved().clone();
-    store
-        .save(&Kept {
-            conversation,
-            read,
-            ..Kept::default()
-        })
-        .unwrap();
+    save(&store, &talk);
 
     let (driver, _) = stub();
     let core = world.start(driver);
@@ -1949,9 +1806,9 @@ async fn the_last_dropped_try_is_saved_with_its_give_up() {
     let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
     world.runtime.start().await.unwrap();
     let (driver, harness) = stub();
-    let (store, failed) = Store::failing_when(world.state.path(), |kept| {
-        let kept = json(kept);
-        let outbox = kept["conversation"]["outbox"].as_array().cloned();
+    let (store, failed) = Store::failing_when(world.state.path(), |saved| {
+        let state = state_file(saved);
+        let outbox = state["conversation"]["outbox"].as_array().cloned();
         (outbox.unwrap_or_default().iter()).any(|q| q["rejected"].as_u64() >= Some(1))
     });
     let core = world.run(world.core(driver, store).rejected_sends(1));

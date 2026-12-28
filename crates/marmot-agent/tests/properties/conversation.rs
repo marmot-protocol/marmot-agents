@@ -1,5 +1,5 @@
 //! S3 and the outbox (D-025, D-109, D-112), on the conversation alone: over any order of the
-//! driver's events, sends that go, that MDK refuses or drops, and restarts from the state file,
+//! driver's events, sends that go, that MDK refuses or drops, and restarts from what is kept,
 //! an item's versions rise by one, skipping only versions that were refused, and every later
 //! version names the item's first event; a send keeps one name across its tries and restarts,
 //! no two sends share one, and the token MDK keeps it under changes only when MDK dropped a try.
@@ -8,6 +8,7 @@
 //! conversation's own part of it after every step, with no MDK at all, so a failure points at
 //! the conversation.
 
+use crate::state_file::read_again;
 use marmot_agent::{
     Act, Conversation, EventKey, GroupKey, Heard, PubKey, Rights, Saved, Sending, Where, Who,
 };
@@ -30,7 +31,7 @@ enum Step {
     Refuse,
     /// MDK took the next send and dropped it: it is tried again under a new token.
     Drop,
-    /// The core stops and starts again from its state file.
+    /// The core stops and starts again from what it kept.
     Restart,
 }
 
@@ -212,11 +213,8 @@ proptest! {
                     }
                 }
                 Step::Restart => {
-                    let saved: Saved = serde_json::from_str(
-                        &serde_json::to_string(talk.saved()).expect("saves"),
-                    ).expect("reads");
                     let before = talk.queued(&group());
-                    talk = conversation(saved);
+                    talk = conversation(read_again(talk.saved()));
                     let after = talk.queued(&group());
                     // What was queued is queued as it was, under the same names and tokens.
                     prop_assert_eq!(before.len(), after.len());

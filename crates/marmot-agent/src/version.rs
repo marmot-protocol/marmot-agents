@@ -29,19 +29,20 @@ pub fn name() -> String {
     format!("{version} ({about}MDK {mdk:.8})")
 }
 
-/// The newest schema this core opens of each database in an account home: the account's store, the
-/// store its accounts share and the directory cache. MDK numbers each on its own, moves it forward
-/// only, and refuses one newer than it knows, so a core with any number lower than another's cannot
-/// open a home that one has used. The installer compares them place by place, and takes a missing one
-/// for lower: each keeps its place, and a new one goes at the end.
-pub fn stores() -> Result<[i64; 3], &'static str> {
+/// The newest schema this core opens of each database in an account home: MDK's three, which are
+/// the account's store, the store its accounts share and the directory cache, and then the core's
+/// own state. Each has its own number, moves forward only, and is refused when it is newer than the
+/// core knows, so a core with any number lower than another's cannot open a home that one has used.
+/// The installer compares them place by place, and takes a missing one for lower: each keeps its
+/// place, and a new one goes at the end.
+pub fn stores() -> Result<[i64; 4], &'static str> {
     newest().map_err(|_| {
         "how new the stores are that it opens could not be read; can it write to the temporary folder?"
     })
 }
 
 /// MDK says the numbers only in the databases it makes, so they are read from empty ones.
-fn newest() -> Result<[i64; 3], Box<dyn Error>> {
+fn newest() -> Result<[i64; 4], Box<dyn Error>> {
     crate::marmot::start_sqlite();
     let folder = tempfile::tempdir()?;
     // MDK opens nothing through a link it does not trust, and macOS's temporary folder is behind one.
@@ -64,5 +65,6 @@ fn newest() -> Result<[i64; 3], Box<dyn Error>> {
         newest(&account, Some(&key), "cgka_schema_migrations")?,
         newest(&shared, None, "shared_schema_migrations")?,
         newest(&cache, Some(&key), "app_cache_schema_migrations")?,
+        crate::store::SCHEMA,
     ])
 }

@@ -9,6 +9,7 @@
 //! - [`carrier`]: how items, answers and controls travel in a group (D-076, D-112).
 //! - [`marmot`]: the Marmot side, through MDK.
 //! - [`run`]: the program loop that joins MDK, a driver and the conversation.
+//! - `store`: where what the core keeps is on disk, and `rows`: what of it a change writes (D-246).
 //! - [`socket`]: a driver that is a separate program, on the local socket.
 //! - [`config`]: the standing settings (D-073).
 //! - [`groups`]: what `marmot-agent groups` prints, the groups the agent is in.
@@ -34,9 +35,11 @@ pub mod keys;
 pub mod marmot;
 pub mod ready;
 pub mod rights;
+mod rows;
 pub mod run;
 pub mod socket;
 pub mod stop;
+mod store;
 pub mod updates;
 pub mod version;
 pub mod welcome;

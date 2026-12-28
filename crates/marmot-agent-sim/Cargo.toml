@@ -22,5 +22,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The virtual clock is tokio's paused time, which needs `test-util`.
 tokio = { version = "1", features = ["macros", "rt", "sync", "test-util", "time"] }
-# The core's state file, one folder for each run.
+# The core's state, one folder for each run.
 tempfile = "3"

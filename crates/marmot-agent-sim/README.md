@@ -8,7 +8,7 @@ from a seed, and checks the properties after every step.
 
 | Real | Simulated |
 | --- | --- |
-| The run loop, the conversation, the outbox, the save points, the state file on disk (in `/dev/shm` when there is one), the carrier that writes and reads items | MDK, behind the core's `marmot::Side` trait: storage with insert order, read a page at a time after a place as MDK's `messages_after_insert_order` gives it, live events in any order and sometimes again (MDK #3606), invitations, sends and their outcomes, the checks MDK makes of an item it is sent, the token MDK keeps each send under (a send tried again under it gets the same event, or the same drop, and posts nothing), reads of what arrived |
+| The run loop, the conversation, the outbox, the save points, the state on disk (in `/dev/shm` when there is one), the carrier that writes and reads items | MDK, behind the core's `marmot::Side` trait: storage with insert order, read a page at a time after a place as MDK's `messages_after_insert_order` gives it, live events in any order and sometimes again (MDK #3606), invitations, sends and their outcomes, the checks MDK makes of an item it is sent, the token MDK keeps each send under (a send tried again under it gets the same event, or the same drop, and posts nothing), reads of what arrived |
 | The `no_effect` net, retries, how many dropped tries give a send up: production values, on a virtual clock | The harness, behind a `Driver`: sessions, turns, approvals, words, the effects of controls, and the time it takes to get ready for a chat |
 
 Not simulated: MDK's own failures beyond what the core can tell apart (busy, still queued, outcome unknown, refused,
@@ -119,8 +119,8 @@ cargo run --profile simulator -p marmot-agent-sim -- schedule FILE          # ru
 ```
 
 The profile `simulator` (the workspace's `Cargo.toml`) is release with the debug checks of our own crates. The core
-skips a save when its state's number has not changed, and one of these checks stops it when the state did change
-(`Store::save_now`). Plain `--release` leaves the checks out, so the simulator does not build with it.
+saves what it noted as changed, and one of these checks stops it when anything else is not on disk (`Store::save`).
+Plain `--release` leaves the checks out, so the simulator does not build with it.
 
 `run` writes each schedule to `--out` before it runs, and removes it when the run passes; a run that hangs or panics
 leaves it behind. A schedule that cannot be written stops `run` before that run, and a capsule that cannot be written

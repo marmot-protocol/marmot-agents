@@ -10,6 +10,7 @@ mod common;
 
 use common::driver::{Script, Takes, plain, scripted};
 use common::mdk::{Call, Goes, Mdk, config, group, owner, someone};
+use common::state_file::state_in;
 use marmot_agent::GroupKey;
 use marmot_agent::marmot::{Live, Message};
 use marmot_agent::run::{Core, Store};
@@ -157,8 +158,7 @@ impl Running {
 
     /// The group's read mark, as saved: how many of its messages are at or before it.
     fn mark(&self) -> Option<i64> {
-        let kept = Store::new(self.state.path()).load().unwrap();
-        let mark = kept.read.get(&chat()).copied();
+        let mark = state_in(self.state.path())["read"][chat().as_str()].as_i64();
         let messages = self.mdk.messages(&chat());
         mark.map(|mark| (messages.iter()).filter(|m| m.order <= Some(mark)).count() as i64)
     }

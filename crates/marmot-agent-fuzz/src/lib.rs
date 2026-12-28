@@ -12,7 +12,7 @@
 //! | `carrier_request` | a kind 1202's tags | the core acts only on what MDK reads alike: agent, item and action (S6, D-140) |
 //! | `carrier_item` | a kind 1201 or an edit | an item the core reads, written again, fits, MDK reads it, and it reads back the same (S7) |
 //! | `settings` | the settings file | every key the settings take is lowercase hex, as MDK gives keys (S6) |
-//! | `saved_state` | the state file | one the core reads it writes back the same, and starts on |
+//! | `saved_state` | what the core kept, as its rows or as the state file of a core from before 0.3 | what the core takes up of it, it writes back the same, and starts on |
 //! | `codex`, `acp`, `pi` | each built-in driver's harness messages | every native message is the message read or a whole value of one of its fields (D-007), `seq` rises (D-059) |
 //! | `import` | today's connectors' env files and unit lines | none |
 
@@ -284,18 +284,14 @@ pub fn settings(data: &[u8]) {
     let _ = config.file_folders();
 }
 
-/// The state file: one the core reads, it writes back as it read it, and starts on, closing what
-/// was left open and naming each queued send.
+/// What the core kept, as its rows ([`rows`]) or as the state file of a core from before 0.3. What
+/// it takes up of it, it writes back as it read it, and starts on, closing what was left open and
+/// naming each queued send.
 pub fn saved_state(data: &[u8]) {
-    let Ok(saved) = serde_json::from_slice::<Saved>(data) else {
+    let as_rows = rows(data).and_then(Saved::from_rows);
+    let Some(saved) = as_rows.or_else(|| Saved::from_state_file(data).ok()) else {
         return;
     };
-    let again: Saved = serde_json::from_str(&serde_json::to_string(&saved).expect("writes"))
-        .expect("reads what it wrote");
-    assert!(
-        again == saved,
-        "the state file reads back as it was written"
-    );
     let rights = Rights {
         owner: PubKey::from(AGENT),
         prompt: Who::Owner,
@@ -313,11 +309,27 @@ pub fn saved_state(data: &[u8]) {
         stop_subagent: false,
     };
     let mut talk = Conversation::new(PubKey::from(AGENT), "codex", rights, capabilities, saved);
+    let again = Saved::from_rows(talk.saved().rows().expect("writes"));
+    assert!(
+        again.as_ref() == Some(talk.saved()),
+        "what is kept reads back as it was written"
+    );
     talk.recover();
     for group in talk.queued_groups() {
         let _ = talk.queued(&group);
         let _ = talk.next_send(&group);
     }
+}
+
+/// The rows of a state, a line for each: its kind, its key and its value, with a tab between. The
+/// JSON of the last two has neither a tab nor a line's end in it.
+fn rows(data: &[u8]) -> Option<Vec<(&str, String, String)>> {
+    let lines = std::str::from_utf8(data).ok()?.lines();
+    let rows = lines.map(|line| {
+        let mut row = line.splitn(3, '\t');
+        Some((row.next()?, row.next()?.into(), row.next()?.into()))
+    });
+    rows.collect()
 }
 
 /// Lines of a harness's messages, each with which way it went: the first byte of a line says,

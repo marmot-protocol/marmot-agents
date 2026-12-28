@@ -32,7 +32,7 @@ pub async fn say_stopped<M: Side>(
     }
     let prepared =
         Prepared::load(config, store).inspect_err(|why| eprintln!("marmot-agent: {why}"))?;
-    let shown = prepared.kept.conversation.shown_running().next();
+    let shown = prepared.saved.shown_running().next();
     let Some(harness) = shown.map(|(_, harness)| harness.to_string()) else {
         return Ok(());
     };

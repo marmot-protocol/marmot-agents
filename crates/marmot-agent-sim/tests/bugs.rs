@@ -30,7 +30,7 @@ fn save_after_send_is_found() {
     };
     let (property, index) = found(Family::Crash, bugs, 40);
     assert!(
-        ["S1", "S2", "S3", "L1", "L2"].contains(&property.as_str()),
+        ["S1", "S2", "S3", "S16", "L1", "L2"].contains(&property.as_str()),
         "{property} at {index}"
     );
 }

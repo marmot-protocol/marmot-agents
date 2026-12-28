@@ -1,0 +1,18 @@
+[
+["chat", "g-seen", {"agents":["second-agent-key"],"marks":{"read":3,"history":1699999950}}],
+["chat", "g-team", {"named":{"id":"c-00112233-13","session":"th5","current":"c-00112233-13/s5","rights":{"prompt":"owner","approve":"everyone"},"answers":"every_message","activity":"full"},"agents":["other-agent-key"],"marks":{"read":17}}],
+["chat_without_group", "c-00112233-5", {"id":"c-00112233-5","session":"th3b","folder":"/work/a","current":"c-00112233-5/s3b","status":"c-00112233-5/core-9","rights":{"prompt":"everyone"},"answers":"mentions","activity":"limited"}],
+["person", "owner-key", "u-00112233-4"],
+["item", "c-00112233-1/cmd1", {"group":"g-own","chat":"c-00112233-1","first":"0000000000000000000000000000000000000000000000000000000000e10001","first_token":"marmot-agent-1-38102563e6a436a3c8e91348dc3297bdbfd16d25c2bbb12dae1ff896230cf88f","version":2,"last":{"harness":"codex","session":"th2","turn":"t1","subagent":"task:s1","item":"cmd1","seq":31,"state":"running","title":"A title","text":"still running","type":"tool","body":{"kind":"command","name":"shell","command":"ls"},"native":{"kind":"made/up","payload":{"method":"made/up","params":{"n":1}}}},"words":null,"started_by":null,"held":[],"closed_in_chat":false,"subagent":"c-00112233-1/task:s1","thread":{"root":"0000000000000000000000000000000000000000000000000000000000e00020","parent":"0000000000000000000000000000000000000000000000000000000000e00020","agent":"agent-key"}}],
+["finished", 0, "c-00112233-10/core-11"],
+["forgotten", 0, {"key":"c-00112233-1/cmd0","first":"0000000000000000000000000000000000000000000000000000000000e00003","first_token":"marmot-agent-1-5380e7881558443468d7008e7455b06bbeb13cf236f827c899a8da3d604b8363","version":2,"thread":{"root":"0000000000000000000000000000000000000000000000000000000000e00002","parent":"0000000000000000000000000000000000000000000000000000000000e00002","agent":"agent-key"},"group":"g-own"}],
+["session_number", "th1", 21],
+["request", "r-31", {"event":"r15","group":"g-own","chat":"c-00112233-1","new_session":true,"folder":"/work/a","moves":true,"answers":null}],
+["send", 2, {"group":"g-own","token":"c-00112233-1/cmd1@2","what":{"Item":{"key":"c-00112233-1/cmd1","item":{"event":{"harness":"codex","session":"th2","turn":"t1","subagent":"task:s1","item":"cmd1","seq":31,"state":"running","title":"A title","text":"still running","type":"tool","body":{"kind":"command","name":"shell","command":"ls"},"native":{"kind":"made/up","payload":{"method":"made/up","params":{"n":1}}}},"version":2,"first":"0000000000000000000000000000000000000000000000000000000000e10001","started_by":null,"settles":[]}}},"shown_by":null,"attempted":true,"rejected":0,"tried_at":1700000200,"bare":false,"last_resort":false,"tells":false,"placed":{"thread":{"root":"0000000000000000000000000000000000000000000000000000000000e00020","parent":"0000000000000000000000000000000000000000000000000000000000e00020","agent":"agent-key"}},"event":"0000000000000000000000000000000000000000000000000000000000e10002"}],
+["value", "next", 36],
+["value", "salt", "00112233445566778899aabbccddeeff"],
+["value", "update_check", true],
+["value", "checked_at", 1700000100],
+["value", "newest", {"marmot-agent-v":"marmot-agent-v0.9.0","marmot-claude-v":"marmot-claude-v0.9.0"}],
+["value", "first_start", 1699999995]
+]

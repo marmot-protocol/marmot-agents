@@ -9,6 +9,7 @@ mod old_connector;
 mod person;
 
 use common::driver::echo;
+use common::state_file::state_in;
 use common::{eventually, within};
 use marmot_account::AccountHome;
 use marmot_agent::PubKey;
@@ -202,9 +203,8 @@ async fn imported(answers: bool) {
     // On its first start the core reads nothing already stored as a prompt: it marks where
     // each chat stands. Once it has, nobody invites it again: the person writes in the same
     // chat, and the agent answers.
-    let state = config.home.join("marmot-agent-state.json");
     eventually(|| {
-        let kept = std::fs::read_to_string(&state).ok()?;
+        let kept = state_in(&config.home).to_string();
         kept.contains(&group_hex).then_some(())
     })
     .await;

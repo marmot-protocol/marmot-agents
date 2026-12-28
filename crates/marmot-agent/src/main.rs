@@ -122,8 +122,8 @@ fn fail(why: &str) -> ExitCode {
 fn version() -> ExitCode {
     println!("marmot-agent {}", marmot_agent::version::name());
     match marmot_agent::version::stores() {
-        Ok([account, shared, cache]) => {
-            println!("stores {account} {shared} {cache}");
+        Ok([account, shared, cache, state]) => {
+            println!("stores {account} {shared} {cache} {state}");
             ExitCode::SUCCESS
         }
         Err(why) => fail(why),

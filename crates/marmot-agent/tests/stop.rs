@@ -10,6 +10,7 @@ mod common;
 
 use common::connector::send;
 use common::driver::plain;
+use common::state_file::{remove_state, state_in};
 use common::{relay, within};
 use marmot_account::AccountHome;
 use marmot_agent::carrier::{EDIT_KIND, ITEM_KIND, read_item};
@@ -366,9 +367,8 @@ async fn restarted_after(pause: Duration) {
         .await
         .unwrap();
     let group_hex = hex::encode(group.as_slice());
-    let state = home.join("marmot-agent-state.json");
     within(60, || {
-        let kept = std::fs::read_to_string(&state).ok()?;
+        let kept = state_in(&home).to_string();
         kept.contains(&group_hex).then_some(())
     })
     .await;
@@ -541,9 +541,8 @@ async fn a_core_whose_relay_is_silent_stops_in_time_and_sends_the_rest_later() {
         groups.push(made.operation.unwrap());
     }
     let hexes: Vec<String> = (groups.iter()).map(|g| hex::encode(g.as_slice())).collect();
-    let state = home.join("marmot-agent-state.json");
     within(60, || {
-        let kept = std::fs::read_to_string(&state).ok()?;
+        let kept = state_in(&home).to_string();
         hexes.iter().all(|hex| kept.contains(hex)).then_some(())
     })
     .await;
@@ -624,7 +623,7 @@ async fn a_core_whose_relay_is_silent_stops_in_time_and_sends_the_rest_later() {
     send(&mut write, file).await;
     assert!(next(&mut lines).await.get("error").is_some());
     let said = stop_core(core).await;
-    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    let kept = state_in(&home);
     let left = kept["conversation"]["outbox"].as_array().unwrap().len();
     assert!(left > 1, "the relay held the core up");
     // It says so once, and nothing of what is left or for whom.
@@ -697,7 +696,7 @@ async fn moved_over_and_first_start(ends: Ends) {
     stop_core(core).await;
     connector.await.unwrap();
     prompts.lock().unwrap().clear();
-    std::fs::remove_file(home.join("marmot-agent-state.json")).unwrap();
+    remove_state(&home);
 
     // A harness the core starts says that it does, and waits to be told how that goes.
     let work = dir.join("work");
@@ -827,15 +826,14 @@ async fn what_arrived_before_any_connector_came_is_handed_to_the_first() {
 fn killed_as_it_said_running(dir: &Path, agent: &str, person: &str, group: &str) {
     let config = Config::read(&dir.join("settings.toml")).unwrap();
     let store = Store::new(&config.home);
-    let mut kept = store.load().unwrap();
+    let saved = store.load().unwrap();
     let group = GroupKey(group.to_string());
     let both = [PubKey(agent.to_string()), PubKey(person.to_string())];
-    let (rights, saved) = (config.rights(), kept.conversation);
+    let rights = config.rights();
     let mut talk = Conversation::new(both[0].clone(), "script", rights, plain(), saved);
     talk.members_now(&group, Some(&both));
     talk.liveness(&group, LivenessStatus::Running, 1000, false);
-    kept.conversation = talk.saved().clone();
-    store.save(&kept).unwrap();
+    store.save(&mut talk.saved().clone()).unwrap();
 }
 
 // #542. An agent can be stopped while it has no core to say "Stopped": systemd stops its connector

@@ -5,6 +5,7 @@
 mod common;
 
 use common::connector::{self, Connection, Heard, Script, send};
+use common::state_file::STATE;
 use common::{World, eventually};
 use marmot_agent::marmot::now;
 use marmot_agent::run::serve;
@@ -438,11 +439,7 @@ async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
     {
         let world = World::new("name = \"Script\"\n[connector]\n").await;
         world.runtime.start().await.unwrap();
-        std::fs::write(
-            world.state.path().join("marmot-agent-state.json"),
-            b"{not valid json",
-        )
-        .unwrap();
+        std::fs::write(world.state.path().join(STATE), "no database").unwrap();
         let home = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::in_home(home.path());
         let (listener, token) = endpoint.listen().unwrap();
@@ -508,11 +505,7 @@ async fn serve_rejects_damaged_state_without_welcoming_a_connector() {
         assert!(refused.get("error").is_some(), "{refused}");
 
         // Damage the state file before the next connector connects.
-        std::fs::write(
-            world.state.path().join("marmot-agent-state.json"),
-            b"{not valid json",
-        )
-        .unwrap();
+        std::fs::write(world.state.path().join(STATE), "no database").unwrap();
 
         let stream = UnixStream::connect(&endpoint.socket).await.unwrap();
         let (read, mut write) = stream.into_split();

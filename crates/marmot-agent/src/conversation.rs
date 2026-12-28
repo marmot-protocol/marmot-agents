@@ -34,13 +34,14 @@ use crate::activity::{self, ACTIVITY, FullActivity, Level};
 use crate::answers::{ANSWERS, Answers};
 use crate::carrier::{self, Asked, Item, SETTLES_MAX, Thread, Unreadable};
 use crate::chat_folder::{FOLDER, FolderRule, LABEL};
-use crate::chats::{Chats, Named, Progress};
+use crate::chats::{Chats, Marks, Named, Progress};
 use crate::files::MAX_INBOUND_FILES_PER_MESSAGE;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::{
     CHAT_APPROVE, CHAT_DEFAULT, CHAT_EVERYONE, CHAT_OWNER, CHAT_PROMPT, ChatRights, ChatWho, Right,
     Rights, chat_right_setting, needed_for,
 };
+use crate::rows::{Fields, Part, Row, Rows};
 use crate::updates::{self, Program, UPDATE_CHECK};
 use marmot_agent_driver::{
     Action, Answer, Attachment, Capabilities, Chat, ChatId, Control, Emitted, FilesIn, Given,
@@ -52,10 +53,12 @@ use marmot_agent_events::body::{
 };
 use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
+
+mod old_file;
 
 /// A request older than this that points at nothing, such as "new session", is dropped (D-028).
 pub const LATE_SECS: u64 = 5 * 60;
@@ -184,12 +187,13 @@ pub enum Act {
     Answer(Answer),
     /// Hand a control to the driver, then call [`Conversation::requested`].
     Control(Control),
-    /// Something to send to a group is queued. The program saves the conversation, so the send
-    /// is on disk with its version and what it settles before it goes (S1, S3), then sends what
+    /// Something to send to a group is queued. The program sends what
     /// [`Conversation::next_send`] gives for the group, in order, calling
-    /// [`Conversation::sent`] with each event's id. The conversation counts on every send going
-    /// out, since an item's later versions, and the requests they settle, follow from it: a send
-    /// that fails is tried again until it goes out, one MDK refuses is handed to
+    /// [`Conversation::sent`] with each event's id. Before each it calls
+    /// [`Conversation::attempting`] and saves the conversation, so the send is on disk with its
+    /// version and what it settles before it goes (S1, S3). The conversation counts on every send
+    /// going out, since an item's later versions, and the requests they settle, follow from it: a
+    /// send that fails is tried again until it goes out, one MDK refuses is handed to
     /// [`Conversation::refused`], and one still queued when the core stops is sent when it
     /// starts again. What is sent lives only in the queue.
     Send {
@@ -289,89 +293,146 @@ fn salt() -> String {
     hex::encode(bytes)
 }
 
-/// What the core keeps across a restart.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+/// What the core keeps across a restart. Each thing kept is a row on disk ([`crate::rows`]), and
+/// the state notes which of them were changed since it was last saved ([`crate::run::Store`]).
+#[derive(Clone, Default, PartialEq)]
 pub struct Saved {
     /// What the core knows of each chat. What a running core finds out of one
     /// ([`crate::chats::Progress`]) is there too, and is no part of what is kept.
-    #[serde(flatten)]
     chats: Chats,
     /// The core's id for each person it has seen (D-036).
-    people: BTreeMap<PubKey, String>,
+    people: Rows<PubKey, String>,
     /// Every item sent and not yet forgotten, by the core's name for it.
-    items: BTreeMap<String, Record>,
+    items: Rows<String, Record>,
     /// The order finished items were finished in, oldest first, so the oldest are forgotten.
-    finished: VecDeque<String>,
+    finished: Rows<i64, String>,
     /// Where the items forgotten most recently stood, oldest first, so one whose events come
     /// again goes on from there instead of starting a new row.
-    #[serde(default)]
-    forgotten: VecDeque<Forgotten>,
+    forgotten: Rows<i64, Forgotten>,
     /// The highest number each session's events reached, by session (`""` for events that name
     /// none), kept apart from the items, which are forgotten (D-059).
-    #[serde(default)]
-    numbers: BTreeMap<String, u64>,
+    numbers: Rows<String, u64>,
     /// Requests handed to the driver and not settled, by the core's id for them.
-    pending: BTreeMap<String, Pending>,
+    pending: Rows<String, Pending>,
     /// What is to be sent and has not been sent yet, oldest first: kept so a send that failed,
     /// or that the core stopped before, goes out as it was when the core starts again (S1, S3).
-    #[serde(default)]
-    outbox: VecDeque<Queued>,
+    outbox: Rows<i64, Queued>,
+    /// What there is one of.
+    values: Fields<Values>,
+}
+
+/// What the core keeps one of.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Values {
     /// The next number for an id the core makes up.
     next: u64,
-    /// Made once, at random, for this state file, as each one counts its names and ids from 1. It
-    /// is part of every token handed to MDK, so a core whose state file was lost uses none that MDK
-    /// already holds, and its start is part of the ids of chats and people (D-233).
-    #[serde(default)]
+    /// Made once, at random, for this state, as each one counts its names and ids from 1. It is
+    /// part of every token handed to MDK, so a core whose state was lost uses none that MDK already
+    /// holds, and its start is part of the ids of chats and people (D-233).
     salt: String,
-    /// Whether the items' first events went out as kind 1201, which MDK edits. A state file from
-    /// before has `false`: its items' first events went out under a temporary kind (D-069, replaced
-    /// by D-112), which MDK does not edit, so the next version of each goes out as a first event
-    /// again.
-    #[serde(default)]
-    kind_1201: bool,
     /// Whether the owner turned the update check on or off in their two-person chat with the
     /// agent; `None` falls back to the settings file (D-210).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     update_check: Option<bool>,
     /// When the core last asked for the releases, in whole Unix seconds, so a restart does not
     /// ask again at once (D-210).
-    #[serde(default, skip_serializing_if = "is_zero")]
     checked_at: u64,
     /// The newest stable release the last check found, by tag prefix, until the check is
     /// turned off (D-210).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     newest: BTreeMap<String, String>,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
+    /// The second a start subscribed in, kept until each group has a mark or a time that its
+    /// history ends at: what arrived by then is the history of a group with neither, for every
+    /// start after it too (D-231).
+    first_start: Option<u64>,
 }
 
 impl Saved {
-    /// The last number each session's events reached, by session (`""` for events that name
-    /// none): as the state file keeps it, or, in one from before it kept them, as the items show it. A
-    /// driver whose numbering starts again, as a connector's does on each connection, goes on
-    /// from there (D-059).
-    pub fn last_numbers(&self) -> HashMap<String, u64> {
-        self.numbers_with_items().into_iter().collect()
+    /// What is kept, by the kind of its rows. It takes the state apart by name. So a new field does
+    /// not compile until it is said here how it is kept. The kinds' names are on disk.
+    fn parts(&mut self) -> [(&'static str, &mut dyn Part); 10] {
+        let Self {
+            chats,
+            people,
+            items,
+            finished,
+            forgotten,
+            numbers,
+            pending,
+            outbox,
+            values,
+        } = self;
+        let [chats, without_group] = chats.parts();
+        [
+            ("chat", chats),
+            ("chat_without_group", without_group),
+            ("person", people),
+            ("item", items),
+            ("finished", finished),
+            ("forgotten", forgotten),
+            ("session_number", numbers),
+            ("request", pending),
+            ("send", outbox),
+            ("value", values),
+        ]
     }
 
-    /// Keeps the number each session's items reached, as a state file from before did not, so
-    /// forgetting the items afterwards loses none of them.
-    fn take_up_numbers(&mut self) {
-        self.numbers = self.numbers_with_items();
-    }
-
-    /// The numbers kept, each raised to the highest its session's items show.
-    fn numbers_with_items(&self) -> BTreeMap<String, u64> {
-        let mut numbers = self.numbers.clone();
-        for record in self.items.values() {
-            let header = record.last.header();
-            let session = header.session.as_ref().map(|s| s.as_str().to_string());
-            let at = numbers.entry(session.unwrap_or_default()).or_insert(0);
-            *at = header.seq.max(*at);
+    /// The state that has `rows`, each a kind, a key and a value, or `None` when they are no rows
+    /// of this core's.
+    pub fn from_rows(
+        rows: impl IntoIterator<Item = (impl AsRef<str>, String, String)>,
+    ) -> Option<Self> {
+        let mut saved = Self::default();
+        let mut parts = saved.parts();
+        for (kind, key, value) in rows {
+            let (_, part) = parts.iter_mut().find(|(name, _)| *name == kind.as_ref())?;
+            part.read(&key, &value).ok()?;
         }
-        numbers
+        saved.chats.find_groups();
+        Some(saved)
+    }
+
+    /// Every row there is of the state: its kind, its key and its value.
+    pub fn rows(&self) -> serde_json::Result<Vec<(&'static str, String, String)>> {
+        let mut rows = Vec::new();
+        for (kind, part) in self.clone().parts() {
+            let kept = part.rows()?.into_iter();
+            rows.extend(kept.filter_map(|(key, value)| Some((kind, key, value?))));
+        }
+        Ok(rows)
+    }
+
+    /// The rows that may have changed since [`Self::kept`], each with its kind.
+    pub(crate) fn changed(&mut self) -> serde_json::Result<Vec<(&'static str, Row)>> {
+        let mut rows = Vec::new();
+        for (kind, part) in self.parts() {
+            rows.extend(part.changed()?.into_iter().map(|row| (kind, row)));
+        }
+        Ok(rows)
+    }
+
+    /// What changed is on disk now.
+    pub(crate) fn kept(&mut self) {
+        for (_, part) in self.parts() {
+            part.kept();
+        }
+    }
+
+    /// The second an earlier start subscribed in, while it is kept.
+    pub(crate) fn first_start(&self) -> Option<u64> {
+        self.values.first_start
+    }
+
+    /// Keeps `start`, the second a start subscribed in, or keeps none any more.
+    pub(crate) fn set_first_start(&mut self, start: Option<u64>) {
+        self.values.first_start = start;
+    }
+
+    /// The last number each session's events reached, by session (`""` for events that name
+    /// none). A driver whose numbering starts again, as a connector's does on each connection, goes
+    /// on from there (D-059).
+    pub fn last_numbers(&self) -> HashMap<String, u64> {
+        let numbers = self.numbers.iter();
+        numbers.map(|(session, n)| (session.clone(), *n)).collect()
     }
 
     /// The key of the status notice of `group`'s chat, if the chat has one (D-199).
@@ -402,34 +463,6 @@ impl Saved {
         })
     }
 
-    /// Takes up a state file that kept its finished items whole, as one from before did: the
-    /// first save after a restart is as small as the ones after it ([`Record::slim`]).
-    fn slim_finished(&mut self) {
-        for record in self.items.values_mut() {
-            record.slim();
-        }
-    }
-
-    /// Takes up a state file whose items' first events went out under the temporary kind of
-    /// D-069, which no edit applies to: each item's next version goes out as a new kind 1201
-    /// event, the first of the item in the chat from then on. The agent's words were chat
-    /// messages then too, and are edited as before. Where forgotten items stood is forgotten.
-    fn move_to_kind_1201(&mut self) {
-        for record in self.items.values_mut() {
-            if !matches!(record.last.body(), Body::Message(_)) {
-                record.first = None;
-                record.first_token = None;
-            }
-        }
-        for queued in &mut self.outbox {
-            if let Sending::Item { item, .. } = &mut queued.what {
-                item.first = None;
-            }
-        }
-        self.forgotten.clear();
-        self.kind_1201 = true;
-    }
-
     /// Moves the chat in `old` to `new`, the group that took its place (`ReInit`), with all that
     /// names its group. Whether anything did.
     ///
@@ -445,38 +478,20 @@ impl Saved {
             numbers: _,
             pending,
             outbox,
-            next: _,
-            salt: _,
-            kind_1201: _,
-            update_check: _,
-            checked_at: _,
-            newest: _,
+            values: _,
         } = self;
         let mut moved = chats.rebind(old, new);
-        let groups = (items.values_mut().map(|r| &mut r.group))
-            .chain(forgotten.iter_mut().filter_map(|f| f.group.as_mut()))
-            .chain(pending.values_mut().map(|p| &mut p.group))
-            .chain(outbox.iter_mut().map(|q| &mut q.group));
-        for group in groups.filter(|group| *group == old) {
+        let groups = (items.each_mut(|r| r.group == *old).map(|r| &mut r.group))
+            .chain(
+                (forgotten.each_mut(|f| f.group.as_ref() == Some(old))).flat_map(|f| &mut f.group),
+            )
+            .chain((pending.each_mut(|p| p.group == *old)).map(|p| &mut p.group))
+            .chain((outbox.each_mut(|q| q.group == *old)).map(|q| &mut q.group));
+        for group in groups {
             group.clone_from(new);
             moved = true;
         }
         moved
-    }
-
-    /// Whether a core from before kind 1201 wrote this with an item, or a notice, it handed to
-    /// MDK: MDK keeps that try's token bound to the event in the old shape, so tried again in the
-    /// new one it is refused, though it may have gone out. Items queued and never handed to MDK
-    /// are taken up ([`Saved::move_to_kind_1201`]).
-    pub fn tried_before_kind_1201(&self) -> bool {
-        !self.kind_1201
-            && (self.outbox.iter()).any(|q| q.attempted && matches!(q.what, Sending::Item { .. }))
-    }
-
-    /// Whether a core from before MDK kept tokens wrote this: it has sends it handed to MDK,
-    /// without a token, and no salt. Under a token now, any of them could go out a second time.
-    pub fn tried_without_tokens(&self) -> bool {
-        self.salt.is_empty() && self.outbox.iter().any(|q| q.attempted)
     }
 }
 
@@ -642,12 +657,11 @@ impl Record {
     }
 
     /// Leaves out of a finished item what nothing reads again: its native message, and what a
-    /// tool printed, ran or changed, or a reasoning said, which can run to megabytes. Every save
-    /// writes every item kept, so with them the state file grew to tens of megabytes and each
-    /// event's saves held up the core. What a finished item is kept for stays: its ids, state
-    /// and version, which a late request or a later version goes by; its type, which says which
-    /// chats are sent it (D-136); and the whole body of every other type, which a later version
-    /// of a turn or a session, a Stop or the status item is made from. An open item is left
+    /// tool printed, ran or changed, or a reasoning said, which can run to megabytes. With them the
+    /// state of a busy agent grew to tens of megabytes. What a finished item is kept for stays: its
+    /// ids, state and version, which a late request or a later version goes by; its type, which says
+    /// which chats are sent it (D-136); and the whole body of every other type, which a later
+    /// version of a turn or a session, a Stop or the status item is made from. An open item is left
     /// whole, as closing it sends its body again.
     fn slim(&mut self) {
         if self.open() {
@@ -689,76 +703,6 @@ impl Record {
             .expect("an event with no native message repeats no secret");
     }
 }
-
-/// A value whose every change is seen: each time it is taken to be changed it is given a new
-/// state number, so the same number means it is as it was. Only taken to be changed, as by a
-/// `get_mut` that changes nothing, still counts as a change, which costs a save at most. Its fields
-/// are private to its own module, so nothing in this file changes the value past the number, but
-/// for what is not saved of it.
-mod tracked {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    pub(super) struct Tracked<T> {
-        value: T,
-        state: u64,
-    }
-
-    impl<T> Tracked<T> {
-        pub(super) fn new(value: T) -> Self {
-            Self {
-                value,
-                state: next_state(),
-            }
-        }
-
-        /// The value's state number.
-        pub(super) fn state(&self) -> u64 {
-            self.state
-        }
-    }
-
-    /// A state number not given before: a value put in place of another never takes its number.
-    fn next_state() -> u64 {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    }
-
-    impl Tracked<super::Saved> {
-        /// What the core has found out of `group`'s chat, to be changed. It is no part of what is
-        /// saved here, so the number stays: a save looks at the read marks themselves.
-        pub(super) fn progress_mut(&mut self, group: &super::GroupKey) -> &mut super::Progress {
-            &mut self.value.chats.entry(group).progress
-        }
-
-        /// The same of every chat, with its group.
-        pub(super) fn each_progress_mut(
-            &mut self,
-        ) -> impl Iterator<Item = (&super::GroupKey, &mut super::Progress)> {
-            (self.value.chats.iter_mut()).map(|(group, chat)| (group, &mut chat.progress))
-        }
-
-        /// Drops the entries of groups that nothing is known of any more.
-        pub(super) fn drop_empty_chats(&mut self) {
-            self.value.chats.drop_empty();
-        }
-    }
-
-    impl<T> std::ops::Deref for Tracked<T> {
-        type Target = T;
-
-        fn deref(&self) -> &T {
-            &self.value
-        }
-    }
-
-    impl<T> std::ops::DerefMut for Tracked<T> {
-        fn deref_mut(&mut self) -> &mut T {
-            self.state = next_state();
-            &mut self.value
-        }
-    }
-}
-use tracked::Tracked;
 
 /// A request the driver was handed and that is not settled yet. Kept across a restart, so a core
 /// that stopped settles it when it starts again (D-070).
@@ -863,7 +807,7 @@ pub struct Conversation {
     /// What runs, which the update check looks for newer releases of (D-210).
     programs: Vec<Program>,
     /// What is known of each chat is here too, all of it, saved or not ([`crate::chats`]).
-    saved: Tracked<Saved>,
+    saved: Saved,
     /// The new sessions the driver took and the core settled before they showed, by request,
     /// until each shows or the driver stops: only a running driver can still show one.
     late: HashMap<String, Late>,
@@ -887,14 +831,9 @@ impl Conversation {
         capabilities: Capabilities,
         mut saved: Saved,
     ) -> Self {
-        if saved.salt.is_empty() {
-            saved.salt = salt();
+        if saved.values.salt.is_empty() {
+            saved.values.salt = salt();
         }
-        if !saved.kind_1201 {
-            saved.move_to_kind_1201();
-        }
-        saved.take_up_numbers();
-        saved.slim_finished();
         saved.chats.start_again();
         Self {
             agent,
@@ -908,7 +847,7 @@ impl Conversation {
             answers: Answers::default(),
             update_check: false,
             programs: Vec::new(),
-            saved: Tracked::new(saved),
+            saved,
             late: HashMap::new(),
             messages: HashMap::new(),
             #[cfg(feature = "sim-bugs")]
@@ -960,15 +899,17 @@ impl Conversation {
     /// the settings: one no longer allowed, or no longer there, is the chat's no more, and nor is
     /// its session there, so the chat's next prompt starts a session in the driver's own folder.
     pub fn with_folders(mut self, rule: FolderRule) -> Self {
-        for chat in self.saved.chats.ids_mut() {
-            let Some(folder) = &chat.folder else {
-                continue;
-            };
+        let allowed = |folder: &PathBuf| {
             let still = (folder.to_str()).and_then(|f| rule.check(f, rule.default_folder()).ok());
-            if still.as_ref() != Some(folder) {
-                chat.folder = None;
-                chat.session = None;
-            }
+            still.as_ref() == Some(folder)
+        };
+        let not_allowed: Vec<String> = (self.saved.chats.ids())
+            .filter(|chat| chat.folder.as_ref().is_some_and(|folder| !allowed(folder)))
+            .map(|chat| chat.id.clone())
+            .collect();
+        for chat in not_allowed {
+            let chat = self.named_mut(&chat);
+            (chat.folder, chat.session) = (None, None);
         }
         self.folders = Some(rule);
         self
@@ -980,9 +921,9 @@ impl Conversation {
         let mut groups: BTreeSet<GroupKey> = self.saved.chats.known().cloned().collect();
         groups.extend(self.activity.listed_groups().iter().cloned());
         groups.extend(self.saved.items.values().map(|r| r.group.clone()));
-        groups.extend(self.saved.forgotten.iter().filter_map(|f| f.group.clone()));
+        groups.extend((self.saved.forgotten.values()).filter_map(|f| f.group.clone()));
         groups.extend(self.saved.pending.values().map(|p| p.group.clone()));
-        groups.extend(self.saved.outbox.iter().map(|q| q.group.clone()));
+        groups.extend(self.saved.outbox.values().map(|q| q.group.clone()));
         groups.into_iter().collect()
     }
 
@@ -1002,7 +943,7 @@ impl Conversation {
     /// there: MDK puts what was sent in the old group before them, and apps go by the newest. The
     /// status notice there is the chat's from now on (D-199), and one edit shows the chat's current
     /// session in the session item there (D-175).
-    pub(crate) fn move_chat(&mut self, old: &GroupKey, new: &GroupKey) -> bool {
+    pub(crate) fn move_chat(&mut self, old: &GroupKey, new: &GroupKey) {
         let session = |talk: &Self| {
             let chat = talk.saved.chats.named(new)?;
             talk.current_session(&chat.id)
@@ -1010,7 +951,7 @@ impl Conversation {
         // Read before the move: nothing says after it which group an item went out in.
         let own_session = session(self).filter(|key| joined_item(&self.saved.items[key]));
         let own_status = self.saved.status_key(new).cloned();
-        let moved = self.rebind_group(old, new);
+        self.rebind_group(old, new);
         if let Some(own) = own_status {
             let now = self.saved.status_key(new).cloned();
             if now.as_deref().is_none_or(|now| self.gives_way(now, &own)) {
@@ -1033,7 +974,6 @@ impl Conversation {
                 self.named_mut(&chat).current = Some(own);
             }
         }
-        moved
     }
 
     /// Whether the chat goes on in the place of `own`, one of the core's own items, and not in that
@@ -1053,8 +993,8 @@ impl Conversation {
         }
         self.drop_unsent(own);
         // What MDK was handed of `own` goes before one that is still to come.
-        let at = (self.saved.outbox.iter()).position(|q| q.what.key() == own);
-        if let Some(queued) = at.and_then(|at| self.saved.outbox.remove(at)) {
+        let at = self.saved.outbox.position(|q| q.what.key() == own);
+        if let Some(queued) = at.and_then(|at| self.saved.outbox.remove(&at)) {
             self.saved.outbox.push_front(queued);
         }
         false
@@ -1074,13 +1014,9 @@ impl Conversation {
         other.version = record.version;
         self.saved.items.insert(own.to_string(), other);
         // What MDK was handed for a place goes with it: MDK takes nothing else under its token.
-        for queued in &mut self.saved.outbox {
+        for queued in (self.saved.outbox).each_mut(|q| [now, own].contains(&q.what.key())) {
             if let Sending::Item { key, .. } = &mut queued.what {
-                if key == now {
-                    *key = own.to_string();
-                } else if key == own {
-                    *key = now.to_string();
-                }
+                *key = String::from(if key == now { own } else { now });
             }
         }
     }
@@ -1088,7 +1024,7 @@ impl Conversation {
     /// Whether the chat has the item named `key`, or gets it whatever [`Self::drop_unsent`] drops.
     fn stays(&self, key: &str) -> bool {
         self.saved.items[key].first.is_some()
-            || (self.saved.outbox.iter()).any(|q| q.what.key() == key && !unsent(q))
+            || (self.saved.outbox.values()).any(|q| q.what.key() == key && !unsent(q))
     }
 
     /// Drops what is queued of the item named `key` and may be ([`unsent`]).
@@ -1121,10 +1057,9 @@ impl Conversation {
         &self.saved
     }
 
-    /// Which state [`Self::saved`] is in: the same number means nothing in it was changed since,
-    /// so a save of it would write what is on disk already (#461).
-    pub fn saved_state(&self) -> u64 {
-        self.saved.state()
+    /// The same, for what a running core keeps of itself, and to save it.
+    pub(crate) fn saved_mut(&mut self) -> &mut Saved {
+        &mut self.saved
     }
 
     /// After a restart: closes as interrupted every item a stopped core left open, and settles as
@@ -1698,11 +1633,7 @@ impl Conversation {
             known.set_session(header.session.clone(), false);
         }
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
-        let number = self
-            .saved
-            .numbers
-            .entry(session.unwrap_or_default())
-            .or_insert(0);
+        let number = (self.saved.numbers).get_or_insert_with(session.unwrap_or_default(), || 0);
         *number = header.seq.max(*number);
         let started_by = match emitted.event.body() {
             Body::Turn(_) => emitted
@@ -1724,14 +1655,12 @@ impl Conversation {
             matches!(emitted.event.body(), Body::Session(_)) && self.has_open_turn(&chat);
         let full_activity = self.full_activity(&group);
         // Borrowed once, so the item and the rest of the state can be held together.
-        let saved = &mut *self.saved;
-        let record = saved.items.entry(key.clone()).or_insert_with(|| {
+        let saved = &mut self.saved;
+        let record = saved.items.get_or_insert_with(key.clone(), || {
+            let at = saved.forgotten.position(|f| f.key == key);
             let (first, first_token, version, thread) =
-                match saved.forgotten.iter().position(|f| f.key == key) {
-                    Some(at) => {
-                        let f = saved.forgotten.remove(at).expect("found");
-                        (f.first, f.first_token, f.version, f.thread)
-                    }
+                match at.and_then(|at| saved.forgotten.remove(&at)) {
+                    Some(f) => (f.first, f.first_token, f.version, f.thread),
                     None => (None, None, 0, None),
                 };
             Record {
@@ -1806,7 +1735,7 @@ impl Conversation {
                 // A new chat message carries what the words settle.
                 let mut held = std::mem::take(&mut record.held);
                 let first_words =
-                    record.first.is_none() && !(saved.outbox.iter()).any(|q| q.what.key() == key);
+                    record.first.is_none() && !(saved.outbox.values()).any(|q| q.what.key() == key);
                 let remark = message.phase == Some(marmot_agent_events::body::Phase::Commentary);
                 let settles = if first_words {
                     // As many as MDK takes in a chat message, sized by the event ids their tags
@@ -1844,7 +1773,7 @@ impl Conversation {
         if matches!(emitted.event.body(), Body::Message(_)) {
             if !by_turn.is_empty() {
                 // Shown by words still to go out: if MDK refuses them, the turn shows nothing.
-                let words = (self.saved.outbox.iter().rev())
+                let words = (self.saved.outbox.values().rev())
                     .find(|q| q.what.key() == key && matches!(q.what, Sending::Words { .. }))
                     .map(|q| q.token.clone());
                 let turn = header.turn.as_ref();
@@ -1910,8 +1839,8 @@ impl Conversation {
     fn keep_track(&mut self, key: String, open: bool) {
         if open {
             // Open again: it is not finished, and is not forgotten while it is open.
-            if let Some(at) = self.saved.finished.iter().position(|k| *k == key) {
-                self.saved.finished.remove(at);
+            if let Some(at) = self.saved.finished.position(|k| *k == key) {
+                self.saved.finished.remove(&at);
             }
         } else {
             self.finished(key);
@@ -1944,20 +1873,13 @@ impl Conversation {
             // The welcome and liveness status go only to the owner's two-person chat, whatever
             // the settings send the agent's full activity to (D-192, D-197). One MDK was handed
             // is asked after ([`Conversation::handed_otherwise`]).
-            let mut dropped = Vec::new();
-            let mut at = 0;
-            while at < self.saved.outbox.len() {
-                let q = &self.saved.outbox[at];
-                if q.group == *group
+            let dropped = self.queued_where(|q| {
+                q.group == *group
                     && q.tried_at.is_none()
                     && (welcome(q) || self.is_status_key(q.what.key()))
-                {
-                    dropped.push(self.saved.outbox.remove(at).expect("found"));
-                } else {
-                    at += 1;
-                }
-            }
-            for q in dropped.into_iter().rev() {
+            });
+            for at in dropped.into_iter().rev() {
+                let q = self.saved.outbox.remove(&at).expect("found");
                 self.rollback_status_version(&q);
             }
         }
@@ -2045,22 +1967,24 @@ impl Conversation {
     /// it was would start again (ActivityHoldBack.tla, H1 and H2). An item of it the chat was already sent stays as
     /// it was last sent.
     fn hold_back(&mut self, group: &GroupKey) {
-        let mut held = Vec::new();
-        let mut at = 0;
-        while at < self.saved.outbox.len() {
-            let queued = &self.saved.outbox[at];
-            if queued.group == *group
-                && queued.tried_at.is_none()
-                && self.full_activity_only(queued)
-            {
-                held.extend(self.saved.outbox.remove(at));
-            } else {
-                at += 1;
-            }
-        }
-        for queued in held {
+        let held = self.queued_where(|q| {
+            q.group == *group && q.tried_at.is_none() && self.full_activity_only(q)
+        });
+        for at in held {
+            let queued = self.saved.outbox.remove(&at).expect("found");
             self.settle_held(group, queued);
         }
+    }
+
+    /// The queued send named `token`, to be changed.
+    fn queued_mut(&mut self, token: &str) -> Option<&mut Queued> {
+        self.saved.outbox.each_mut(|q| q.token == token).next()
+    }
+
+    /// Where each queued send is that is as `which` asks, oldest first.
+    fn queued_where(&self, which: impl Fn(&Queued) -> bool) -> Vec<i64> {
+        let queued = (self.saved.outbox.iter()).filter(|(_, q)| which(q));
+        queued.map(|(at, _)| *at).collect()
     }
 
     /// Whether the send named `token` was handed to MDK otherwise than its chat is sent now, as
@@ -2072,7 +1996,7 @@ impl Conversation {
     /// queued, and tells the chat of one MDK no longer knows that it may not have been delivered
     /// (D-109); if MDK never took it, see [`Conversation::not_kept`].
     pub fn handed_otherwise(&self, token: &str) -> bool {
-        (self.saved.outbox.iter())
+        (self.saved.outbox.values())
             .find(|q| q.token == token)
             .is_some_and(|q| {
                 let everything = self.sent_everything(&q.group);
@@ -2090,23 +2014,23 @@ impl Conversation {
     /// back now, as [`Conversation::members_now`] holds back the rest; anything else goes as the
     /// chat is sent now, which MDK has nothing under the token to hold it to.
     pub fn not_kept(&mut self, token: &str) {
-        let Some(at) = self.saved.outbox.iter().position(|q| q.token == token) else {
+        let Some(at) = self.saved.outbox.position(|q| q.token == token) else {
             return;
         };
-        let group = self.saved.outbox[at].group.clone();
+        let group = self.saved.outbox[&at].group.clone();
         // Owner-chat-only sends (welcome, liveness status) are dropped if the chat grew (D-192,
         // D-197).
-        if self.owner_only_misplaced(&self.saved.outbox[at]) {
-            let dropped = self.saved.outbox.remove(at).expect("found");
+        if self.owner_only_misplaced(&self.saved.outbox[&at]) {
+            let dropped = self.saved.outbox.remove(&at).expect("found");
             self.rollback_status_version(&dropped);
             return;
         }
         let everything = self.sent_everything(&group);
-        if everything || !self.full_activity_only(&self.saved.outbox[at]) {
-            self.saved.outbox[at].bare = Some(!everything);
+        if everything || !self.full_activity_only(&self.saved.outbox[&at]) {
+            self.saved.outbox.get_mut(&at).expect("found").bare = Some(!everything);
             return;
         }
-        let queued = self.saved.outbox.remove(at).expect("found");
+        let queued = self.saved.outbox.remove(&at).expect("found");
         self.settle_held(&group, queued);
     }
 
@@ -2321,7 +2245,7 @@ impl Conversation {
     /// in the chat until it goes. Its version goes on rising. The caller saves this before the send
     /// is tried again.
     pub fn first_gone(&mut self, token: &str) {
-        let Some(queued) = self.saved.outbox.iter().find(|q| q.token == token) else {
+        let Some(queued) = self.saved.outbox.values().find(|q| q.token == token) else {
             return;
         };
         if matches!(queued.what, Sending::Words { .. }) {
@@ -2333,7 +2257,7 @@ impl Conversation {
             record.first = None;
             record.first_token = None;
         }
-        for queued in (self.saved.outbox.iter_mut()).filter(|q| q.what.key() == key) {
+        for queued in self.saved.outbox.each_mut(|q| q.what.key() == key) {
             if let Sending::Item { item, .. } = &mut queued.what {
                 item.first = None;
             }
@@ -2348,7 +2272,7 @@ impl Conversation {
     /// stay there in every later version (D-142). The caller saves this before the send is tried
     /// again.
     pub fn thread_gone(&mut self, token: &str) {
-        let Some(queued) = self.saved.outbox.iter_mut().find(|q| q.token == token) else {
+        let Some(queued) = self.queued_mut(token) else {
             return;
         };
         // MDK did not take it: it is placed again, in the main chat.
@@ -2369,23 +2293,24 @@ impl Conversation {
     }
 
     fn dropped(&mut self, token: &str, gone: bool, text: &str) {
-        let Some(at) = self.saved.outbox.iter().position(|q| q.token == token) else {
+        let Some(at) = self.saved.outbox.position(|q| q.token == token) else {
             return;
         };
-        let key = self.saved.outbox[at].what.key().to_string();
-        if gone && matches!(self.saved.outbox[at].what, Sending::Words { .. }) {
+        let key = self.saved.outbox[&at].what.key().to_string();
+        if gone && matches!(self.saved.outbox[&at].what, Sending::Words { .. }) {
             if let Some(record) = self.saved.items.get_mut(&key) {
                 record.first = None;
                 record.first_token = None;
             }
-            if let Sending::Words { edit, .. } = &mut self.saved.outbox[at].what {
+            let queued = self.saved.outbox.get_mut(&at).expect("found");
+            if let Sending::Words { edit, .. } = &mut queued.what {
                 *edit = None;
             }
             // MDK did not take it: it is placed again.
-            self.saved.outbox[at].placed = None;
+            queued.placed = None;
             return;
         }
-        let queued = self.saved.outbox.remove(at).expect("found");
+        let queued = self.saved.outbox.remove(&at).expect("found");
         if !queued.last_resort {
             self.stand_in_for(token, queued, text);
         }
@@ -2402,10 +2327,8 @@ impl Conversation {
             Sending::Words { settles, .. } => settles,
         };
         // A turn's version that was to settle what these words showed shows nothing now.
-        for later in &mut self.saved.outbox {
-            if later.shown_by.as_deref() == Some(token)
-                && let Sending::Item { item, .. } = &mut later.what
-            {
+        for later in (self.saved.outbox).each_mut(|q| q.shown_by.as_deref() == Some(token)) {
+            if let Sending::Item { item, .. } = &mut later.what {
                 settles.append(&mut item.settles);
             }
         }
@@ -2444,7 +2367,7 @@ impl Conversation {
             let what = notice_item(event, None, settles);
             // In place of a notice, the last resort; in place of anything else, a notice like any.
             self.queue_as(&queued.group, what, None, notice);
-            if let Some(queued) = self.saved.outbox.back_mut() {
+            if let Some(queued) = self.saved.outbox.each_mut(|_| true).next_back() {
                 queued.tells = true;
             }
         }
@@ -2462,7 +2385,7 @@ impl Conversation {
         };
         if record.open()
             || record.closed_in_chat
-            || (self.saved.outbox.iter()).any(|q| q.what.key() == key)
+            || (self.saved.outbox.values()).any(|q| q.what.key() == key)
         {
             return;
         }
@@ -2511,19 +2434,19 @@ impl Conversation {
         self.queue_as(group, what, None, true);
     }
 
-    /// The send named `token` is about to be handed to MDK, `now` (seconds since 1970). Whether
-    /// that is new, the first try under its token, and so to be saved before it is: what MDK
-    /// takes is on disk first, with the token it is taken under, when it was first tried, and
-    /// whether it went without its item's native message. Where it goes is chosen now, and kept for
-    /// every try under its token (D-142); so is its form, since MDK binds a token to the request it
-    /// was first given. A send MDK did not take and that is placed again under the same token, as a
-    /// new first event or message, is saved again: its new place is chosen now, and the time its
-    /// token was first tried, and its form, stay.
+    /// The send named `token` is about to be handed to MDK, `now` (seconds since 1970), once the
+    /// caller has saved this: what MDK takes is on disk first, with the token it is taken under,
+    /// when it was first tried, and whether it went without its item's native message. Where it
+    /// goes is chosen now, and kept for every try under its token (D-142); so is its form, since
+    /// MDK binds a token to the request it was first given. A send MDK did not take and that is
+    /// placed again under the same token, as a new first event or message, has its new place
+    /// chosen now, and the time its token was first tried, and its form, stay. Whether anything
+    /// changed by it.
     pub fn attempting(&mut self, token: &str, now: u64) -> bool {
-        let Some(at) = self.saved.outbox.iter().position(|q| q.token == token) else {
+        let Some(at) = self.saved.outbox.position(|q| q.token == token) else {
             return false;
         };
-        let queued = &self.saved.outbox[at];
+        let queued = &self.saved.outbox[&at];
         if queued.tried_at.is_some() && queued.placed.is_some() && queued.bare.is_some() {
             return false;
         }
@@ -2532,7 +2455,7 @@ impl Conversation {
             .is_none()
             .then(|| self.thread_of(queued.what.key()));
         let bare = queued.bare.is_none().then(|| self.bare(queued));
-        let queued = &mut self.saved.outbox[at];
+        let queued = self.saved.outbox.get_mut(&at).expect("found");
         queued.attempted = true;
         queued.tried_at.get_or_insert(now);
         if let Some(thread) = thread {
@@ -2548,7 +2471,7 @@ impl Conversation {
     /// and its next try is made under a new token. How many times that has happened to it, to be
     /// saved before it is tried again.
     pub fn rejected(&mut self, token: &str) -> u32 {
-        match self.saved.outbox.iter_mut().find(|q| q.token == token) {
+        match self.queued_mut(token) {
             Some(queued) => {
                 queued.rejected += 1;
                 queued.tried_at = None;
@@ -2562,9 +2485,9 @@ impl Conversation {
     }
 
     /// MDK took the send named `token` under its token now and said it will be `event`, before
-    /// its engine took it. Whether that is new, and so to be saved.
+    /// its engine took it. Whether that is new.
     pub fn took(&mut self, token: &str, event: EventKey) -> bool {
-        let Some(queued) = self.saved.outbox.iter_mut().find(|q| q.token == token) else {
+        let Some(queued) = self.queued_mut(token) else {
             return false;
         };
         let new = queued.event.as_ref() != Some(&event);
@@ -2574,14 +2497,14 @@ impl Conversation {
 
     /// The event MDK said the send named `token` will be, when it took it under its token now.
     pub fn event_of(&self, token: &str) -> Option<EventKey> {
-        let queued = self.saved.outbox.iter().find(|q| q.token == token)?;
+        let queued = self.saved.outbox.values().find(|q| q.token == token)?;
         queued.event.clone()
     }
 
     /// Everything queued for `group`, oldest first, each with its token, as
     /// [`Conversation::next_send`] gives it.
     pub fn queued(&self, group: &GroupKey) -> Vec<(Token, Sending)> {
-        (self.saved.outbox.iter())
+        (self.saved.outbox.values())
             .filter(|q| q.group == *group)
             .map(|q| self.as_sent(q))
             .collect()
@@ -2597,7 +2520,7 @@ impl Conversation {
     /// so a later version always names it, and the agent's words become an edit once their first
     /// message has gone. `None` when nothing is queued for the group.
     pub fn next_send(&self, group: &GroupKey) -> Option<(Token, Sending)> {
-        let queued = self.saved.outbox.iter().find(|q| q.group == *group)?;
+        let queued = self.saved.outbox.values().find(|q| q.group == *group)?;
         Some(self.as_sent(queued))
     }
 
@@ -2606,7 +2529,7 @@ impl Conversation {
     /// group's sends go one after the other, so it can be no other.
     pub fn may_name(&self, asked: &HeardRequest) -> Option<Token> {
         let group = &asked.chat.group;
-        let oldest = self.saved.outbox.iter().find(|q| q.group == *group)?;
+        let oldest = self.saved.outbox.values().find(|q| q.group == *group)?;
         let in_doubt = oldest.tried_at.is_some() && oldest.event.is_none();
         let known = self.item_by_first(group, asked.target.as_ref()?).is_some();
         (in_doubt && !known).then(|| self.as_sent(oldest).0)
@@ -2682,7 +2605,7 @@ impl Conversation {
     fn mdk_token(&self, queued: &Queued) -> String {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
-        for part in [self.saved.salt.as_bytes(), queued.token.as_bytes()] {
+        for part in [self.saved.values.salt.as_bytes(), queued.token.as_bytes()] {
             digest.update((part.len() as u64).to_le_bytes());
             digest.update(part);
         }
@@ -2693,7 +2616,7 @@ impl Conversation {
     /// The groups something is queued for, in the order of their oldest send.
     pub fn queued_groups(&self) -> Vec<GroupKey> {
         let mut groups: Vec<GroupKey> = Vec::new();
-        for queued in &self.saved.outbox {
+        for queued in self.saved.outbox.values() {
             if !groups.contains(&queued.group) {
                 groups.push(queued.group.clone());
             }
@@ -2707,9 +2630,9 @@ impl Conversation {
         let mut closed = None;
         let mut token = None;
         let mut placed = None;
-        if let Some(at) = self.saved.outbox.iter().position(|q| q.what.key() == key) {
-            token = Some(self.mdk_token(&self.saved.outbox[at]));
-            let queued = self.saved.outbox.remove(at).expect("found");
+        if let Some(at) = self.saved.outbox.position(|q| q.what.key() == key) {
+            token = Some(self.mdk_token(&self.saved.outbox[&at]));
+            let queued = self.saved.outbox.remove(&at).expect("found");
             placed = queued.placed.clone();
             if let Sending::Item { item, .. } = &queued.what {
                 closed = Some(!matches!(
@@ -2746,7 +2669,7 @@ impl Conversation {
             return record.thread.clone();
         }
         // MDK may have its first event already: that went where it was placed then (D-142).
-        let queued = self.saved.outbox.iter().find(|q| q.what.key() == key);
+        let queued = self.saved.outbox.values().find(|q| q.what.key() == key);
         if let Some(placed) = queued.and_then(|q| q.placed.as_ref()) {
             return placed.thread.clone();
         }
@@ -2758,7 +2681,7 @@ impl Conversation {
         let (group, first, thread) = match self.saved.items.get(subagent) {
             Some(task) => (Some(&task.group), &task.first, &task.thread),
             None => {
-                let task = self.saved.forgotten.iter().find(|f| f.key == subagent)?;
+                let task = (self.saved.forgotten.values()).find(|f| f.key == subagent)?;
                 (task.group.as_ref(), &task.first, &task.thread)
             }
         };
@@ -2827,15 +2750,15 @@ impl Conversation {
     }
 
     fn make_id(&mut self, prefix: &str) -> String {
-        self.saved.next += 1;
-        format!("{prefix}-{}", self.saved.next)
+        self.saved.values.next += 1;
+        format!("{prefix}-{}", self.saved.values.next)
     }
 
     /// An id for a chat or a person. A gateway keeps conversations, jobs and settings by these for
     /// longer than an agent or its state file lasts, and each state file counts from 1. So they
     /// also hold the start of its salt, and are never ones that another state file gave (D-233).
     fn make_lasting_id(&mut self, prefix: &str) -> String {
-        let salt: String = self.saved.salt.chars().take(8).collect();
+        let salt: String = self.saved.values.salt.chars().take(8).collect();
         self.make_id(&format!("{prefix}-{salt}"))
     }
 
@@ -2882,7 +2805,18 @@ impl Conversation {
 
     /// The same, to be changed: no change of what [`Self::saved`] keeps.
     pub(crate) fn progress_mut(&mut self, group: &GroupKey) -> &mut Progress {
-        self.saved.progress_mut(group)
+        self.saved.chats.progress_mut(group)
+    }
+
+    /// How far `group` is read.
+    pub(crate) fn marks(&self, group: &GroupKey) -> Marks {
+        let chat = self.saved.chats.get(group);
+        chat.map(|chat| chat.marks).unwrap_or_default()
+    }
+
+    /// The same, to be changed: a change to save.
+    pub(crate) fn marks_mut(&mut self, group: &GroupKey) -> &mut Marks {
+        &mut self.saved.chats.entry(group).marks
     }
 
     /// The same of every chat, with its group.
@@ -2892,13 +2826,13 @@ impl Conversation {
 
     /// The same of every chat, with its group, to be changed.
     pub(crate) fn each_progress_mut(&mut self) -> impl Iterator<Item = (&GroupKey, &mut Progress)> {
-        self.saved.each_progress_mut()
+        self.saved.chats.each_progress_mut()
     }
 
     /// Drops the entries of groups that nothing is known of any more: no change of what
     /// [`Self::saved`] keeps.
     pub(crate) fn drop_empty_chats(&mut self) {
-        self.saved.drop_empty_chats();
+        self.saved.chats.drop_empty();
     }
 
     /// The groups whose progress `is` as asked for, in order.
@@ -2974,7 +2908,7 @@ impl Conversation {
     /// The item whose first event is `first`: one that went out, or one whose send MDK took and
     /// said will be `first`, which the chat can show before the core learns that it went out.
     fn item_by_first(&self, group: &GroupKey, first: &EventKey) -> Option<String> {
-        let taken = (self.saved.outbox.iter())
+        let taken = (self.saved.outbox.values())
             .find(|q| q.event.as_ref() == Some(first))
             .map(|q| q.what.key());
         #[cfg(feature = "sim-bugs")]
@@ -3168,7 +3102,8 @@ impl Conversation {
         (session.settings).push(Level::setting(self.activity_level(group)));
         // For the whole agent: in the owner's two-person chat alone (D-203, D-210).
         if self.owners(group) == Some(true) {
-            (session.settings).push(updates::setting(self.saved.update_check, self.update_check));
+            let chosen = self.update_check_chosen();
+            (session.settings).push(updates::setting(chosen, self.update_check));
         }
         session.label = self.info.label.clone();
         session.owner = (self.info.show_owner).then(|| self.rights.owner.as_str().to_string());
@@ -3343,7 +3278,7 @@ impl Conversation {
                     let invalid = refusal(Reason::Invalid, "Choose default, on, or off.");
                     return self.refuse_now(heard, chat, invalid);
                 };
-                self.saved.update_check = chosen;
+                self.saved.values.update_check = chosen;
             }
         }
         self.show_core_settings(&heard.chat.group, &id, heard.event.clone())
@@ -3415,13 +3350,11 @@ impl Conversation {
             settles: Vec::new(),
         });
         if !settles.is_empty() {
-            for queued in self.saved.outbox.iter_mut().rev() {
-                if let Sending::Item { key: qk, item } = &mut queued.what
-                    && qk == &key
-                {
-                    item.settles = settles;
-                    break;
-                }
+            let mut queued = self.saved.outbox.each_mut(|q| q.what.key() == key);
+            if let Some(queued) = queued.next_back()
+                && let Sending::Item { item, .. } = &mut queued.what
+            {
+                item.settles = settles;
             }
         }
         acts
@@ -3450,13 +3383,13 @@ impl Conversation {
     /// Whether the core checks for newer releases: as the owner chose in their two-person chat,
     /// or else as the settings file says (D-210).
     pub fn checks_updates(&self) -> bool {
-        self.saved.update_check.unwrap_or(self.update_check)
+        (self.update_check_chosen()).unwrap_or(self.update_check)
     }
 
     /// What the owner chose for the update check, if anything: one choice for the whole agent,
     /// which each of their two-person chats shows (D-210).
     pub fn update_check_chosen(&self) -> Option<bool> {
-        self.saved.update_check
+        self.saved.values.update_check
     }
 
     /// The release tags the update check looks at, by prefix: the core's, and the connector's
@@ -3467,25 +3400,25 @@ impl Conversation {
 
     /// When the core last asked for the releases, in whole Unix seconds; zero for never.
     pub fn checked_at(&self) -> u64 {
-        self.saved.checked_at
+        self.saved.values.checked_at
     }
 
     /// Notes that the core asks for the releases now, at `at`, in whole Unix seconds.
     pub fn checking(&mut self, at: u64) {
-        self.saved.checked_at = at;
+        self.saved.values.checked_at = at;
     }
 
     /// Keeps `newest`, the newest stable release by tag prefix, which the status notice shows from
     /// its next version on.
     pub fn found_releases(&mut self, newest: BTreeMap<String, String>) {
-        self.saved.newest = newest;
+        self.saved.values.newest = newest;
     }
 
     /// Forgets the releases the last check found, as the check is off (D-210). Asked on every
     /// tick: with none kept, the state stays as it is.
     pub fn forget_releases(&mut self) {
-        if !self.saved.newest.is_empty() {
-            self.saved.newest.clear();
+        if !self.saved.values.newest.is_empty() {
+            self.saved.values.newest.clear();
         }
     }
 
@@ -3494,7 +3427,7 @@ impl Conversation {
         if !self.checks_updates() {
             return Vec::new();
         }
-        updates::behind(&self.programs, &self.saved.newest)
+        updates::behind(&self.programs, &self.saved.values.newest)
     }
 
     /// Whether `group`'s status item shows other updates than there are now: one to edit (D-210).
@@ -3534,7 +3467,7 @@ impl Conversation {
         };
         let (key, item_id) = match self.saved.status_key(group).cloned() {
             Some(key) => {
-                if coalesce && self.saved.outbox.iter().any(|q| q.what.key() == key) {
+                if coalesce && self.saved.outbox.values().any(|q| q.what.key() == key) {
                     return Vec::new();
                 }
                 let item_id = self.saved.items[&key].last.header().item.clone();
@@ -3569,26 +3502,24 @@ impl Conversation {
             }),
         });
         let event = AgentEvent::new(header, body, None).expect("a status notice repeats no secret");
-        let record = self
-            .saved
-            .items
-            .entry(key.clone())
-            .or_insert_with(|| Record {
-                group: group.clone(),
-                chat: chat.clone(),
-                first: None,
-                first_token: None,
-                version: 0,
-                last: event.clone(),
-                words: None,
-                started_by: None,
-                held: Vec::new(),
-                closed_in_chat: false,
-                subagent: None,
-                thread: None,
-                main_chat: false,
-                held_session: None,
-            });
+        // Counted, so a connector's own events of no session are numbered after it (D-059).
+        (self.saved.numbers).get_or_insert_with(String::new(), || 1);
+        let record = (self.saved.items).get_or_insert_with(key.clone(), || Record {
+            group: group.clone(),
+            chat: chat.clone(),
+            first: None,
+            first_token: None,
+            version: 0,
+            last: event.clone(),
+            words: None,
+            started_by: None,
+            held: Vec::new(),
+            closed_in_chat: false,
+            subagent: None,
+            thread: None,
+            main_chat: false,
+            held_session: None,
+        });
         record.last = event.clone();
         record.version += 1;
         let what = Sending::Item {
@@ -3711,7 +3642,7 @@ impl Conversation {
         if let Some(record) = self.saved.items.get_mut(&key) {
             record.slim();
         }
-        if !self.saved.finished.contains(&key) {
+        if !self.saved.finished.values().any(|k| *k == key) {
             self.saved.finished.push_back(key);
         }
         self.forget_old();
@@ -3723,15 +3654,15 @@ impl Conversation {
         if self.saved.finished.len() <= KEPT {
             return;
         }
-        let queued: HashSet<String> = (self.saved.outbox.iter())
+        let queued: HashSet<String> = (self.saved.outbox.values())
             .map(|q| q.what.key().to_string())
             .collect();
         while self.saved.finished.len() > KEPT {
-            let at = (self.saved.finished.iter()).position(|k| self.may_forget(k, &queued));
+            let at = (self.saved.finished).position(|k| self.may_forget(k, &queued));
             let Some(at) = at else {
                 break;
             };
-            let old = self.saved.finished.remove(at).expect("found");
+            let old = self.saved.finished.remove(&at).expect("found");
             if let Some(record) = self.saved.items.remove(&old) {
                 self.saved.forgotten.push_back(Forgotten {
                     key: old,
@@ -4052,7 +3983,7 @@ fn notice_item(event: AgentEvent, about: Option<EventKey>, settles: Vec<EventKey
 /// Removes from `pending` each of `requests` that belongs to `group`, and gives their events: what
 /// an event in that group settles. A request from another chat is left as it is (S1, S5).
 fn take_pending(
-    pending: &mut BTreeMap<String, Pending>,
+    pending: &mut Rows<String, Pending>,
     group: &GroupKey,
     requests: &[String],
 ) -> Vec<EventKey> {

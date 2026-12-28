@@ -14,6 +14,7 @@
 //! temporary folder: set `TMPDIR` to another one where that is small, with a path of at most 24
 //! characters, since the agent's socket lies far below it.
 
+use crate::common::state_file::state_in;
 use crate::common::within;
 use crate::model_double::{Double, repository};
 use crate::person::{Invited, chat_messages, stand_in};
@@ -517,10 +518,8 @@ impl Invited {
     /// which it does on its first start for every chat already there, reading none of it as a
     /// prompt; or a person, once it has read what they wrote.
     pub async fn marked(&self, hex: &str) {
-        let state = self.home.join("marmot-agent-state.json");
         for _ in 0..ANSWER * 2 {
-            let kept = std::fs::read_to_string(&state).unwrap_or_default();
-            if kept.contains(hex) {
+            if state_in(&self.home).to_string().contains(hex) {
                 // MDK gives the time a message arrived in whole seconds: one that arrives in the
                 // second the core subscribed in is history to it.
                 tokio::time::sleep(Duration::from_secs(2)).await;
