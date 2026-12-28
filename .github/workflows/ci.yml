@@ -958,10 +958,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The flake report's tests read the workflows' job names (D-143), and
-          # test_check_socket_compat.py reads the socket schema and per-track manifests (D-165).
+          # The flake report's tests read the workflows' job names (D-143),
+          # test_check_socket_compat.py reads the socket schema and per-track manifests (D-165),
+          # and test_tla_check.py runs the script that checks the models (#646).
           sparse-checkout: |
             tools/ci
+            tools/tla
+            formal/tla
             .github/workflows
             fixtures/socket
             crates/marmot-agent/src

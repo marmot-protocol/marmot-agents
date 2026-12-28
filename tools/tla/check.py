@@ -3,6 +3,7 @@
 
     python3 tools/tla/check.py [--out DIR] [--bounds small|larger] [--model NAME]
                                [--only NAME ...] [--except NAME ...] [--counterexamples]
+                               [--limit MINUTES]
 
 The models, each with its README: CoreLifecycle (formal/tla/README.md), SocketProtocol
 (formal/tla/SocketProtocol.md), whose cases are named `socket-...`, DriverTransport
@@ -28,6 +29,8 @@ in two hours on a CI runner, so it is run by hand. The other models have no larg
 
 Each case runs TLC through tools/tla/run.sh in a folder of its own under --out, which keeps its
 configuration and its log. A line per case gives the result and the state counts TLC reported.
+TLC can hang, so with --limit, which the nightly workflow sets, a case that takes longer is
+stopped and runs once more.
 
 A case that is a committed counterexample has its schedule made from TLC's trace by
 tools/tla/schedule.py (tools/tla/schedule_driver.py for DriverTransport), in the model's action
@@ -40,6 +43,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -548,6 +552,30 @@ def configure(text, changes):
     return "\n".join(out) + "\n"
 
 
+def run_tlc(command, log, env, limit):
+    """Runs TLC with its output in the file `log`, for `limit` seconds at most, if there is a limit.
+
+    Gives whether it ended by itself. TLC 1.7.4 can hang for good: the thread that writes its queue
+    to disk can end by itself, and the next write then waits for it (tlaplus issue 1403, fixed in
+    1.8.0)."""
+    with log.open("w") as out:
+        tlc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env=env)
+        try:
+            tlc.wait(limit)
+            return True
+        except subprocess.TimeoutExpired:
+            pass
+        # Java answers the first signal by writing what each of its threads does, and goes on.
+        for stop in (signal.SIGQUIT, signal.SIGTERM, signal.SIGKILL):
+            tlc.send_signal(stop)
+            try:
+                tlc.wait(10)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        return False
+
+
 def result(log):
     if "Model checking completed. No error has been found." in log:
         return PASS
@@ -631,6 +659,8 @@ def main():
                         help="the small bounds, every case (the default), or the larger ones: "
                              "safety, or liveness")
     parser.add_argument("--model", nargs="+", choices=MODELS, help="run only these models' cases")
+    parser.add_argument("--limit", type=float, metavar="MINUTES",
+                        help="stop a case that takes longer than this, and run it once more")
     parser.add_argument("--only", nargs="+", choices=NAMES, metavar="NAME",
                         help=f"run only these cases, from: {', '.join(NAMES)}")
     parser.add_argument("--except", dest="skip", nargs="+", choices=NAMES, metavar="NAME",
@@ -669,12 +699,17 @@ def main():
         options = []
         if (case.model == DT or case.fixed) and case.expected == TEMPORAL and case.counterexample:
             options = ["-lncheck", "final", "-fp", "1", "-seed", "1"]
-        ran = subprocess.run([str(RUN), str(folder), f"{case.model}.tla", f"{case.model}.cfg",
-                              *options], capture_output=True, text=True, env=env)
+        command = [str(RUN), str(folder), f"{case.model}.tla", f"{case.model}.cfg", *options]
+        limit = args.limit and args.limit * 60
+        tlc_log = folder / "tlc.log"
+        ended = run_tlc(command, tlc_log, env, limit)
+        if not ended:
+            print(f"{case.name:32} did not end in time, so it runs once more", flush=True)
+            tlc_log.rename(folder / "stopped.log")
+            ended = run_tlc(command, tlc_log, env, limit)
         secs = time.monotonic() - began
-        log = ran.stdout + ran.stderr
-        (folder / "tlc.log").write_text(log)
-        got = result(log)
+        log = tlc_log.read_text()
+        got = result(log) if ended else "did not end"
         generated, distinct = counts(log)
         ok = got == case.expected
         note = ""

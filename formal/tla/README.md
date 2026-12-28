@@ -296,6 +296,11 @@ python3 tools/tla/check.py --bounds larger-liveness   # their liveness, which ta
 `~/.cache/marmot-agents/tla` once, and runs it with the local Java, or, when there is none, in a pinned Eclipse
 Temurin 21 image with Docker. `TLC_WORKERS` sets TLC's workers (default 1); `TLC_HEAP` its heap (default 2g).
 
+This release can hang ([tlaplus issue 1403](https://github.com/tlaplus/tlaplus/issues/1403)). With `--limit <minutes>`, as
+in the nightly workflow, `check.py` stops a case that takes longer and runs it once more. What TLC's threads were doing
+is then in the case's `stopped.log`. TLC 1.8.0 has the fix, but needs changes here first: it words a broken temporal
+property in another way, and it refuses a property that has nothing to check in a configuration.
+
 CI runs `check.py` in the `TLA+ models` jobs, three for this model, one for `SocketProtocol`, one for
 `DriverTransport`, and one for `InstallUpgrade` and `ActivityHoldBack` together. Hourly `canary` and a pull request
 into `master` run them only when `formal/`, `tools/tla/` or `.github/workflows/ci.yml` changed, and a team pull

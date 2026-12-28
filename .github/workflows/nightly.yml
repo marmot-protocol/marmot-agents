@@ -360,7 +360,8 @@ jobs:
         env:
           TLC_WORKERS: "4"
           TLC_HEAP: 12g
-        run: python3 tools/tla/check.py --bounds ${{ matrix.bounds }}
+        # The longest case takes 13 minutes.
+        run: python3 tools/tla/check.py --limit 25 --bounds ${{ matrix.bounds }}
 
       - name: Keep TLC's logs
         # Each case's log and configuration, not TLC's state files, which take gigabytes.
@@ -369,7 +370,7 @@ jobs:
         with:
           name: tlc-${{ matrix.bounds }}-bounds
           path: |
-            target/tla/*/tlc.log
+            target/tla/*/*.log
             target/tla/*/*.cfg
           if-no-files-found: ignore
           retention-days: 30
