@@ -15,6 +15,7 @@ sessions, and how each message relates to the proposed [event model](../design/e
 | Codex's generated protocol schema, again | The same, codex-cli 0.171.0, read on 2026-11-23 | The fields for subagents that no recording holds, in [what 0.171.0's schema adds](#subagents) |
 | Codex 0.180.0 on the [model double](../../tools/model_double/README.md) | Asked by hand on 2026-12-25, with a scripted model. No recording was kept | [What Codex answers when it refuses a message](#a-message-codex-refuses), and nothing else |
 | Codex 0.171.0 and 0.180.0, their schemas and both on the model double | Read and asked by hand on 2026-12-27, with a scripted model. No recording was kept | [The turns a resume sends back](#the-turns-a-resume-sends-back), and nothing else |
+| Codex 0.171.0 on the model double | Killed by hand on 2026-12-27, with a scripted model. No recording was kept | [When Codex has a new thread](#when-codex-has-a-new-thread), and nothing else |
 | [`fixtures/recordings/acp/opencode`](../../fixtures/recordings/README.md#acp-opencode) | 13 scripted sessions with OpenCode 2.3.2 over ACP, recorded on 2026-11-21 (`steer` on 2026-11-27) | Read in full, for the [ACP section](#acp-opencode) only |
 | [`fixtures/recordings/acp/goose`](../../fixtures/recordings/README.md#acp-goose) | The 12 of 2026-11-21 with Goose 1.59.2, in a container, and `restart_mid_turn`, recorded on 2026-11-21 | Read in full, for the [Goose section](#acp-goose) only |
 | [`fixtures/recordings/acp/cursor`](../../fixtures/recordings/README.md#acp-cursor) | 11 of them with the Cursor Agent CLI 2026.11.19, recorded on 2026-11-21 | Read in full, for the [Cursor section](#acp-cursor) only |
@@ -227,6 +228,20 @@ command had been running when it was stopped and that it could not tell whether 
 The recording of 2026-11-17, with codex-cli 0.169.0, also had [the turns](#the-turns-a-resume-sends-back) in the
 reply. The earlier one was marked `interrupted` and held the user's message and the agent's first message. **The
 command that was running was not in it.** The recording of 2026-12-27, with 0.171.0, does not show this any more.
+
+#### When Codex has a new thread
+
+Codex stores a new thread only as its first turn starts. The app server was killed around that moment, 40 times for each
+row, and a new one was asked to resume the thread:
+
+| Killed as | `thread/resume` |
+| --- | --- |
+| The client had written the first `turn/start` | Refused 40 times, "no rollout found for thread id …" |
+| The reply to it came | Refused 4 times |
+| `turn/started` came | Never refused |
+
+So the core has a thread that was opened for a message resumed only once a turn has shown in it
+([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)).
 
 ### Failures
 

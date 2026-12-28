@@ -40,6 +40,8 @@ macro_rules! with_scenarios {
             never_answers,
             stops_reading,
             late_replies,
+            held_session,
+            refused_session,
             restart,
             new_session,
             new_session_unnamed,
@@ -509,6 +511,112 @@ pub async fn late_replies<S: Subject>(subject: S) -> Result<(), Violation> {
     run.end().await
 }
 
+/// The harness holds its reply to the request that opens chat 1's session. Only chat 1 waits for it
+/// (#466): chat 2's messages, the answer to its approval and a Stop are handled meanwhile. Two
+/// messages sent to chat 1 while it waits reach the harness once it has replied, in their order,
+/// each once.
+pub async fn held_session<S: Subject>(subject: S) -> Result<(), Violation> {
+    let mut run = Run::start(subject).await;
+    let before = taken(run.prompt("c-2", "hello").await?, "chat 2's first prompt")?;
+    run.wait("L2", "chat 2's first turn's end", ended_turn_of(&before))
+        .await?;
+    let fake = run.subject.fake().clone();
+    fake.set_knobs(Knobs {
+        never: vec![run.subject.opens().into()],
+        ..Knobs::default()
+    });
+    let started = tokio::time::Instant::now();
+    let first = run.send("c-1", "hello").await?;
+    let second = run.send("c-1", "and more").await?;
+    if started.elapsed() >= HELD {
+        return Err(broke(
+            "S11",
+            "a prompt that waited for its chat's session held up every chat",
+        ));
+    }
+
+    let asking = taken(run.prompt("c-2", "#ask").await?, "chat 2's prompt")?;
+    let asked = run
+        .wait("L2", "chat 2's approval", of_chat("c-2", waiting))
+        .await?;
+    taken(run.answer(&asked, true).await?.1, "the answer")?;
+    run.wait("L2", "chat 2's turn's end", ended_turn_of(&asking))
+        .await?;
+    let sleeping = taken(run.prompt("c-2", "#sleep").await?, "chat 2's long prompt")?;
+    let turn = (run.wait("L2", "chat 2's long turn", turn_of(&sleeping))).await?;
+    let turn = turn.event.header().turn.clone().expect("a turn has an id");
+    taken(run.interrupt("c-2", &turn).await?.1, "the interrupt")?;
+    run.wait("L2", "chat 2's long turn's end", ended_turn_of(&sleeping))
+        .await?;
+
+    fake.set_knobs(Knobs::default());
+    for message in [&first, &second] {
+        taken(run.outcome(message).await?, "a prompt that waited")?;
+    }
+    for message in [&first, &second] {
+        run.wait(
+            "L2",
+            "a waiting prompt's turn's end",
+            ended_turn_of(message),
+        )
+        .await?;
+    }
+    run.checkpoint().await?;
+    let heard: Vec<String> = (fake.heard().iter())
+        .filter_map(|h| match h {
+            // One sent into a turn that had just ended is refused, and sent again.
+            Heard::Prompt {
+                text,
+                refused: false,
+                ..
+            } if text.starts_with(&mark("c-1")) => {
+                text.split_whitespace().nth(1).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+    if heard != [first.0, second.0] {
+        return Err(broke(
+            "D-244",
+            "the messages that waited did not reach the harness in their order, each once",
+        ));
+    }
+    run.end().await
+}
+
+/// The harness refuses to open chat 1's session, which two messages wait for. Each is refused, so
+/// that the chat is told of each, and neither reaches the harness. Once the harness opens sessions,
+/// the chat's next message is taken (#466).
+pub async fn refused_session<S: Subject>(subject: S) -> Result<(), Violation> {
+    let mut run = Run::start(subject).await;
+    let fake = run.subject.fake().clone();
+    fake.set_knobs(Knobs {
+        refuse: vec![run.subject.opens().into()],
+        ..Knobs::default()
+    });
+    let first = run.send("c-1", "hello").await?;
+    let second = run.send("c-1", "and more").await?;
+    for message in [&first, &second] {
+        let refused = run.outcome(message).await?;
+        // One refused as by a driver that has ended would wait for the next driver, untold (D-139).
+        if !refused.is_err_and(|refusal| refusal == Refusal::new(Reason::Failed)) {
+            return Err(broke(
+                "D-244",
+                "a prompt was not refused as failed when its session could not be opened",
+            ));
+        }
+    }
+    fake.set_knobs(Knobs::default());
+    let third = taken(run.prompt("c-1", "at last").await?, "the next prompt")?;
+    run.wait("L2", "its turn's end", ended_turn_of(&third))
+        .await?;
+    let heard = |h: &Heard| matches!(h, Heard::Prompt { text, .. } if !text.contains("at last"));
+    if fake.heard().iter().any(heard) {
+        return Err(broke("D-244", "a refused prompt reached the harness"));
+    }
+    run.end().await
+}
+
 /// The driver restarts, as the core's restart drops it: the next prompt names the chat's session,
 /// which is taken up (D-065), and no item id from before is used again (S13). A prompt that names
 /// none goes to the same session (S12). A restart in the middle of a turn is survived the same way.
@@ -556,8 +664,14 @@ pub async fn restart<S: Subject>(subject: S) -> Result<(), Violation> {
 /// A prompt naming `session` takes it up, and its turn ends.
 async fn resumes<S: Subject>(run: &mut Run<S>, session: &str) -> Result<(), Violation> {
     let before = run.subject.fake().heard().len();
-    let again = taken(
-        run.prompt_in("c-1", "where were we", Some(session)).await?,
+    let again = (run.send_with("c-1", "where were we", Some(session), Vec::new())).await?;
+    // It is chat 1's from the moment the driver asks for it, not only once the harness has it open.
+    let other = run.prompt_in("c-2", "let me in", Some(session)).await?;
+    if !other.is_err_and(|refusal| refusal.reason == Reason::Invalid) {
+        return Err(broke("S5", "a chat was let into the session of another"));
+    }
+    taken(
+        run.outcome(&again).await?,
         "a prompt naming the chat's session",
     )?;
     run.wait("L2", "the resumed turn's end", ended_turn_of(&again))
@@ -824,8 +938,9 @@ pub async fn folder<S: Subject>(subject: S) -> Result<(), Violation> {
 /// Two chats open sessions in the driver's folder, chat 2's last: an agent that keeps one tool
 /// server for every session in a folder (OpenCode) then reaches the driver through chat 2's, and
 /// only the call itself names chat 1's session. Chat 1's file is sent. While it waits for the
-/// core's word, chat 1 prompts again: the prompt must return at once, taken or refused, since the
-/// core cannot give the word until it does (S11). Then chat 2 moves to another folder, and two
+/// core's word, chat 1 prompts again. The driver must take the prompt at once, or say at once that
+/// it is not ready for it, since the core cannot give the word until it does (S11); and the prompt
+/// must be taken in the end (D-244). Then chat 2 moves to another folder, and two
 /// files are asked for at once, chat 2's there and chat 1's, each waiting while the other is asked
 /// for, and answered the other way round: chat 1's sent, chat 2's refused, and the core's words
 /// for the refusal must reach chat 2's new session. A driver that gives its harness no such tool
@@ -859,7 +974,7 @@ pub async fn send_file<S: Subject>(subject: S) -> Result<(), Violation> {
     let asked = taken(run.prompt("c-1", "#file").await?, "chat 1's prompt")?;
     let file = asks("c-1", &own, &asked, &mut run).await?;
     let started = tokio::time::Instant::now();
-    let _ = run.prompt("c-1", "hello").await?;
+    let next = run.send("c-1", "hello").await?;
     if started.elapsed() >= HELD {
         return Err(broke(
             "S11",
@@ -868,8 +983,11 @@ pub async fn send_file<S: Subject>(subject: S) -> Result<(), Violation> {
     }
     run.file_sent(&file, Ok(())).await?;
     told(&mut run, 1, true).await?;
-    run.wait("L2", "the file's turn's end", ended_turn_of(&asked))
-        .await?;
+    taken(run.outcome(&next).await?, "the prompt sent meanwhile")?;
+    for message in [&asked, &next] {
+        run.wait("L2", "the file's turn's end", ended_turn_of(message))
+            .await?;
+    }
 
     // Chat 2 moves to another folder.
     let chat = ChatId::from("c-2");
@@ -1085,7 +1203,10 @@ const SWEPT: &str = "#ask";
 /// Takes what comes until the driver ends or has nothing more, answering every approval.
 async fn answering<S: Subject>(run: &mut Run<S>) -> Result<(), Violation> {
     loop {
-        match tokio::time::timeout(Duration::from_millis(300), run.next()).await {
+        match run
+            .next(tokio::time::Instant::now() + Duration::from_millis(300))
+            .await
+        {
             Ok(Some(Output::Event(e))) if waiting(&e) => {
                 let _ = run.answer(&e, true).await?;
             }

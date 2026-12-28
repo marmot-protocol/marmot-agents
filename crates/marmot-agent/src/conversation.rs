@@ -54,6 +54,8 @@ use marmot_agent_events::{AgentEvent, Header, ItemId, SessionId, State, TurnId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// A request older than this that points at nothing, such as "new session", is dropped (D-028).
 pub const LATE_SECS: u64 = 5 * 60;
@@ -153,13 +155,21 @@ pub struct HeardRequest {
     pub asked: Result<Asked, Unreadable>,
 }
 
+impl HeardRequest {
+    /// Whether it points at nothing and is too old to act on (D-028).
+    fn late(&self) -> bool {
+        self.target.is_none() && self.age_secs > LATE_SECS
+    }
+}
+
 /// Something the program running the core is to do.
 #[derive(Debug)]
 pub enum Act {
-    /// Hand a prompt to the driver, then call [`Conversation::prompted`].
+    /// Hand a prompt to the driver once it is ready for it, as [`Conversation::prompt_now`] gives
+    /// it then, and call [`Conversation::prompted`].
     Prompt(Prompt),
-    /// Download and stage `files`, attach them to `prompt`, hand the prompt to the driver, and
-    /// call [`Conversation::prompted`] (or notify the sender when no attachment or text remains).
+    /// Download and stage `files`, attach them to `prompt`, and go on as with a prompt without
+    /// any (or notify the sender when no attachment or text remains).
     PromptWithFiles {
         /// The admitted prompt, with any already-staged attachments.
         prompt: Prompt,
@@ -779,6 +789,11 @@ struct Pending {
 /// How long a control the driver took may wait for its effect before the core settles it.
 pub const EFFECT_LIMIT_SECS: u64 = 120;
 
+/// How long after a message a Stop that names no item still waits for that message's turn to show
+/// ([`Conversation::stop_is_early`]). The core looks at such a Stop again as the turn shows, or on
+/// its tick, every 10 seconds, so the Stop is answered after 20 at most.
+const TURN_WAIT: Duration = Duration::from_secs(10);
+
 /// How often the core refreshes its liveness status item in the owner's two-person chat (D-197):
 /// 15 minutes.
 pub const HEARTBEAT_SECS: u64 = 15 * 60;
@@ -1204,12 +1219,8 @@ impl Conversation {
             text: q.text,
             author: self.person(&q.author, q.author_name),
         });
-        let taken = (self.progress(&heard.chat.group)).is_some_and(|p| p.taken);
-        let session = (self.session(&chat.id.0)).filter(|_| !taken).cloned();
-        let mut chat = chat;
-        if let Some(folder) = self.moving_to(&chat.id.0) {
-            chat.folder = Some(folder);
-        }
+        // One to resume (D-065), so none that shows and has had no turn yet.
+        let session = (self.saved.chats.named(&heard.chat.group)).and_then(|c| c.session.clone());
         let prompt = Prompt {
             message: MessageId(message),
             text,
@@ -1218,9 +1229,10 @@ impl Conversation {
             reply_to,
             attachments: heard.attachments,
             session,
-            // The program says it as it hands the prompt over: it may wait for its files first.
+            // The program says it as it hands the prompt over, which may wait first.
             owners_chat: false,
         };
+        let prompt = self.prompt_now(&heard.chat.group, &prompt);
         if accepted.is_empty() {
             vec![Act::Prompt(prompt)]
         } else {
@@ -1231,6 +1243,61 @@ impl Conversation {
                 files: accepted,
             }]
         }
+    }
+
+    /// `prompt`, heard in `group`, for the chat as it is now, since it may have waited to be handed
+    /// over. The chat goes by another id if it moved to a group with a session of its own, and
+    /// that session is the one to resume then. The driver may have taken a prompt for the chat, and
+    /// has its session (D-065). And the folder is the one the chat works in now, or moves to
+    /// (D-101).
+    pub(crate) fn prompt_now(&self, group: &GroupKey, prompt: &Prompt) -> Prompt {
+        let mut prompt = prompt.clone();
+        let Some(named) = self.saved.chats.named(group) else {
+            return prompt;
+        };
+        if prompt.chat.id.0 != named.id {
+            prompt.chat.id = ChatId(named.id.clone());
+            prompt.session.clone_from(&named.session);
+        }
+        if self.progress(group).is_some_and(|chat| chat.taken) {
+            prompt.session = None;
+        }
+        prompt.chat.folder =
+            (self.moving_to(&named.id)).or_else(|| self.chosen_folder(&prompt.chat.id));
+        prompt
+    }
+
+    /// The chat that `heard` is a control for, if the driver has to be ready for it first
+    /// ([`marmot_agent_driver::Driver::ready`]). An answer and a Stop never wait. Nor does what the
+    /// core does itself, such as a setting of its own, or does not pass on, such as what its sender
+    /// may not ask for. Nor can anything be under way in a chat the core gave no id yet.
+    pub(crate) fn control_for(&self, heard: &HeardRequest) -> Option<ChatId> {
+        let asked = heard.asked.as_ref().ok()?;
+        let for_driver = match asked {
+            Asked::NewSession | Asked::Own { .. } => true,
+            Asked::Set { setting, .. } => CoreSetting::named(setting).is_none(),
+            Asked::Choice { .. } | Asked::Questions { .. } | Asked::Interrupt => false,
+        };
+        let group = &heard.chat.group;
+        let id = &self.saved.chats.named(group)?.id;
+        let passed_on = for_driver
+            && !heard.late()
+            && self.holds(group, &heard.author, self.right_for(id, asked));
+        passed_on.then(|| ChatId(id.clone()))
+    }
+
+    /// Whether `asked` is a Stop that names no item, and comes right behind a message that the
+    /// driver took and whose turn has yet to show. It is for that turn, so it waits for it
+    /// (D-244), though not for long: a message can start none.
+    pub(crate) fn stop_is_early(&self, asked: &HeardRequest) -> bool {
+        let group = &asked.chat.group;
+        asked.target.is_none()
+            && matches!(asked.asked, Ok(Asked::Interrupt))
+            && !asked.late()
+            && self.holds(group, &asked.author, Right::Prompt)
+            && (self.progress(group).and_then(|chat| chat.starting.as_ref()))
+                .is_some_and(|(_, since)| since.elapsed() < TURN_WAIT)
+            && (self.saved.chats.named(group)).is_some_and(|chat| !self.has_open_turn(&chat.id))
     }
 
     /// Tells a chat why one or more inbound attachments could not reach the harness.
@@ -1251,6 +1318,10 @@ impl Conversation {
         match result {
             Ok(()) => {
                 self.note_taken(&prompt.chat.id.0);
+                if let Some(group) = self.group_of(&prompt.chat.id.0) {
+                    let now = (prompt.message.clone(), Instant::now());
+                    self.progress_mut(&group).starting = Some(now);
+                }
                 Vec::new()
             }
             Err(refusal) => {
@@ -1276,7 +1347,7 @@ impl Conversation {
         }
         self.note_place(&heard.chat, &heard.author);
         let chat = self.chat(&heard.chat);
-        if heard.target.is_none() && heard.age_secs > LATE_SECS {
+        if heard.late() {
             return Vec::new();
         }
         // The right comes first: someone without it is told only that, and nothing of the item
@@ -1302,13 +1373,7 @@ impl Conversation {
         {
             return self.set_core_setting(&heard, &chat, core, value);
         }
-        let right = match &asked {
-            Asked::Choice { .. } => Right::Approve,
-            // A folder changes what the agent can touch (D-101).
-            Asked::Set { setting, .. } if self.moves_folder(setting) => Right::Approve,
-            Asked::Set { setting, .. } => self.right_to_set(&chat.id.0, setting),
-            _ => Right::Prompt,
-        };
+        let right = self.right_for(&chat.id.0, &asked);
         if !self.holds(&heard.chat.group, &heard.author, right) {
             return self.not_allowed(&heard, &chat, right);
         }
@@ -1609,17 +1674,28 @@ impl Conversation {
         if matches!(emitted.event.body(), Body::Session(_)) && header.state != State::Done {
             self.named_mut(&chat).current = Some(key.clone());
         }
-        if let (Body::Session(_), Some(session)) = (emitted.event.body(), &header.session) {
-            if header.state == State::Done {
+        let shows = header.session.is_some() && self.session(&chat) == header.session.as_ref();
+        let known = self.saved.chats.entry(&group);
+        if matches!(emitted.event.body(), Body::Session(_)) && header.session.is_some() {
+            match header.state {
                 // The session has ended, as a new session ends the one before: it is no longer
-                // the chat's to resume (D-065). One the core closed because something stopped is
-                // closed as cancelled, and stays the chat's.
-                if self.session(&chat) == Some(session) {
-                    self.named_mut(&chat).session = None;
+                // the chat's to resume (D-065).
+                State::Done if shows => known.set_session(None, false),
+                // One the core closed because something stopped is closed as cancelled, and stays
+                // the chat's, if it was.
+                State::Done | State::Cancelled => {}
+                _ if shows => {}
+                // One that shows while a message waits for the driver has held none, and a harness
+                // need not keep such a one, also if somebody asked for it (D-244).
+                _ => {
+                    let first = known.progress.held.first();
+                    let unused = first.is_some_and(|held| !held.fetching);
+                    known.set_session(header.session.clone(), unused);
                 }
-            } else {
-                self.named_mut(&chat).session = Some(session.clone());
             }
+        } else if shows && header.turn.is_some() {
+            // The harness works in it, so it has it.
+            known.set_session(header.session.clone(), false);
         }
         let session = header.session.as_ref().map(|s| s.as_str().to_string());
         let number = self
@@ -1635,6 +1711,10 @@ impl Conversation {
                 .and_then(|m| self.messages.get(&m.0).cloned()),
             _ => None,
         };
+        // The turn of the chat's last message shows: a Stop may have waited for it, unread.
+        let progress = self.progress_mut(&group);
+        let shows = |(message, _): &mut (MessageId, _)| emitted.prompts.contains(message);
+        progress.behind |= progress.starting.take_if(shows).is_some();
         // The subagent whose work it is, by its `task` item, from a driver whose harness tells
         // them apart (D-124).
         let subagent = (header.subagent.as_ref())
@@ -2787,9 +2867,12 @@ impl Conversation {
         (self.saved.chats.by_id_mut(chat)).expect("an id the core gave")
     }
 
-    /// The session of the chat the core calls `chat` (D-065).
+    /// The session of the chat the core calls `chat` now: the one to resume (D-065), or else one that
+    /// shows and has had no turn yet (D-244).
     fn session(&self, chat: &str) -> Option<&SessionId> {
-        self.saved.chats.by_id(chat)?.session.as_ref()
+        let chats = &self.saved.chats;
+        let unused = || chats.get(chats.group_of(chat)?)?.progress.unused.as_ref();
+        chats.by_id(chat)?.session.as_ref().or_else(unused)
     }
 
     /// What the core has found out of `group`'s chat as it runs, and still has to do there.
@@ -2937,7 +3020,8 @@ impl Conversation {
     /// of an effect (D-087): the harness works there then, and the chat's files come from the
     /// folder it works in. Each is the chat's in the order the driver shows them, so a late move
     /// followed by a plain new session leaves the chat where the plain one runs. Any other item
-    /// that names a late one ends the wait for it.
+    /// that names a late one ends the wait for it. While a message waits for the driver, the folder
+    /// is saved first, and the session once a turn shows in it (D-244).
     fn moved(&mut self, chat: &str, emitted: &Emitted) {
         let session = matches!(emitted.event.body(), Body::Session(_));
         for request in &emitted.settles {
@@ -3000,6 +3084,17 @@ impl Conversation {
         )
         .expect("a session item repeats no secret");
         Emitted { event, ..emitted }
+    }
+
+    /// The right that `asked` needs in `chat`.
+    fn right_for(&self, chat: &str, asked: &Asked) -> Right {
+        match asked {
+            Asked::Choice { .. } => Right::Approve,
+            // A folder changes what the agent can touch (D-101).
+            Asked::Set { setting, .. } if self.moves_folder(setting) => Right::Approve,
+            Asked::Set { setting, .. } => self.right_to_set(chat, setting),
+            _ => Right::Prompt,
+        }
     }
 
     /// The right a setting needs, from the chat's session item (D-043).

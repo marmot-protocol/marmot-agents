@@ -372,6 +372,9 @@ impl<'a> Sim<'a> {
         world.live.clear();
         world.harness.out = None;
         world.note(how);
+        for what in std::mem::take(&mut world.harness.waiting).into_values() {
+            world.note(format!("Unready(core down, {what})"));
+        }
     }
 
     /// Asks the running core to stop cleanly (`Stop`).
@@ -396,6 +399,7 @@ impl<'a> Sim<'a> {
             Action::Emit { pick, force } => lock(&self.world).emit(pick, force),
             Action::Refuse => lock(&self.world).harness.moves.push_back(Move::Refuse),
             Action::Slow { ms } => lock(&self.world).harness.moves.push_back(Move::Slow(ms)),
+            Action::Unready { ms } => lock(&self.world).harness.unready.push_back(ms),
             // The very next request hangs, ahead of any move still queued: the crash that follows
             // it in a schedule then always meets a harness that hangs.
             Action::Hang => lock(&self.world).harness.moves.push_front(Move::Hang),
@@ -448,6 +452,7 @@ impl<'a> Sim<'a> {
             world.save_fails = false;
             world.crash_after = None;
             world.harness.moves.clear();
+            world.harness.unready.clear();
         }
         self.settle().await;
         // A harness that never answers breaks the fairness the end assumes: it is restarted

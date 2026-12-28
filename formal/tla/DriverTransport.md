@@ -4,7 +4,10 @@ Status: built and checked with TLC on small bounds, as
 [D-093](../../docs/decisions.md#d-093-the-core-and-the-drivers-are-verified-in-layers-with-tla-models-at-the-top) and
 [the verification page](../../docs/design/verification.md) plan. The model, its bounds and its switches are
 internal and change as the work goes. Read on 2026-11-23 against master `0a7ba23`, on branch
-`tla-driver-transport`, which also fixes the two Codex findings below.
+`tla-driver-transport`, which also fixes the two Codex findings below. What a session is picked for was read again on
+2026-12-27, when the drivers began to go on with the other chats meanwhile
+([D-244](../../docs/decisions.md#d-244-opening-a-session-delays-only-its-own-chat)). The model needed no change: in it they
+always did.
 
 `DriverTransport.tla` models one driver between the core and its harness, for any harness: the core's answers
 and controls in flight, the effects that settle them, the harness's own requests (approvals and questions) and
@@ -19,7 +22,7 @@ A configuration picks the harness's shape, so one model follows three drivers:
 | --- | --- | --- |
 | Codex | `DriverTransport.codex.cfg` | One `codex app-server` for every chat; Codex resolves a request by itself and says so (`serverRequest/resolved`), and says so after a turn's end for each request the end dropped, as the recording `approval_unanswered` shows; the driver answers at once a request it cannot show (-32602, or a form declined), and one for a thread no chat has (-32602), held while a session is picked or a subagent started, and no longer once Codex says it is resolved; an approval's item is named after Codex's request |
 | ACP | `DriverTransport.acp.cfg` | One agent for every chat; the driver answers at once a request it cannot show (-32602), and one from a session no chat has (-32002, resource not found), at once or, when it comes while a session is picked, once none is (#122); when it interrupts, it answers each request still waiting as cancelled (`cancel_replies`); an approval's or question's item is named after its session and tool call (`approval:{session}:{call}`), a repeat after its request (`approval+…`, #122 for questions) |
-| Pi | `DriverTransport.pi.cfg` | A Pi for each chat, started again on the chat's session when it dies (`ready_for`), its lines from an earlier Pi dropped; Pi drops a dialog when its turn ends and says nothing of it |
+| Pi | `DriverTransport.pi.cfg` | A Pi for each chat, started again on the chat's session when it dies (`spawn`), its lines from an earlier Pi dropped; Pi drops a dialog when its turn ends and says nothing of it |
 | Two chats | `DriverTransport.chats.cfg` | ACP's shape, with two chats on one agent, each asked about the same tool call |
 
 ## What is modelled
@@ -28,11 +31,11 @@ A configuration picks the harness's shape, so one model follows three drivers:
 | --- | --- |
 | `Answer(r, c, item)` | `Driver::answer`: `chat_with_item` finds the chat whose translator holds the item, and the translator's `reply` builds the reply to the request it waits on; written whole (Codex's `send` and `flush`, ACP's `write_whole`, Pi's `hand`), then fed back (`Direction::Out`), which makes the item's edit that settles the answer. Refused when no translator holds the request, or the item no longer waits (`NotWaiting`, `AlreadyAnswered`, `UnknownItem`), or the harness cannot read it (`Failed`). The person answers an item their chat showed, which may no longer wait |
 | `Interrupt(r, c, turn)` | `Driver::control` with `Action::Interrupt`: taken when the turn named is the chat's running turn, its effect `Effect::TurnEnded` watched for from the moment it is written. ACP's `cancel` first answers every request still waiting as cancelled (`cancel_replies`), and marks the chat `cancelling` |
-| `NewSession(r, c, named)` | `Driver::control` with `Action::NewSession`: taken while the chat is idle and no session is being picked for it (Codex's `ask` waits while Codex has yet to answer, ACP's `picked`, Pi's busy refusal, #118). Its effect, `Effect::NewSession(old)`, is a session other than the chat's own as the driver knows it, or else than the one the core named (#118). The core names the session it saved, or none: the model lets it name none or any session the chat has had |
-| `Pick(c)`, `Prompt(c)` | `Driver::prompt`: a chat with no session first picks one (Codex's and ACP's `pick`, Pi's `ready_for`), the one the core saved after a restart (D-065); the prompt starts a turn. The driver counts the turn from the moment it writes the prompt (ACP's `session/prompt`, Codex's `turn/start` until Codex answers it). Prompts themselves are `CoreLifecycle`'s |
+| `NewSession(r, c, named)` | `Driver::control` with `Action::NewSession`: taken while the chat is idle and no session is being picked for it (the core asks first, `Driver::ready`, and keeps the control while one is; Codex's `ask` waits while Codex has yet to answer; Pi's busy refusal, #118). Its effect, `Effect::NewSession(old)`, is a session other than the chat's own as the driver knows it, or else than the one the core named (#118). The core names the session it saved, or none: the model lets it name none or any session the chat has had |
+| `Pick(c)`, `Prompt(c)` | `Driver::ready`, then `Driver::prompt`: for a chat with no session the driver first picks one (Codex's and ACP's `pick`, Pi's `spawn`), the one the core saved after a restart (D-065), while the prompt waits in the core (D-244); the prompt starts a turn. The driver counts the turn from the moment it writes the prompt (ACP's `session/prompt`, Codex's `turn/start` until Codex answers it). Prompts themselves are `CoreLifecycle`'s |
 | `Route(p)` | Codex's and ACP's `route`, Pi's `handle`: one line read from the harness and handled in one step. A session the harness opened becomes the chat's and settles the new-session controls whose old session it is not (`ready_event`); a turn's start; a request of the harness, made an item that waits, or answered at once (not shown, from a session no chat has, or while ACP cancels), or held while a session is picked (`early`) answered once no pick is left (ACP since #122, Codex since 2026-11-23); `serverRequest/resolved` (the driver forgets the request, #118, and holds it no longer, 2026-11-23); a turn's end, which closes the items waiting in it (#118) and settles an interrupt of it; a session item shown again; the end of the harness's output (`stopped`) |
 | `DropWait(p)` | Only with the defect `LoseOnDrop`: a line taken off the pipe and the wait it was read in dropped before it is handled |
-| `Restart`, `Spawn(c)` | A driver whose one harness died has ended, and the core starts a new one (`Codex::start`, `Acp::start`) that knows nothing of what came before. Pi's driver starts a new Pi for the chat whose Pi stopped (`ready_for`) |
+| `Restart`, `Spawn(c)` | A driver whose one harness died has ended, and the core starts a new one (`Codex::start`, `Acp::start`) that knows nothing of what came before. Pi's driver starts a new Pi for the chat whose Pi stopped (`spawn`) |
 | `HarnessReads(p)` | The harness reads the next line the driver wrote: a session to open or take up, a prompt, a reply to one of its requests (counted, and taken only while it waits), an interrupt |
 | `HarnessAsks(a, s, k, shown)` | An approval or question (Codex's `requestApproval` and `requestUserInput`, ACP's `session/request_permission` and `elicitation/create`, Pi's `extension_ui_request`), in a session whose turn runs, or in a session no chat has; about tool call `k`; one the driver can show or not |
 | `HarnessResolves(a)` | Codex resolves a request by itself and says so (`serverRequest/resolved`) |
@@ -55,8 +58,8 @@ answered or interrupted from then on.
 - **Subagents.** Codex's (D-117) are not modelled. The driver holds a request for a thread it has never seen
   while a subagent is being started, as it does while a session is picked; the model has only the pick, and a
   start ends as a pick does, when Codex says it is done.
-- **Time.** No clock: a request that waits for the harness past its patience (D-066) is not modelled; the
-  harness either reads, or dies.
+- **Time.** No clock: a request, or a chat (D-244), that waits for the harness past the driver's patience (D-066) is not
+  modelled; the harness either reads, or dies.
 - **How the harness names its turns and requests**: the model gives each a fresh name, and trusts the harness to
   (`ReaskAfterRestart` aside). How it spells a request's id is chosen only for the defect `EscapedId`: the
   drivers keep every id under the text serde_json writes for it, so the spelling changes nothing in the code.

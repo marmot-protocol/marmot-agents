@@ -5,7 +5,7 @@
 use marmot_agent_acp::Acp;
 use marmot_agent_driver::{
     Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, FilesIn, Given, MidTurn,
-    Note, Output, Person, Prompt, Reason, Refusal, RequestId, Unstarted,
+    Next, Note, Output, Person, Prompt, Reason, Refusal, RequestId, Unstarted,
 };
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
@@ -676,24 +676,32 @@ async fn cursors_to_do_list_reaches_the_chat_of_its_tool_call() {
     agent.await.unwrap();
 }
 
-/// A session request the agent never answers fails the prompt and ends the connection, so a late
-/// reply cannot install a session. A prompt after that is refused as by a driver that has ended
-/// (D-139).
+/// A session request the agent never answers ends the connection once its chat has waited its time,
+/// though nobody waits for a request (D-244), and a late reply cannot install a session. That chat's
+/// message is refused as failed, so the chat is told. The message of a chat that has waited for less
+/// goes to the next driver (D-139).
 #[tokio::test]
 async fn a_session_request_never_answered_ends_the_connection() {
     let (mut acp, mut stand) = connected().await;
+    let first = prompt_in("c-1", "m-1", None);
+    let later = prompt_in("c-2", "m-2", None);
     acp.set_patience(Duration::from_millis(200));
-    let refused = acp.prompt(prompt_in("c-1", "m-1", None)).await;
-    assert!(refused.is_err());
+    assert!(!acp.ready(Next::Prompt(&first)));
+    acp.set_patience(Duration::from_secs(10));
+    assert!(!acp.ready(Next::Prompt(&later)));
+    let output = acp.next_event().await;
+    assert!(matches!(&output, Some(Output::AskAgain(chat)) if chat.as_str() == "c-1"));
     let new = stand.next().await;
     assert_eq!(new["method"], "session/new");
     stand.reply(&new, json!({"sessionId": "s1"})).await;
+    assert!(acp.ready(Next::Prompt(&first)));
+    let told = acp.prompt(first).await;
+    assert_eq!(told, Err(Refusal::new(Reason::Failed)));
     assert!(
         acp.next_event().await.is_none(),
-        "no session from the late reply"
+        "no session from the late reply, and chat 2 is not told"
     );
-    let refused = acp.prompt(prompt_in("c-1", "m-2", None)).await;
-    assert_eq!(refused.unwrap_err(), Refusal::ended());
+    assert_eq!(acp.prompt(later).await, Err(Refusal::ended()));
     assert_eq!(acp.exit().await, Some(Exit::GivenUp));
 }
 

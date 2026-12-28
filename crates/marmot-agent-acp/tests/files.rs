@@ -183,7 +183,7 @@ async fn next_file(acp: &mut Acp) -> SendFile {
             .expect("the driver runs")
         {
             Output::SendFile(file) => return file,
-            Output::Event(_) => {}
+            Output::Event(_) | Output::AskAgain(_) => {}
         }
     }
 }
@@ -204,7 +204,7 @@ async fn refused(acp: &mut Acp, server: Server, meta: Value) -> String {
         loop {
             match acp.next_event().await {
                 Some(Output::SendFile(_)) => return true,
-                Some(Output::Event(_)) => {}
+                Some(Output::Event(_) | Output::AskAgain(_)) => {}
                 None => return false,
             }
         }

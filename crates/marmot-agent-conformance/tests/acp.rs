@@ -6,7 +6,7 @@ use marmot_agent_conformance::fake::acp::{self, Flavor};
 use marmot_agent_conformance::fake::{Fake, Heard, Knobs, Progress, Protocol, Replay, Tap};
 use marmot_agent_conformance::run::{turn_ended, waiting};
 use marmot_agent_conformance::{Run, Subject, Violation, scenarios};
-use marmot_agent_driver::{ChatId, Reason, Refusal};
+use marmot_agent_driver::{ChatId, Emitted, Reason, Refusal};
 use marmot_agent_events::{Body, State};
 use std::path::Path;
 use std::time::Duration;
@@ -120,6 +120,12 @@ macro_rules! conformance {
                 found.unwrap_or_else(|v| panic!("{v}"));
             }
 
+            #[tokio::test]
+            async fn a_late_end_holds_up_only_its_chat() {
+                let found = super::a_late_end_holds_up_only_its_chat(Flavor::$flavor).await;
+                found.unwrap_or_else(|v| panic!("{v}"));
+            }
+
             #[test]
             fn every_scenario_is_run_or_left_out() {
                 $(let _ = scenarios::$out::<OnFake>;)*
@@ -141,7 +147,7 @@ marmot_agent_conformance::with_scenarios!(conformance!(OpenCode));
 // own, in Cursor's to-do list, and in how each keeps the driver's tool server and names the session
 // that calls it: they run the scenarios that reach those, and the answer to an agent that has gone. The rest go through the same code as OpenCode's.
 conformance!(Goose:
-    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, dies_mid_turn, restart, new_session, new_session_unnamed, folder, send_file, inbound_attachments];
+    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, dies_mid_turn, held_session, restart, new_session, new_session_unnamed, folder, send_file, inbound_attachments];
     left_out: [
         one_turn,
         dies_with_requests_pending,
@@ -151,13 +157,14 @@ conformance!(Goose:
         never_answers,
         stops_reading,
         late_replies,
+        refused_session,
         settings,
         context,
     ]
 );
 
 conformance!(Cursor:
-    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, restart, send_file, inbound_attachments];
+    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, held_session, restart, send_file, inbound_attachments];
     left_out: [
         one_turn,
         dies_mid_turn,
@@ -168,6 +175,7 @@ conformance!(Cursor:
         never_answers,
         stops_reading,
         late_replies,
+        refused_session,
         new_session,
         new_session_unnamed,
         folder,
@@ -181,7 +189,7 @@ conformance!(Cursor:
 // puts commands in `rawInput.CommandLine`, and asks questions with `ask_question` + `<name>_other`
 // and string JSON-RPC ids.
 conformance!(Antigravity:
-    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, restart, new_session, new_session_unnamed, folder, send_file, inbound_attachments];
+    run: [two_chats, answered_once, answer_after_death, answer_after_interrupt, held_session, restart, new_session, new_session_unnamed, folder, send_file, inbound_attachments];
     left_out: [
         one_turn,
         dies_mid_turn,
@@ -192,6 +200,7 @@ conformance!(Antigravity:
         never_answers,
         stops_reading,
         late_replies,
+        refused_session,
         settings,
         context,
     ]
@@ -256,6 +265,34 @@ async fn never_ends_a_cancelled_turn(flavor: Flavor) -> Result<(), Violation> {
     run.check.closed_after_stop();
     run.ok()?;
     answers_once_started_again(run).await
+}
+
+// The agent ends the turn it was told to cancel only much later. Only the message behind that turn
+// waits (#466): chat 2's is answered meanwhile, and the one that waited is once the turn has ended.
+async fn a_late_end_holds_up_only_its_chat(flavor: Flavor) -> Result<(), Violation> {
+    let mut run = Run::start(subject(flavor)).await;
+    let long = run.prompt("c-1", "#sleep").await?;
+    long.expect("the first message is taken");
+    let running = (run.wait("L2", "the turn", |e| e.event.header().turn.is_some())).await?;
+    run.subject.fake().set_knobs(ignores_cancel());
+    if flavor == Flavor::OpenCode {
+        let turn = running.event.header().turn.clone().expect("its turn");
+        let (_, stopping) = run.interrupt("c-1", &turn).await?;
+        stopping.expect("the stop is taken");
+    }
+    let behind = run.send("c-1", "hello").await?;
+    let other = (run.prompt("c-2", "hello").await?).expect("chat 2's message is taken");
+    let answered = |message| {
+        move |e: &Emitted| {
+            turn_ended(e) && e.event.header().state == State::Done && e.prompts.contains(message)
+        }
+    };
+    run.wait("L2", "chat 2's answer", answered(&other)).await?;
+    assert!(!run.seen.iter().any(answered(&behind)), "it did not wait");
+    run.subject.fake().set_knobs(Knobs::default());
+    (run.outcome(&behind).await?).expect("the message that waited is taken");
+    run.wait("L2", "its answer", answered(&behind)).await?;
+    run.end().await
 }
 
 // Goose takes up by itself the turn a restart cut off, and refuses a prompt until that run ends. One

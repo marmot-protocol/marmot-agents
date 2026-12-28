@@ -4,8 +4,8 @@
 use crate::side::{Shared, lock};
 use crate::world::{Decision, Handed};
 use marmot_agent_driver::{
-    Answer, Capabilities, Control, Driver, FilesIn, Harness, MidTurn, Output, Prompt, Refusal,
-    Sessions,
+    Answer, Capabilities, Control, Driver, FilesIn, Harness, MidTurn, Next, Output, Prompt,
+    Refusal, Sessions,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -61,6 +61,20 @@ impl Driver for SimDriver {
         }
     }
 
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        let Err(takes) = lock(&self.world).ready(next) else {
+            return true;
+        };
+        if let Some(ms) = takes {
+            let (world, life, chat) = (self.world.clone(), self.life, next.chat().clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                lock(&world).got_ready(life, chat);
+            });
+        }
+        false
+    }
+
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
         self.hand(Handed::Prompt(&prompt)).await
     }
@@ -76,6 +90,9 @@ impl Driver for SimDriver {
     async fn next_event(&mut self) -> Option<Output> {
         let (at, output) = self.events.recv().await?;
         self.arrived = Some(at);
+        if let Output::AskAgain(chat) = &output {
+            lock(&self.world).harness.waiting.remove(&chat.0);
+        }
         Some(output)
     }
 

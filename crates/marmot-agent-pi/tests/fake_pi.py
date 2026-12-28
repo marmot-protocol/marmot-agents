@@ -33,8 +33,9 @@ the session holds a message. `--version` prints a version. `--session <id>` resu
 and exits if it has no file; `--session-id <id>` resumes it, or starts an empty session with that
 id; an id that starts with "other" comes up as a session of another id. `--ask-at-start` makes an
 extension ask a question as Pi starts, before it reads anything, as Pi 1.6.0 does when an extension
-asks in its start-up handler; it then waits for good. Each fake writes its process id to
-`.fake-pid`, so a test can see that it was stopped, and adds each prompt's text it hears, as one
+asks in its start-up handler; it then waits for good. A `.fake-start` file in the working folder says
+how the next fake to start fails, which takes the file away: with "exit" it exits at once, and with
+"silent" it reads, and never answers. Each fake writes its process id to `.fake-pid`, so a test can see that it was stopped, and adds each prompt's text it hears, as one
 JSON string per line, to `.fake-prompts`, so a test can see every prompt that reached a Pi, and a
 line to `.fake-settled` each time a run has settled.
 """
@@ -228,6 +229,13 @@ def main():
         return
     with open(".fake-pid", "w") as f:
         f.write(str(os.getpid()))
+    if os.path.exists(".fake-start"):
+        with open(".fake-start") as f:
+            how = f.read()
+        os.remove(".fake-start")
+        if how == "silent":
+            sys.stdin.read()
+        sys.exit(1)
     if "--session" in args and args[args.index("--session") + 1].startswith("other"):
         state["session"] = str(uuid.uuid4())
     elif "--session" in args:

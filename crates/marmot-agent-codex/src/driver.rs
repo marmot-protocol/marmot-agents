@@ -7,9 +7,11 @@
 //! driver sends is kept, with what it is for, until Codex answers it; an answer or a control is
 //! settled once, by the event that shows its effect or by Codex refusing it.
 //!
-//! When a translator refuses a request as busy, the driver waits only if the wait ends without
-//! anyone in the chat doing anything: Codex has yet to answer a request before it. Otherwise the
-//! request is refused as busy, so the core can go on, for instance to answer an approval.
+//! A chat's message waits only for what ends without anyone in the chat doing anything: Codex has
+//! yet to open the chat's session, or to answer a request before it. The core asks first whether
+//! the driver is ready ([`Driver::ready`]), and the driver goes on reading, so that only that chat
+//! waits (D-244). What a translator refuses as busy for another reason is refused, so the core can
+//! go on, for instance to answer an approval.
 //!
 //! A message sent during a turn is added to it, and Codex can refuse that: while it compacts the
 //! chat, or when the turn has just ended. Codex then said it does not have the message, so it
@@ -43,8 +45,8 @@ use crate::{
 };
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
-    Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile,
-    Sessions, Unknown, Unstarted,
+    Harness, MessageId, MidTurn, Next, Note, Output, Prompt, Ready, Reason, Refusal, RequestId,
+    SendFile, Sessions, Unknown, Unstarted, Waits,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
@@ -58,9 +60,9 @@ use tokio::process::{Child, Command};
 
 type Reader = Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>;
 
-/// How long one of the core's requests waits for Codex before the driver gives up on it: to read
-/// what the driver writes, to pick a session, or to answer a request before it; and how long
-/// start-up waits for Codex to reply to its greeting.
+/// How long a chat's message, or one of the core's requests, waits for Codex before the driver gives
+/// up on it: to read what the driver writes, to open a session, or to answer a request before it;
+/// and how long start-up waits for Codex to reply to its greeting.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the chat is told of a message Codex does not have, and will not be sent again (D-037).
@@ -72,13 +74,14 @@ type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// What a request the driver sent is for.
 enum Purpose {
-    /// Nothing follows from it: a list of modes, or picking a session, which the
-    /// chat's translator follows.
+    /// Nothing follows from it: a list of modes.
     Plain,
     /// The model list, from which the driver also picks a cheap model for session naming (D-215).
     ModelList,
     /// A `thread/name/set` sent from a completed one-shot title call; replies are ignored (D-215).
     SetName,
+    /// The session that a message waits for.
+    Pick(Pick),
     /// A prompt: a new turn, or, with the turn, one joined to a running turn. It is kept whole,
     /// to send again if that turn does not take it.
     Prompt(Box<Prompt>, Option<String>),
@@ -88,6 +91,16 @@ enum Purpose {
     /// The interrupt of one turn, sent once for every Stop that waits for that turn: refused,
     /// they no longer wait for its end.
     Interrupt(Part),
+}
+
+/// The session Codex was asked for, for a chat with a message that waits for it.
+struct Pick {
+    /// The one to resume, or none for a new one.
+    session: Option<String>,
+    /// It became the chat's only as it was asked for, and is let go if Codex refuses it.
+    reserved: bool,
+    /// The folder it is to work in, when the chat chose one (D-101).
+    folder: Option<PathBuf>,
 }
 
 /// A turn a Stop waits for: the subagent's thread it runs in, or none for the chat's session, and
@@ -172,6 +185,8 @@ struct Chat {
     /// only for what Codex says of its interrupt and of its turn's end, which settle the Stop.
     leaving: HashMap<String, Translator>,
     folder: Option<PathBuf>,
+    /// The session that a message waits for was asked for, and Codex has not answered yet.
+    opening: bool,
     /// Messages for Codex that it does not have, oldest first: one it refused to add to a turn,
     /// and those sent after it. Each leaves the list once it is written.
     waiting: VecDeque<Prompt>,
@@ -294,6 +309,8 @@ pub struct Codex {
     seq: HashMap<(ChatId, Option<String>), u64>,
     /// Events, and files to send, read and not yet handed to the core.
     ready: Ready,
+    /// The chats that wait for Codex to open a session, or to answer what was sent before.
+    waits: Waits,
     /// Codex's calls of the driver's own tool that the core has not answered yet: the chat each
     /// came from, the subagent's thread if it was one's, and Codex's id for it, by the id the core
     /// was given.
@@ -302,7 +319,7 @@ pub struct Codex {
     gone: bool,
     /// The driver gave up on it, before it had gone by itself.
     given_up: bool,
-    /// How long a request waits for Codex (D-066).
+    /// How long a message or a request waits for Codex (D-066).
     patience: Duration,
     /// When the core's request being handled gives up on Codex.
     deadline: tokio::time::Instant,
@@ -403,6 +420,7 @@ impl Codex {
             leaving: HashMap::new(),
             seq: HashMap::new(),
             ready: Ready::default(),
+            waits: Waits::default(),
             calls: HashMap::new(),
             gone: false,
             given_up: false,
@@ -636,6 +654,21 @@ impl Codex {
         }
     }
 
+    /// Reads one message, while chats may wait for Codex. One that has not done in time what a chat
+    /// waits for has stopped working, as in [`Codex::read_in_time`].
+    async fn read_on(&mut self) {
+        let Some(due) = self.waits.iter().map(|wait| wait.due).min() else {
+            self.read().await;
+            return;
+        };
+        // What Codex wrote in time is read first, as the core may have been busy since. But one that
+        // writes without a pause is given up all the same, after as long again.
+        let late = now() > due + self.patience;
+        if late || (tokio::time::timeout_at(due.into(), self.read()).await).is_err() {
+            self.give_up();
+        }
+    }
+
     /// One of the core's requests begins: it has the patience from now, for everything it waits
     /// for, writing included.
     fn begin(&mut self) {
@@ -745,8 +778,10 @@ impl Codex {
         let mut settles = Vec::new();
         let mut refused_stop = None;
         let mut lost = None;
+        let mut picked = None;
         match purpose {
             Purpose::Plain => {}
+            Purpose::Pick(pick) => picked = Some(pick),
             Purpose::ModelList => {
                 self.models_listed = true;
                 if !refused
@@ -818,6 +853,9 @@ impl Codex {
         }
         self.let_leaving_go();
         self.release();
+        if let Some(pick) = picked {
+            self.picked(&chat, pick);
+        }
     }
 
     /// Sends each chat's first waiting message again, once Codex can take it: when the turn that
@@ -1489,6 +1527,13 @@ impl Codex {
             return;
         }
         self.gone = true;
+        // A message whose session was being opened can fail the same way with the next Codex. Given
+        // up, this one failed only the chats whose time is over.
+        let (chats, late) = (&self.chats, self.given_up.then(now));
+        self.waits.ended(|wait| {
+            chats.get(&wait.chat).is_some_and(|c| c.opening)
+                && late.is_none_or(|now| wait.due <= now)
+        });
         self.pending_titles.clear();
         for task in self.title_tasks.drain(..) {
             task.abort();
@@ -1604,13 +1649,12 @@ fn subagents_named(message: &Value) -> Vec<(String, String, Option<String>, bool
 
 impl Codex {
     /// Makes a chat's translator the first time the chat is seen. A new chat asks Codex for its
-    /// models and modes, which the session item offers.
-    async fn chat(&mut self, chat: &ChatId) -> Result<(), Refusal> {
+    /// models and modes, which the session item offers: both are queued before what follows.
+    fn chat(&mut self, chat: &ChatId) {
         if self.chats.contains_key(chat) {
-            return Ok(());
+            return;
         }
         self.chats.insert(chat.clone(), Chat::default());
-        // Both are queued before either is written, so a write cut short loses neither.
         for (list, purpose) in [
             (model_list as fn(i64) -> String, Purpose::ModelList),
             (collaboration_mode_list as fn(i64) -> String, Purpose::Plain),
@@ -1626,11 +1670,62 @@ impl Codex {
             };
             self.queue(&text, Some(then));
         }
-        if self.flush_in_time().await.is_err() {
-            self.stopped();
-            return Err(Refusal::new(Reason::Failed));
+    }
+
+    /// Whether Codex has yet to open the chat's session, or to answer what was sent before: only
+    /// then is it known what a message needs, and whether an earlier one waits, which goes first.
+    fn blocked(&self, chat: &ChatId) -> bool {
+        let waits = |c: &Chat| c.opening || c.translator.waiting_on_codex();
+        !self.gone && self.chats.get(chat).is_some_and(waits)
+    }
+
+    /// Whether the driver can take the message at once, or never will: [`Waits::refusal`] then says
+    /// why. If not, Codex is asked for the chat's session, if that is what is missing.
+    fn prepare(&mut self, prompt: &Prompt) -> bool {
+        if self.gone || self.waits.refuses(prompt) {
+            return true;
         }
-        Ok(())
+        let chat = &prompt.chat.id;
+        // The core names a session only to resume it (D-065).
+        let wanted = prompt.session.as_ref().map(|s| s.as_str());
+        // A session belongs to its chat for good: resuming another chat's would show its history
+        // and activity here.
+        if (wanted.and_then(|w| self.owners.get(w))).is_some_and(|owner| owner != chat) {
+            self.waits.refuse(chat, Refusal::new(Reason::Invalid));
+            return true;
+        }
+        self.chat(chat);
+        if self.blocked(chat) {
+            return false;
+        }
+        let current = self.chats[chat].translator.session();
+        if current.is_some() && (wanted.is_none() || wanted == current) {
+            return true;
+        }
+        match self.pick(chat, wanted, prompt.chat.folder.as_deref()) {
+            Ok(()) => false,
+            Err(refusal) => {
+                self.waits.refuse(chat, refusal);
+                true
+            }
+        }
+    }
+
+    /// Waits until the driver is ready for the message, for a caller that did not ask first. The
+    /// core does, and never waits here.
+    async fn until_ready(&mut self, prompt: &Prompt) -> Result<(), Refusal> {
+        let chat = &prompt.chat.id;
+        while !self.ready(Next::Prompt(prompt)) {
+            while self.blocked(chat) {
+                self.read_on().await;
+            }
+            self.waits.end(chat, now() + self.patience);
+        }
+        match self.waits.refusal(prompt) {
+            Some(refusal) => Err(refusal),
+            None if self.gone => Err(Refusal::ended()),
+            None => Ok(()),
+        }
     }
 
     /// Builds a request with `build` and sends it, returning its id. While the translator refuses
@@ -1691,32 +1786,52 @@ impl Codex {
         setup
     }
 
-    /// Makes `session` the chat's session, starting a new one in `folder` if it is none, and waits
-    /// for Codex.
-    async fn pick(
+    /// Asks Codex to make `session` the chat's session, or, if it is none, to start a new one in
+    /// `folder`. The next read writes the request.
+    fn pick(
         &mut self,
         chat: &ChatId,
         session: Option<&str>,
         folder: Option<&Path>,
     ) -> Result<(), Refusal> {
+        let (id, setup) = (self.next_id, self.setup_in(folder));
+        let c = self.chats.get_mut(chat).expect("a chat");
+        let text = c.translator.pick(id, session, &setup)?;
+        self.next_id += 1;
+        c.opening = true;
         // A session to resume is the chat's from the moment it is asked for, so no other chat can
         // ask for it meanwhile; if Codex refuses, a reservation made here is let go.
-        let reserved = session
-            .filter(|t| !self.owners.contains_key(*t))
-            .map(String::from);
-        if let Some(thread) = &reserved {
-            self.owners.insert(thread.clone(), chat.clone());
+        let reserved = session.is_some_and(|thread| !self.owners.contains_key(thread));
+        if let Some(thread) = session {
+            self.owners.insert(thread.to_string(), chat.clone());
+            self.resuming.insert(thread.to_string());
         }
-        let resuming = session.map(String::from);
-        self.resuming.extend(resuming.clone());
-        let picked = self.pick_now(chat, session, folder).await;
-        if let Some(thread) = resuming {
-            self.resuming.remove(&thread);
+        let pick = Pick {
+            session: session.map(String::from),
+            reserved,
+            folder: folder.map(Path::to_path_buf),
+        };
+        let then = Written {
+            chat: chat.clone(),
+            who: None,
+            text: text.clone(),
+            request: Some((id, Purpose::Pick(pick))),
+            settles: Vec::new(),
+        };
+        self.queue(&text, Some(then));
+        Ok(())
+    }
+
+    /// Codex has answered for the session a message waits for. One it did not open is not the
+    /// chat's, and the message is refused: the chat shows why.
+    fn picked(&mut self, chat: &ChatId, pick: Pick) {
+        if let Some(thread) = &pick.session {
+            self.resuming.remove(thread);
             // What it said waits no longer: the reply made it the chat's, or Codex refused it.
-            if self.whose(&thread).is_none() {
+            if self.whose(thread).is_none() {
                 let mut dropped = Vec::new();
                 self.held.retain(|h| {
-                    let keep = h.thread != thread;
+                    let keep = h.thread != *thread;
                     if !keep {
                         dropped.push(h.request.clone());
                     }
@@ -1725,49 +1840,23 @@ impl Codex {
                 for request in dropped {
                     self.unrouted += 1;
                     if let Some(id) = request {
-                        self.refuse_unrouted(&id, Some(&thread));
+                        self.refuse_unrouted(&id, Some(thread));
                     }
                 }
             }
         }
-        if picked.is_err()
-            && let Some(thread) = reserved
-            && self.chats[chat].translator.session() != Some(thread.as_str())
-        {
+        let c = self.chats.get_mut(chat).expect("a chat that was fed");
+        c.opening = false;
+        let now = c.translator.session();
+        if now.is_some() && (pick.session.is_none() || now == pick.session.as_deref()) {
+            c.folder = pick.folder;
+            self.title_attempted.extend(pick.session);
+            return;
+        }
+        if let Some(thread) = pick.session.filter(|_| pick.reserved) {
             self.owners.remove(&thread);
         }
-        picked
-    }
-
-    async fn pick_now(
-        &mut self,
-        chat: &ChatId,
-        session: Option<&str>,
-        folder: Option<&Path>,
-    ) -> Result<(), Refusal> {
-        let setup = self.setup_in(folder);
-        let build = |t: &Translator, id| t.pick(id, session, &setup);
-        let id = self.ask(chat, |_, _| Purpose::Plain, build).await?;
-        while self.requests.contains_key(&id) {
-            if !self.read_in_time().await {
-                return Err(Refusal::new(Reason::Failed));
-            }
-        }
-        let now = self.chats[chat].translator.session().map(String::from);
-        let picked = match (now, session) {
-            (Some(now), Some(wanted)) if now == wanted => Ok(()),
-            (Some(_), None) => Ok(()),
-            _ => Err(Refusal::new(Reason::Failed)), // Codex refused it; the chat shows why
-        };
-        if picked.is_ok()
-            && let Some(c) = self.chats.get_mut(chat)
-        {
-            c.folder = folder.map(Path::to_path_buf);
-            if let Some(wanted) = session {
-                self.title_attempted.insert(wanted.to_string());
-            }
-        }
-        picked
+        self.waits.refuse(chat, Refusal::new(Reason::Failed));
     }
 
     /// Starts (or queues until `model/list` replies) an isolated `codex exec` task to name a
@@ -2007,35 +2096,25 @@ impl Driver for Codex {
         Some(PathBuf::from(&self.setup.cwd))
     }
 
-    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        if self.gone {
-            return Err(Refusal::ended());
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        let due = now() + self.patience;
+        if !self.waits.begin(next, due) {
+            return false; // until the core is told to ask again
         }
+        let ready = match next {
+            Next::Prompt(prompt) => self.prepare(prompt),
+            Next::Control(chat) => !self.blocked(chat),
+        };
+        if ready {
+            self.waits.end(next.chat(), due);
+        }
+        ready
+    }
+
+    async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
+        self.until_ready(&prompt).await?;
         self.begin();
         let chat = prompt.chat.id.clone();
-        // The core names a session only to resume it (D-065).
-        let wanted = prompt.session.as_ref().map(|s| s.as_str().to_string());
-        // A session belongs to its chat for good: resuming another chat's would show its history
-        // and activity here.
-        if let Some(owner) = wanted.as_ref().and_then(|w| self.owners.get(w))
-            && *owner != chat
-        {
-            return Err(Refusal::new(Reason::Invalid));
-        }
-        self.chat(&chat).await?;
-        // Codex first answers what was sent before: only then is it known whether this prompt needs
-        // a session, and whether an earlier message waits, which goes before it.
-        while self.chats[&chat].translator.waiting_on_codex() {
-            if !self.read_in_time().await {
-                return Err(Refusal::new(Reason::Failed));
-            }
-        }
-        let current = self.chats[&chat].translator.session().map(String::from);
-        if current.is_none() || (wanted.is_some() && wanted != current) {
-            let folder = prompt.chat.folder.clone();
-            self.pick(&chat, wanted.as_deref(), folder.as_deref())
-                .await?;
-        }
         if self.chats[&chat].waiting.is_empty() {
             // Built during a turn, it joins that turn: the translator builds it that way.
             let purpose = |t: &Translator, _| {
@@ -2088,7 +2167,7 @@ impl Driver for Codex {
             Action::NewSession { chat, session } => {
                 let folder = chat.folder.clone();
                 let chat = chat.id.clone();
-                self.chat(&chat).await?;
+                self.chat(&chat);
                 let old = session.as_ref().map(|s| s.as_str().to_string());
                 (chat, Effect::NewSession(old, folder))
             }
@@ -2129,11 +2208,17 @@ impl Driver for Codex {
 
     async fn next_event(&mut self) -> Option<Output> {
         loop {
-            if let Some(event) = self.ready.pop() {
-                return Some(event);
+            if let Some(output) = self.ready.pop() {
+                return Some(output);
             }
-            if !self.read().await {
-                return self.ready.pop();
+            let over = self.waits.iter().find(|wait| !self.blocked(&wait.chat));
+            if let Some(chat) = over.map(|wait| wait.chat.clone()) {
+                self.waits.end(&chat, now() + self.patience);
+                self.ready.push(now(), Output::AskAgain(chat));
+            } else if self.gone {
+                return None;
+            } else {
+                self.read_on().await;
             }
         }
     }

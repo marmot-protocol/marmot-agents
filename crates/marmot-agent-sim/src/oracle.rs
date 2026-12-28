@@ -100,13 +100,14 @@ fn msg_of(world: &World, event: &EventKey) -> Option<usize> {
 }
 
 /// The safety properties, after a step: S1 (at most once, and by the right event), S3, S4, S5,
-/// S10, S12, S14, S15, S16 and S17. The first that fails.
+/// S10, S11, S12, S14, S15, S16 and S17. The first that fails.
 pub fn safety(world: &World) -> Option<Failure> {
     s1(world)
         .or_else(|| s3(world))
         .or_else(|| s4(world))
         .or_else(|| s5(world))
         .or_else(|| s10(world))
+        .or_else(|| s11(world))
         .or_else(|| s12(world))
         .or_else(|| s14(world))
         .or_else(|| s15(world))
@@ -393,6 +394,18 @@ fn s10(world: &World) -> Option<Failure> {
     None
 }
 
+/// S11, the core's half: a message or a control other than a Stop is handed over only while the
+/// driver is ready for its chat. A driver handed one sooner would wait itself, and with it every
+/// chat (D-244).
+fn s11(world: &World) -> Option<Failure> {
+    let early = world.harness.deliveries.iter().find(|d| !d.ready)?;
+    let what = format!("m{}", early.msg.map_or("?".into(), |m| m.to_string()));
+    Some(fail(
+        "S11",
+        format!("{what} is handed over before the harness is ready for its chat"),
+    ))
+}
+
 /// S14: a subagent's item goes in its thread or, failing that, in the main chat, and never moves
 /// (D-121, D-133, D-142). An item's first event that carries NIP-22's tags names, as its parent,
 /// the first event of its subagent's `task` item in the same chat, stored before it, and as its
@@ -523,7 +536,8 @@ fn s17(world: &World) -> Option<Failure> {
 }
 
 /// S12: a prompt names a session only to resume it: one the chat had, that has not ended, on the
-/// first prompt of a driver's life.
+/// first prompt of a driver's life. And not one that was opened for a message and never had a turn: a
+/// harness need not keep such a one, and then refuses every message that names it (D-244).
 fn s12(world: &World) -> Option<Failure> {
     // Each session item's versions, as the chat saw them, in storage order.
     let sessions: Vec<(String, i64, State)> = (versions(world).into_iter())
@@ -538,6 +552,12 @@ fn s12(world: &World) -> Option<Failure> {
             return Some(fail(
                 "S12",
                 format!("{what} names a session though the driver already took the chat"),
+            ));
+        }
+        if !d.kept {
+            return Some(fail(
+                "S12",
+                format!("{what} names a session that never had a turn"),
             ));
         }
         let had = (h.sessions_started.iter())

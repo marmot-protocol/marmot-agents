@@ -84,6 +84,7 @@ fn crash() {
             "send again, same event",
             "live event lost while down",
             "catch-up that reads something",
+            "core down while a message waits for the harness",
         ],
     );
 }
@@ -129,6 +130,7 @@ fn driver() {
             "harness slow",
             "harness hangs",
             "driver stops",
+            "core down while a message waits for the harness",
         ],
     );
 }
@@ -143,6 +145,7 @@ fn mixed() {
             "item named while still queued",
             "lag",
             "driver stops",
+            "harness not ready for a chat",
             "item in a subagent's thread",
             "words in a subagent's thread",
         ],

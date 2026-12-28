@@ -8,7 +8,7 @@ use marmot_agent::carrier::{self, Asked, REQUEST_KIND};
 use marmot_agent::marmot::{Live, Message};
 use marmot_agent::{EventKey, GroupKey, PubKey};
 use marmot_agent_driver::{
-    Action as DriverAction, Answer, Control, Emitted, Output, Prompt, Reason, Refusal,
+    Action as DriverAction, Answer, ChatId, Control, Emitted, Next, Output, Prompt, Reason, Refusal,
 };
 use marmot_agent_events::body::{
     Approval, Body, Choice, Effect, Message as Words, Session, StartedBy, Task, Tool, ToolKind,
@@ -230,6 +230,10 @@ pub struct Delivery {
     pub chat_taken: bool,
     /// For an answer: the item it answers.
     pub item: Option<String>,
+    /// Whether the harness was ready for its chat. An answer and a Stop never wait for that.
+    pub ready: bool,
+    /// Whether the harness still had the session it names ([`Harness::forgotten`]).
+    pub kept: bool,
 }
 
 /// An event the harness emitted, for the oracles.
@@ -312,6 +316,11 @@ pub struct Harness {
     pub out: Option<mpsc::UnboundedSender<(std::time::Instant, Output)>>,
     /// What the next requests meet.
     pub moves: VecDeque<Move>,
+    /// How long the next chats that the driver is asked about take to get ready, in milliseconds.
+    pub unready: VecDeque<u64>,
+    /// The chats the harness is not ready for, by the core's ids, each with what waits there, as the
+    /// trace names it: until the driver says to ask again.
+    pub waiting: BTreeMap<String, String>,
     next: u64,
     seq: u64,
     /// This life's session for each chat.
@@ -334,6 +343,11 @@ pub struct Harness {
     pub sessions_started: Vec<(String, String)>,
     /// Sessions a new session ended: never started again.
     ended: BTreeSet<String>,
+    /// The sessions this life opened for a message that waits, until a turn shows in one.
+    unused: BTreeSet<String>,
+    /// Those an earlier life left so. The harness did not keep them, as Codex keeps no session that
+    /// never held a message (#470).
+    forgotten: BTreeSet<String>,
     /// Whether this life holds a request it never answers.
     pub hung: bool,
     /// Requests this life holds for a `Slow` move, not yet taken.
@@ -865,17 +879,94 @@ impl World {
         let (out, events) = mpsc::unbounded_channel();
         h.out = Some(out);
         h.moves.clear();
+        h.unready.clear();
+        h.waiting.clear();
         h.sessions.clear();
         h.taken.clear();
         h.scripts.clear();
         h.effects.clear();
         h.hung = false;
         h.taking = 0;
-        (h.life, events)
+        let life = h.life;
+        for session in std::mem::take(&mut h.unused) {
+            self.note(format!("Forgets({session})"));
+            self.harness.forgotten.insert(session);
+        }
+        (life, events)
     }
 
     fn next_move(&mut self) -> Option<Move> {
         self.harness.moves.pop_front()
+    }
+
+    /// Whether the harness is ready for `next`, as the core asks the driver. When it is not, and
+    /// only now begins to get ready (`Unready`), the error holds how many milliseconds that takes.
+    /// For a message it opens the chat's session, if it has none open, and shows it: before the
+    /// message is handed over, as the real ones do.
+    pub fn ready(&mut self, next: Next<'_>) -> Result<(), Option<u64>> {
+        let h = &mut self.harness;
+        if h.waiting.contains_key(&next.chat().0) {
+            return Err(None);
+        }
+        let Some(ms) = h.unready.pop_front() else {
+            return Ok(());
+        };
+        let what = match next {
+            Next::Prompt(prompt) => named("prompt", msg_number(&prompt.text, "p")),
+            Next::Control(_) => "control".into(),
+        };
+        h.waiting.insert(next.chat().0.clone(), what.clone());
+        self.note(format!("Unready({what}, {ms} ms)"));
+        if let Next::Prompt(prompt) = next
+            && let (session, true) = self.session_for(prompt)
+        {
+            if prompt.session.is_none() {
+                self.harness.unused.insert(session.clone());
+            }
+            self.send_session(&prompt.chat.id.0, &session, State::Running, Vec::new());
+        }
+        Err(Some(ms))
+    }
+
+    /// The session `prompt` goes to, and whether the harness opens it now. A session named is
+    /// resumed; otherwise this life's session for the chat goes on, or a new one starts.
+    fn session_for(&mut self, prompt: &Prompt) -> (String, bool) {
+        let (h, chat) = (&mut self.harness, &prompt.chat.id.0);
+        let named = prompt.session.as_ref().map(|s| s.as_str().to_string());
+        let open = (h.sessions.get(chat)).filter(|open| named.as_ref().is_none_or(|n| n == *open));
+        if let Some(open) = open {
+            return (open.clone(), false);
+        }
+        let session = named.unwrap_or_else(|| {
+            h.next += 1;
+            let new = format!("s{}-{}", h.life, h.next);
+            h.sessions_started.push((chat.clone(), new.clone()));
+            new
+        });
+        h.sessions.insert(chat.clone(), session.clone());
+        (session, true)
+    }
+
+    /// The harness has got ready for `chat`, so the driver says to ask again (`AskAgain`), after all
+    /// that the harness emitted before. Not one whose life has ended.
+    pub fn got_ready(&mut self, life: u32, chat: ChatId) {
+        let h = &self.harness;
+        let (Some(out), Some(what)) = (&h.out, h.waiting.get(&chat.0)) else {
+            return;
+        };
+        if life == h.life {
+            let _ = out.send((Instant::now().into_std(), Output::AskAgain(chat)));
+            self.note(format!("AskAgain({what})"));
+        }
+    }
+
+    /// The chat a session is of: the one that has it now, or the one it was started for.
+    fn chat_of_session(&self, session: &str) -> Option<String> {
+        let h = &self.harness;
+        let ever = h.sessions_started.iter().map(|(chat, s)| (chat, s));
+        (h.sessions.iter().chain(ever))
+            .find(|(_, s)| s.as_str() == session)
+            .map(|(chat, _)| chat.clone())
     }
 
     /// The harness is handed a request (`Deliver`): it is noted as delivered, and meets the next
@@ -920,6 +1011,16 @@ impl World {
             && chat
                 .as_ref()
                 .is_some_and(|c| self.harness.taken.contains(c));
+        let waits_for = match request {
+            Handed::Control(Control {
+                action: DriverAction::Set { session, .. },
+                ..
+            }) => self.chat_of_session(session.as_str()),
+            Handed::Answer(_) => None,
+            _ => chat.clone(),
+        };
+        let ready = waits_for.is_none_or(|chat| !self.harness.waiting.contains_key(&chat));
+        let kept = (session.as_ref()).is_none_or(|s| !self.harness.forgotten.contains(s));
         let stored = self.next_order;
         self.harness.deliveries.push(Delivery {
             life,
@@ -931,6 +1032,8 @@ impl World {
             session,
             chat_taken,
             item,
+            ready,
+            kept,
         });
         let name = match request {
             Handed::Prompt(_) => "prompt",
@@ -944,7 +1047,7 @@ impl World {
         };
         let take = Take {
             msg,
-            what: format!("{name} m{}", msg.map_or("?".into(), |m| m.to_string())),
+            what: named(name, msg),
             ignore: false,
         };
         match self.next_move() {
@@ -1005,25 +1108,12 @@ impl World {
 
     fn take_prompt(&mut self, prompt: &Prompt, ignore: bool) {
         let chat = prompt.chat.id.0.clone();
-        let h = &mut self.harness;
-        h.taken.insert(chat.clone());
+        self.harness.taken.insert(chat.clone());
         if ignore {
             return;
         }
-        // A session named is resumed; otherwise this life's session for the chat goes on, or a
-        // new one starts.
-        let named = prompt.session.as_ref().map(|s| s.as_str().to_string());
-        let (session, start) = match (named, h.sessions.get(&chat)) {
-            (Some(s), _) => (s, true),
-            (None, Some(s)) => (s.clone(), false),
-            (None, None) => {
-                h.next += 1;
-                let s = format!("s{}-{}", h.life, h.next);
-                h.sessions_started.push((chat.clone(), s.clone()));
-                (s, true)
-            }
-        };
-        h.sessions.insert(chat.clone(), session.clone());
+        let (session, start) = self.session_for(prompt);
+        let h = &mut self.harness;
         h.next += 1;
         let turn = format!("t{}-{}", h.life, h.next);
         h.scripts.push(Script {
@@ -1094,14 +1184,8 @@ impl World {
                 Ok(())
             }
             DriverAction::Set { session, .. } => {
-                let chat = (h.sessions.iter())
-                    .find(|(_, s)| s.as_str() == session.as_str())
-                    .map(|(c, _)| c.clone())
-                    .or_else(|| {
-                        (h.sessions_started.iter())
-                            .find(|(_, s)| s.as_str() == session.as_str())
-                            .map(|(c, _)| c.clone())
-                    });
+                let chat = self.chat_of_session(session.as_str());
+                let h = &mut self.harness;
                 // Shown by the session's item or by the agent's words, or by nothing, which
                 // leaves it to the core's net.
                 let variant = take.msg.unwrap_or(0) % 3;
@@ -1212,6 +1296,7 @@ impl World {
                 Stage::TurnStart
             }
             Stage::TurnStart => {
+                self.harness.unused.remove(&script.session);
                 self.send_event(
                     &script,
                     &turn_item,
@@ -1561,6 +1646,11 @@ fn verdict(result: &Result<(), Refusal>) -> &'static str {
         Ok(()) => "Take",
         Err(_) => "Refuse",
     }
+}
+
+/// A request the harness is handed, as the trace names it: what it is, and the message it came from.
+fn named(what: &str, msg: Option<usize>) -> String {
+    format!("{what} m{}", msg.map_or("?".into(), |m| m.to_string()))
 }
 
 /// The number in a text the simulator wrote, after `prefix`.

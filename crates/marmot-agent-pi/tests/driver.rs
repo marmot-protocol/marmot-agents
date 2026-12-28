@@ -5,8 +5,8 @@
 //! when Pi refuses it or an extension cancels it, and by an error when Pi stops before acting.
 
 use marmot_agent_driver::{
-    Action, Answer, Chat, ChatId, Control, Driver, Emitted, FilesIn, Given, MidTurn, Note, Output,
-    Person, Prompt, Reason, Refusal, Reply, SendFile, Sessions, Unstarted,
+    Action, Answer, Chat, ChatId, Control, Driver, Emitted, FilesIn, Given, MidTurn, Next, Note,
+    Output, Person, Prompt, Reason, Refusal, Reply, SendFile, Sessions, Unstarted,
 };
 use marmot_agent_events::body::{Body, StartedBy};
 use marmot_agent_events::{SessionId, State, TurnId};
@@ -87,6 +87,22 @@ async fn until(pi: &mut Pi, found: impl Fn(&Emitted) -> bool) -> Emitted {
         let event = next(pi).await;
         if found(&event) {
             return event;
+        }
+    }
+}
+
+/// What comes before the driver says to ask again about the chat (D-244).
+async fn until_asked(pi: &mut Pi, chat: &str) -> Vec<Emitted> {
+    let mut before = Vec::new();
+    loop {
+        let output = tokio::time::timeout(Duration::from_secs(10), pi.next_event())
+            .await
+            .expect("an output in time")
+            .expect("the driver goes on");
+        match output {
+            Output::AskAgain(again) if again.as_str() == chat => return before,
+            Output::Event(event) => before.push(event),
+            other => panic!("{other:?} for {chat}"),
         }
     }
 }
@@ -544,6 +560,59 @@ async fn a_question_asked_as_pi_starts_fails_the_start_and_stops_pi() {
     assert_eq!(noted(&mut pi).await, [not_started(why)]);
 }
 
+// Nobody waits for a request while a Pi starts, so the driver has to watch the time itself (D-244).
+// Catches a chat that waits for good because its Pi hangs, or that stays broken afterwards.
+#[tokio::test]
+async fn a_pi_that_never_comes_up_is_given_up() {
+    let (mut pi, work) = start().await;
+    std::fs::write(work.path().join(".fake-start"), "silent").unwrap();
+    pi.set_patience(Duration::from_millis(300));
+    let first = prompt("c-1", "m-1", "hello");
+    assert!(!pi.ready(Next::Prompt(&first)));
+    pi.set_patience(Duration::from_secs(10));
+    assert_eq!(until_asked(&mut pi, "c-1").await, []);
+    assert!(pi.ready(Next::Prompt(&first)));
+    let refused = pi.prompt(first).await.unwrap_err();
+    assert_eq!(refused, Refusal::new(Reason::Failed));
+    assert!(gone(work.path()).await, "the Pi that hangs is stopped");
+    let why = "it did not answer in time";
+    assert_eq!(noted(&mut pi).await, [not_started(why)]);
+
+    pi.prompt(prompt("c-1", "m-2", "again")).await.unwrap();
+    let done = until(&mut pi, |e| is_turn(e, State::Done)).await;
+    assert_eq!(done.prompts, vec!["m-2".into()]);
+}
+
+// A control returns once Pi is started for it, so what comes of the start settles it later (D-244).
+// Catches a new session that failed and is never settled, and a message lost for what the control
+// before it asked for.
+#[tokio::test]
+async fn a_message_behind_a_new_session_that_failed_gets_a_pi_of_its_own() {
+    let (mut pi, work) = start().await;
+    std::fs::write(work.path().join(".fake-start"), "exit").unwrap();
+    let fresh = Control {
+        request: "r-1".into(),
+        by: person(),
+        action: Action::NewSession {
+            chat: prompt("c-1", "m-0", "").chat,
+            session: None,
+        },
+    };
+    pi.control(fresh).await.unwrap();
+    let behind = prompt("c-1", "m-1", "hello");
+    assert!(!pi.ready(Next::Prompt(&behind)));
+    let failed = until_asked(&mut pi, "c-1").await;
+    assert!(is_error(&failed[0]) && failed.len() == 1, "{failed:?}");
+    assert_eq!(failed[0].settles, vec!["r-1".into()]);
+
+    assert!(!pi.ready(Next::Prompt(&behind)), "another Pi starts");
+    until_asked(&mut pi, "c-1").await;
+    assert!(pi.ready(Next::Prompt(&behind)));
+    pi.prompt(behind).await.unwrap();
+    let done = until(&mut pi, |e| is_turn(e, State::Done)).await;
+    assert_eq!(done.prompts, vec!["m-1".into()]);
+}
+
 #[tokio::test]
 async fn a_pi_that_comes_up_in_another_session_is_stopped() {
     let work = tempfile::tempdir().unwrap();
@@ -870,6 +939,7 @@ async fn file_request(pi: &mut Pi) -> SendFile {
                 !matches!(e.event.body(), Body::Question(_)),
                 "the tool's dialog was shown as a question"
             ),
+            Output::AskAgain(chat) => panic!("nobody asked about {chat:?}"),
         }
     }
 }

@@ -1088,6 +1088,9 @@ Codex now advertises `files_in = "any"`.
 Narrowed by [D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one):
 the Codex driver takes a message sent after one that Codex refused before Codex has it.
 
+Extended by [D-244](#d-244-opening-a-session-delays-only-its-own-chat): the core asks a driver whether it is
+ready (`ready`), and a driver can ask it to ask again, as an output of `next_event`.
+
 Decided 2026-11-19. The project owner accepted the trait, and then the seven flags.
 
 ## D-059 Eight points about what an agent event carries
@@ -1246,6 +1249,9 @@ transport found such cases in each of its four rounds, and each fix added more s
 request is short: it returns once the driver has handed it to the harness, so there is no reason to give up
 on one. A harness that never answers is a driver that has stopped
 working, and ending it is the remedy.
+
+Extended by [D-244](#d-244-opening-a-session-delays-only-its-own-chat): the core asks the driver first whether it is
+ready, so that a request need not wait while a harness opens a session.
 
 Decided 2026-11-20. The project owner accepted the recommendation.
 
@@ -5438,6 +5444,9 @@ have waited too.
 one whose turn has not started. A notice says that a message was lost, and not which one.
 [#466](https://github.com/marmot-protocol/marmot-agents/issues/466) is about both.
 
+[D-244](#d-244-opening-a-session-delays-only-its-own-chat) closes #466 and changes neither: a message that Codex refused
+still waits in the driver.
+
 Decided 2026-12-25. The project owner accepted on 2026-12-24 that a driver may take a message at once and refuse it
 later ([#466](https://github.com/marmot-protocol/marmot-agents/issues/466)), and gave the go-ahead on 2026-12-25 to
 build [#482](https://github.com/marmot-protocol/marmot-agents/issues/482) as it proposes. That later messages wait
@@ -6016,6 +6025,9 @@ it), or from another chat that a binding has put into the same session. And when
 keeps the command waiting for more than a minute, such as a scheduled job in the chat's own session, the message goes on
 too early and is dropped. The chat is told each time.
 
+[D-244](#d-244-opening-a-session-delays-only-its-own-chat) closes #466 and changes neither: what the plugin holds back
+still waits there.
+
 Decided 2026-12-26. The project owner gave the go-ahead that day to build
 [#553](https://github.com/marmot-protocol/marmot-agents/issues/553) as it proposes. The builder's choices are the minute
 and when it starts, that other commands and settings wait too, what a Stop does, and that the chat is told of every
@@ -6412,3 +6424,69 @@ can change what it sends with any release, and a recording holds only what one r
 Decided 2026-12-27. The project owner gave the go-ahead on 2026-12-26 to build
 [#512](https://github.com/marmot-protocol/marmot-agents/issues/512). The builder chose what must hold, the number of cases,
 and that what was made before an error is still sent.
+
+## D-244 Opening a session delays only its own chat
+
+**Decision.** Before the core hands the driver a message, it asks the driver whether it is ready for it. The driver
+answers at once. If it is not ready, it starts what is missing: it opens the chat's session, or cancels the turn that
+has to end first. The message waits in the core, every other chat goes on, and the driver says when to ask again.
+
+- **Only that chat waits.** The message counts as unread, and nothing after it in its chat is read, as while the files
+  of a message are downloaded
+  ([D-197](#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted)).
+  So a chat's messages keep their order, each is given at most once
+  ([D-037](#d-037-a-prompt-is-delivered-at-most-once)), and what waited when the core stopped or crashed is handed over
+  after the next start. Nothing new is saved for it.
+- **A session that was opened for a message is the chat's to resume once a turn shows in it.** It shows in the chat
+  before the message is handed over, and the driver has taken the message as soon as it has passed it on. If the core or
+  the harness goes down before the turn, the next driver is not told of that session, and opens another. A harness need
+  not keep a session that never held a message: Codex [stores one as its first turn
+  starts](reference/harness-messages.md#when-codex-has-a-new-thread), and refuses every message that names one it does
+  not have ([#470](https://github.com/marmot-protocol/marmot-agents/issues/470)). A session that somebody asked for is
+  no different if, as it shows, a message behind that request already waits for the driver. Nothing is lost with it, as
+  it is empty, and the folder chosen with it stays the chat's.
+- **A new session, a setting or an action of the harness's own** waits in the same way while the chat's session is being
+  opened. An answer and a Stop never wait for the driver, only behind a message that waits in the same chat.
+- **A Stop that names no item waits for its turn.** Sent right behind a message, it is meant for that message, whose
+  turn may not show yet. The core used to answer that there was nothing to act on. Now the Stop stays unread until the
+  turn shows, for 20 seconds at most, because a message can start no turn.
+- **The harness has a minute for each step**, as before, and counts as broken after that. The driver watches the time
+  itself while the other chats go on. A harness may open one session after the other, so once a session is open, the
+  chats that were asked about after it have a whole minute again.
+- **Who is told.** When a session does not open, the driver refuses the message as it is handed it, and the chat is
+  told, once for each message. When the harness ends or is given up, a message that waits is told only if the next
+  harness could fail on it in the same way: while its own session was being opened, or a run of Goose's own was being
+  ended. Any other goes to the next driver
+  ([D-139](#d-139-prompts-a-driver-that-ended-was-never-given-wait-for-the-next-driver)).
+- **Connectors on the socket do not change.** They pass a message on without waiting for their harness, so they are
+  always ready.
+- **Two waits are left inside a request.** One is for the harness to read what the driver writes, a minute at most
+  ([D-098](#d-098-a-harness-that-stops-reading-ends-its-connection)). The other is for an ACP agent's word on a message
+  that is to join the running turn
+  ([D-186](#d-186-the-acp-driver-sends-a-message-during-a-turn-with-the-agents-steering-extension-when-it-announces-one)),
+  and for the end of that turn if the agent does not take it. In the recordings the word came after 17 ms and 1 ms.
+
+**The late refusal is not built.** The project owner accepted on 2026-12-24 that a driver may take a message at once and
+refuse it later ([#466](https://github.com/marmot-protocol/marmot-agents/issues/466)). This way does without it. So
+[D-066](#d-066-the-core-finishes-every-request-it-starts) stays whole. A built-in driver still takes no message before
+its harness has it, but for those that wait behind one that Codex refused
+([D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)).
+
+**Why.** The core does one thing at a time, and waits for each request that it hands a driver. The drivers opened a
+chat's session inside the request for its message, and waited there for a cancelled turn to end. In that time no chat of
+the agent got a message, an approval or a Stop through. After its start OpenCode takes 1.4 to 4.2 seconds to open the
+first session, and Cursor took 2.4 to 3.3 in the recordings. A harness that hangs has a minute. With a real OpenCode
+2.5.1, a Stop in one chat took 1.0 to 2.2 seconds while another chat's session opened, and takes 0.2 to 0.6 now, about
+as long as when none opens.
+
+**The other design** was the one of the issue: a queue in each driver, which takes every message at once, keeps it until
+the session is open, and refuses it later if it does not open. It needs three queues that keep the order, a refusal that
+comes after the request has returned, and a record on disk of what a driver has and its harness does not, or a crash
+would lose a message or give it twice. The core already had a place where a message waits with none of that.
+
+**The cost.** What comes after the message in its own chat waits with it, an answer or a Stop included, as before. And a
+driver whose harness is slow at something has to start it when it is asked, and to keep the time.
+
+Decided 2026-12-27. The project owner accepted [#466](https://github.com/marmot-protocol/marmot-agents/issues/466) on
+2026-12-24: only the chat waits that a session is opened for. The builder chose this way to do it, how long a Stop
+waits, and who is told when a harness ends.

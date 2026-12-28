@@ -226,7 +226,7 @@ chat messages and comments then. The fields were the same.
 | --- | --- |
 | `choice` | `choice`: the id of the approval's choice |
 | `questions` | `questions`: one entry per question answered, each with `question`, `options` (ids) and `text` |
-| `interrupt` | None. With no `e`, it acts on the chat's running turn |
+| `interrupt` | None. With no `e`, it acts on the chat's running turn, or on the one that the message right before it is about to start ([D-244](../decisions.md#d-244-opening-a-session-delays-only-its-own-chat)) |
 | `new_session` | None |
 | `set` | `setting` and `value` |
 | `own` | `id`: one of the harness's own actions |

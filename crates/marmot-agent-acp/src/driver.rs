@@ -8,6 +8,10 @@
 //! An answer or a control is settled once, by the event that shows its effect, or by the agent
 //! refusing it.
 //!
+//! What a message needs first and the agent takes a while over, a session or the end of a turn, the
+//! driver asks for as the core asks whether it is ready ([`Driver::ready`]), and then goes on reading,
+//! so that only the message's chat waits (D-244).
+//!
 //! The agent can be any command: `opencode acp`, `cursor-agent acp`, or Goose through
 //! `tools/goose/goose-acp.sh`, which runs it in a throwaway container.
 //!
@@ -25,8 +29,8 @@ use agent_client_protocol_schema::v1 as acp;
 use base64::Engine as _;
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
-    Harness, MessageId, MidTurn, Note, Output, Prompt, Ready, Reason, Refusal, RequestId, SendFile,
-    Sessions, Unknown, Unstarted, mended,
+    Harness, MessageId, MidTurn, Next, Note, Output, Prompt, Ready, Reason, Refusal, RequestId,
+    SendFile, Sessions, Unknown, Unstarted, Waits, mended,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
@@ -40,8 +44,8 @@ use tokio::process::{Child, Command};
 
 type Reader = Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>;
 
-/// How long the driver waits for the agent to end a turn it was asked to cancel, or a run it took
-/// up by itself, before it gives up.
+/// How long the driver waits for the agent to open a session, or to end a turn it was asked to
+/// cancel or a run it took up by itself, before it gives up.
 const ENDING: Duration = Duration::from_secs(60);
 
 /// A message for the agent's input, and who waits to hear whether it was written.
@@ -49,8 +53,8 @@ type Line = (String, Option<tokio::sync::oneshot::Sender<bool>>);
 
 /// What a request the driver sent is for.
 enum Purpose {
-    /// Nothing follows from it but what the chat's translator reads in the reply.
-    Plain,
+    /// The session that a message waits for: this one, taken up again, or a new one.
+    Pick(Option<String>),
     /// A prompt: the turn it starts responds to this message.
     Prompt(MessageId),
     /// A prompt sent into this running turn with the agent's steering extension.
@@ -157,6 +161,8 @@ pub struct Acp {
     early: Vec<(String, String)>,
     /// Events read, and files asked to be sent, not yet handed to the core.
     ready: Ready,
+    /// The chats that wait for the agent to open a session, or to end what it is doing.
+    waits: Waits,
     /// The agent has gone.
     gone: bool,
     /// The driver gave up on it, before it had gone by itself.
@@ -174,8 +180,8 @@ pub struct Acp {
     /// Each tool call seen, by its id, with the session it was in. Cursor's `cursor/update_todos`
     /// names its tool call and no session.
     calls: HashMap<String, Vec<String>>,
-    /// How long the driver waits for the agent to answer a session request, end a cancelled turn,
-    /// or end a run of its own.
+    /// How long the driver waits for the agent to take what it writes, answer a session request, end
+    /// a cancelled turn, or end a run of its own.
     patience: Duration,
     /// Whether the agent takes MCP servers over HTTP, and which chats its tokens may send for.
     takes_http: bool,
@@ -281,6 +287,7 @@ impl Acp {
             folds: false,
             early: Vec::new(),
             ready: Ready::default(),
+            waits: Waits::default(),
             gone: false,
             given_up: false,
             unrouted: 0,
@@ -316,7 +323,7 @@ impl Acp {
             },
         })
         .to_string();
-        (acp.write(&hello).await).map_err(|_| Unstarted::Ended(None))?;
+        acp.write(&hello).map_err(|_| Unstarted::Ended(None))?;
         let deadline = Instant::now() + ENDING;
         let greeting = loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -392,9 +399,8 @@ impl Acp {
         id
     }
 
-    /// Hands a message to the task that writes it, and does not wait: for what the driver writes
-    /// while it reads, in a future the core may drop.
-    async fn write(&mut self, text: &str) -> io::Result<()> {
+    /// Hands a message to the task that writes it, and does not wait.
+    fn write(&mut self, text: &str) -> io::Result<()> {
         self.writer
             .send((text.to_string(), None))
             .map_err(|_| io::Error::other("the agent's input is closed"))
@@ -437,6 +443,30 @@ impl Acp {
             self.stopped();
             return Err(Refusal::new(Reason::Failed));
         }
+        self.sent(chat, request, text, settles);
+        Ok(())
+    }
+
+    /// [`Acp::send`], without waiting until it is written: for what the driver writes while it
+    /// reads, in a future the core may drop, or as the core asks whether it is ready.
+    fn pass(&mut self, chat: &ChatId, request: Option<(String, Purpose)>, text: &str) {
+        if self.gone {
+            return;
+        }
+        match self.write(text) {
+            Ok(()) => self.sent(chat, request, text, Vec::new()),
+            Err(_) => self.stopped(),
+        }
+    }
+
+    /// What follows a message for a chat once the agent has it, or will.
+    fn sent(
+        &mut self,
+        chat: &ChatId,
+        request: Option<(String, Purpose)>,
+        text: &str,
+        settles: Vec<RequestId>,
+    ) {
         if let Some((id, purpose)) = request {
             if let Purpose::Prompt(message) = &purpose {
                 self.starting.insert(id.clone(), message.clone());
@@ -444,17 +474,10 @@ impl Acp {
             self.requests.insert(id, (chat.clone(), purpose));
         }
         self.feed(chat, Direction::Out, text, settles);
-        Ok(())
     }
 
-    /// Sends a request for a chat and gives back its id.
-    async fn request(
-        &mut self,
-        chat: &ChatId,
-        method: &str,
-        params: Value,
-        purpose: Purpose,
-    ) -> Result<String, Refusal> {
+    /// Makes a request for a chat: its id, and the message to send.
+    fn make(&mut self, chat: &ChatId, method: &str, params: Value) -> (String, String) {
         let id = self.id();
         let text =
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
@@ -465,34 +488,51 @@ impl Acp {
             c.picking = Some(id.clone());
             c.opening = params["cwd"].as_str().map(String::from);
         }
+        (id, text)
+    }
+
+    /// Sends a request for a chat and gives back its id.
+    async fn request(
+        &mut self,
+        chat: &ChatId,
+        method: &str,
+        params: Value,
+        purpose: Purpose,
+    ) -> Result<String, Refusal> {
+        let (id, text) = self.make(chat, method, params);
         self.send(chat, Some((id.clone(), purpose)), &text, Vec::new())
             .await?;
         Ok(id)
     }
 
-    /// Reads one message from the agent, or one call of its tool, and handles it. False once the
-    /// agent has gone. Both waits are safe to drop: nothing of a line, nor a call, is lost.
-    async fn read(&mut self) -> bool {
+    /// Reads one message from the agent, or one call of its tool, and handles it. An agent that has
+    /// not done in time what a chat waits for has stopped working: the connection ends, so nothing
+    /// it says later is read (D-066). Safe to drop: nothing of a line, nor a call, is lost.
+    async fn read(&mut self) {
         if self.gone {
-            return false;
+            return;
         }
-        let retry = self
-            .title_retries
-            .iter()
-            .min_by_key(|(_, due)| **due)
-            .map(|(chat, due)| (chat.clone(), *due));
-        let read = if let Some((chat, due)) = retry {
-            match tokio::time::timeout_at(due, self.next_read()).await {
-                Ok(read) => read,
-                Err(_) => {
-                    self.lookup_title(&chat, true).await;
-                    return true;
-                }
-            }
-        } else {
-            self.next_read().await
+        let due = self.waits.iter().map(|wait| wait.due).min();
+        // What the agent wrote in time is read first, as the core may have been busy since. But one
+        // that writes without a pause is given up all the same, after as long again.
+        if due.is_some_and(|due| now() > due + self.patience) {
+            return self.end();
+        }
+        let retry = (self.title_retries.iter())
+            .map(|(chat, at)| (at.into_std(), chat.clone()))
+            .min_by_key(|(at, _)| *at);
+        let first = retry.iter().map(|(at, _)| *at).chain(due).min();
+        let read = match first {
+            Some(at) => tokio::time::timeout_at(at.into(), self.next_read()).await,
+            None => Ok(self.next_read().await),
         };
-        self.handle(read).await
+        match (read, retry) {
+            (Ok(read), _) => {
+                self.handle(read);
+            }
+            (Err(_), Some((at, chat))) if at <= now() => self.lookup_title(&chat, true),
+            (Err(_), _) => self.end(),
+        }
     }
 
     /// A new session, a newer lookup or a pushed title supersedes any outstanding request.
@@ -506,7 +546,7 @@ impl Acp {
 
     /// Queue the request without waiting for the writer or the reply. The turn has already
     /// ended. The most recently active session should be on the first page for its folder.
-    async fn lookup_title(&mut self, chat: &ChatId, retry: bool) {
+    fn lookup_title(&mut self, chat: &ChatId, retry: bool) {
         self.forget_lookup(chat);
         let Some(session) = self
             .translator(chat)
@@ -518,7 +558,7 @@ impl Acp {
         let id = self.id();
         let request = json!({"jsonrpc": "2.0", "id": id, "method": "session/list",
             "params": {"cwd": self.folder_of(chat)}});
-        if self.write(&request.to_string()).await.is_ok() {
+        if self.write(&request.to_string()).is_ok() {
             self.requests.insert(
                 id.to_string(),
                 (chat.clone(), Purpose::Title { session, retry }),
@@ -538,14 +578,14 @@ impl Acp {
     }
 
     /// Handles what was read. False once the agent has gone.
-    async fn handle(&mut self, read: Read) -> bool {
+    fn handle(&mut self, read: Read) -> bool {
         match read {
             Read::Call(call) => {
                 self.tool_call(call);
                 true
             }
             Read::Line(Ok(Some(line))) => {
-                self.route(&mended(line)).await;
+                self.route(&mended(line));
                 true
             }
             Read::Line(Ok(None) | Err(_)) => {
@@ -637,7 +677,7 @@ impl Acp {
     }
 
     /// Reads one message, or one call of the agent's tool, for a request that waits until `deadline`
-    /// for the agent to do something. An agent that has not done it by then has stopped working: the
+    /// for the agent's word on it. An agent that has not done it by then has stopped working: the
     /// connection ends, so nothing it says later is read (D-066). False once it has ended, or the
     /// agent has gone. A call is made ready for the core, as when the core reads.
     async fn read_until(&mut self, deadline: Instant) -> bool {
@@ -650,7 +690,7 @@ impl Acp {
         if !left.is_zero()
             && let Ok(read) = tokio::time::timeout(left, self.next_read()).await
         {
-            return self.handle(read).await;
+            return self.handle(read);
         }
         self.end();
         false
@@ -658,7 +698,7 @@ impl Acp {
 
     /// Gives a message from the agent to the chat it is for, and answers the agent's requests
     /// that nobody in the chat is asked about.
-    async fn route(&mut self, line: &str) {
+    fn route(&mut self, line: &str) {
         let message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             let named = message["params"]["sessionId"].as_str().map(String::from);
@@ -738,7 +778,7 @@ impl Acp {
                     _ => unclaimed(&message),
                 };
                 if let Some(reply) = reply
-                    && self.write(&reply.to_string()).await.is_err()
+                    && self.write(&reply.to_string()).is_err()
                 {
                     self.stopped();
                 }
@@ -749,12 +789,7 @@ impl Acp {
                         .map(Translator::cancel_replies)
                         .unwrap_or_default();
                     for reply in replies {
-                        // Read in a future the core may drop: handed over, not waited for.
-                        if self.write(&reply).await.is_err() {
-                            self.stopped();
-                            break;
-                        }
-                        self.feed(&chat, Direction::Out, &reply, Vec::new());
+                        self.pass(&chat, None, &reply);
                     }
                 }
             }
@@ -768,8 +803,9 @@ impl Acp {
         let refused = message.get("error").is_some();
         let mut settles = Vec::new();
         let lookup = self.list_titles && !refused && matches!(purpose, Purpose::Prompt(_));
+        let mut picked = None;
         match purpose {
-            Purpose::Plain => {}
+            Purpose::Pick(session) => picked = Some(session),
             Purpose::Title { session, retry } => {
                 // Never feed the entire page or a lookup error to the chat.
                 if !refused
@@ -833,7 +869,7 @@ impl Acp {
         }
         self.feed(&chat, Direction::In, line, settles);
         if lookup {
-            self.lookup_title(&chat, false).await;
+            self.lookup_title(&chat, false);
         }
         // What a session said before it was picked goes to it now; what names a session still
         // unknown waits while a session is being picked.
@@ -842,7 +878,7 @@ impl Acp {
             .partition(|(session, _)| self.sessions.contains_key(session));
         self.early = unknown;
         for (_, line) in known {
-            Box::pin(self.route(&line)).await;
+            self.route(&line);
         }
         // Once no session is being picked, what is still held names a session no chat has: it
         // is passed over, and a request among it answered, so the agent does not wait for ever.
@@ -851,12 +887,15 @@ impl Acp {
             for (_, line) in std::mem::take(&mut self.early) {
                 let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 if let Some(reply) = unclaimed(&message)
-                    && self.write(&reply.to_string()).await.is_err()
+                    && self.write(&reply.to_string()).is_err()
                 {
                     self.stopped();
                     break;
                 }
             }
+        }
+        if let Some(wanted) = picked {
+            self.picked(&chat, wanted.as_deref());
         }
     }
 
@@ -983,6 +1022,21 @@ impl Acp {
             return;
         }
         self.gone = true;
+        // What a message waited for can fail the same way with the next agent when it is the
+        // message's own session, or a run that comes back after every restart. Given up, the agent
+        // failed only the chats whose time is over.
+        let late = self.given_up.then(now);
+        let (chats, requests, busy) = (&self.chats, &self.requests, &self.busy);
+        self.waits.ended(|wait| {
+            let Some(c) = chats.get(&wait.chat) else {
+                return false;
+            };
+            let picking = c.picking.as_ref().and_then(|id| requests.get(id));
+            let own_session = matches!(picking, Some((_, Purpose::Pick(_))));
+            let own_run = c.translator.turn().is_none()
+                && c.translator.session().is_some_and(|s| busy.contains(s));
+            (own_session || own_run) && late.is_none_or(|now| wait.due <= now)
+        });
         let chats: Vec<ChatId> = self.chats.keys().cloned().collect();
         for chat in chats {
             let events = match self.chats.get_mut(&chat) {
@@ -1076,17 +1130,100 @@ impl Acp {
         self.chats.get(chat).map(|c| &c.translator)
     }
 
-    /// Reads on until no session is being picked for the chat.
-    /// A session request the agent never answers ends the connection: a reply that came later
-    /// must not install a session after the prompt has failed.
-    async fn picked(&mut self, chat: &ChatId) -> Result<(), Refusal> {
-        let deadline = Instant::now() + self.patience;
-        while self.chats.get(chat).is_some_and(|c| c.picking.is_some()) {
-            if !self.read_until(deadline).await {
-                return Err(Refusal::new(Reason::Failed));
+    /// Whether the agent has yet to open the chat's session, or to end what it was asked to cancel
+    /// there.
+    fn blocked(&self, chat: &ChatId) -> bool {
+        !self.gone && (self.picks(chat) || self.cancelling.contains(chat))
+    }
+
+    /// Whether the chat's session is being picked.
+    fn picks(&self, chat: &ChatId) -> bool {
+        self.chats.get(chat).is_some_and(|c| c.picking.is_some())
+    }
+
+    /// Whether the driver can take `next` at once. If not, its chat waits, and what a message needs
+    /// first is under way (D-244). A control waits only for a session that is being picked.
+    fn ready_for(&mut self, next: Next<'_>, joins: bool) -> bool {
+        let due = now() + self.patience;
+        if !self.waits.begin(next, due) {
+            return false; // until the core is told to ask again
+        }
+        let ready = match next {
+            Next::Prompt(prompt) => self.prepare(prompt, joins),
+            Next::Control(chat) => !self.picks(chat),
+        };
+        if ready {
+            self.waits.end(next.chat(), due);
+        }
+        ready
+    }
+
+    /// Whether the agent can take the message at once, or never will: [`Waits::refusal`] then says
+    /// why. If not, this asks the agent for what has to come first. A message during a turn joins
+    /// it, if it may (`joins`) and the agent takes one, and otherwise the turn is cancelled
+    /// (`mid_turn: restart`). A chat with no session gets one, and so does one whose message names
+    /// another, to take up.
+    ///
+    /// Last comes a run of Goose's own: it carries on, by itself, with the turn a restart cut off
+    /// once the session is taken up again, says so in `_meta.goose.activeRunId`, and refuses a
+    /// prompt until it clears it. A restart closes that turn (D-070), so the driver cancels the run.
+    /// Other agents say nothing of the kind, and are not waited for.
+    fn prepare(&mut self, prompt: &Prompt, joins: bool) -> bool {
+        if self.gone || self.waits.refuses(prompt) {
+            return true;
+        }
+        let chat = &prompt.chat.id;
+        // The core names a session only to take it up again (D-065).
+        let wanted = prompt.session.as_ref().map(|s| s.as_str());
+        // A session belongs to its chat for good.
+        if (wanted.and_then(|w| self.owners.get(w))).is_some_and(|owner| owner != chat) {
+            self.waits.refuse(chat, Refusal::new(Reason::Invalid));
+            return true;
+        }
+        self.chat(chat);
+        if self.picks(chat) {
+            return false;
+        }
+        let translator = &self.chats[chat].translator;
+        let session = translator.session();
+        if translator.turn().is_some() {
+            if joins && self.may_join(chat, prompt) {
+                return true;
+            }
+        } else if session.is_none() || (wanted.is_some() && wanted != session) {
+            return !self.pick(chat, wanted, prompt.chat.folder.as_deref());
+        } else if !session.is_some_and(|s| self.busy.contains(s)) {
+            return true;
+        }
+        for message in self.cancellation(chat) {
+            self.pass(chat, None, &message);
+        }
+        false
+    }
+
+    /// Waits until the driver is ready for `next`, for a caller that did not ask first. The core
+    /// does, and never waits here, but for a message the agent did not take into its turn.
+    async fn until_ready(&mut self, next: Next<'_>, joins: bool) -> Result<(), Refusal> {
+        let chat = next.chat();
+        while !self.ready_for(next, joins) {
+            // Here too, one that waits on the core's word on a file would never end.
+            while self.blocked(chat) && !self.filing(chat) {
+                self.read().await;
+            }
+            self.waits.end(chat, now() + self.patience);
+            if self.blocked(chat) {
+                return Err(Refusal::new(Reason::Busy));
             }
         }
-        Ok(())
+        let refusal = match next {
+            Next::Prompt(prompt) => self.waits.refusal(prompt),
+            Next::Control(_) => None,
+        };
+        match refusal {
+            Some(refusal) => Err(refusal),
+            None if self.gone => Err(Refusal::ended()),
+            None => Ok(()),
+        }
     }
 
     /// Ends the connection: the agent is stopped, nothing more is written to it or read from it,
@@ -1103,94 +1240,54 @@ impl Acp {
         self.stopped();
     }
 
-    /// Makes `session` the chat's session, starting a new one if it is none, and waits for the
-    /// agent. A session is taken up with `session/resume` when the agent offers it, which replays
-    /// nothing, and otherwise with `session/load`, whose replay the translator does not send again.
+    /// Asks the agent to make `session` the chat's session, or, if it is none, to start a new one. A
+    /// session is taken up with `session/resume` when the agent offers it, which replays nothing, and
+    /// otherwise with `session/load`, whose replay the translator does not send again. False when the
+    /// agent can take up none: the message is refused.
     ///
     /// The session works in `folder`, the chat's, or else the driver's own (D-101).
-    async fn pick(
-        &mut self,
-        chat: &ChatId,
-        session: Option<&str>,
-        folder: Option<&Path>,
-    ) -> Result<(), Refusal> {
-        let cwd = self.cwd_for(folder);
-        let servers = self.servers(chat, &cwd);
-        let params = |id: Option<&str>| {
-            let mut p = json!({"cwd": cwd, "mcpServers": servers});
-            if let Some(id) = id {
-                p["sessionId"] = id.into();
-            }
-            p
-        };
+    fn pick(&mut self, chat: &ChatId, session: Option<&str>, folder: Option<&Path>) -> bool {
         let method = match session {
             None => "session/new",
             Some(_) if self.resume => "session/resume",
             Some(_) if self.load => "session/load",
-            Some(_) => return Err(Refusal::new(Reason::NotSupported)),
+            Some(_) => {
+                self.waits.refuse(chat, Refusal::new(Reason::NotSupported));
+                return false;
+            }
         };
+        let cwd = self.cwd_for(folder);
+        let mut params = json!({"cwd": cwd, "mcpServers": self.servers(chat, &cwd)});
         // A session to take up is the chat's from the moment it is asked for, and what the agent
         // replays of it goes to the chat.
         if let Some(s) = session {
+            params["sessionId"] = s.into();
             self.owners.insert(s.to_string(), chat.clone());
             self.sessions.insert(s.to_string(), chat.clone());
         }
-        let p = params(session);
-        self.request(chat, method, p, Purpose::Plain).await?;
-        self.picked(chat).await?;
-        let now = self
-            .translator(chat)
-            .and_then(Translator::session)
-            .map(String::from);
-        match (now, session) {
-            (Some(now), Some(wanted)) if now == wanted => Ok(()),
-            (Some(_), None) => Ok(()),
-            (_, Some(wanted)) => {
-                self.sessions.remove(wanted);
-                if self.translator(chat).and_then(Translator::session) != Some(wanted) {
-                    self.owners.remove(wanted);
-                }
-                Err(Refusal::new(Reason::Failed)) // the agent refused it; the chat shows why
-            }
-            (None, None) => Err(Refusal::new(Reason::Failed)),
+        let (id, text) = self.make(chat, method, params);
+        let purpose = Purpose::Pick(session.map(String::from));
+        self.pass(chat, Some((id, purpose)), &text);
+        true
+    }
+
+    /// The agent has answered for the session a message waits for, `wanted` or a new one. One it did
+    /// not open is not the chat's, and the message is refused: the chat shows why.
+    fn picked(&mut self, chat: &ChatId, wanted: Option<&str>) {
+        let session = self.translator(chat).and_then(Translator::session);
+        if session.is_some() && (wanted.is_none() || session == wanted) {
+            return;
         }
+        if let Some(wanted) = wanted {
+            self.sessions.remove(wanted);
+            self.owners.remove(wanted);
+        }
+        self.waits.refuse(chat, Refusal::new(Reason::Failed));
     }
 
     /// The folder a session works in: the chat's, or else the driver's own (D-101).
     fn cwd_for(&self, folder: Option<&Path>) -> String {
         folder.map_or_else(|| self.cwd.clone(), |f| f.to_string_lossy().into_owned())
-    }
-
-    /// Before every prompt: Goose carries on, by itself, with the turn a restart cut off once the
-    /// session is taken up again, says so in `_meta.goose.activeRunId`, and refuses a prompt until
-    /// it clears it. A restart closes that turn (D-070), so the driver cancels the run and waits for
-    /// Goose to clear it. Other agents say nothing of the kind, and are not waited for.
-    ///
-    /// A run that does not end can come back after every restart, so the prompt is refused as failed
-    /// and the person told: kept for the next driver, it could go from one to the next without end.
-    async fn wait_for_own_run(&mut self, chat: &ChatId) -> Result<(), Refusal> {
-        let Some(session) = self
-            .translator(chat)
-            .and_then(Translator::session)
-            .map(String::from)
-        else {
-            return Ok(());
-        };
-        if !self.busy.contains(&session) {
-            return Ok(());
-        }
-        self.cancel(chat).await?;
-        let deadline = Instant::now() + self.patience;
-        while self.busy.contains(&session) {
-            // A run waiting on the core's word on a file cannot end while the core waits here.
-            if self.filing(chat) {
-                return Err(Refusal::new(Reason::Busy));
-            }
-            if !self.read_until(deadline).await {
-                return Err(Refusal::new(Reason::Failed));
-            }
-        }
-        Ok(())
     }
 
     /// The chat's running turn and its session, when a message may join it instead of restarting
@@ -1210,6 +1307,13 @@ impl Acp {
             return None;
         }
         Some((turn, session))
+    }
+
+    /// Whether the agent is offered the message for the chat's running turn. Antigravity is not
+    /// while it waits on a permission or a question, over which it refuses a prompt.
+    fn may_join(&self, chat: &ChatId, prompt: &Prompt) -> bool {
+        let asking = || self.translator(chat).is_some_and(Translator::asking);
+        self.running_turn(chat, prompt).is_some() && (self.steers || (self.folds && !asking()))
     }
 
     /// Sends a prompt into the chat's running turn (`mid_turn: fold`), and waits for the agent's
@@ -1268,20 +1372,17 @@ impl Acp {
         Ok(true)
     }
 
-    /// Cancels the chat's turn: tells the agent nobody will answer what it is waiting on, then
-    /// asks it to stop (ACP's `session/cancel`).
-    async fn cancel(&mut self, chat: &ChatId) -> Result<(), Refusal> {
-        let Some(t) = self.translator(chat) else {
-            return Err(Refusal::new(Reason::NothingToDo));
-        };
-        let (replies, session) = (t.cancel_replies(), t.session().map(String::from));
+    /// What cancels what the agent does in the chat: it is told that nobody will answer what it is
+    /// waiting on, then asked to stop (ACP's `session/cancel`).
+    fn cancellation(&mut self, chat: &ChatId) -> Vec<String> {
         self.cancelling.insert(chat.clone());
-        for reply in replies {
-            self.send(chat, None, &reply, Vec::new()).await?;
-        }
+        let translator = self.translator(chat);
+        let mut messages = translator.map_or_else(Vec::new, Translator::cancel_replies);
+        let session = translator.and_then(Translator::session);
         let note =
             json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}});
-        self.send(chat, None, &note.to_string(), Vec::new()).await
+        messages.push(note.to_string());
+        messages
     }
 
     /// The chat that has the answer's item waiting, and the reply to send it, or else the most
@@ -1333,22 +1434,18 @@ impl Driver for Acp {
         Some(PathBuf::from(&self.cwd))
     }
 
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        self.ready_for(next, true)
+    }
+
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
         if self.gone {
-            return Err(Refusal::ended());
+            let refusal = self.waits.refusal(&prompt);
+            return Err(refusal.unwrap_or_else(Refusal::ended));
         }
         let blocks = prompt_blocks(&prompt, self.prompt_image).await?;
+        self.until_ready(Next::Prompt(&prompt), true).await?;
         let chat = prompt.chat.id.clone();
-        // The core names a session only to take it up again (D-065).
-        let wanted = prompt.session.as_ref().map(|s| s.as_str().to_string());
-        // A session belongs to its chat for good.
-        if let Some(owner) = wanted.as_ref().and_then(|w| self.owners.get(w))
-            && *owner != chat
-        {
-            return Err(Refusal::new(Reason::Invalid));
-        }
-        self.chat(&chat);
-        self.picked(&chat).await?;
         // Whether the agent is offered the message for its running turn. It may not take it.
         let offered = self.steers && self.running_turn(&chat, &prompt).is_some();
         if offered && self.steer(&chat, &prompt, &blocks).await? {
@@ -1357,38 +1454,20 @@ impl Driver for Acp {
         if self.folds && self.fold(&chat, &prompt, &blocks).await? {
             return Ok(());
         }
-        // A message during a turn restarts it (`mid_turn: restart`). A turn waiting on the core's
-        // word on a file cannot end while the core waits here for it to: the chat is busy.
-        if self.translator(&chat).and_then(Translator::turn).is_some() {
-            if self.filing(&chat) {
-                return Err(Refusal::new(Reason::Busy));
-            }
-            self.cancel(&chat).await?;
-            let deadline = Instant::now() + self.patience;
-            while self.translator(&chat).and_then(Translator::turn).is_some() {
-                if self.filing(&chat) {
-                    return Err(Refusal::new(Reason::Busy));
-                }
-                if !self.read_until(deadline).await {
-                    // The message waits for the next driver, unless it was offered to this one's
-                    // agent (D-180).
-                    return Err(Refusal {
-                        ended: !offered,
-                        ..Refusal::new(Reason::Failed)
-                    });
-                }
-            }
+        // It goes as a prompt of its own. The turn that the agent did not take it into is cancelled
+        // first. One that waits on the core's word on a file cannot end while the core waits here for
+        // it to: the chat is busy.
+        let running = self.translator(&chat).and_then(Translator::turn).is_some();
+        if running && self.filing(&chat) {
+            return Err(Refusal::new(Reason::Busy));
         }
-        let current = self
-            .translator(&chat)
-            .and_then(Translator::session)
-            .map(String::from);
-        if current.is_none() || (wanted.is_some() && wanted != current) {
-            let folder = prompt.chat.folder.clone();
-            self.pick(&chat, wanted.as_deref(), folder.as_deref())
-                .await?;
-        }
-        self.wait_for_own_run(&chat).await?;
+        // If it never ends, the message waits for the next driver, unless this one's agent was
+        // offered it (D-180).
+        let ready = self.until_ready(Next::Prompt(&prompt), false).await;
+        ready.map_err(|refusal| Refusal {
+            ended: refusal.ended && !offered,
+            ..refusal
+        })?;
         let session = self
             .translator(&chat)
             .and_then(Translator::session)
@@ -1428,13 +1507,16 @@ impl Driver for Acp {
                     c.effects
                         .push((request, Effect::TurnEnded(turn.as_str().to_string())));
                 }
-                self.cancel(&chat).await
+                for message in self.cancellation(&chat) {
+                    self.send(&chat, None, &message, Vec::new()).await?;
+                }
+                Ok(())
             }
             Action::NewSession { chat, session } => {
                 let chat_folder = chat.folder.clone();
                 let chat = chat.id.clone();
                 self.chat(&chat);
-                self.picked(&chat).await?;
+                self.until_ready(Next::Control(&chat), true).await?;
                 // A session is replaced only when it is idle.
                 if self.translator(&chat).and_then(Translator::turn).is_some() {
                     return Err(Refusal::new(Reason::Busy));
@@ -1482,8 +1564,14 @@ impl Driver for Acp {
             if let Some(output) = self.ready.pop() {
                 return Some(output);
             }
-            if !self.read().await {
-                return self.ready.pop();
+            let over = self.waits.iter().find(|wait| !self.blocked(&wait.chat));
+            if let Some(chat) = over.map(|wait| wait.chat.clone()) {
+                self.waits.end(&chat, now() + self.patience);
+                self.ready.push(now(), Output::AskAgain(chat));
+            } else if self.gone {
+                return None;
+            } else {
+                self.read().await;
             }
         }
     }

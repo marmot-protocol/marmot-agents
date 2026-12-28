@@ -62,7 +62,7 @@ pub struct Campaign {
 }
 
 /// The kinds of event a campaign counts, each with what marks it in a trace entry.
-pub const MARKS: [(&str, &str); 33] = [
+pub const MARKS: [(&str, &str); 36] = [
     ("harness takes", "), Take"),
     ("crash before a save", "Crash(before Save)"),
     ("crash before a send", "Crash(before Send)"),
@@ -90,6 +90,12 @@ pub const MARKS: [(&str, &str); 33] = [
     ("lag", "Lag("),
     ("harness refuses", "), Refuse"),
     ("harness slow", " ms"),
+    ("harness not ready for a chat", "Unready("),
+    (
+        "core down while a message waits for the harness",
+        "Unready(core down, prompt",
+    ),
+    ("harness forgets a session that had no turn", "Forgets("),
     ("harness hangs", ", hangs"),
     ("driver stops", "DriverStops"),
     ("live event lost while down", "lost: no core"),

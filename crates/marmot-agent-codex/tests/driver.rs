@@ -4,8 +4,8 @@
 
 use marmot_agent_codex::{Codex, Sandbox, Setup};
 use marmot_agent_driver::{
-    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, FilesIn, Given, Note, Output,
-    Person, Prompt, Reason, Refusal, Unstarted,
+    Action, Answer, Attachment, Chat, Control, Driver, Emitted, Exit, FilesIn, Given, Next, Note,
+    Output, Person, Prompt, Reason, Refusal, Unstarted,
 };
 use marmot_agent_events::{Body, State};
 use serde_json::{Value, json};
@@ -1328,17 +1328,28 @@ async fn a_codex_that_does_not_start_says_why() {
     assert_eq!(missing.err(), Some(why));
 }
 
-/// A Codex that never answers is given up, and that is what the log says of it: not that it ended
-/// (D-066, D-228).
+/// A Codex that never opens a session is given up once the chat that needs it has waited its time,
+/// though nobody waits for a request (D-244). That chat's message is refused as failed, so the chat is
+/// told. The message of a chat that has waited for less goes to the next driver (D-139). The log says
+/// that Codex was given up, not that it ended (D-066, D-228).
 #[tokio::test]
 async fn a_codex_that_never_answers_is_given_up() {
-    let (mut codex, fake) = connect().await;
+    let (mut codex, _fake) = connect().await;
+    let first = prompt("m-1", "hello");
+    let mut later = prompt("m-2", "hello");
+    later.chat.id = "c-2".into();
     codex.set_patience(std::time::Duration::from_millis(200));
-    let refused = codex.prompt(prompt("m-1", "hello")).await;
-    assert_eq!(refused.unwrap_err().reason, Reason::Failed);
-    while codex.next_event().await.is_some() {}
+    assert!(!codex.ready(Next::Prompt(&first)));
+    codex.set_patience(std::time::Duration::from_secs(10));
+    assert!(!codex.ready(Next::Prompt(&later)));
+    let output = codex.next_event().await;
+    assert!(matches!(&output, Some(Output::AskAgain(chat)) if chat.as_str() == "c-1"));
+    assert!(codex.ready(Next::Prompt(&first)));
+    let told = codex.prompt(first).await;
+    assert_eq!(told, Err(Refusal::new(Reason::Failed)));
+    assert!(codex.next_event().await.is_none(), "chat 2 is not told");
+    assert_eq!(codex.prompt(later).await, Err(Refusal::ended()));
     assert_eq!(codex.exit().await, Some(Exit::GivenUp));
-    drop(fake);
 }
 
 /// Every kind of message the driver does not know is noted for the log once: a method, an item's

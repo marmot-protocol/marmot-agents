@@ -9,7 +9,14 @@
 //! request and the driver together, so the core ends before its service manager kills it (D-220).
 //! The one piece of work done on the side is a file the agent sends (D-090): uploading it can take
 //! long, so it runs as a task of its own, a few at once, and how it went comes back to this one,
-//! which tells the driver. The core owns those tasks, and none outlives it (D-145).
+//! which tells the driver. The core owns those tasks, and none outlives it (D-145). So does the
+//! download of a message's files (D-197).
+//!
+//! A message holds up its own chat alone when it has to wait, for its files or because the driver
+//! opens a session for the chat first or waits there for a turn to end (D-244). The core asks the
+//! driver whether it is ready before it hands it anything that may take the harness a while. Until
+//! then the message waits in its chat's own state ([`Held`]), its group's mark stays before it, and
+//! nothing more is read in the group, so what comes after it keeps its place.
 //!
 //! What the core keeps across a restart is one file: the conversation's state, what it means to
 //! send, and for each group how far it has read, in the order messages arrived on this machine.
@@ -31,7 +38,7 @@
 
 use crate::carrier;
 use crate::chat_folder::FolderRule;
-use crate::chats::{Pairs, Progress, as_map};
+use crate::chats::{Held, Pairs, Progress, as_map};
 use crate::config::Config;
 use crate::conversation::{
     Act, AgentInfo, Conversation, HEARTBEAT_SECS, IncomingFile, Saved, Sending,
@@ -47,7 +54,7 @@ use crate::stop::{self, Stop, Stopping};
 use crate::updates::{self, Failed, GitHub, Releases};
 use crate::welcome::Welcome;
 use marmot_agent_driver::{
-    Action, Answer, Control, Driver, Exit, Note, Output, Prompt, Reason, Refusal, STOP_HEARD,
+    Action, Answer, Control, Driver, Exit, Next, Note, Output, Prompt, Reason, Refusal, STOP_HEARD,
     SendFile, Unstarted,
 };
 use marmot_agent_events::body::LivenessStatus;
@@ -325,35 +332,26 @@ async fn reads_returned(reads: &tokio::sync::Semaphore) {
 /// How an upload's task ended.
 type Ended = Result<(tokio::task::Id, Result<(), Refusal>), tokio::task::JoinError>;
 
-/// The outcome of downloading one admitted prompt's inbound attachments in the background.
-struct DownloadedPrompt {
-    order: i64,
-    prompt: Prompt,
-    group: GroupKey,
-    event: EventKey,
-    files: Vec<(IncomingFile, Result<Vec<u8>, MediaDownloadFailed>)>,
-}
+/// A message's files, each with its contents, or why it has none.
+type Downloaded = Vec<(IncomingFile, Result<Vec<u8>, MediaDownloadFailed>)>;
 
 /// How an inbound download task ended.
-type DownloadEnded = Result<(tokio::task::Id, DownloadedPrompt), tokio::task::JoinError>;
+type DownloadEnded = Result<(tokio::task::Id, Downloaded), tokio::task::JoinError>;
 
-/// An admitted prompt waiting for a download concurrency slot. Its group's read mark stays before
-/// `order` until delivery completes, so a stop, crash or disconnect never loses it (D-180, D-197).
+/// The files of a message whose prompt waits for them ([`Held`]), and which wait for a download
+/// concurrency slot themselves.
 struct WaitingDownload {
-    order: i64,
-    prompt: Prompt,
     group: GroupKey,
     event: EventKey,
     files: Vec<IncomingFile>,
 }
 
 /// Bounded background inbound attachment downloads owned by the core (D-145, D-197).
-/// At most one download is active or waiting per group ([`Progress::downloading`]), and that
-/// group's read mark does not advance until the download finishes and the prompt is handed over.
 #[derive(Default)]
 struct Downloads {
-    running: tokio::task::JoinSet<DownloadedPrompt>,
-    active_groups: HashMap<tokio::task::Id, GroupKey>,
+    running: tokio::task::JoinSet<Downloaded>,
+    /// The group and the message each running one is for.
+    active: HashMap<tokio::task::Id, (GroupKey, EventKey)>,
     waiting: VecDeque<WaitingDownload>,
 }
 
@@ -361,10 +359,10 @@ impl Downloads {
     fn rebind(&mut self, old: &GroupKey, new: &GroupKey) {
         let Self {
             running: _,
-            active_groups,
+            active,
             waiting,
         } = self;
-        for group in active_groups.values_mut() {
+        for (group, _) in active.values_mut() {
             if group == old {
                 *group = new.clone();
             }
@@ -379,7 +377,7 @@ impl Downloads {
     async fn stop(&mut self) {
         self.running.abort_all();
         while self.running.join_next().await.is_some() {}
-        self.active_groups.clear();
+        self.active.clear();
         self.waiting.clear();
     }
 }
@@ -755,6 +753,11 @@ impl<D: Driver> Driven<D> {
             ended: true,
             ..Refusal::new(Reason::Failed)
         }
+    }
+
+    /// Whether the driver is ready for `next` (D-244). One the core gave up is: it refuses it.
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        (self.driver.as_mut()).is_none_or(|driver| driver.ready(next))
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
@@ -1281,11 +1284,6 @@ impl<D: Driver, M: Side> Core<D, M> {
         self.conversation.progress(group)?.read
     }
 
-    /// Whether an attachment is being downloaded for `group`, or waits to be.
-    fn downloading(&self, group: &GroupKey) -> bool {
-        (self.conversation.progress(group)).is_some_and(|chat| chat.downloading)
-    }
-
     /// Runs until the driver or MDK ends, or a save fails. A stop drops it at what it waits for.
     async fn run_loop(&mut self, mut events: M::Events) -> Result<End, Unsaved> {
         // What a stopped core left queued goes first, then what it left open is closed.
@@ -1513,9 +1511,6 @@ impl<D: Driver, M: Side> Core<D, M> {
         S: Future<Output = Instant> + Unpin,
     {
         (stop.within(stop::CORE, "while downloads ended", self.downloads.stop())).await;
-        for (_, chat) in self.conversation.each_progress_mut() {
-            chat.downloading = false;
-        }
         let mut tell = Vec::new();
         for (done, stopped) in self.files.stop(stop).await {
             (self.files.untold).push_back((done.id.clone(), done.result.clone()));
@@ -2046,7 +2041,8 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// reads one message at least, so neither waits behind the other for long; once the driver
     /// has ended, nothing more is read, and the next driver reads on from the mark (D-139). A
     /// driver that ended after the look refuses that message's prompt as one that has ended: it
-    /// was never given, and the mark stays before it (D-180).
+    /// was never given, and the mark stays before it (D-180). What waits to be handed over in the
+    /// group goes first, and while it waits nothing more is read there ([`Core::hand_on`]).
     async fn catch_up_group(&mut self, mut group: GroupKey) -> Result<(), Unsaved> {
         self.conversation.progress_mut(&group).behind = false;
         // Resolve the requested group to its ReInit lineage head before reading so a queued
@@ -2066,9 +2062,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                 return Ok(());
             }
         }
-        // The next driver reads on from the mark (D-139). A group with an inbound attachment
-        // download in flight pauses reading until that download finishes (D-197).
-        if self.gone || self.downloading(&group) {
+        let Some(waited) = self.hand_on(&group).await? else {
+            return Ok(());
+        };
+        // The next driver reads on from the mark (D-139).
+        if self.gone {
             return Ok(());
         }
         let mark = match self.mark(&group) {
@@ -2123,19 +2121,18 @@ impl<D: Driver, M: Side> Core<D, M> {
             self.read_through(&group);
             return Ok(());
         };
-        for (handed, message) in page.messages.into_iter().enumerate() {
+        for (handed, message) in (waited..).zip(page.messages) {
             // A driver that has ended is handed nothing more, and no mark moves past what it was
             // never given: the core ends, and the next driver is given it, once (D-139). What it
             // gave meanwhile is taken in its turn of the loop, and this group's turn comes after,
             // once one message is read: a driver that always has more does not hold it up (#167).
-            if handed == READS || (self.driver_ready().await && (handed > 0 || self.ended)) {
+            if handed >= READS || (self.driver_ready().await && (handed > 0 || self.ended)) {
                 // The rest of the page is read again from the mark next turn.
                 self.read_through(&group);
                 self.conversation.progress_mut(&group).behind = true;
                 return Ok(());
             }
-            self.handle(message).await?;
-            if self.waits(&group) || self.gone || self.downloading(&group) {
+            if !self.handle(message).await? || self.gone {
                 return Ok(());
             }
         }
@@ -2182,7 +2179,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         }
     }
 
-    /// An output the driver handed over: an event, or a file to send.
+    /// An output the driver handed over: an event, a file to send, or a chat it has got ready.
     async fn take(&mut self, output: Output) -> Result<(), Unsaved> {
         match output {
             Output::Event(emitted) => {
@@ -2190,6 +2187,11 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.carry_out(acts).await
             }
             Output::SendFile(file) => self.send_file(file).await,
+            // As the core ends, what waits is left to the next one.
+            Output::AskAgain(chat) => match self.conversation.group_of(&chat.0) {
+                Some(group) if !self.closing => self.catch_up_group(group).await,
+                _ => Ok(()),
+            },
         }
     }
 
@@ -2316,20 +2318,20 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// its mark later (S10, L3). In a group the core had no mark for, a message that arrived by
     /// the time the core subscribed is history, even one stored after a message that arrived
     /// later: it is marked read and never handed on (L3), except that a valid session item still
-    /// records its sender as an agent (D-175).
-    async fn handle(&mut self, message: Message) -> Result<(), Unsaved> {
+    /// records its sender as an agent (D-175). A message that becomes a prompt waits first, for
+    /// its files or for the driver ([`Held`]). A control stays unread until the driver is ready for
+    /// it, and a Stop until there is a turn to stop, when one is about to start (D-244). Whether the
+    /// group can be read on.
+    async fn handle(&mut self, message: Message) -> Result<bool, Unsaved> {
         // Before anything is made of the message, a stop is looked at: what is not read by then
         // waits for the next start.
         tokio::task::yield_now().await;
         let group = message.group.clone();
-        if self.downloading(&group) {
-            return Ok(());
-        }
         let (Some(read), Some(order)) = (self.mark(&group), message.order) else {
-            return Ok(());
+            return Ok(true);
         };
         if order <= read {
-            return Ok(());
+            return Ok(true);
         }
         let history = (self.conversation.progress(&group)).and_then(|chat| chat.history);
         if history.is_some_and(|since| message.received_at <= since) {
@@ -2337,11 +2339,19 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.agent_seen(&group, &message.sender);
             }
             self.conversation.progress_mut(&group).read = Some(order);
-            return self.save();
+            self.save()?;
+            return Ok(true);
         }
-        let acts = match self.marmot.incoming(message).await {
+        let event = message.event.clone();
+        let mut acts = match self.marmot.incoming(message).await {
             Ok(Some(Incoming::Heard(heard))) => self.conversation.heard(heard),
             Ok(Some(Incoming::Asked(asked))) => {
+                let control = self.conversation.control_for(&asked);
+                if self.conversation.stop_is_early(&asked)
+                    || control.is_some_and(|chat| !self.driver.ready(Next::Control(&chat)))
+                {
+                    return Ok(false);
+                }
                 let chosen = self.conversation.update_check_chosen();
                 // When MDK's answer to a send was lost, the chat can show an item that the core does
                 // not know. Before a request that may name it is refused, MDK is asked what became
@@ -2372,42 +2382,100 @@ impl<D: Driver, M: Side> Core<D, M> {
             Ok(None) => Vec::new(),
             Err(NotNow) => {
                 self.read_later(&group);
-                return Ok(());
+                return Ok(false);
             }
         };
-        // A prompt whose attachments must be downloaded first does not advance this group's read
-        // mark until download and delivery complete, so a stop, crash or disconnect never loses
-        // it (D-180, D-197).
-        if acts.len() == 1 && matches!(&acts[0], Act::PromptWithFiles { .. }) {
-            let Some(Act::PromptWithFiles {
-                prompt,
-                group,
-                event,
-                files,
-            }) = acts.into_iter().next()
-            else {
-                unreachable!()
-            };
-            self.conversation.progress_mut(&group).downloading = true;
-            self.downloads.waiting.push_back(WaitingDownload {
-                order,
-                prompt,
-                group,
+        let (prompt, files) = match acts.pop() {
+            Some(Act::Prompt(prompt)) => (prompt, Vec::new()),
+            Some(Act::PromptWithFiles { prompt, files, .. }) => (prompt, files),
+            last => {
+                acts.extend(last);
+                self.conversation.progress_mut(&group).read = Some(order);
+                // Saved before the first act, or at the end when there is none.
+                self.carry_out(acts).await?;
+                return Ok(true);
+            }
+        };
+        self.conversation.progress_mut(&group).held.push(Held {
+            order,
+            event: event.clone(),
+            prompt,
+            fetching: !files.is_empty(),
+            failure: None,
+        });
+        if !files.is_empty() {
+            (self.downloads.waiting).push_back(WaitingDownload {
+                group: group.clone(),
                 event,
                 files,
             });
             self.start_downloads();
-            return Ok(());
         }
-        self.conversation.progress_mut(&group).read = Some(order);
-        // Saved before the first act, or at the end when there is none.
-        self.carry_out(acts).await?;
-        if self.gone {
-            // Never given: the mark goes back before it, for the next driver (D-139).
-            self.conversation.progress_mut(&group).read = Some(read);
-            return self.save();
+        Ok(self.hand_on(&group).await?.is_some())
+    }
+
+    /// Hands over the prompts that wait in a group, oldest first, each once its files are there and
+    /// the driver is ready for it (D-197, D-244). How many it handed over; `None` when one still
+    /// waits, or goes to the next driver: nothing after it may be read.
+    ///
+    /// The mark moves past the message, and is saved, before the driver gets the prompt, so a
+    /// crash or a save that fails never delivers one twice (D-037, S4). It goes back only when the
+    /// driver had ended and was never given it (D-139, D-180).
+    async fn hand_on(&mut self, group: &GroupKey) -> Result<Option<usize>, Unsaved> {
+        let mut handed = 0;
+        loop {
+            let waits = (self.conversation.progress(group)).and_then(|chat| chat.held.first());
+            let Some(held) = waits.cloned() else {
+                return Ok(Some(handed));
+            };
+            let mut prompt = self.conversation.prompt_now(group, &held.prompt);
+            prompt.owners_chat = self.is_owners(group, &prompt);
+            // Nothing of the message could be passed on: only its sender is told.
+            let empty = prompt.attachments.is_empty() && prompt.text.trim().is_empty();
+            let nothing = held.failure.is_some() && empty;
+            if held.fetching || !(nothing || self.driver.ready(Next::Prompt(&prompt))) {
+                return Ok(None);
+            }
+            let chat = self.conversation.progress_mut(group);
+            let before = chat.read;
+            chat.read = before.max(Some(held.order));
+            self.save()?;
+            let mut result = None;
+            if !nothing {
+                result = Some(self.driver.prompt(prompt.clone()).await);
+            }
+            if matches!(&result, Some(Err(refusal)) if refusal.ended) {
+                self.gone = true;
+                if before < Some(held.order) {
+                    self.conversation.progress_mut(group).read = before;
+                    self.save()?;
+                    return Ok(None);
+                }
+                // The mark was past it already, as its chat moved to a group that was read further:
+                // no other driver is given it, so its sender is told.
+                result = Some(Err(Refusal::new(Reason::Failed)));
+            }
+            let mut acts = Vec::new();
+            if let Some(detail) = held.failure {
+                let (chat, about) = (&prompt.chat, Some(held.event));
+                acts.push((self.conversation).attachment_notice(group, chat, about, detail));
+            }
+            if let Some(result) = result {
+                acts.extend(self.conversation.prompted(&prompt, result));
+            }
+            self.conversation.progress_mut(group).held.remove(0);
+            handed += 1;
+            self.carry_out(acts).await?;
         }
-        Ok(())
+    }
+
+    /// Whether the owner wrote `prompt` in their own two-person chat with the agent: as the chat is
+    /// now, since somebody may have joined it, or left it, while the prompt waited, and no while
+    /// MDK cannot say who is in it (D-222, D-224).
+    fn is_owners(&self, group: &GroupKey, prompt: &Prompt) -> bool {
+        let two = self.marmot.two_people(group).ok().flatten();
+        self.conversation.is_owner(&prompt.sender.id)
+            && crate::activity::owners_chat(self.marmot.agent(), &self.config.owner, two.as_deref())
     }
 
     /// MDK could not read the group for a moment: it is read again from its mark later, longer
@@ -2442,19 +2510,8 @@ impl<D: Driver, M: Side> Core<D, M> {
 
     async fn carry_out_one(&mut self, act: Act) -> Result<Vec<Act>, Unsaved> {
         Ok(match act {
-            Act::Prompt(prompt) => {
-                let result = self.hand_over(&prompt).await;
-                // A driver that had ended was never given it, and nobody is told (D-180).
-                if result.as_ref().is_err_and(|r| r.ended) {
-                    self.gone = true;
-                    return Ok(Vec::new());
-                }
-                self.conversation.prompted(&prompt, result)
-            }
-            Act::PromptWithFiles { .. } => {
-                // Handled in `handle` before advancing the group's read mark.
-                Vec::new()
-            }
+            // [`Core::handle`] keeps a prompt until it can be handed over.
+            Act::Prompt(_) | Act::PromptWithFiles { .. } => Vec::new(),
             Act::Answer(answer) => {
                 let request = answer.request.clone();
                 let result = self.driver.answer(answer).await;
@@ -2490,19 +2547,17 @@ impl<D: Driver, M: Side> Core<D, M> {
     /// budgets as each download returns so oversized batches are dropped immediately.
     fn start_downloads(&mut self) {
         while self.downloads.running.len() < DOWNLOADS_AT_ONCE {
-            let Some(WaitingDownload {
-                order,
-                prompt,
+            let Some(waiting) = self.downloads.waiting.pop_front() else {
+                break;
+            };
+            let WaitingDownload {
                 group,
                 event,
                 files,
-            }) = self.downloads.waiting.pop_front()
-            else {
-                break;
-            };
+            } = waiting;
             let marmot = self.marmot.clone();
             let allow_loopback = self.config.allow_loopback_relays;
-            let group_key = group.clone();
+            let message = (group.clone(), event);
             let handle = self.downloads.running.spawn(async move {
                 let mut downloaded = Vec::with_capacity(files.len());
                 let mut retained: usize = 0;
@@ -2529,140 +2584,64 @@ impl<D: Driver, M: Side> Core<D, M> {
                     };
                     downloaded.push((file, res));
                 }
-                DownloadedPrompt {
-                    order,
-                    prompt,
-                    group,
-                    event,
-                    files: downloaded,
-                }
+                downloaded
             });
-            self.downloads.active_groups.insert(handle.id(), group_key);
+            self.downloads.active.insert(handle.id(), message);
         }
     }
 
-    /// Stages the attachments downloaded for one prompt, delivers it (or notifies the sender on
-    /// failure), advances the group's read mark once handed over, and resumes catching up that
-    /// group. If the driver ended (`Refusal::ended`), the read mark stays before the message so
-    /// the next driver receives it (D-180).
+    /// Stages the attachments downloaded for one message, so its prompt waits only for the driver
+    /// now, and reads on in its group, which hands the prompt over first ([`Core::hand_on`]).
     async fn download_done(&mut self, ended: DownloadEnded) -> Result<(), Unsaved> {
-        let Ok((task_id, downloaded)) = ended else {
-            if let Err(err) = ended
-                && let Some(group) = self.downloads.active_groups.remove(&err.id())
-            {
-                let chat = self.conversation.progress_mut(&group);
-                (chat.downloading, chat.behind) = (false, true);
-                self.start_downloads();
-            }
+        let (task, files) = match ended {
+            Ok((task, files)) => (task, Ok(files)),
+            Err(failed) => (failed.id(), Err(failed)),
+        };
+        let message = self.downloads.active.remove(&task);
+        self.start_downloads();
+        let Some((group, event)) = message else {
             return Ok(());
         };
-        let active_group = self.downloads.active_groups.remove(&task_id);
-        let DownloadedPrompt {
-            order,
-            mut prompt,
-            group,
-            event,
-            files,
-        } = downloaded;
-        let group = active_group.unwrap_or(group);
-        self.conversation.progress_mut(&group).downloading = false;
-
-        let mut failure: Option<&'static str> = None;
-        for (file, result) in files {
-            match result {
+        let held = &mut self.conversation.progress_mut(&group).held;
+        let Some(held) = held.iter_mut().find(|held| held.event == event) else {
+            return Ok(());
+        };
+        held.fetching = false;
+        let not_downloaded =
+            "An attachment could not be downloaded and was not passed to the agent.";
+        let too_large = "An attachment was too large to pass to the agent (64 MiB limit).";
+        if files.is_err() {
+            held.failure = Some(not_downloaded);
+        }
+        for (file, result) in files.into_iter().flatten() {
+            let why = match result {
                 Ok(bytes) => {
-                    match self
-                        .inbox
-                        .stage(&prompt.chat.id, &file.name, &file.media_type, &bytes)
-                    {
-                        Ok(attachment) => prompt.attachments.push(attachment),
-                        Err(StageError::TooLarge) => {
-                            failure.get_or_insert(
-                                "An attachment was too large to pass to the agent (64 MiB limit).",
-                            );
+                    let staged = (self.inbox).stage(
+                        &held.prompt.chat.id,
+                        &file.name,
+                        &file.media_type,
+                        &bytes,
+                    );
+                    match staged {
+                        Ok(attachment) => {
+                            held.prompt.attachments.push(attachment);
+                            continue;
                         }
+                        Err(StageError::TooLarge) => too_large,
                         Err(StageError::InHome | StageError::Io) => {
-                            failure
-                                .get_or_insert("An attachment could not be staged for the agent.");
+                            "An attachment could not be staged for the agent."
                         }
                     }
                 }
-                Err(MediaDownloadFailed::TooLarge) => {
-                    failure.get_or_insert(
-                        "An attachment was too large to pass to the agent (64 MiB limit).",
-                    );
-                }
+                Err(MediaDownloadFailed::TooLarge) => too_large,
                 Err(MediaDownloadFailed::Invalid) => {
-                    failure.get_or_insert(
-                        "An attachment could not be read and was not passed to the agent.",
-                    );
+                    "An attachment could not be read and was not passed to the agent."
                 }
-                Err(MediaDownloadFailed::Failed) => {
-                    failure.get_or_insert(
-                        "An attachment could not be downloaded and was not passed to the agent.",
-                    );
-                }
-            }
+                Err(MediaDownloadFailed::Failed) => not_downloaded,
+            };
+            held.failure.get_or_insert(why);
         }
-
-        if prompt.attachments.is_empty() && prompt.text.trim().is_empty() {
-            let detail = failure.unwrap_or("The attachment could not be delivered to the agent.");
-            let notice =
-                self.conversation
-                    .attachment_notice(&group, &prompt.chat, Some(event), detail);
-            self.conversation.progress_mut(&group).read = Some(order);
-            self.carry_out(vec![notice]).await?;
-        } else {
-            // Save the advanced read mark BEFORE handing the prompt to the driver so a crash or
-            // save failure never delivers the same prompt twice (D-037, S4). Restore it only when
-            // the driver reports it had already ended (D-180).
-            let prev_read = (self.conversation.progress_mut(&group).read).replace(order);
-            self.save()?;
-            let result = self.hand_over(&prompt).await;
-            if result.as_ref().is_err_and(|r| r.ended) {
-                if prev_read.is_some() {
-                    self.conversation.progress_mut(&group).read = prev_read;
-                    self.save()?;
-                }
-                self.gone = true;
-                return Ok(());
-            }
-            let mut acts = Vec::new();
-            if let Some(detail) = failure {
-                acts.push(self.conversation.attachment_notice(
-                    &group,
-                    &prompt.chat,
-                    Some(event),
-                    detail,
-                ));
-            }
-            acts.extend(self.conversation.prompted(&prompt, result));
-            self.carry_out(acts).await?;
-        }
-
-        self.conversation.progress_mut(&group).behind = true;
-        self.start_downloads();
-        Ok(())
-    }
-
-    /// Hands a prompt to the driver, saying whether the owner wrote it in their own two-person
-    /// chat: as the chat is now, since somebody may have joined it, or left it, while the prompt
-    /// waited for its files, and no while MDK cannot say who is in it (D-222, D-224).
-    async fn hand_over(&mut self, prompt: &Prompt) -> Result<(), Refusal> {
-        let two = (self.conversation.group_of(&prompt.chat.id.0))
-            .and_then(|group| self.marmot.two_people(&group).ok())
-            .flatten();
-        let owners_chat = self.conversation.is_owner(&prompt.sender.id)
-            && crate::activity::owners_chat(
-                self.marmot.agent(),
-                &self.config.owner,
-                two.as_deref(),
-            );
-        let prompt = Prompt {
-            owners_chat,
-            ..prompt.clone()
-        };
-        self.driver.prompt(prompt).await
+        self.catch_up_group(group).await
     }
 
     /// Sends what is queued for every group whose turn to try has come. A group with nothing queued
@@ -2925,7 +2904,8 @@ impl<D: Driver, M: Side> Core<D, M> {
                 return Ok(());
             };
             if let Some(found) = (page.messages.into_iter()).find(|m| m.event == message.event) {
-                return self.handle(found).await;
+                self.handle(found).await?;
+                return Ok(());
             }
             after = last;
         }
@@ -3176,8 +3156,11 @@ async fn serve_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carrier::Asked;
+    use crate::conversation::LATE_SECS;
     use crate::keys::{EventKey, PubKey};
     use crate::marmot::Page;
+    use marmot_agent_events::State;
     use std::sync::Mutex;
     use tokio::sync::mpsc;
 
@@ -3677,44 +3660,24 @@ mod tests {
                 turn: None,
                 folders: Folders::new(&[], None),
             });
+            let event = EventKey::from("event");
             core.downloads.waiting.push_back(WaitingDownload {
-                order: 1,
-                prompt: Prompt {
-                    message: marmot_agent_driver::MessageId("message".into()),
-                    text: String::new(),
-                    chat: marmot_agent_driver::Chat {
-                        id: chat.clone(),
-                        group: true,
-                        name: None,
-                        folder: None,
-                    },
-                    sender: marmot_agent_driver::Person {
-                        id: marmot_agent_driver::PersonId("person".into()),
-                        name: String::new(),
-                    },
-                    reply_to: None,
-                    attachments: Vec::new(),
-                    session: None,
-                    owners_chat: false,
-                },
                 group: group.clone(),
-                event: EventKey::from("event"),
+                event: event.clone(),
                 files: Vec::new(),
             });
             let under_way = core.downloads.running.spawn(std::future::pending());
-            (core.downloads.active_groups).insert(under_way.id(), group.clone());
-            core.conversation.progress_mut(&group).downloading = true;
+            (core.downloads.active).insert(under_way.id(), (group, event));
         }
 
-        assert!(core.rebind_group(&old, &new).unwrap());
+        core.rebind_group(&old, &new).unwrap();
 
         let uploads: Vec<_> = core.files.waiting.iter().map(|f| &f.group).collect();
         assert_eq!(uploads, [&new, &other]);
         let waiting: Vec<_> = core.downloads.waiting.iter().map(|d| &d.group).collect();
         assert_eq!(waiting, [&new, &other]);
-        let under_way: HashSet<_> = core.downloads.active_groups.values().collect();
+        let under_way: HashSet<_> = core.downloads.active.values().map(|(g, _)| g).collect();
         assert_eq!(under_way, [&new, &other].into());
-        assert!(core.downloading(&new) && !core.downloading(&old));
     }
 
     /// Uploads a small file from a folder of its own to `side`, and says how it went and how long
@@ -4162,16 +4125,26 @@ mod tests {
                 direct: true,
                 members: 2,
             };
-            // `/new` stands for the owner's request for a new session, a control.
-            if message.content == "/new" {
+            // `/new` stands for a request for a new session, a control, and `/stop` for a Stop that
+            // names no item: with `late` before it, one that is too old to act on.
+            let (age_secs, words) = match message.content.strip_prefix("late ") {
+                Some(words) => (LATE_SECS + 1, words),
+                None => (0, message.content.as_str()),
+            };
+            let asked = match words {
+                "/new" => Some(Asked::NewSession),
+                "/stop" => Some(Asked::Interrupt),
+                _ => None,
+            };
+            if let Some(asked) = asked {
                 return Ok(Some(Incoming::Asked(crate::conversation::HeardRequest {
                     chat,
                     event: message.event,
                     author: message.sender,
                     author_name: "Owner".into(),
-                    age_secs: 0,
+                    age_secs,
                     target: None,
-                    asked: Ok(crate::carrier::Asked::NewSession),
+                    asked: Ok(asked),
                 })));
             }
             // `/file` stands for a message with a file.
@@ -4317,9 +4290,9 @@ mod tests {
     }
 
     /// A driver the test hands outputs to, which passes on each prompt it is given and notes how
-    /// each file went. It answers each control with the next of `controls`. It ends when the test
-    /// drops its sender, and says of its harness what `exit` holds by then. What `notes` holds is
-    /// for the core's log.
+    /// each file went. It ends when the test drops its sender, and says of its harness what `exit`
+    /// holds by then. What `notes` holds is for the core's log. It is ready for everything and
+    /// refuses nothing, unless `gate` says otherwise, or `controls`, its answers to the next controls.
     struct Hand {
         outputs: mpsc::UnboundedReceiver<Output>,
         prompts: mpsc::UnboundedSender<marmot_agent_driver::Prompt>,
@@ -4327,6 +4300,20 @@ mod tests {
         told: Told,
         exit: Option<Exit>,
         notes: Arc<Mutex<Vec<Note>>>,
+        gate: Arc<Mutex<Gate>>,
+    }
+
+    /// What a [`Hand`] does with a message, by its words, or with a new session, as `/new`.
+    #[derive(Default)]
+    struct Gate {
+        /// It is not ready for these until it says to ask again about their chat.
+        shut: Vec<&'static str>,
+        /// It refuses these once it is handed them.
+        refused: HashMap<&'static str, Refusal>,
+        /// The chat of each it was asked about.
+        asked: HashMap<String, marmot_agent_driver::ChatId>,
+        /// The controls it was handed.
+        controls: Vec<Control>,
     }
 
     impl Driver for Hand {
@@ -4351,21 +4338,38 @@ mod tests {
             }
         }
 
+        fn ready(&mut self, next: Next<'_>) -> bool {
+            let words = match next {
+                Next::Prompt(prompt) => prompt.text.as_str(),
+                Next::Control(_) => "/new",
+            };
+            let mut gate = self.gate.lock().unwrap();
+            gate.asked.insert(words.into(), next.chat().clone());
+            !gate.shut.contains(&words)
+        }
+
         async fn prompt(&mut self, prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
+            let refused = (self.gate.lock().unwrap().refused).remove(prompt.text.as_str());
             let _ = self.prompts.send(prompt);
-            Ok(())
+            refused.map_or(Ok(()), Err)
         }
 
         async fn answer(&mut self, _answer: marmot_agent_driver::Answer) -> Result<(), Refusal> {
             unreachable!("no answer")
         }
 
-        async fn control(&mut self, _control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            self.controls.pop_front().expect("no control")
+        async fn control(&mut self, control: marmot_agent_driver::Control) -> Result<(), Refusal> {
+            self.gate.lock().unwrap().controls.push(control);
+            self.controls.pop_front().unwrap_or(Ok(()))
         }
 
         async fn next_event(&mut self) -> Option<Output> {
-            self.outputs.recv().await
+            let output = self.outputs.recv().await;
+            if let Some(Output::AskAgain(chat)) = &output {
+                let Gate { shut, asked, .. } = &mut *self.gate.lock().unwrap();
+                shut.retain(|words| asked.get(*words) != Some(chat));
+            }
+            output
         }
 
         async fn exit(&mut self) -> Option<Exit> {
@@ -4389,6 +4393,7 @@ mod tests {
         outputs: mpsc::UnboundedSender<Output>,
         prompts: mpsc::UnboundedReceiver<marmot_agent_driver::Prompt>,
         told: Told,
+        gate: Arc<Mutex<Gate>>,
         stop: tokio::sync::oneshot::Sender<Instant>,
         running: tokio::task::JoinHandle<Result<(), String>>,
         folder: tempfile::TempDir,
@@ -4422,14 +4427,23 @@ mod tests {
         tokio::task::JoinHandle<Result<(), String>>,
     ) {
         let core = Core::new(side.clone(), driver, config, store).unwrap();
-        let core = match reads {
+        run_core(match reads {
             Some(reads) => core.sharing_reads(reads),
             None => core,
-        };
+        })
+    }
+
+    /// Runs `core`, which works on a [`Desk`], until the stop given back is sent.
+    fn run_core(
+        core: Core<impl Driver + 'static, Desk>,
+    ) -> (
+        tokio::sync::oneshot::Sender<Instant>,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let live = Subscribed {
             events: (),
-            since: side.second.load(SeqCst),
+            since: core.marmot.second.load(SeqCst),
         };
         let running = tokio::spawn(core.run(live, async {
             stopped.await.unwrap_or_else(|_| Instant::now())
@@ -4452,11 +4466,12 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             std::fs::write(folder.path().join("notes.txt"), "hello").unwrap();
             let state = tempfile::tempdir().unwrap();
-            let owner = "ab".repeat(32);
-            // The home is real, as the core copies each file it sends into it.
+            let (owner, someone) = ("ab".repeat(32), "ef".repeat(32));
+            // One person besides the owner may prompt. The home is real, as the core copies each
+            // file it sends into it.
             let settings = format!(
                 "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
-                 prompt = \"everyone\"\nfiles_from = [\"{}\"]\n[connector]\n",
+                 prompt = {{ people = [\"{someone}\"] }}\nfiles_from = [\"{}\"]\n[connector]\n",
                 state.path().join("home").display(),
                 folder.path().display()
             );
@@ -4508,6 +4523,7 @@ mod tests {
             told: told.clone(),
             exit: None,
             notes: Arc::default(),
+            gate: Arc::default(),
         };
         (driver, outputs, prompts, told)
     }
@@ -4524,6 +4540,7 @@ mod tests {
             reads: Option<Arc<tokio::sync::Semaphore>>,
         ) -> Self {
             let (driver, outputs, prompts, told) = hand();
+            let gate = driver.gate.clone();
             let OnDesk {
                 side,
                 open,
@@ -4539,6 +4556,7 @@ mod tests {
                 outputs,
                 prompts,
                 told,
+                gate,
                 stop,
                 running,
                 folder,
@@ -4552,6 +4570,7 @@ mod tests {
         /// `told`, as the earlier driver's.
         fn again(self, reads: Arc<tokio::sync::Semaphore>) -> (Self, Told) {
             let (driver, outputs, prompts, told) = hand();
+            let gate = driver.gate.clone();
             let store = Store::new(self.state.path());
             let (stop, running) = run_on_desk(&self.side, &self.config, store, driver, Some(reads));
             let earlier = self.told;
@@ -4559,6 +4578,7 @@ mod tests {
                 outputs,
                 prompts,
                 told,
+                gate,
                 stop,
                 running,
                 ..self
@@ -4572,6 +4592,24 @@ mod tests {
                 .await
                 .expect("a prompt in time")
                 .unwrap()
+        }
+
+        /// Waits until the driver was asked about `words`, and gives the chat they are in.
+        async fn asked(&self, words: &str) -> marmot_agent_driver::ChatId {
+            until(|| self.gate.lock().unwrap().asked.get(words).cloned()).await
+        }
+
+        /// The driver, once it was asked about `words`, is ready for them, and says to ask again.
+        async fn readies(&self, words: &str) {
+            let chat = self.asked(words).await;
+            self.outputs.send(Output::AskAgain(chat)).unwrap();
+        }
+
+        /// The driver shows `output`, whose text is `text`, and the core posts it.
+        async fn shows(&self, output: Output, text: &str) {
+            self.outputs.send(output).unwrap();
+            let posted = || self.side.posted_in("g").iter().any(|p| p.contains(text));
+            until(|| posted().then_some(())).await;
         }
 
         /// The agent asks to send `count` files to `chat`, numbered from `from`.
@@ -4679,6 +4717,357 @@ mod tests {
             assert_eq!(recv_in_time(&mut prompts).await.text, answer);
             assert_eq!(file.exists(), kept, "{answer}");
         }
+    }
+
+    // #466: while the driver opens a chat's session, or waits for a turn there to end, that chat
+    // waits alone. Another chat's message goes meanwhile, and the chat's own go when the driver
+    // says so, in their order, each once.
+    #[tokio::test]
+    async fn a_message_the_driver_is_not_ready_for_holds_up_its_own_chat_alone() {
+        let mut desk = Desked::start();
+        desk.gate.lock().unwrap().shut = vec!["first"];
+        for (group, words) in [("a", "first"), ("a", "second"), ("b", "other")] {
+            desk.side.say_in(group, words);
+        }
+        assert_eq!(desk.prompted().await.text, "other");
+        desk.readies("first").await;
+        assert_eq!(desk.prompted().await.text, "first");
+        assert_eq!(desk.prompted().await.text, "second");
+        desk.side.say_in("a", "third");
+        assert_eq!(desk.prompted().await.text, "third", "none comes twice");
+    }
+
+    // A control other than a Stop waits for the driver as a message does, as while the driver opens
+    // the session that the control is for, and what comes after it in its chat waits behind it.
+    #[tokio::test]
+    async fn a_control_the_driver_is_not_ready_for_waits_in_its_chat() {
+        let mut desk = Desked::start();
+        desk.gate.lock().unwrap().shut = vec!["/new"];
+        desk.side.say_in("a", "before");
+        assert_eq!(desk.prompted().await.text, "before");
+        desk.side.say_in("a", "/new");
+        desk.asked("/new").await;
+        desk.side.say_in("a", "after");
+        desk.side.say_in("b", "other");
+        assert_eq!(desk.prompted().await.text, "other");
+        assert_eq!(desk.gate.lock().unwrap().controls.len(), 0);
+        desk.readies("/new").await;
+        assert_eq!(desk.prompted().await.text, "after");
+        assert_eq!(desk.gate.lock().unwrap().controls.len(), 1);
+    }
+
+    // A request that the core does not pass on waits for nothing, and the driver never hears of it.
+    // Catches somebody without the right who can hold up a chat, or have a slow harness given up.
+    #[tokio::test]
+    async fn a_request_the_core_does_not_pass_on_waits_for_nothing() {
+        let mut desk = Desked::start();
+        desk.gate.lock().unwrap().shut = vec!["/new"];
+        desk.side.say_in("a", "before");
+        assert_eq!(desk.prompted().await.text, "before");
+        let guest = PubKey::from("12".repeat(32).as_str());
+        for (author, words) in [
+            (&guest, "/new"),
+            (&guest, "/stop"),
+            (&desk.side.owner, "late /new"),
+            (&desk.side.owner, "late /stop"),
+            (&desk.side.owner, "after"),
+        ] {
+            desk.side.say_as(author, "a", words);
+        }
+        assert_eq!(desk.prompted().await.text, "after");
+        assert!(!desk.gate.lock().unwrap().asked.contains_key("/new"));
+        let told = until(|| desk.side.notices.lock().unwrap().first().cloned()).await;
+        assert_eq!(told, "Only people the owner chose can direct this agent.");
+    }
+
+    // A Stop that names no item, sent while a message waits, is for that message: it is neither
+    // answered with nothing to stop, as the driver takes the message some time before its turn
+    // shows, nor does it stop the turn before.
+    #[tokio::test]
+    async fn a_stop_behind_a_message_that_waits_stops_that_messages_turn() {
+        let mut desk = Desked::start();
+        desk.gate.lock().unwrap().shut = vec!["second"];
+        desk.side.say("first");
+        let first = desk.prompted().await;
+        let running = |prompt: &Prompt, turn, seq| {
+            let (chat, message) = (&prompt.chat.id, prompt.message.clone());
+            shown(chat, turn, seq, State::Running, vec![message])
+        };
+        desk.outputs.send(running(&first, "t1", 1)).unwrap();
+        desk.side.say("second");
+        desk.side.say("/stop");
+        let ended = shown(&first.chat.id, "t1", 2, State::Done, Vec::new());
+        desk.outputs.send(ended).unwrap();
+        desk.readies("second").await;
+        let second = desk.prompted().await;
+        desk.side.say_in("b", "other");
+        assert_eq!(
+            desk.prompted().await.text,
+            "other",
+            "it holds up its own chat alone"
+        );
+        desk.outputs.send(running(&second, "t2", 3)).unwrap();
+        until(|| (!desk.gate.lock().unwrap().controls.is_empty()).then_some(())).await;
+        let stopped = desk.gate.lock().unwrap().controls.remove(0).action;
+        assert!(
+            matches!(&stopped, Action::Interrupt { turn, .. } if turn.as_str() == "t2"),
+            "{stopped:?}"
+        );
+        assert!(desk.side.notices.lock().unwrap().is_empty());
+    }
+
+    // A message can start no turn, such as a command that a gateway answers itself. A Stop behind it
+    // waits only so long for one, and with it what comes after it in the chat.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_behind_a_message_that_starts_no_turn_is_answered() {
+        let mut desk = Desked::start();
+        desk.side.say("a command");
+        desk.side.say("/stop");
+        desk.side.say("next");
+        assert_eq!(desk.prompted().await.text, "a command");
+        let mut next =
+            async |secs| tokio::time::timeout(Duration::from_secs(secs), desk.prompts.recv()).await;
+        assert!(next(9).await.is_err(), "it waits for the Stop");
+        assert_eq!(next(21).await.expect("in time").unwrap().text, "next");
+        let told = desk.side.notices.lock().unwrap().clone();
+        assert_eq!(told, ["There is nothing to act on."]);
+        assert_eq!(desk.gate.lock().unwrap().controls.len(), 0);
+    }
+
+    // The driver cannot be made ready for a chat, as when its session does not open: it refuses each
+    // message that waited once it is handed it, and the chat is told of each, once. That holds when
+    // the harness is gone by then, too: the next driver could fail on them the same way, and so on
+    // without end (D-180).
+    #[tokio::test]
+    async fn a_message_the_driver_cannot_be_made_ready_for_is_told_once() {
+        for ends in [false, true] {
+            let desk = Desked::start();
+            *desk.gate.lock().unwrap() = Gate {
+                shut: vec!["one", "two"],
+                refused: ["one", "two"]
+                    .map(|words| (words, Refusal::new(Reason::Failed)))
+                    .into(),
+                ..Gate::default()
+            };
+            desk.side.say("one");
+            desk.side.say("two");
+            desk.readies("one").await;
+            desk.readies("two").await;
+            if ends {
+                drop(desk.outputs);
+                let ran = tokio::time::timeout(Duration::from_secs(5), desk.running).await;
+                ran.expect("the core ends").unwrap().unwrap();
+            } else {
+                until(|| (desk.side.notices.lock().unwrap().len() == 2).then_some(())).await;
+                stopped(desk.stop, desk.running).await;
+            }
+            // By their tokens: a stop can come as one goes, which is then sent again.
+            let posted = desk.side.posted.lock().unwrap().clone();
+            let told: HashSet<_> = (posted.into_iter())
+                .filter(|(_, _, said)| said.contains("Your message was not passed"))
+                .collect();
+            assert_eq!(told.len(), 2, "{told:?}");
+            let next = handed_next(&desk.side, &desk.config, desk.state.path()).await;
+            assert!(next.is_empty(), "{next:?}");
+        }
+    }
+
+    // A message that waits for the driver was never given to it. So the next driver gets it, once,
+    // however the core or the driver ended (D-037, D-139).
+    #[tokio::test]
+    async fn a_message_that_waits_for_the_driver_goes_to_the_next_one() {
+        for end in ["a stop", "a crash", "the driver's end"] {
+            let desk = Desked::start();
+            desk.gate.lock().unwrap().shut = vec!["first"];
+            desk.side.say("first");
+            desk.side.say("second");
+            desk.asked("first").await;
+            match end {
+                "a stop" => drop(stopped(desk.stop, desk.running).await),
+                "a crash" => {
+                    desk.running.abort();
+                    assert!(desk.running.await.unwrap_err().is_cancelled());
+                }
+                _ => {
+                    drop(desk.outputs);
+                    desk.running.await.unwrap().unwrap();
+                }
+            }
+            for handed in [vec!["first", "second"], vec![]] {
+                let next = handed_next(&desk.side, &desk.config, desk.state.path()).await;
+                assert_eq!(next, handed, "after {end}");
+            }
+        }
+    }
+
+    // The driver opens a session for a message that waits. A harness need not keep one that never
+    // held a message: Codex does not, and refuses every message that names it (#470). The driver
+    // says that it took a message once it has passed it on, so only a turn shows that the harness
+    // has the session. From then on the next core names it, and not before, however this one ended,
+    // and also when a person asked for the session right before the message.
+    // Catches a session saved as the chat's as it shows, as its item changes, as the core closes it
+    // or as the driver takes the message, one saved for settling a request, and one never saved.
+    #[tokio::test]
+    async fn a_session_is_the_chats_to_resume_once_a_turn_shows_in_it() {
+        for (message, then) in [
+            ("waits", ("first", None)),
+            ("waits behind a request for a new one", ("first", None)),
+            ("is refused", ("second", None)),
+            ("is taken", ("second", None)),
+            ("gets a turn", ("second", Some("s1"))),
+        ] {
+            for crashes in [true, false] {
+                let mut desk = Desked::start();
+                desk.gate.lock().unwrap().shut = vec!["first"];
+                if message == "is refused" {
+                    let refused = Refusal::new(Reason::Failed);
+                    desk.gate.lock().unwrap().refused = [("first", refused)].into();
+                }
+                if message == "waits behind a request for a new one" {
+                    desk.side.say("/new");
+                }
+                desk.side.say("first");
+                let chat = desk.asked("first").await;
+                let controls = std::mem::take(&mut desk.gate.lock().unwrap().controls);
+                let asked_for = controls.into_iter().map(|c| c.request).collect();
+                desk.shows(session_shown(&chat, 1, "opened", asked_for), "opened")
+                    .await;
+                if !message.starts_with("waits") {
+                    desk.readies("first").await;
+                    let first = desk.prompted().await;
+                    assert_eq!(first.text, "first");
+                    desk.shows(session_shown(&chat, 2, "changed", Vec::new()), "changed")
+                        .await;
+                    if message == "gets a turn" {
+                        let turn = shown(&chat, "t1", 3, State::Running, vec![first.message]);
+                        desk.shows(turn, "at work").await;
+                    }
+                }
+                if crashes {
+                    desk.running.abort();
+                    assert!(desk.running.await.unwrap_err().is_cancelled());
+                } else {
+                    stopped(desk.stop, desk.running).await;
+                }
+                desk.side.say("second");
+                let store = Store::new(desk.state.path());
+                let (driver, _outputs, mut prompts, _) = hand();
+                let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
+                let next = recv_in_time(&mut prompts).await;
+                stopped(stop, running).await;
+                let names = next.session.as_ref().map(|session| session.as_str());
+                assert_eq!((next.text.as_str(), names), then, "it {message}, {crashes}");
+            }
+        }
+    }
+
+    /// A core under which MDK has just moved a chat from the group `old` to `new` (`ReInit`), and what
+    /// a test needs to run it on.
+    struct Moved {
+        core: Core<Hand, Desk>,
+        side: Desk,
+        config: Config,
+        state: tempfile::TempDir,
+        outputs: mpsc::UnboundedSender<Output>,
+        prompts: mpsc::UnboundedReceiver<Prompt>,
+        gate: Arc<Mutex<Gate>>,
+    }
+
+    /// Moves a chat under a core that has looked at `said`, two messages, each with the group it is
+    /// in. Until the move the driver was not ready for "words", and no file was there.
+    async fn moved(said: [(&'static str, &'static str); 2]) -> Moved {
+        let (state, owner) = (tempfile::tempdir().unwrap(), "ab".repeat(32));
+        // The home is real, as the core keeps the file it downloads there.
+        let settings = format!(
+            "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
+             [connector]\n",
+            state.path().join("home").display()
+        );
+        let config = Config::parse(&settings).unwrap();
+        let (open, files) = tokio::sync::watch::channel(false);
+        let side = Desk::new(PubKey::from("agent"), PubKey::from(owner.as_str()), files);
+        for (group, words) in said {
+            side.say_in(group, words);
+        }
+        let (driver, outputs, prompts, _) = hand();
+        let gate = driver.gate.clone();
+        gate.lock().unwrap().shut = vec!["words"];
+        let mut core = Core::new(side.clone(), driver, &config, Store::new(state.path())).unwrap();
+        let [old, new] = ["old", "new"].map(GroupKey::from);
+        core.catch_up_group(old.clone()).await.unwrap();
+        core.catch_up_group(new.clone()).await.unwrap();
+
+        assert!(core.rebind_group(&old, &new).unwrap());
+        *side.groups.lock().unwrap() = vec!["new"];
+        gate.lock().unwrap().shut.clear();
+        open.send(true).unwrap();
+        Moved {
+            core,
+            side,
+            config,
+            state,
+            outputs,
+            prompts,
+            gate,
+        }
+    }
+
+    // MDK can move a chat to a group in which a message waits already, each for its file or for the
+    // driver. Both are the chat's then, and go in the order they were stored, each once, also when
+    // the core stops between the two. Catches one lost with the group it came in, one handed over
+    // for a chat that has no group, and a mark that passes both with the first.
+    #[tokio::test]
+    async fn messages_that_wait_as_their_chat_moves_go_in_their_order() {
+        for (first, second, stops_between) in [
+            (("old", "/file"), ("new", "words"), false),
+            (("old", "words"), ("new", "/file"), false),
+            (("new", "/file"), ("old", "words"), false),
+            (("new", "words"), ("old", "/file"), false),
+            (("old", "/file"), ("new", "/file"), false),
+            (("old", "/file"), ("new", "words"), true),
+        ] {
+            let mut moved = moved([first, second]).await;
+            if stops_between {
+                moved.gate.lock().unwrap().shut = vec![second.1];
+            }
+            let (stop, running) = run_core(moved.core);
+            let one = recv_in_time(&mut moved.prompts).await;
+            assert_eq!(one.text, first.1);
+            if stops_between {
+                stopped(stop, running).await;
+                let next = handed_next(&moved.side, &moved.config, moved.state.path()).await;
+                assert_eq!(next, [second.1]);
+                continue;
+            }
+            let two = recv_in_time(&mut moved.prompts).await;
+            assert_eq!(two.text, second.1);
+            assert_eq!(one.chat.id, two.chat.id, "both for the chat there is now");
+            stopped(stop, running).await;
+            assert!(moved.prompts.recv().await.is_none(), "each once");
+        }
+    }
+
+    // The group that a chat moves to can have been read past a message that still waits in the old
+    // one. No later core reads that message, so when the driver turns out to have ended, the chat is
+    // told instead of the next driver being given it (D-139). Catches one that is lost untold.
+    #[tokio::test]
+    async fn a_message_no_later_driver_would_be_given_is_told() {
+        let mut moved = moved([("old", "/file"), ("new", "read before the move")]).await;
+        let before = recv_in_time(&mut moved.prompts).await;
+        assert_eq!(before.text, "read before the move");
+        moved.gate.lock().unwrap().refused = [("/file", Refusal::ended())].into();
+        let (_stop, running) = run_core(moved.core);
+        assert_eq!(recv_in_time(&mut moved.prompts).await.text, "/file");
+        drop(moved.outputs);
+        let ran = tokio::time::timeout(Duration::from_secs(5), running).await;
+        ran.expect("the core ends").unwrap().unwrap();
+        let told = moved.side.notices.lock().unwrap().clone();
+        assert_eq!(
+            told,
+            ["Your message was not passed to the agent. The agent tried and it failed."]
+        );
+        let next = handed_next(&moved.side, &moved.config, moved.state.path()).await;
+        assert!(next.is_empty(), "{next:?}");
     }
 
     // The agent asks for more files than the core works on at once: a few upload, some more wait
@@ -5339,14 +5728,26 @@ mod tests {
 
     /// A turn the agent works on in `chat`, as a driver hands it over.
     fn working(chat: &marmot_agent_driver::ChatId) -> Output {
+        shown(chat, "t1", 1, State::Running, Vec::new())
+    }
+
+    /// The turn `turn` in `chat`, for `prompts`, in one of its states, as a driver hands it over:
+    /// event `seq`.
+    fn shown(
+        chat: &marmot_agent_driver::ChatId,
+        turn: &str,
+        seq: u64,
+        state: State,
+        prompts: Vec<marmot_agent_driver::MessageId>,
+    ) -> Output {
         let header = marmot_agent_events::Header {
             harness: "test".into(),
             session: Some("s1".into()),
-            turn: Some("t1".into()),
+            turn: Some(turn.into()),
             subagent: None,
-            item: "t1".into(),
-            seq: 1,
-            state: marmot_agent_events::State::Running,
+            item: turn.into(),
+            seq,
+            state,
             title: "turn".into(),
             text: "at work".into(),
         };
@@ -5358,8 +5759,36 @@ mod tests {
         Output::Event(marmot_agent_driver::Emitted {
             event: marmot_agent_events::AgentEvent::new(header, body, None).unwrap(),
             chat: Some(chat.clone()),
-            prompts: Vec::new(),
+            prompts,
             settles: Vec::new(),
+        })
+    }
+
+    /// The session `s1` of `chat`, as a driver hands it over: event `seq`, with the words `text`,
+    /// the effect of `settles`.
+    fn session_shown(
+        chat: &marmot_agent_driver::ChatId,
+        seq: u64,
+        text: &str,
+        settles: Vec<marmot_agent_driver::RequestId>,
+    ) -> Output {
+        let header = marmot_agent_events::Header {
+            harness: "test".into(),
+            session: Some("s1".into()),
+            turn: None,
+            subagent: None,
+            item: "s1".into(),
+            seq,
+            state: State::Running,
+            title: "session".into(),
+            text: text.into(),
+        };
+        let body = marmot_agent_events::Body::Session(Default::default());
+        Output::Event(marmot_agent_driver::Emitted {
+            event: marmot_agent_events::AgentEvent::new(header, body, None).unwrap(),
+            chat: Some(chat.clone()),
+            prompts: Vec::new(),
+            settles,
         })
     }
 
