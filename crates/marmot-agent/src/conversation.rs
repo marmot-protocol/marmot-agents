@@ -1623,8 +1623,7 @@ impl Conversation {
                 // One that shows while a message waits for the driver has held none, and a harness
                 // need not keep such a one, also if somebody asked for it (D-244).
                 _ => {
-                    let first = known.progress.held.first();
-                    let unused = first.is_some_and(|held| !held.fetching);
+                    let unused = known.progress.held.iter().any(|held| !held.fetching);
                     known.set_session(header.session.clone(), unused);
                 }
             }

@@ -4337,12 +4337,16 @@ mod tests {
             "it holds up its own chat alone"
         );
         desk.outputs.send(running(&second, "t2", 3)).unwrap();
-        until(|| (!desk.gate.lock().unwrap().controls.is_empty()).then_some(())).await;
-        let stopped = desk.gate.lock().unwrap().controls.remove(0).action;
-        assert!(
-            matches!(&stopped, Action::Interrupt { turn, .. } if turn.as_str() == "t2"),
-            "{stopped:?}"
-        );
+        desk.side.say("third");
+        assert_eq!(desk.prompted().await.text, "third");
+        let controls = std::mem::take(&mut desk.gate.lock().unwrap().controls);
+        let stopped: Vec<_> = (controls.iter())
+            .map(|control| match &control.action {
+                Action::Interrupt { turn, .. } => turn.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(stopped, ["t2"], "that turn, once");
         assert!(desk.side.notices.lock().unwrap().is_empty());
     }
 
@@ -4575,6 +4579,27 @@ mod tests {
             stopped(stop, running).await;
             assert!(moved.prompts.recv().await.is_none(), "each once");
         }
+    }
+
+    // The chat moved while the older message waited for its file and the other for the driver. A session
+    // that shows now, as one that somebody asked for before both, has had no turn: after a crash the
+    // next driver is not told to resume it (D-244). Catches one saved as the chat's because the first
+    // message that waits is not the one that waits for the driver.
+    #[tokio::test]
+    async fn a_session_that_shows_as_two_messages_wait_is_not_resumed() {
+        let mut moved = moved([("old", "/file"), ("new", "words")]).await;
+        let waits = moved.core.conversation.progress(&GroupKey::from("new"));
+        let chat = waits.unwrap().held[0].prompt.chat.id.clone();
+        let session = session_shown(&chat, 1, "opened", Vec::new());
+        moved.core.take(session).await.unwrap();
+        drop(moved.core);
+
+        let store = Store::new(moved.state.path());
+        let (driver, _outputs, mut prompts, _) = hand();
+        let (stop, running) = run_on_desk(&moved.side, &moved.config, store, driver, None);
+        let next = recv_in_time(&mut prompts).await;
+        stopped(stop, running).await;
+        assert_eq!((next.text.as_str(), next.session), ("words", None));
     }
 
     // The group that a chat moves to can have been read past a message that still waits in the old
