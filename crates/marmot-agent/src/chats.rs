@@ -9,6 +9,7 @@
 
 use crate::activity::Level;
 use crate::answers::Answers;
+use crate::conversation::HeldReaction;
 use crate::keys::{EventKey, GroupKey, PubKey};
 use crate::rights::ChatRights;
 use crate::rows::{Part, Rows};
@@ -20,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
+
+/// How many reactions a chat holds for its next prompt: the latest (D-237).
+const REACTIONS_HELD: usize = 16;
 
 /// What the core knows of a group's chat.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -35,6 +39,10 @@ pub(crate) struct ChatState {
     /// How far the group is read.
     #[serde(skip_serializing_if = "Marks::none")]
     pub(crate) marks: Marks,
+    /// What was reacted to the agent's messages and waits for the chat's next prompt, oldest first
+    /// (D-237).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) reactions: Vec<HeldReaction>,
     /// What a running core has found out of the chat, and what it still has to do there.
     #[serde(skip)]
     pub(crate) progress: Progress,
@@ -190,6 +198,7 @@ impl ChatState {
             named,
             agents,
             marks: Marks { read, history },
+            reactions,
             progress,
         } = old;
         let Progress {
@@ -215,6 +224,9 @@ impl ChatState {
         // past all that was read of either. Of two times, the earlier holds.
         self.marks.read = self.marks.read.max(read);
         self.marks.history = self.marks.history.into_iter().chain(history).min();
+        // What was reacted in the old group came first too.
+        let later = std::mem::replace(&mut self.reactions, reactions);
+        self.hold_reactions(later);
         let own = &mut self.progress;
         own.next_heartbeat = own.next_heartbeat.into_iter().chain(next_heartbeat).min();
         // What either group handled, the chat has. The old group's came first.
@@ -245,6 +257,14 @@ impl ChatState {
         }
         (own.taken, own.starting, own.unused) = (taken, starting, unused);
         std::mem::replace(&mut self.named, named)
+    }
+
+    /// Holds `reactions` for the chat's next prompt, after those it holds: of all of them the latest
+    /// [`REACTIONS_HELD`].
+    pub(crate) fn hold_reactions(&mut self, reactions: impl IntoIterator<Item = HeldReaction>) {
+        self.reactions.extend(reactions);
+        let over = self.reactions.len().saturating_sub(REACTIONS_HELD);
+        self.reactions.drain(..over);
     }
 
     /// The chat's session is `session` now: to resume, or else, as an `unused` one, only once a turn
@@ -489,12 +509,20 @@ mod tests {
                 },
                 sender: person,
                 reply_to: None,
+                reactions: Vec::new(),
                 attachments: Vec::new(),
                 session: None,
                 owners_chat: false,
             },
             fetching: n == 1,
             failure: None,
+        }
+    }
+
+    fn reaction(n: u8) -> HeldReaction {
+        HeldReaction {
+            event: EventKey(format!("reaction-{n}")),
+            target: EventKey(format!("sent-{n}")),
         }
     }
 
@@ -522,6 +550,7 @@ mod tests {
                 read: Some(n.into()),
                 history: Some(n.into()),
             },
+            reactions: vec![reaction(n)],
             progress: Progress {
                 seen: [EventKey(format!("event-{n}"))].into(),
                 members: Some(vec![PubKey(format!("member-{n}"))]),
@@ -587,12 +616,14 @@ mod tests {
         let start = Instant::now();
         for (old, new) in [(1, 2), (2, 1)] {
             let seen = [old, new].map(|n: u8| EventKey(format!("event-{n}")));
+            let reactions = [old, new].map(reaction);
             let (old, mut new) = (full(old, start), full(new, start));
             (new.progress.taken, new.progress.behind) = (false, false);
             let mut both = new.clone();
             both.agents = ["agent-1", "agent-2"].map(PubKey::from).into();
             both.marks.read = Some(2);
             both.marks.history = Some(1);
+            both.reactions = reactions.into();
             both.progress.seen = seen.into();
             both.progress.next_heartbeat = full(1, start).progress.next_heartbeat;
             both.progress.session_at = full(2, start).progress.session_at;

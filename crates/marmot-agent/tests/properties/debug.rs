@@ -9,7 +9,7 @@ use marmot_agent::carrier::{self, Asked, AskedReply, Item};
 use marmot_agent::{EventKey, GroupKey, PubKey, Sending};
 use marmot_agent_driver::{
     Action, Answer, Attachment, Chat, ChatId, Control, Emitted, Given, MessageId, Person, PersonId,
-    Prompt, Quoted, Reason, Refusal, Reply, RequestId,
+    Prompt, Quoted, Reaction, Reason, Refusal, Reply, RequestId,
 };
 use marmot_agent_events::{AgentEvent, ItemId, SessionId, TurnId};
 use proptest::prelude::*;
@@ -146,6 +146,11 @@ fn s8_requests_print_nothing_they_carry() -> Result<(), TestCaseError> {
             text: mark(5),
             author: person(6),
         }),
+        reactions: vec![Reaction {
+            emoji: mark(39),
+            by: person(40),
+            text: mark(41),
+        }],
         attachments: vec![Attachment {
             path: PathBuf::from(mark(7)),
             name: mark(8),

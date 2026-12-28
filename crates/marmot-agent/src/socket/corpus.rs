@@ -11,7 +11,7 @@
 use super::wire::{self, FromConnector, FromCore};
 use super::*;
 use marmot_agent_driver::{
-    Action, Attachment, Chat, ChatId, Given, Person, PersonId, Quoted, Reply,
+    Action, Attachment, Chat, ChatId, Given, Person, PersonId, Quoted, Reaction, Reply,
 };
 use schemars::generate::SchemaSettings;
 use serde_json::json;
@@ -331,6 +331,25 @@ async fn from_the_core() -> Vec<Example> {
                 chat: dm(),
                 sender: person("u-1", "Alice"),
                 reply_to: None,
+                reactions: Vec::new(),
+                attachments: Vec::new(),
+                session: None,
+                owners_chat: false,
+            },
+        ),
+        (
+            "prompt: with a reaction to an earlier message of the agent's",
+            Prompt {
+                message: MessageId("m-4".into()),
+                text: "go on".into(),
+                chat: dm(),
+                sender: person("u-1", "Alice"),
+                reply_to: None,
+                reactions: vec![Reaction {
+                    emoji: "👍".into(),
+                    by: person("u-1", "Alice"),
+                    text: "All 12 tests pass.".into(),
+                }],
                 attachments: Vec::new(),
                 session: None,
                 owners_chat: false,
@@ -344,6 +363,7 @@ async fn from_the_core() -> Vec<Example> {
                 chat: dm(),
                 sender: person("u-1", "Alice"),
                 reply_to: None,
+                reactions: Vec::new(),
                 attachments: Vec::new(),
                 session: None,
                 owners_chat: true,
@@ -361,6 +381,7 @@ async fn from_the_core() -> Vec<Example> {
                     text: "run the tests".into(),
                     author: person("u-1", "Alice"),
                 }),
+                reactions: Vec::new(),
                 attachments: vec![Attachment {
                     path: "/work/inbox/a1/photo.png".into(),
                     name: "photo.png".into(),

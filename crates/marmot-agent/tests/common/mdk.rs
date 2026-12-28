@@ -7,8 +7,8 @@
 //! a token it does not know, once the first try is older than the group keeps its messages, which
 //! its own tests check (`tests/marmot.rs`).
 //!
-//! Of what others send, it knows words and requests. A page holds any item too, where the real side
-//! leaves out all but session items, and a test in which one comes live fails.
+//! Of what others send, it knows words, requests and reactions. A page holds any item too, where the
+//! real side leaves out all but session items, and a test in which one comes live fails.
 
 use super::taken::Taken;
 use cgka_traits::agent_events::{validate_agent_item_edit_tags, validate_agent_item_tags};
@@ -21,7 +21,8 @@ use marmot_agent::marmot::{
     Side, Subscribed,
 };
 use marmot_agent::{
-    EventKey, GroupKey, Heard, HeardRequest, IncomingFile, PubKey, Sending, Token, Where,
+    EventKey, GroupKey, Heard, HeardReaction, HeardRequest, HeldReaction, IncomingFile, PubKey,
+    Sending, Token, Where,
 };
 use marmot_agent_driver::Refusal;
 use marmot_agent_events::TurnId;
@@ -34,6 +35,8 @@ use tokio::time::Instant;
 
 /// The kind of a chat message.
 const CHAT: u64 = 9;
+/// The kind of a reaction.
+const REACTION: u64 = 7;
 
 /// The agent's owner, who writes everything that arrives but what [`Mdk::asks`] sends.
 pub fn owner() -> PubKey {
@@ -91,6 +94,8 @@ pub enum Call<'a> {
     Stored,
     /// To say what a message is to the agent.
     Incoming(&'a Message),
+    /// To say what the chat shows of some reactions.
+    Reactions,
     /// To take a send to a group that it has not taken yet.
     Send(&'a GroupKey, &'a Sending),
     /// To let a send go that it has queued, which it does whether or not the core asks. It is asked
@@ -268,6 +273,24 @@ impl State {
         self.sent.push(sent);
     }
 
+    /// The words that the agent sent as `event`, as they were last edited, while they are there.
+    fn said(&self, event: &EventKey) -> Option<&String> {
+        let mut said = None;
+        for sent in &self.sent {
+            let Sending::Words { text, edit, .. } = &sent.what else {
+                continue;
+            };
+            let there = match edit {
+                None => sent.event == *event && sent.fate != Fate::Gone,
+                Some(first) => first == event && said.is_some(),
+            };
+            if there {
+                said = Some(text);
+            }
+        }
+        said
+    }
+
     fn sent_as(&mut self, event: &EventKey) -> &mut Sent {
         // Most often it is the last one.
         let sent = self.sent.iter_mut().rfind(|sent| sent.event == *event);
@@ -389,6 +412,23 @@ impl Mdk {
             tags: out.tags,
             ..written(author, group, "", arrived)
         }
+    }
+
+    /// `author` reacts with `emoji` to what the agent sent to `group` as `target`, and it arrives in
+    /// second `arrived`.
+    pub fn reacts(
+        &self,
+        author: &PubKey,
+        group: &GroupKey,
+        target: &EventKey,
+        emoji: &str,
+        arrived: u64,
+    ) -> Message {
+        self.arrives(Message {
+            kind: REACTION,
+            tags: vec![vec!["e".into(), target.0.clone()]],
+            ..written(author, group, emoji, arrived)
+        })
     }
 
     /// MDK stores `message`, as an event of its own. Gives it as MDK announces it, with no place.
@@ -593,7 +633,14 @@ impl Side for Mdk {
                 })
             }));
         }
-        assert_eq!(message.kind, CHAT, "the stand-in hears words and requests");
+        if message.kind == REACTION {
+            let target = message.target().filter(|to| state.said(to).is_some());
+            return Ok(target.map(|target| {
+                let event = message.event;
+                Incoming::Reacted(message.sender, HeldReaction { event, target })
+            }));
+        }
+        assert_eq!(message.kind, CHAT, "the stand-in hears no items");
         let files = message.tags.iter().filter(|tag| tag[0] == "imeta");
         let incoming_files = files.map(|tag| IncomingFile {
             name: "notes.txt".into(),
@@ -612,6 +659,26 @@ impl Side for Mdk {
             attachments: Vec::new(),
             incoming_files: incoming_files.collect(),
         })))
+    }
+
+    fn reactions(
+        &self,
+        _group: &GroupKey,
+        held: &[HeldReaction],
+    ) -> Result<Vec<HeardReaction>, NotNow> {
+        self.can(Call::Reactions)?;
+        let state = self.state();
+        let shown = held.iter().filter_map(|HeldReaction { event, target }| {
+            let mut stored = state.rows.iter().filter_map(|row| row.message.as_ref());
+            let reaction = stored.find(|message| message.event == *event)?;
+            Some(HeardReaction {
+                author: reaction.sender.clone(),
+                author_name: "Owner".into(),
+                emoji: reaction.content.clone(),
+                text: state.said(target)?.clone(),
+            })
+        });
+        Ok(shown.collect())
     }
 
     fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {

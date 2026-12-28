@@ -11,7 +11,7 @@ use marmot_agent::chat_folder::FolderRule;
 use marmot_agent::conversation::EFFECT_LIMIT_SECS;
 use marmot_agent::{
     Act, AgentInfo, Answers, Conversation, EventKey, GroupKey, Heard, HeardQuote, HeardRequest,
-    PubKey, Rights, Saved, Sending, Token, Where, Who,
+    HeldReaction, PubKey, Rights, Saved, Sending, Token, Where, Who,
 };
 use marmot_agent_driver::{
     Action, ApprovalCommand, Capabilities, ChatId, Emitted, FilesIn, Given, MidTurn, Position,
@@ -358,6 +358,12 @@ fn the_same_event_in_two_chats_acts_once_in_each() {
             group: GroupKey::from(group),
             ..direct()
         };
+        let reaction = HeldReaction {
+            event: EventKey::from("k1"),
+            target: EventKey::from("w1"),
+        };
+        talk.reacted(&chat.group, &PubKey::from(OWNER), reaction);
+        assert_eq!(talk.reactions(&chat.group).len(), 1, "{group}");
         let mut acts = talk.heard(heard(chat.clone(), "e1", OWNER, "hello"));
         acts.extend(talk.asked(request(chat, "r1", OWNER, None, Asked::NewSession)));
         acts

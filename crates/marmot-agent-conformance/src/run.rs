@@ -342,6 +342,7 @@ impl<S: Subject> Run<S> {
             chat: chat(chat_id, self.folders.get(chat_id)),
             sender: person(),
             reply_to: None,
+            reactions: Vec::new(),
             attachments,
             session: session.map(SessionId::from),
             owners_chat: false,

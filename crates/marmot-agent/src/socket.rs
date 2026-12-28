@@ -888,6 +888,7 @@ mod tests {
             sender: person,
             attachments: Vec::new(),
             reply_to: None,
+            reactions: Vec::new(),
             session: None,
             owners_chat: false,
             from_owner: false,

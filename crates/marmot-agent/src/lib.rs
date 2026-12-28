@@ -55,8 +55,8 @@ pub mod welcome;
 pub use activity::FullActivity;
 pub use answers::Answers;
 pub use conversation::{
-    Act, AgentInfo, Conversation, Heard, HeardQuote, HeardRequest, IncomingFile, Saved, Sending,
-    Token, Where,
+    Act, AgentInfo, Conversation, Heard, HeardQuote, HeardReaction, HeardRequest, HeldReaction,
+    IncomingFile, Saved, Sending, Token, Where,
 };
 pub use keys::{EventKey, GroupKey, PubKey};
 pub use rights::{ChatRights, ChatWho, Right, Rights, Who};

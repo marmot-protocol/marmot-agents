@@ -66,6 +66,7 @@ fn prompt(chat: &str, message: &str, text: &str) -> Prompt {
         },
         sender: person(),
         reply_to: None,
+        reactions: Vec::new(),
         attachments: Vec::new(),
         session: None,
         owners_chat: false,

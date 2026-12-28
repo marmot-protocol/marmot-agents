@@ -113,7 +113,7 @@ does arrives as agent events.
 
 | Request | Carries |
 | --- | --- |
-| `prompt` | The message's id and text. The chat: an id, whether it is a group, and its name. Whether the owner wrote it in their own two-person chat with the agent. The sender: an id and a name. For a reply: the id of the message replied to, its text and its author. Attachments, each as a path to a file the core wrote, with a name and a type. The session, only when the core resumes one ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)) |
+| `prompt` | The message's id and text. The chat: an id, whether it is a group, and its name. Whether the owner wrote it in their own two-person chat with the agent. The sender: an id and a name. For a reply: the id of the message replied to, its text and its author. Reactions to the agent's messages since its last prompt there ([D-237](../decisions.md#d-237-a-reaction-to-the-agents-words-comes-with-the-chats-next-message-and-starts-no-turn)). Attachments, each as a path to a file the core wrote, with a name and a type. The session, only when the core resumes one ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)) |
 | `answer` | The item being answered, who answered, and the choices: ids the item offered, and text where the question allows it. One answer can cover several questions |
 | `control` | The action, what it acts on, who sent it, and the action's details. See [answers and controls](answers-and-controls.md#5-controls-a-few-shared-ones-and-whatever-the-harness-offers) |
 
@@ -133,6 +133,7 @@ Why each part of a prompt is there:
   Hermes keeps one session per sender, even in a group. OpenClaw keeps one per group.
 - **The quoted text and its author, for a reply.** Hermes cannot look a message up. OpenClaw could answer from
   the id alone, and takes the quote when it is given.
+- **The reactions.** They start no prompt of their own, so the next one brings them.
 - **The message's id.** A gateway's own message tools act on it, for example to react to it.
 
 **Ids are the core's own** ([D-036](../decisions.md#d-036-the-ids-a-connector-sees-are-the-cores-own)). A chat's id and a
@@ -317,9 +318,12 @@ hello it cannot read, such as a `folder` that is not a whole path.
 
 **`prompt`**: `message`, `text`, `chat` (`id`, `group`, `name`, and `folder` when the chat chose one),
 `sender` (`id`, `name`), `attachments` (`path`, `name`, `media_type`), and when there are any, `reply_to`
-(`message`, `text`, `author`) and `session`. The `text` is what the chat shows now, and `[this message was deleted]`
-or `[this message is not available]` for a message it no longer shows, and the first 2,000 characters of a
-longer one, ending in `…` ([D-187](../decisions.md#d-187-a-quote-holds-the-first-2000-characters-of-a-message)), and after it a line for each file the
+(`message`, `text`, `author`), `reactions` (each `emoji`, `by`, `text`) and `session`. A reaction's `emoji` is cut at 32
+characters. Its `text` is that of the agent's message, as the chat shows it now, cut at 200 characters, and empty when
+the message is files alone ([D-237](../decisions.md#d-237-a-reaction-to-the-agents-words-comes-with-the-chats-next-message-and-starts-no-turn);
+added 2026-12-28, and never with a slash command). A quote's `text` is what the chat shows now, and
+`[this message was deleted]` or `[this message is not available]` for a message it no longer shows, and the first 2,000
+characters of a longer one, ending in `…` ([D-187](../decisions.md#d-187-a-quote-holds-the-first-2000-characters-of-a-message)), and after it a line for each file the
 message had, `[file: <name> (<type>)]` ([D-188](../decisions.md#d-188-a-quote-names-the-files-of-the-message-it-quotes)) ([D-185](../decisions.md#d-185-a-replys-quote-is-what-the-chat-shows-now-and-a-message-no-longer-shown-is-quoted-without-its-text)). `folder` is a whole path, links resolved: the connector starts
 the chat's next session there, and leaves a running one where it is (provisional, D-101). `owners_chat`, which is
 left out when it is not `true`, says that the owner wrote this prompt in their own two-person chat with the agent, by

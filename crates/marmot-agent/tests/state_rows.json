@@ -1,5 +1,5 @@
 [
-["chat", "g-seen", {"agents":["second-agent-key"],"marks":{"read":3,"history":1699999950}}],
+["chat", "g-seen", {"agents":["second-agent-key"],"marks":{"read":3,"history":1699999950},"reactions":[{"event":"0000000000000000000000000000000000000000000000000000000000e10003","target":"0000000000000000000000000000000000000000000000000000000000e10001"}]}],
 ["chat", "g-team", {"named":{"id":"c-00112233-13","session":"th5","current":"c-00112233-13/s5","rights":{"prompt":"owner","approve":"everyone"},"answers":"every_message","activity":"full"},"agents":["other-agent-key"],"marks":{"read":17}}],
 ["chat_without_group", "c-00112233-5", {"id":"c-00112233-5","session":"th3b","folder":"/work/a","current":"c-00112233-5/s3b","status":"c-00112233-5/core-9","rights":{"prompt":"everyone"},"answers":"mentions","activity":"limited"}],
 ["person", "owner-key", "u-00112233-4"],

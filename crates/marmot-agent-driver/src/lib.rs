@@ -48,7 +48,7 @@ pub use log::{Exit, Note, STOP_HEARD, Unknown, Unstarted};
 use marmot_agent_events::AgentEvent;
 pub use request::{
     Action, Answer, Attachment, Chat, ChatId, Control, Given, MessageId, Person, PersonId, Prompt,
-    Quoted, Reason, Refusal, Reply, RequestId,
+    Quoted, Reaction, Reason, Refusal, Reply, RequestId,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -498,8 +498,8 @@ fn size(output: &Output) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, Answer, Attachment, Chat, Control, Emitted, Given, Person, Prompt, Quoted, Reason,
-        Refusal, Reply, SendFile,
+        Action, Answer, Attachment, Chat, Control, Emitted, Given, Person, Prompt, Quoted,
+        Reaction, Reason, Refusal, Reply, SendFile,
     };
     use marmot_agent_events::body::{Body, Message};
     use marmot_agent_events::{AgentEvent, Header, Native, State};
@@ -541,6 +541,11 @@ mod tests {
                 text: "what is the code?".into(),
                 author: alice(),
             }),
+            reactions: vec![Reaction {
+                emoji: "emoji-7".into(),
+                by: alice(),
+                text: "I changed the locks".into(),
+            }],
             attachments: Vec::new(),
             session: Some("s-1".into()),
             owners_chat: true,
@@ -552,6 +557,8 @@ mod tests {
                 "s-1",
                 "launch code",
                 "what is the code",
+                "emoji-7",
+                "changed the locks",
                 "Alice Example",
                 "Family Chat",
                 "secret-project",

@@ -152,6 +152,13 @@
           ],
           "description": "The message it replies to, when it is a reply."
         },
+        "reactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Reaction"
+          },
+          "description": "What people reacted to the agent's messages since its last prompt in the chat, oldest\nfirst (D-237). Sent only when there are any, and never with a slash command."
+        },
         "session": {
           "type": [
             "string",
@@ -276,6 +283,30 @@
         "author"
       ],
       "description": "The message a prompt replies to.",
+      "unevaluatedProperties": false
+    },
+    "Reaction": {
+      "type": "object",
+      "properties": {
+        "emoji": {
+          "type": "string",
+          "description": "The emoji: whatever the person's app sent as one, cut at 32 characters."
+        },
+        "by": {
+          "$ref": "#/$defs/Person",
+          "description": "Who reacted."
+        },
+        "text": {
+          "type": "string",
+          "description": "The message's text as the chat shows it now, cut at 200 characters; empty when it has none."
+        }
+      },
+      "required": [
+        "emoji",
+        "by",
+        "text"
+      ],
+      "description": "An emoji reaction to one of the agent's own messages (D-237).",
       "unevaluatedProperties": false
     },
     "AnswerParams": {

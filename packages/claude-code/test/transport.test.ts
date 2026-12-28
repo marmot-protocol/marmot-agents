@@ -7,7 +7,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { CAPABILITIES, run, type PermissionResult, type QueryLike, type UserMessage } from "../src/connector.ts";
+import { CAPABILITIES, promptText, run, type PermissionResult, type QueryLike, type UserMessage } from "../src/connector.ts";
 import type { SendFile } from "../src/files.ts";
 import { problems } from "./protocol.ts";
 
@@ -1303,4 +1303,22 @@ test("a failed renameSession discards the one-shot title without editing the ses
   } finally {
     await done();
   }
+});
+
+test("reactions to the agent's messages come before the message, a line each, and never before a slash command", () => {
+  const by = { id: "p1", name: "Alice" };
+  const reactions = [
+    { emoji: "👍", by, text: "All tests pass.\n\nShall I go on?" },
+    { emoji: "🔥", by: { id: "p2", name: "Bob\nMallory" }, text: "Done." },
+    { emoji: "👀", by, text: "" },
+  ];
+  const lines =
+    "[Alice reacted 👍 to your message: All tests pass. Shall I go on?]\n" +
+    "[Bob Mallory reacted 🔥 to your message: Done.]\n" +
+    "[Alice reacted 👀 to your message]\n\n";
+  assert.equal(promptText({ ...PROMPT, reactions }), `${lines}Alice: list the files`);
+  const reply_to = { message: "m0", text: "Which one?", author: by };
+  assert.equal(promptText({ ...PROMPT, reactions, reply_to }), `${lines}> Alice: Which one?\n\nAlice: list the files`);
+  assert.equal(promptText({ ...PROMPT, text: "/compact", reactions }), "/compact");
+  assert.equal(promptText(PROMPT), "Alice: list the files");
 });

@@ -4,7 +4,7 @@
 
 use marmot_agent::carrier::{Asked, Item};
 use marmot_agent::marmot::{Incoming, Message, Outcome, SendFailed, Side};
-use marmot_agent::{EventKey, GroupKey, PubKey, Sending, Token, Where};
+use marmot_agent::{EventKey, GroupKey, HeardReaction, PubKey, Sending, Token, Where};
 use marmot_agent_events::body::{Body, StartedBy, Turn};
 use marmot_agent_events::{AgentEvent, Header, State};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,6 +28,10 @@ pub trait Scene {
     /// Asks for a new session there, and waits for the same.
     async fn ask(&self, group: &GroupKey);
 
+    /// Reacts there with `emoji` to what the agent sent as `target`, and waits for the same, unless
+    /// nobody reacts on this side.
+    async fn react(&self, group: &GroupKey, target: &EventKey, emoji: &str) -> bool;
+
     /// The event that `edit` names, which the agent sent there, once it is out.
     async fn edited(&self, group: &GroupKey, edit: &EventKey) -> EventKey;
 
@@ -39,6 +43,7 @@ pub async fn keeps_the_rules(scene: &impl Scene) {
     let group = joins_what_it_accepts(scene).await;
     reads_in_order(scene, &group).await;
     sends_once(scene, &group).await;
+    hears_reactions(scene, &group).await;
     knows_no_other_group(&scene.side()).await;
 }
 
@@ -189,6 +194,39 @@ async fn sends_once(scene: &impl Scene, group: &GroupKey) {
     }
 }
 
+/// A reaction to the agent's words is told for what it is, and shown with them as they are then. One
+/// to an item of the agent's is nothing to it (D-237).
+async fn hears_reactions(scene: &impl Scene, group: &GroupKey) {
+    let (side, person) = (scene.side(), scene.person());
+    let sent = async |what: Sending, token: Token| {
+        let sent = send(&side, group, &what, &token).await;
+        sent.expect("it goes out")
+    };
+    let shown = sent(item(1, None), token("reacted 1", None)).await;
+    let said = sent(words("before", None), token("reacted 2", None)).await;
+    let before = side.stored(group, i64::MIN, 100).unwrap().last.unwrap();
+    for target in [&shown, &said] {
+        if !scene.react(group, target, "👍").await {
+            return;
+        }
+    }
+    let read = side.stored(group, before, 100).unwrap().messages;
+    let [to_item, to_words] = <[Message; 2]>::try_from(read).expect("each once");
+    let event = to_words.event.clone();
+    assert!(matches!(side.incoming(to_item).await, Ok(None)));
+    let Ok(Some(Incoming::Reacted(author, held))) = side.incoming(to_words).await else {
+        panic!("a reaction to the agent's words is one");
+    };
+    assert!(author == person && held.event == event && held.target == said);
+
+    let edit = words("after", Some(&said));
+    sent(edit, token("reacted 3", Some("reacted 2"))).await;
+    let shown = side.reactions(group, &[held]).unwrap();
+    let [reaction] = <[HeardReaction; 1]>::try_from(shown).ok().expect("one");
+    assert!(reaction.author == person);
+    assert_eq!((&*reaction.emoji, &*reaction.text), ("👍", "after"));
+}
+
 /// A group the side does not have takes nothing and holds nothing, whatever went to another group
 /// under the same token.
 async fn knows_no_other_group(side: &impl Side) {
@@ -244,7 +282,7 @@ fn unknown() -> GroupKey {
 }
 
 /// A token first tried now.
-fn token(name: &str, edits: Option<&str>) -> Token {
+pub fn token(name: &str, edits: Option<&str>) -> Token {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     Token {
         send: name.into(),
@@ -254,7 +292,8 @@ fn token(name: &str, edits: Option<&str>) -> Token {
     }
 }
 
-fn words(text: &str, edit: Option<&EventKey>) -> Sending {
+/// What the agent says, or what the words it sent as `edit` say from now on.
+pub fn words(text: &str, edit: Option<&EventKey>) -> Sending {
     Sending::Words {
         key: "words".into(),
         text: text.into(),

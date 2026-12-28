@@ -518,7 +518,7 @@ class MarmotAdapter(BasePlatformAdapter):
     # -- what the connector asks of Hermes
 
     async def inject(self, chat: dict, sender: dict, message_id: str, text: str, reply_to: dict | None,
-                     attachments: list[dict] | None = None) -> None:
+                     attachments: list[dict] | None = None, context: str = "") -> None:
         media_urls: list[str] = []
         media_types: list[str] = []
         for att in attachments or []:
@@ -538,6 +538,9 @@ class MarmotAdapter(BasePlatformAdapter):
         if media_urls:
             event.media_urls = media_urls
             event.media_types = media_types
+        if context:
+            # Hermes puts it before the message for the model, and reads neither a command nor an answer in it.
+            event.channel_context = context
         if reply_to:
             author = reply_to.get("author") if isinstance(reply_to.get("author"), dict) else {}
             event.reply_to_message_id = reply_to.get("message")

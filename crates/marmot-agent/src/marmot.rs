@@ -8,7 +8,10 @@
 use crate::activity::{FullActivity, owners_chat};
 use crate::carrier::{self, EDIT_KIND, ITEM_KIND, REQUEST_KIND};
 use crate::config::Config;
-use crate::conversation::{Heard, HeardQuote, HeardRequest, IncomingFile, Sending, Token, Where};
+use crate::conversation::{
+    Heard, HeardQuote, HeardReaction, HeardRequest, HeldReaction, IncomingFile, Sending, Token,
+    Where,
+};
 use crate::files::{Folders, Outgoing};
 use crate::groups::Listed;
 use crate::home;
@@ -30,6 +33,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The kind of a chat message.
 const CHAT: u64 = 9;
+/// The kind of an emoji reaction.
+const REACTION: u64 = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REACTION;
 /// What a quote says in place of a message its author deleted (D-185).
 const QUOTE_DELETED: &str = "[this message was deleted]";
 /// And in place of one the chat no longer shows for another reason.
@@ -40,6 +45,10 @@ const QUOTE_MAX_CHARS: usize = 2_000;
 /// characters (D-188).
 const QUOTE_MAX_FILES: usize = 16;
 const QUOTE_MAX_FILE_CHARS: usize = 200;
+/// How much of the message it is to, and of the emoji, comes with a reaction, in characters
+/// (D-237). An app can send any text as the emoji.
+const REACTED_MAX_CHARS: usize = 200;
+const EMOJI_MAX_CHARS: usize = 32;
 
 /// Opens the account home the settings name: its accounts, and MDK's app and runtime on it.
 /// This is what first opens the store, which MDK upgrades forward only. MDK holds the home for as
@@ -164,6 +173,12 @@ impl Message {
     pub fn age(&self, now: u64) -> u64 {
         now.saturating_sub(self.recorded_at.min(self.received_at))
     }
+
+    /// The message it replies or reacts to: its first `e` tag, as MDK reads it.
+    pub fn target(&self) -> Option<EventKey> {
+        let tag = self.tags.iter().find(|t| t.len() >= 2 && t[0] == "e")?;
+        Some(EventKey(tag[1].clone()))
+    }
 }
 
 /// Prints the kind and nothing else (D-071).
@@ -224,6 +239,8 @@ pub enum Incoming {
     Asked(HeardRequest),
     /// A session item another member sent: that member is an agent (D-175).
     SessionItem(PubKey),
+    /// A reaction to one of the agent's own messages, and who reacted (D-237).
+    Reacted(PubKey, HeldReaction),
 }
 
 /// The agent's account in MDK.
@@ -375,17 +392,21 @@ impl Faults {
 
 impl Marmot {
     /// What a message is for the conversation, if anything: a chat message, an answer or a
-    /// control for this agent, or a session item, from someone else, in a group the agent has
-    /// accepted. [`NotNow`]
-    /// when MDK could not say where its group is, or what it quotes, for a passing failure: the
-    /// message is read again later, never taken as one that is not for the agent.
+    /// control for this agent, a session item, or a reaction to the agent's words, from someone
+    /// else, in a group the agent has accepted. [`NotNow`] when MDK could not say where its group
+    /// is, or what it quotes or is a reaction to, for a passing failure: the message is read again
+    /// later, never taken as one that is not for the agent.
     pub async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
         if message.sender == self.agent {
             return Ok(None);
         }
         let is_request = message.kind == REQUEST_KIND;
         let session_item = carrier::is_session_item(message.kind, &message.tags);
-        if message.kind != CHAT && !is_request && !session_item {
+        let reacted_to = match message.kind {
+            REACTION => self.agents_words(&message)?,
+            _ => None,
+        };
+        if message.kind != CHAT && !is_request && !session_item && reacted_to.is_none() {
             return Ok(None);
         }
         let Some(chat) = self.place(&message.group).await? else {
@@ -393,6 +414,11 @@ impl Marmot {
         };
         if session_item {
             return Ok(Some(Incoming::SessionItem(message.sender)));
+        }
+        if let Some(target) = reacted_to {
+            let event = message.event;
+            let reaction = HeldReaction { event, target };
+            return Ok(Some(Incoming::Reacted(message.sender, reaction)));
         }
         let author_name = self.name(&message.sender, message.sender_name.clone());
         if is_request {
@@ -511,21 +537,18 @@ impl Marmot {
             .unwrap_or_else(|| "Someone".into())
     }
 
-    /// The message a chat message replies to: the first `e` tag, read from storage, together with
-    /// any inbound attachment descriptors on that message while it is still shown. `None` when it
-    /// replies to nothing, or to a message not stored here; [`NotNow`] when storage could not be
-    /// read. A message the chat no longer shows is quoted by its author alone, with no attachments
+    /// The message a chat message replies to, read from storage, together with any inbound
+    /// attachment descriptors on that message while it is still shown. `None` when it replies to
+    /// nothing, or to a message not stored here; [`NotNow`] when storage could not be read. A
+    /// message the chat no longer shows is quoted by its author alone, with no attachments
     /// (D-185, D-236).
     fn quoted(&self, message: &Message) -> Result<Option<(HeardQuote, Vec<IncomingFile>)>, NotNow> {
-        let Some(target) = (message.tags.iter())
-            .find(|t| t.len() >= 2 && t[0] == "e")
-            .map(|t| t[1].clone())
-        else {
+        let Some(target) = message.target() else {
             return Ok(None);
         };
         let record = self
             .runtime
-            .message_by_id(&self.label, message.group.as_str(), &target)
+            .message_by_id(&self.label, message.group.as_str(), target.as_str())
             .map_err(|_| NotNow)?;
         let Some(record) = record else {
             return Ok(None);
@@ -534,7 +557,7 @@ impl Marmot {
         // timeline: the text as last edited, and none once the message is deleted or invalidated.
         let shown = self
             .runtime
-            .message_target(&self.label, message.group.as_str(), &target)
+            .message_target(&self.label, message.group.as_str(), target.as_str())
             .map_err(|_| NotNow)?;
         let (text, files) = quoted_content(
             shown.map(|s| (s.deleted, s.invalidated, s.plaintext)),
@@ -544,13 +567,65 @@ impl Marmot {
         let author = PubKey(record.sender);
         Ok(Some((
             HeardQuote {
-                event: EventKey(target),
+                event: target,
                 author_name: self.name(&author, None),
                 author,
                 text,
             },
             files,
         )))
+    }
+
+    /// The message of the agent's own that a reaction is to: words it sent, which the chat still
+    /// shows. `None` for a reaction to anything else, an item such as an approval among them,
+    /// where an emoji could be taken for an answer (D-237).
+    fn agents_words(&self, reaction: &Message) -> Result<Option<EventKey>, NotNow> {
+        let Some(target) = reaction.target() else {
+            return Ok(None);
+        };
+        let shown = self.shown_words(&reaction.group, &target)?;
+        Ok(shown.map(|_| target))
+    }
+
+    /// The text of a chat message of the agent's own as the chat shows it now, without the files
+    /// it carries. `None` when it is no such message, or the chat no longer shows it.
+    fn shown_words(&self, group: &GroupKey, message: &EventKey) -> Result<Option<String>, NotNow> {
+        let shown = (self.runtime)
+            .message_target(&self.label, group.as_str(), message.as_str())
+            .map_err(|_| NotNow)?;
+        Ok(shown
+            .filter(|s| s.sender == self.agent.as_str() && s.kind == CHAT)
+            .filter(|s| !s.deleted && !s.invalidated)
+            .map(|s| s.plaintext))
+    }
+
+    /// Those of `held` that the chat still shows, as it shows them now: one taken back is gone, as
+    /// is one whose message is gone (D-237).
+    pub fn reactions(
+        &self,
+        group: &GroupKey,
+        held: &[HeldReaction],
+    ) -> Result<Vec<HeardReaction>, NotNow> {
+        let mut shown = Vec::new();
+        for HeldReaction { event, target } in held {
+            let reaction = (self.runtime)
+                .message_reactions(&self.label, group.as_str(), target.as_str())
+                .map_err(|_| NotNow)?
+                .into_iter()
+                .find(|r| r.reaction_message_id_hex == event.as_str());
+            let Some(reaction) = reaction else { continue };
+            let Some(text) = self.shown_words(group, target)? else {
+                continue;
+            };
+            let author = PubKey(reaction.sender);
+            shown.push(HeardReaction {
+                author_name: self.name(&author, None),
+                author,
+                emoji: excerpt(reaction.emoji, EMOJI_MAX_CHARS),
+                text: excerpt(text, REACTED_MAX_CHARS),
+            });
+        }
+        Ok(shown)
     }
 
     /// Sends something to a group under `token`, and gives back the id of the event it became.
@@ -868,9 +943,9 @@ impl Marmot {
     /// A page of what was stored for a group after `after`, in storage order: at most `limit`
     /// rows, MDK's own paging forward in the order messages arrived here (its
     /// `messages_after_insert_order`), so a message that arrived late with an earlier time is read
-    /// in its place. The page holds the chat messages, answers and controls others sent, and the
-    /// session items other agents sent (D-175); its last place counts the rows the core does not
-    /// read too, such as the agent's own and other agents' other items.
+    /// in its place. The page holds the chat messages, reactions, answers and controls others
+    /// sent, and the session items other agents sent (D-175); its last place counts the rows the
+    /// core does not read too, such as the agent's own and other agents' other items.
     pub fn stored(&self, group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
         if (self.faults)
             .next(|f| matches!(f, Fault::StoredFails))
@@ -880,7 +955,7 @@ impl Marmot {
         }
         let query = AppMessageQuery {
             group_id_hex: Some(group.as_str().to_string()),
-            kinds: Some(vec![CHAT, REQUEST_KIND, ITEM_KIND, EDIT_KIND]),
+            kinds: Some(vec![CHAT, REACTION, REQUEST_KIND, ITEM_KIND, EDIT_KIND]),
             limit: Some(limit),
         };
         let rows = (self.runtime)
@@ -908,7 +983,7 @@ impl Marmot {
 /// One page of what a group stored, in storage order.
 #[derive(Debug, Default)]
 pub struct Page {
-    /// The chat messages, answers and controls others sent, in storage order.
+    /// The chat messages, reactions, answers and controls others sent, in storage order.
     pub messages: Vec<Message>,
     /// The place of the last row of the page, whether or not it is one of `messages`: the next
     /// page starts after it. `None` when nothing was stored after the place asked for.
@@ -1063,6 +1138,16 @@ pub trait Side: Clone + Send + Sync + 'static {
         &self,
         message: Message,
     ) -> impl Future<Output = Result<Option<Incoming>, NotNow>> + Send;
+
+    /// Those of `held` that the chat still shows, each as it shows it now, in the same order
+    /// (D-237). [`NotNow`] when that could not be read. A stand-in without reactions has none.
+    fn reactions(
+        &self,
+        _group: &GroupKey,
+        _held: &[HeldReaction],
+    ) -> Result<Vec<HeardReaction>, NotNow> {
+        Ok(Vec::new())
+    }
 
     /// The invitations waiting for a decision, each with who sent it; [`NotNow`] when they could not
     /// be listed, which is not an agent with none.
@@ -1411,6 +1496,14 @@ impl Side for Marmot {
         message: Message,
     ) -> impl Future<Output = Result<Option<Incoming>, NotNow>> + Send {
         Marmot::incoming(self, message)
+    }
+
+    fn reactions(
+        &self,
+        group: &GroupKey,
+        held: &[HeldReaction],
+    ) -> Result<Vec<HeardReaction>, NotNow> {
+        Marmot::reactions(self, group, held)
     }
 
     fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {

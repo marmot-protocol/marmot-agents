@@ -376,6 +376,24 @@ impl Scene for World {
         chat.ask(None, &Asked::NewSession, "New session").await;
     }
 
+    async fn react(&self, group: &GroupKey, target: &EventKey, emoji: &str) -> bool {
+        // Once the person has what they react to.
+        eventually(|| {
+            (self.runtime)
+                .timeline_message(&self.person, group.as_str(), target.as_str())
+                .unwrap()
+        })
+        .await;
+        let chat = group_id(group);
+        let sent = (self.runtime)
+            .react_to_message(&self.person, &chat, target.as_str(), emoji)
+            .await
+            .unwrap();
+        self.arrived(&chat, EventKey(sent.message_ids[0].clone()))
+            .await;
+        true
+    }
+
     /// As the person has it.
     async fn edited(&self, group: &GroupKey, edit: &EventKey) -> EventKey {
         eventually(|| {
@@ -417,6 +435,11 @@ impl Scene for Mdk {
 
     async fn ask(&self, group: &GroupKey) {
         self.owner_asks(group, None, &Asked::NewSession, 1);
+    }
+
+    async fn react(&self, group: &GroupKey, target: &EventKey, emoji: &str) -> bool {
+        self.reacts(&mdk::owner(), group, target, emoji, 1);
+        true
     }
 
     async fn edited(&self, _group: &GroupKey, edit: &EventKey) -> EventKey {
@@ -1233,6 +1256,20 @@ async fn a_quote_names_the_files_of_the_message_it_quotes() {
         let harness = harness.clone();
         eventually(move || harness.prompts().get(n).cloned())
     };
+    let sent = sends_a_file(&world, &world.person, &chat).await;
+    heard(0).await;
+    (world.runtime)
+        .reply_to_message(&world.person, &chat, sent.as_str(), "change this one")
+        .await
+        .unwrap();
+    let quoted = heard(1).await.reply_to.expect("the quote");
+    assert_eq!(quoted.text, "[file: plan.txt (text/plain)]");
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
+/// `who` sends a file to `chat` and says nothing with it. Gives the message.
+async fn sends_a_file(world: &World, who: &str, chat: &cgka_traits::GroupId) -> EventKey {
     let file = marmot_app::MediaUploadRequest {
         attachments: vec![marmot_app::MediaUploadAttachmentRequest {
             file_name: "plan.txt".into(),
@@ -1246,24 +1283,86 @@ async fn a_quote_names_the_files_of_the_message_it_quotes() {
         blossom_server: None,
         message_tags: Vec::new(),
     };
-    let sent = (world.runtime)
-        .upload_media(&world.person, &chat, file)
-        .await
-        .unwrap()
-        .sent
-        .expect("the file was sent");
-    heard(0).await;
-    (world.runtime)
-        .reply_to_message(
-            &world.person,
-            &chat,
-            &sent.message_ids[0],
-            "change this one",
-        )
+    let done = (world.runtime).upload_media(who, chat, file).await.unwrap();
+    let sent = done.sent.expect("the file was sent");
+    EventKey(sent.message_ids[0].clone())
+}
+
+// D-237, through MDK and a relay. A person's reactions start no prompt, and the next message brings
+// them, each with the agent's message it is to, as the chat shows both by then. So one that was
+// taken back does not come, nor one to a message that was deleted, and an edited message comes with
+// its new text. One to the person's own message never does. Neither the text nor what somebody's
+// app sends as the emoji can be long, and a message that is a file alone has no text.
+// Catches a reaction told as it was when it came, and one passed on that is for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reactions_come_with_the_next_message_as_the_chat_shows_them_then() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let (driver, harness) = scripted("reader", plain());
+    let core = world.start(driver);
+    let chat = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
         .await
         .unwrap();
-    let quoted = heard(1).await.reply_to.expect("the quote");
-    assert_eq!(quoted.text, "[file: plan.txt (text/plain)]");
+    let group = GroupKey(world.joined(&chat).await);
+    let own = world.say(&chat, "hello").await;
+    let says = async |text: &str| {
+        let (words, token) = (rules::words(text, None), rules::token(text, None));
+        world.send(&group, &words, &token).await.unwrap()
+    };
+    let kept = says("All tests pass.").await;
+    let edited = says("Shall I go on?").await;
+    let deleted = says("Never mind.").await;
+    let agent = &world.marmot.label;
+    let file = sends_a_file(&world, agent, &chat).await;
+    let long = "a".repeat(300);
+    for (target, emoji) in [
+        (&kept, "👍"),
+        (&kept, "👎"),
+        (&edited, "🎉"),
+        (&deleted, "👀"),
+        (&own, "😀"),
+        // As long as MDK lets an app send it.
+        (&file, &long[..64]),
+    ] {
+        world.react(&group, target, emoji).await;
+    }
+
+    (world.runtime)
+        .unreact_from_message_matching(&world.person, &chat, kept.as_str(), Some("👎"))
+        .await
+        .unwrap();
+    eventually(|| {
+        let left = (world.runtime)
+            .message_reactions(agent, group.as_str(), kept.as_str())
+            .unwrap();
+        (left.len() == 1).then_some(())
+    })
+    .await;
+    (world.runtime)
+        .edit_message(agent, &chat, edited.as_str(), &long)
+        .await
+        .unwrap();
+    (world.runtime)
+        .delete_message(agent, &chat, deleted.as_str())
+        .await
+        .unwrap();
+
+    world.say(&chat, "go on").await;
+    let prompts = eventually(|| Some(harness.prompts()).filter(|p| p.len() > 1)).await;
+    let texts: Vec<&str> = prompts.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["hello", "go on"]);
+    let reactions = &prompts[1].reactions;
+    let brought: Vec<(&str, &str)> = (reactions.iter())
+        .map(|r| (r.emoji.as_str(), r.text.as_str()))
+        .collect();
+    let cut = |chars| format!("{}…", "a".repeat(chars));
+    assert_eq!(
+        brought,
+        [("👍", "All tests pass."), ("🎉", &cut(200)), (&cut(32), "")]
+    );
+    assert!(reactions.iter().all(|r| r.by == prompts[1].sender));
     core.stop().await;
     world.runtime.shutdown().await;
 }

@@ -64,6 +64,7 @@ fn prompt(text: &str, session: Option<&str>) -> Prompt {
         chat: chat(),
         sender: owner(),
         reply_to: None,
+        reactions: Vec::new(),
         attachments: Vec::new(),
         session: session.map(Into::into),
         owners_chat: true,

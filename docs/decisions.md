@@ -6227,6 +6227,52 @@ the per-account inbox.
 
 Provisional, 2026-12-26, recommended by the builder for the project owner's review (#575).
 
+## D-237 A reaction to the agent's words comes with the chat's next message, and starts no turn
+
+**Decision.** When somebody reacts to one of the agent's own chat messages with an emoji, the agent learns of it with
+the next message it gets in that chat, on every harness.
+
+- **It starts nothing:** no turn, no notice, no answer. The next message brings what was reacted since the last one,
+  oldest first, once.
+- **Only reactions to the agent's words count**, never one to an item such as an approval. A 👍 there could be taken for
+  an answer, and answers go through the item
+  ([D-028](#d-028-an-answer-or-a-control-is-a-request-and-the-agents-reply-settles-it)).
+- **Only from who may prompt the agent in that chat**, when the reaction comes and again as the prompt is handed over.
+  An app can send any text as the emoji, so a reaction is as good as a message.
+- **What the chat shows as the prompt is handed over is what goes**, as with a quote
+  ([D-185](#d-185-a-replys-quote-is-what-the-chat-shows-now-and-a-message-no-longer-shown-is-quoted-without-its-text)):
+  no reaction that was taken back, none to a deleted message, and an edited message with its new text.
+- **The state keeps the ids of the two events, and nothing else**, for a chat's latest 16. They move along when the chat
+  moves to a new group.
+- **The agent reads a line for each**, before the quote and the message:
+  `[Alice reacted 👍 to your message: All 12 tests pass.]`. The emoji is cut at 32 characters and the message at 200,
+  line breaks are taken out, and a message that is files alone has no text there. Hermes gets the lines as the message's
+  context (`channel_context`), and OpenClaw gets the reactions as structured context (`channelStructuredContext`), so
+  neither reads a command in them.
+- **A slash command goes as typed** ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness)), and the reactions
+  wait for the message after it. They wait as well when MDK cannot read them for a moment.
+- **They share the fate of the prompt they go with.** Once it is handed over they are held no longer, also when it is
+  refused or lost, or the core crashes ([D-037](#d-037-a-prompt-is-delivered-at-most-once)). Only when the driver had
+  ended and never got it does the next driver get both
+  ([D-180](#d-180-a-prompt-a-driver-refuses-as-having-ended-waits-for-the-next-driver-whenever-the-core-handed-it-on)).
+- **On the socket** a `prompt` has a new optional field, `reactions`.
+
+**Why.** People answer an agent with an emoji as they answer a person, and until now the agent never learned of it.
+MDK's older Hermes connector passed reactions on with the next turn, so this gives that back. A turn for each emoji
+would cost money, and fill the chat with answers nobody asked for.
+
+**The cost.** An agent does not act on a 👍 alone: the person still has to write. A reaction can be lost with its
+message. It is also lost when Hermes or OpenClaw takes that message as the answer to a question, OpenClaw takes it as a
+command (`@Pip /new`), or Hermes folds it into a running turn. The chat is told of a lost message as before, and a lost
+emoji does no harm.
+
+**What this leaves open.** An agent still cannot react itself, and it gets no id of the message that was reacted to.
+Both can come with the socket's chat section
+([D-042](#d-042-an-agent-may-act-in-its-own-chat-and-may-not-change-a-group-or-the-account),
+[Q-32](open-questions.md#q-32-what-does-the-sockets-chat-section-carry)).
+
+Decided 2026-12-28 by the project owner.
+
 ## D-238 The swap is done, and the agents in use count as its test
 
 **Decision.** M4 of [the plan](plan.md#m4-ready-to-swap) is done. Many agents have moved to the new core by now, and the

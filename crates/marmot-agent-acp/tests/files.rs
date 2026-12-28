@@ -138,6 +138,7 @@ fn prompt(chat_id: &str, message: &str, folder: Option<&str>, session: Option<&s
             name: "Alice".into(),
         },
         reply_to: None,
+        reactions: Vec::new(),
         attachments: Vec::new(),
         session: session.map(Into::into),
         owners_chat: false,

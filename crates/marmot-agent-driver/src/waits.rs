@@ -130,6 +130,7 @@ mod tests {
                 name: "Alice".into(),
             },
             reply_to: None,
+            reactions: Vec::new(),
             attachments: Vec::new(),
             session: None,
             owners_chat: true,

@@ -244,6 +244,7 @@ async fn a_connector_states_its_folder_and_is_given_each_chats() {
             chat: chat(folder),
             sender: person.clone(),
             reply_to: None,
+            reactions: Vec::new(),
             attachments: Vec::new(),
             session: None,
             owners_chat: false,

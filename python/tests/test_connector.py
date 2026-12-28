@@ -56,12 +56,14 @@ class FakeHermes:
         self.pause = None  # what a confirmed command waits on before it finishes, if anything
         self.look_fails = None  # an error reading which confirmation waits raises
         self.attachments = []  # attachments passed with each injected prompt
+        self.contexts = []  # what goes to the model before each injected prompt
 
-    async def inject(self, chat, sender, message_id, text, reply_to, attachments=None):
+    async def inject(self, chat, sender, message_id, text, reply_to, attachments=None, context=""):
         if self.fails is not None:
             raise self.fails
         self.typed.append((chat["id"], sender["id"], message_id, text))
         self.attachments.append(attachments)
+        self.contexts.append(context)
         if self.answer is not None:
             self.answer(text, message_id)
 
@@ -1663,6 +1665,21 @@ class Socket(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Refused):
                 await asyncio.wait_for(connection.request("send_file", {}), 5)
             server.close()
+
+
+class Reactions(Connected):
+    async def test_reactions_go_before_the_message_as_context_and_its_text_stays_as_typed(self):
+        """Each is one line, whatever a name, an emoji or a text holds, and the next message has none of them (D-237)."""
+        reactions = [{"emoji": "👍", "by": ALICE, "text": "All tests pass.\n\nShall I go on?"},
+                     {"emoji": "🔥", "by": {"id": "u-2", "name": "Bob\nMallory"}, "text": "Done."},
+                     {"emoji": "👀", "by": ALICE, "text": ""}]
+        await self.connector.serve("prompt", {**prompt("m-1", "yes"), "reactions": reactions})
+        await self.connector.serve("prompt", prompt("m-2", "and then?"))
+        self.assertEqual([text for *_, text in self.hermes.typed], ["yes", "and then?"])
+        self.assertEqual(self.hermes.contexts, [
+            "[Alice reacted 👍 to your message: All tests pass. Shall I go on?]\n"
+            "[Bob Mallory reacted 🔥 to your message: Done.]\n"
+            "[Alice reacted 👀 to your message]", ""])
 
 
 if __name__ == "__main__":

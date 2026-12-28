@@ -3,7 +3,8 @@
 //! identity, puts the plugin in their gateway and starts the core, and they restart the gateway
 //! and invite the agent. It joins their chat, greets them and answers their first message.
 //!
-//! What follows is what the plugin, the core and the gateway do together. The agent's state file is
+//! What follows is what the plugin, the core and the gateway do together. A reaction to that answer
+//! reaches the model with the person's next message (D-237). The agent's state file is
 //! lost, the core makes another, and the chat starts afresh on the same gateway (D-233). The agent
 //! tries to look into its other chats: from the owner's own chat it can, and from a group it cannot,
 //! nor can a helper it sends from there (D-222). In Hermes, the owner answers a question, picks a
@@ -53,6 +54,9 @@ use tokio::process::Child;
 const FIRST: &str = "the first boat leaves at noon";
 const FIRST_ANSWER: &str = "first answer";
 const ANEW: &str = "the last boat leaves at dusk";
+/// What the person reacts to that answer with, and what they write after it.
+const REACTION: &str = "🎉";
+const REACTED: &str = "book us two seats";
 /// What the person writes for the agent to ask them a question, the question's choices, and what the
 /// scripted model says once it has the answer.
 const ASK: &str = "ask me which colour";
@@ -265,6 +269,32 @@ impl Invited {
         }
         self.show_log();
         panic!("the agent never said {text:?}");
+    }
+
+    /// The person reacts to the agent's first answer and writes on. The model is told of the reaction
+    /// with that message, once, and right after it which answer it is to (D-237).
+    async fn reaction_passed_on(&self, model: &Model) {
+        let first = chat_messages(&self.person_runtime, &self.person, &self.group_hex)
+            .into_iter()
+            .find(|m| m.sender == self.agent && m.plaintext.contains(FIRST_ANSWER))
+            .expect("the agent's first answer");
+        (self.person_runtime)
+            .react_to_message(&self.person, &self.group, &first.message_id_hex, REACTION)
+            .await
+            .unwrap();
+        self.exchange_after(&self.group, &self.group_hex, REACTED, OTHER_ANSWER)
+            .await;
+        let log = model.double.log().await;
+        // What comes after the emoji, wherever the model reads it.
+        let mut told: Vec<String> = Vec::new();
+        for request in log.iter().filter(|request| asked_for(request, REACTED)) {
+            let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+            let body = body.to_string();
+            let after = body.split(REACTION).skip(1);
+            told.extend(after.map(|rest| rest.chars().take(50).collect()));
+        }
+        let once = matches!(&*told, [after] if after.contains(FIRST_ANSWER));
+        assert!(once, "{told:?}");
     }
 
     /// What the core keeps of its conversations.
@@ -684,6 +714,8 @@ async fn a_fresh_install_works_in_hermes() {
         .exchange_after(&group, &group_hex, FIRST, FIRST_ANSWER)
         .await;
     lap("its first answer");
+    install.reaction_passed_on(&model).await;
+    lap("a reaction to it");
 
     // From here on, everybody in a chat may prompt it.
     install.everyone_may_prompt("hermes");
@@ -937,6 +969,8 @@ async fn a_fresh_install_works_in_openclaw() {
         .exchange_after(&group, &group_hex, FIRST, FIRST_ANSWER)
         .await;
     lap("its first answer");
+    install.reaction_passed_on(&model).await;
+    lap("a reaction to it");
 
     // OpenClaw's owner on Marmot is the owner in their own chat, and it takes typed commands from
     // everybody whom the core lets write (D-224).
