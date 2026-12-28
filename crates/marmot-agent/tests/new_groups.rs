@@ -75,6 +75,14 @@ impl Mdk {
     }
 }
 
+/// Which calls [`Mdk::fail`] counts.
+type Which = fn(&Call) -> Option<()>;
+
+/// The lists of the invitations.
+fn lists_invitations(call: &Call) -> Option<()> {
+    matches!(call, Call::Invitations).then_some(())
+}
+
 /// The reads of what was stored.
 fn reads(call: &Call) -> Option<()> {
     matches!(call, Call::Stored).then_some(())
@@ -437,6 +445,125 @@ async fn a_name_that_cannot_be_published_is_tried_again_later_each_time() {
     let tries = tries.lock().unwrap().clone();
     let tries: Vec<u64> = tries.iter().map(|(_, t)| t.as_secs()).collect();
     assert_eq!(tries, [0, 10, 30, 70]);
+    core.stop().await;
+}
+
+// An agent that was moved over can find an invitation open to a chat in which it has talked: its old
+// connector answers there before MDK has its yes. That chat is not new to the agent, so what came by
+// the start is history there as well (D-111). In a chat where nobody has answered, it is for the
+// agent.
+#[tokio::test(start_paused = true)]
+async fn an_open_invitation_to_a_chat_the_agent_has_talked_in_repeats_nothing() {
+    let mdk = Mdk::new();
+    let (talked, silent) = (group(2), group(3));
+    for invite in [&talked, &silent] {
+        mdk.invite(invite, &owner());
+        mdk.owner_writes(invite, "before the move", SINCE - 5);
+    }
+    mdk.agent_wrote(&talked);
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(mdk.decided(true), [talked.clone(), silent]);
+    assert_eq!(core.prompts(), ["before the move"], "in one of them");
+    core.announce(mdk.owner_writes(&talked, "after it", SINCE + 1));
+    core.settle().await;
+    assert_eq!(core.prompts(), ["before the move", "after it"]);
+    core.stop().await;
+}
+
+// The first start counts there too (D-231), also when MDK did not take the agent's yes in it or could
+// not list the invitation, or the core was stopped before it could give one.
+#[tokio::test(start_paused = true)]
+async fn what_comes_to_such_a_chat_after_the_first_start_is_answered_by_the_next() {
+    let yes: Which = |call| decides(call).map(drop);
+    for (fails, stopped_at_once) in [(yes, true), (yes, false), (lists_invitations, false)] {
+        let mdk = Mdk::new();
+        let talked = group(2);
+        mdk.invite(&talked, &owner());
+        mdk.owner_writes(&talked, "before the move", SINCE - 5);
+        mdk.agent_wrote(&talked);
+        let tries = mdk.fail(0..usize::MAX, fails);
+        let first = Running::start(mdk.clone());
+        if !stopped_at_once {
+            first.settle().await;
+        }
+        mdk.owner_writes(&talked, "after it", SINCE + 1);
+        let state = first.stop().await;
+        assert_eq!(tries.lock().unwrap().is_empty(), stopped_at_once);
+        assert!(mdk.decided(true).is_empty());
+        mdk.recovers();
+        let next = Running::start_in(mdk, state, SINCE + 100, None);
+        next.settle().await;
+        assert_eq!(next.prompts(), ["after it"]);
+        next.stop().await;
+    }
+}
+
+/// The state an earlier core leaves that took `chat` for new, in which the agent has talked: it saved a
+/// mark that says so, and MDK never took the agent's yes. This core stands for it, and hears only later
+/// that the agent has talked.
+async fn taken_for_new(mdk: &Mdk, chat: &GroupKey) -> tempfile::TempDir {
+    mdk.invite(chat, &owner());
+    mdk.owner_writes(chat, "before the move", SINCE - 5);
+    mdk.fail(0..usize::MAX, decides);
+    let earlier = Running::start(mdk.clone());
+    earlier.settle().await;
+    let state = earlier.stop().await;
+    let saved = Store::new(state.path()).load().unwrap();
+    assert_eq!(saved.read.get(chat), Some(&0));
+    mdk.agent_wrote(chat);
+    state
+}
+
+// After an update, that mark counts for nothing: what came by the first start after it is history.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_an_earlier_core_took_for_new_repeats_nothing_after_an_update() {
+    for stopped_at_once in [true, false] {
+        let mdk = Mdk::new();
+        let talked = group(2);
+        let state = taken_for_new(&mdk, &talked).await;
+        let first = Running::start_in(mdk.clone(), state, SINCE + 60, None);
+        if !stopped_at_once {
+            first.settle().await;
+        }
+        mdk.owner_writes(&talked, "after it", SINCE + 61);
+        let state = first.stop().await;
+        assert!(mdk.decided(true).is_empty());
+        mdk.recovers();
+        let next = Running::start_in(mdk, state, SINCE + 100, None);
+        next.settle().await;
+        assert_eq!(next.prompts(), ["after it"], "{stopped_at_once}");
+        next.stop().await;
+    }
+}
+
+// Nor does it count when MDK lists the invitation only after the start.
+#[tokio::test(start_paused = true)]
+async fn such_a_chat_repeats_nothing_when_its_invitation_is_listed_late() {
+    let mdk = Mdk::new();
+    let talked = group(2);
+    let state = taken_for_new(&mdk, &talked).await;
+    mdk.fail(0..1, lists_invitations);
+    let core = Running::start_in(mdk.clone(), state, SINCE + 60, None);
+    core.settle().await;
+    assert_eq!(mdk.decided(true), [talked]);
+    assert!(core.prompts().is_empty());
+    core.stop().await;
+}
+
+// While MDK cannot say whether the agent has talked in a chat, the agent does not join it. Taken for
+// one in which it has, a new chat would lose its first message.
+#[tokio::test(start_paused = true)]
+async fn an_invitation_waits_until_mdk_can_say_whether_the_chat_is_new() {
+    let mdk = Mdk::new();
+    let new = group(2);
+    mdk.invite(&new, &owner());
+    mdk.owner_writes(&new, "hello", SINCE - 5);
+    mdk.fail(0..2, reads);
+    let core = Running::start(mdk.clone());
+    core.settle().await;
+    assert_eq!(mdk.decided(true), [new]);
+    assert_eq!(core.prompts(), ["hello"]);
     core.stop().await;
 }
 

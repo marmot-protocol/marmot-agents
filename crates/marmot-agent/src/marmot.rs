@@ -737,18 +737,31 @@ impl Marmot {
             .ok_or(AppError::UnknownGroup(String::new()))
     }
 
-    /// The invitations waiting for a decision, each with who sent it.
-    pub fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        self.app
+    /// The invitations waiting for a decision, each with who sent it; [`NotNow`] when MDK could not
+    /// list them, which is not an agent with none.
+    pub fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+        let pending = (self.app)
             .pending_group_invites(&self.label)
-            .unwrap_or_default()
-            .into_iter()
+            .map_err(|_| NotNow)?;
+        Ok((pending.into_iter())
             .map(|invite| {
                 let group = GroupKey(hex::encode(invite.group_id.as_slice()));
                 let welcomer = invite.welcomer.map(|w| PubKey(hex::encode(w.as_slice())));
                 (group, welcomer)
             })
-            .collect()
+            .collect())
+    }
+
+    /// Whether the agent has sent anything to `group`, by what MDK stored.
+    pub fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
+        let query = AppMessageQuery {
+            group_id_hex: Some(group.as_str().to_string()),
+            ..AppMessageQuery::default()
+        };
+        let rows = (self.runtime)
+            .messages_with_query(&self.label, query)
+            .map_err(|_| NotNow)?;
+        Ok(rows.iter().any(|row| row.direction == "sent"))
     }
 
     /// Accepts or declines an invitation. MDK is asked once, since the core's loop waits for the
@@ -1027,8 +1040,13 @@ pub trait Side: Clone + Send + Sync + 'static {
         message: Message,
     ) -> impl Future<Output = Result<Option<Incoming>, NotNow>> + Send;
 
-    /// The invitations waiting for a decision, each with who sent it.
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)>;
+    /// The invitations waiting for a decision, each with who sent it; [`NotNow`] when they could not
+    /// be listed, which is not an agent with none.
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow>;
+
+    /// Whether the agent has sent anything to `group`, also while its invitation there still waits,
+    /// as the old connector of an agent that was moved over does. [`NotNow`] when MDK could not say.
+    fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow>;
 
     /// Accepts or declines an invitation; whether that was done. The core can stop waiting for a
     /// decline, and asks again later if the invitation is still there.
@@ -1371,8 +1389,12 @@ impl Side for Marmot {
         Marmot::incoming(self, message)
     }
 
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
         Marmot::invitations(self)
+    }
+
+    fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
+        Marmot::has_sent(self, group)
     }
 
     async fn decide(&self, group: &GroupKey, accept: bool) -> bool {

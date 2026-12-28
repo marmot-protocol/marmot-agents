@@ -46,9 +46,11 @@ async fn joins_what_it_accepts(scene: &impl Scene) -> GroupKey {
     let (side, person) = (scene.side(), scene.person());
     let [group, declined] = scene.invite_twice().await;
     for (group, accept) in [(&group, true), (&declined, false)] {
-        let waits = || (side.invitations()).contains(&(group.clone(), Some(person.clone())));
+        let invited = (group.clone(), Some(person.clone()));
+        let waits = || side.invitations().unwrap().contains(&invited);
         let joined = || side.groups().unwrap().contains(group);
         assert!(waits() && !joined());
+        assert_eq!(side.has_sent(group), Ok(false));
         decide(&side, group, accept).await;
         assert!(!waits());
         assert_eq!(joined(), accept);
@@ -116,6 +118,7 @@ async fn reads_in_order(scene: &impl Scene, group: &GroupKey) {
 /// token of what it edits.
 async fn sends_once(scene: &impl Scene, group: &GroupKey) {
     let side = scene.side();
+    assert_eq!(side.has_sent(group), Ok(false), "only others have");
     let end = || side.stored(group, i64::MIN, 100).unwrap().last;
     let mut sent: Vec<(Sending, Token, EventKey)> = Vec::new();
     let mut goes = async |what: Sending, token: Token| {
@@ -132,6 +135,7 @@ async fn sends_once(scene: &impl Scene, group: &GroupKey) {
         event
     };
     let said = goes(words("words", None), token("said", None)).await;
+    assert_eq!(side.has_sent(group), Ok(true));
     goes(words("others", Some(&said)), token("said 2", Some("said"))).await;
     let shown = goes(item(1, None), token("shown", None)).await;
     goes(item(2, Some(&shown)), token("shown 2", Some("shown"))).await;
@@ -188,6 +192,7 @@ async fn knows_no_other_group(side: &impl Side) {
     assert_eq!(side.outcome(&group, &token), Ok(Outcome::NotTaken));
     let page = side.stored(&group, i64::MIN, 2).unwrap();
     assert!(page.messages.is_empty() && page.last.is_none() && !page.more);
+    assert_eq!(side.has_sent(&group), Ok(false));
     assert_eq!(side.two_people(&group), Ok(None));
     assert_eq!(side.members(&group).await, Ok(None));
 }
@@ -200,7 +205,7 @@ async fn decide(side: &impl Side, group: &GroupKey, accept: bool) {
         let _ = tokio::time::timeout(Duration::ZERO, side.decide(group, false)).await;
     }
     for _ in 0..300 {
-        let waits = side.invitations().iter().any(|(g, _)| g == group);
+        let waits = (side.invitations().unwrap().iter()).any(|(g, _)| g == group);
         if !waits || side.decide(group, accept).await {
             return;
         }

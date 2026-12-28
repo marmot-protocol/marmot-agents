@@ -52,7 +52,7 @@ pub enum Call<'a> {
     /// To say who is in a group.
     Members(&'a GroupKey),
     TwoPeople(&'a GroupKey),
-    /// To list the invitations. When MDK cannot, the core sees none.
+    /// To list the invitations.
     Invitations,
     /// Whether to accept an invitation.
     Decide(bool),
@@ -271,6 +271,17 @@ impl Mdk {
         }
     }
 
+    /// The agent said something in `group` before the test's core ran, as its old connector.
+    pub fn agent_wrote(&self, group: &GroupKey) {
+        let mut state = self.state();
+        let (place, _) = state.next();
+        state.rows.push(Row {
+            place,
+            group: group.clone(),
+            message: None,
+        });
+    }
+
     /// What others sent to `group`, in the order MDK stored it.
     pub fn messages(&self, group: &GroupKey) -> Vec<Message> {
         (self.state().rows.iter())
@@ -419,14 +430,19 @@ impl Side for Mdk {
         })))
     }
 
-    fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-        if self.can(Call::Invitations).is_err() {
-            return Vec::new();
-        }
-        (self.state().chats.iter())
+    fn invitations(&self) -> Result<Vec<(GroupKey, Option<PubKey>)>, NotNow> {
+        self.can(Call::Invitations)?;
+        Ok((self.state().chats.iter())
             .filter(|chat| chat.invited_by.is_some())
             .map(|chat| (chat.group.clone(), chat.invited_by.clone()))
-            .collect()
+            .collect())
+    }
+
+    fn has_sent(&self, group: &GroupKey) -> Result<bool, NotNow> {
+        self.can(Call::Stored)?;
+        let state = self.state();
+        let group = state.head(group);
+        Ok((state.rows.iter()).any(|row| row.group == *group && row.message.is_none()))
     }
 
     async fn decide(&self, group: &GroupKey, accept: bool) -> bool {

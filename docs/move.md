@@ -208,6 +208,9 @@ answered: the core takes it as a prompt only if it reaches the agent after the s
 in; one received through that second is history
 ([D-111](decisions.md#d-111-a-group-the-core-has-never-read-starts-after-what-arrived-before-the-core-did)).
 Keep the gap short, and ask again afterwards if no answer comes.
+The same goes for a chat in which the old connector had answered before its yes to the invitation was stored, as
+it can in a chat's first minutes. An invitation still open to a chat in which it had said nothing is a new chat for
+the core: it accepts it, if that person may invite the agent, and answers what was written there.
 What reaches the agent after that second is answered, also when this first start ends early, because the harness does
 not come up or somebody stops the agent. The next start that gets through answers it
 ([D-231](decisions.md#d-231-the-first-start-counts-for-what-is-history-also-when-it-ended-early)).
