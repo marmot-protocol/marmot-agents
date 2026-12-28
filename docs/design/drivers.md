@@ -125,15 +125,15 @@ one only to resume it, so a driver opens or resumes one when the core has a prom
 ([D-065](../decisions.md#d-065-a-prompt-names-a-session-only-to-resume-one)). A message sent during a turn is a prompt like any other, so there
 is no "steer". And "new session" is a control.
 
-What the drivers in Rust do alike, apart from input and output, is in the same crate and written once: a prompt's words,
-with the sender's name in a group and the quote in a reply (`Prompt::words`); each event's number, the items still
-open, and closing those that a turn leaves behind (`Items`); and the chats that wait for the harness, and until when
-(`Waits`).
+What the drivers in Rust do alike is in the same crate and written once: [the connection to the
+harness](#the-connection-to-a-harness) (`Link`); a prompt's words, with the sender's name in a group and the quote in a
+reply (`Prompt::words`); each event's number, the items still open, and closing those that a turn leaves behind
+(`Items`); and the chats that wait for the harness, and until when (`Waits`).
 
 A driver also says when each output it hands back reached it (`arrived`): one that reads its harness while a
 request waits, and holds what it read, says when it read it. It hands its outputs back in the order they reached
-it, so what a request makes is said to have reached it no later than anything it read before and holds still, as
-Pi's driver does for an answer written while another chat's Pi sent something. For a connector the core notes it itself, as it
+it. One that no line led to, such as the one that shows an answer, counts as read with the last line before it (`Ready`),
+so it never seems to have come after a line that still waits. For a connector the core notes it itself, as it
 reads each line from the socket, so the socket has no field for it. The core settles a control as having had no
 effect only once it has read everything that reached it by the control's deadline
 ([D-087](../decisions.md#d-087-the-core-settles-a-request-whose-effect-never-shows),
@@ -154,6 +154,30 @@ message has it too. Codex is written in Rust, and writes none. A connector does 
 It is decided ([D-058](../decisions.md#d-058-the-driver-trait-and-the-capability-flags)). The core waits for
 every request to return
 ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).
+
+### The connection to a harness
+
+The drivers for Codex, for ACP and for Pi reach their harness through a `Link`, Pi's through one for each chat. It
+starts the harness, reads its lines, writes to it, keeps the time limits and ends it. What a line means, it does not know:
+that is in each driver.
+
+- **The driver asks it what comes next, and only then is anything read.** Nothing runs beside the driver. So a harness that
+  writes more than the core takes waits at its pipe and fills no memory, and a wait that the core drops loses nothing.
+- **What follows a message happens once the message is written.** The driver gives it to the `Link` together with the
+  message, and gets it back once every byte is out, which is at once if the harness has room. An answer that never reached
+  the harness is therefore not shown as given.
+- **No line is handed on while a message cannot be written.** So a driver that takes a line knows what the harness was sent
+  before it. But the harness may have to write before it reads on. What it writes meanwhile is read all the same and kept, up
+  to 64 MiB, with the time at which it was read. So is what the other chats' Pis write while a request waits for one of
+  them. It is handed on afterwards in the order it was read.
+- **A harness is given up** when it has not read a message within a minute
+  ([D-098](../decisions.md#d-098-a-harness-that-stops-reading-ends-its-connection)), or has not done in time what it is
+  waited for: after twice that time at the latest if it writes without a pause, and at once if it fills 64 MiB with what
+  cannot be handed on, because one of the core's requests waits, or, with an ACP agent, because no chat has yet the
+  session it is about. Nothing reaches it from then on, neither the rest of the message nor one behind it
+  ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)).
+- **Codex and an ACP agent are killed in the end.** Pi gets SIGTERM, and SIGKILL ten seconds later: a script that runs it in
+  a container cleans up on the first.
 
 ### Getting a chat ready
 
@@ -181,7 +205,8 @@ sequenceDiagram
 
 - **What a message can wait for.** With an ACP agent, the chat's session, the end of a turn that the message restarts,
   or the end of a run of Goose's own. With Codex, the chat's session, its answer to what was sent before, or a message
-  that it refused and that is sent again. With Pi, the chat's own Pi, which has to start.
+  that it refused and that is sent again. With Pi, the chat's own Pi, which has to start. With any of them, a harness that
+  has yet to read what it was sent.
 - **A new session, a setting or an action of the harness's own** waits while the chat's session is being opened, and
   starts nothing itself. The core does not ask about an answer or a Stop, nor about what it does not pass on, as from
   somebody who may not ask for it.
@@ -449,7 +474,7 @@ its thread's id, which each of its turns opens again and which shows its newest 
 end read late changes it only to say, in its text, that the turn failed); everything else it does names that item in the event's
 `subagent` field, and a nested subagent's `task` item names the one that started it. Its words name the
 `subagent` tool item that started it as `parent`. The driver says its harness tells subagents apart
-(`subagents`), so the core puts all of it in the subagent's thread; a message for a thread not yet named is held until the item that names it arrives. Codex waits for a
+(`subagents`), so the core puts all of it in the subagent's thread; a message for a thread not yet named is held until the item that names it arrives (at most 512 messages and 64 MiB, then the oldest go). Codex waits for a
 reply to each of its requests, so one no chat takes is refused with an error, which Codex takes as a refusal: one
 the driver cannot show, one for a thread a chat left, and one for a thread never seen once no session is being
 picked and no subagent being started (an open `spawnAgent` item), since until then it may be a subagent's not
@@ -607,15 +632,14 @@ cwd = "/home/me/work"
   session** sends `session/new`, only when no turn is running. **`set`** sends `session/set_config_option`, and is settled by its reply, even one that changed nothing.
 - **Item ids** of tools, approvals and questions name the session as well as the agent's tool-call id, which
   is the agent's own for one session; so an answer can only reach the chat whose request it names.
-- **Writing**: each message goes whole to a task that writes it, so a call the core abandons never leaves
-  half a message on the agent's input. A request returns only once its message is written, and only then
+- **Writing**: a request returns only once [its message is written](#the-connection-to-a-harness), and only then
   is it fed to the chat's translator: an answer the agent can no longer read is refused as failed, not
   shown as given (found by the conformance suite's `answer_after_death`, 2026-11-22).
 - **Waiting has a limit.** The answer to a session request or to a steer, the end of a cancelled turn and the
   end of Goose's own run are each waited for up to a minute, and so is the writing of a request's message. Only a steer
   and the writing hold up the agent's other chats. An agent that has not done it by then has stopped working
-  ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)), and the connection ends: the
-  task that writes ends with it, and nothing the agent says later is read, so a late reply cannot install a
+  ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)), and the connection ends:
+  nothing the agent says later is read, so a late reply cannot install a
   session after the prompt failed and a message cut short never reaches the agent (found by the conformance
   suite's `stops_reading`, 2026-11-22). A message that waited for a cancelled turn to end has not reached the
   agent, so it waits for the agent started again
@@ -768,9 +792,9 @@ args = []                            # for pi.sh: ["<model key file>", "<Pi's st
   other records, says which turn responds to the prompt: the next one (`started`), the running one (`queued`),
   or none. If Pi refuses it, the error item that makes says so.
 - **A Pi that stops reading.** A request waits at most a minute for its record to be written to the chat's Pi
-  ([D-098](../decisions.md#d-098-a-harness-that-stops-reading-ends-its-connection)). The task that writes to
-  the Pi keeps that deadline itself: a record not written in full by then never reaches Pi whole, as the task
-  lets go of Pi's input, and of whatever else waited to be written, before it says so. A Pi that has not read it
+  ([D-098](../decisions.md#d-098-a-harness-that-stops-reading-ends-its-connection)). A record not written in full
+  by then never reaches Pi whole, as [the connection](#the-connection-to-a-harness) lets go of Pi's input, and of
+  whatever else waited to be written, before the request is refused. A Pi that has not read it
   has stopped working ([D-066](../decisions.md#d-066-the-core-finishes-every-request-it-starts)): the driver
   stops that Pi as it stops any (the script removes its container), so nothing queued for it reaches a later
   Pi. The chat's open items close, as for any Pi that stops, and the request is refused as failed. Only that

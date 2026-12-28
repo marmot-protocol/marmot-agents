@@ -9,7 +9,13 @@ publish.workspace = true
 
 [dependencies]
 marmot-agent-events = { path = "../marmot-agent-events" }
+# Asks a harness to end with SIGTERM, which a script that runs it elsewhere cleans up on.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
+# Runs a harness, and reads it and writes to it without blocking the core.
+tokio = { version = "1", features = ["io-util", "process", "rt", "time"] }
 
 [dev-dependencies]
 # The tests build an event with a native payload, which is raw JSON.
 serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "test-util", "time"] }

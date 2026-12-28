@@ -2772,7 +2772,10 @@ name = "marmot-agent-driver"
 version = "0.2.0"
 dependencies = [
  "marmot-agent-events",
+ "rustix",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

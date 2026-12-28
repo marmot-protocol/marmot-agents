@@ -17,9 +17,6 @@ use std::time::Duration;
 /// that is no failure.
 pub const STOP_HEARD: Duration = Duration::from_millis(500);
 
-/// How long a driver waits for a harness that closed its output to end, for its exit code.
-pub const EXIT_WAIT: Duration = Duration::from_secs(1);
-
 /// Why a harness did not start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unstarted {
@@ -84,6 +81,16 @@ impl fmt::Display for Unstarted {
 }
 
 impl std::error::Error for Unstarted {}
+
+/// Why a harness did not start that was over before it had answered.
+impl From<Exit> for Unstarted {
+    fn from(exit: Exit) -> Self {
+        match exit {
+            Exit::Ended(status) => Self::Ended(status),
+            Exit::GivenUp => Self::Silent,
+        }
+    }
+}
 
 /// How a harness went that the core did not stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

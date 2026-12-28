@@ -1,5 +1,5 @@
-//! The transport: runs `codex app-server`, gives each chat a translator of its own, and is the
-//! driver the core holds.
+//! The driver the core holds: runs `codex app-server` over a [`Link`], and gives each chat a
+//! translator of its own.
 //!
 //! Each message from Codex goes to the chat whose session it names, or, for a reply, to the chat
 //! that made the request (D-060). Each message the driver sends is fed to that chat's translator
@@ -44,33 +44,24 @@ use crate::{
     model_list, tool_reply,
 };
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
-    Harness, MessageId, MidTurn, Next, Note, Output, Prompt, Ready, Reason, Refusal, RequestId,
-    SendFile, Sessions, Unknown, Unstarted, Waits,
+    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, Ending, Exit, FilesIn, Harness,
+    Link, LinkEvent, MessageId, MidTurn, Next, Note, Output, Prompt, Ready, Reason, Refusal,
+    RequestId, SendFile, Sessions, Unknown, Unstarted, Waits, now,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, Command};
-
-type Reader = Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>;
-
-/// How long a chat's message, or one of the core's requests, waits for Codex before the driver gives
-/// up on it: to read what the driver writes, to open a session, or to answer a request before it;
-/// and how long start-up waits for Codex to reply to its greeting.
-const PATIENCE: Duration = Duration::from_secs(60);
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::process::Command;
 
 /// What the chat is told of a message Codex does not have, and will not be sent again (D-037).
 const LOST: &str = "A message was not passed to the agent. It is not sent again.";
 /// The same, of one written to Codex, which may have reached it (D-129).
 const PERHAPS_LOST: &str = "A message may not have been passed to the agent. It is not sent again.";
-
-type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// What a request the driver sent is for.
 enum Purpose {
@@ -111,13 +102,8 @@ type Part = (Option<String>, String);
 /// go, and counted as routed nowhere.
 const HELD: usize = 512;
 
-/// A message for Codex, and what follows once all of it is written. Nothing follows a message
-/// that was not written: an answer Codex never received is not shown as given.
-struct Frame {
-    bytes: Vec<u8>,
-    written: usize,
-    then: Option<Written>,
-}
+/// How much of them is held, at most, in bytes. Past it the same happens.
+const HELD_SIZE: usize = 64 << 20;
 
 /// What follows a message for a chat once it is written.
 struct Written {
@@ -261,17 +247,7 @@ struct Held {
 
 /// The Codex driver: one `codex app-server` process, serving every chat of one agent.
 pub struct Codex {
-    reader: Reader,
-    writer: Writer,
-    /// Messages to write to Codex, in order. Each stays here until all of it is written, so one
-    /// cut short when a future is dropped is finished, whole, by the next write, and only then
-    /// does what follows from it happen.
-    unwritten: VecDeque<Frame>,
-    /// What follows messages written and not yet flushed: it happens once the flush succeeds, so
-    /// a writer that buffers and then fails does not leave an answer shown as given.
-    unflushed: Vec<Written>,
-    /// The process, when the driver started it. It is killed when the driver is dropped.
-    child: Option<Child>,
+    link: Link<Written>,
     setup: Setup,
     version: Option<String>,
     next_id: i64,
@@ -315,14 +291,6 @@ pub struct Codex {
     /// came from, the subagent's thread if it was one's, and Codex's id for it, by the id the core
     /// was given.
     calls: HashMap<String, (ChatId, Option<String>, Value)>,
-    /// Codex has gone.
-    gone: bool,
-    /// The driver gave up on it, before it had gone by itself.
-    given_up: bool,
-    /// How long a message or a request waits for Codex (D-066).
-    patience: Duration,
-    /// When the core's request being handled gives up on Codex.
-    deadline: tokio::time::Instant,
     /// Messages for no chat: Codex's own bookkeeping, and anything for a thread no chat has.
     unrouted: u64,
     /// The kinds of message the driver does not know, from every chat.
@@ -360,26 +328,10 @@ impl Codex {
     /// Starts `codex app-server` from `program`, with Codex's own settings for subagents, and
     /// greets it.
     pub async fn start(program: &str, setup: Setup) -> Result<Self, Unstarted> {
-        let mut child = Command::new(program)
-            .args(["app-server"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| Unstarted::Program(error.kind()))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(Unstarted::Io(io::ErrorKind::BrokenPipe));
-        };
-        match Self::connect(stdout, stdin, setup).await {
-            Ok(mut codex) => {
-                codex.child = Some(child);
-                codex.program = Some(program.to_string());
-                Ok(codex)
-            }
-            Err(Unstarted::Ended(_)) => Err(Unstarted::Ended(exit_status(&mut child).await)),
-            Err(why) => Err(why),
-        }
+        let link = Link::start(Command::new(program).arg("app-server"), Ending::Kill)?;
+        let mut codex = Self::greet(link, setup).await?;
+        codex.program = Some(program.to_string());
+        Ok(codex)
     }
 
     /// Sets the executable and source `CODEX_HOME` used for isolated `codex exec` naming (tests).
@@ -395,17 +347,30 @@ impl Codex {
         input: impl AsyncWrite + Unpin + Send + 'static,
         setup: Setup,
     ) -> Result<Self, Unstarted> {
-        let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(output);
+        Self::greet(Link::connect(output, input), setup).await
+    }
+
+    async fn greet(mut link: Link<Written>, setup: Setup) -> Result<Self, Unstarted> {
+        let answers = |line: String| {
+            let message: Value = serde_json::from_str(&line).ok()?;
+            (message["id"] == 1 && message.get("method").is_none()).then_some(message)
+        };
+        let reply = link.greet(&initialize(1), answers).await?;
+        if let Some(error) = reply.get("error") {
+            return Err(Unstarted::Refused(error["code"].as_i64()));
+        }
+        // "codex_cli_rs/0.169.0 (…)": the version is the word after the first slash.
+        let version = (reply["result"]["userAgent"].as_str())
+            .and_then(|agent| agent.split_whitespace().next())
+            .and_then(|name| name.split_once('/'))
+            .map(|(_, version)| version.to_string());
+        link.queue(&initialized(), None);
         let (title_tx, title_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut codex = Self {
-            reader: BufReader::new(output).lines(),
-            writer: Box::new(input),
-            unwritten: VecDeque::new(),
-            unflushed: Vec::new(),
-            child: None,
+        Ok(Self {
+            link,
             setup,
-            version: None,
-            next_id: 1,
+            version,
+            next_id: 2,
             chats: HashMap::new(),
             threads: HashMap::new(),
             subthreads: HashMap::new(),
@@ -422,10 +387,6 @@ impl Codex {
             ready: Ready::default(),
             waits: Waits::default(),
             calls: HashMap::new(),
-            gone: false,
-            given_up: false,
-            patience: PATIENCE,
-            deadline: tokio::time::Instant::now() + PATIENCE,
             unrouted: 0,
             unknown: Unknown::default(),
             program: None,
@@ -438,41 +399,13 @@ impl Codex {
             title_tasks: Vec::new(),
             title_attempted: HashSet::new(),
             thread_providers: HashMap::new(),
-        };
-        let id = codex.id();
-        codex.queue(&initialize(id), None);
-        (codex.flush().await).map_err(|_| Unstarted::Ended(None))?;
-        // A Codex that never replies fails start-up, so the program can end and be started again.
-        let deadline = tokio::time::Instant::now() + PATIENCE;
-        let reply = loop {
-            let read = tokio::time::timeout_at(deadline, codex.reader.next_line()).await;
-            let Ok(line) = read else {
-                return Err(Unstarted::Silent);
-            };
-            let Some(line) = line? else {
-                return Err(Unstarted::Ended(None));
-            };
-            let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            if message["id"] == id && message.get("method").is_none() {
-                break message;
-            }
-        };
-        if let Some(error) = reply.get("error") {
-            return Err(Unstarted::Refused(error["code"].as_i64()));
-        }
-        // "codex_cli_rs/0.169.0 (…)": the version is the word after the first slash.
-        codex.version = (reply["result"]["userAgent"].as_str())
-            .and_then(|agent| agent.split_whitespace().next())
-            .and_then(|name| name.split_once('/'))
-            .map(|(_, version)| version.to_string());
-        codex.queue(&initialized(), None);
-        (codex.flush().await).map_err(|_| Unstarted::Ended(None))?;
-        Ok(codex)
+        })
     }
 
-    /// How long a request waits for Codex before the driver gives up on it: a minute unless set.
+    /// How long Codex has to read a message, to open a session, or to answer a request before the
+    /// one that waits, before the driver gives up on it: a minute unless set.
     pub fn set_patience(&mut self, patience: Duration) {
-        self.patience = patience;
+        self.link.set_patience(patience);
     }
 
     /// Messages that went to no chat.
@@ -486,36 +419,25 @@ impl Codex {
         id
     }
 
-    fn queue(&mut self, text: &str, then: Option<Written>) {
-        let mut bytes = text.as_bytes().to_vec();
-        bytes.push(b'\n');
-        self.unwritten.push_back(Frame {
-            bytes,
-            written: 0,
-            then,
-        });
+    /// Sends a message for a chat, without waiting until it is written.
+    fn queue(&mut self, message: Written) {
+        let text = message.text.clone();
+        if let Some(message) = self.link.queue(&text, Some(message)) {
+            self.written(message);
+        }
     }
 
-    /// Writes what is queued, and does what follows each message once all of it is written. Cut
-    /// short, it leaves the rest queued for the next call.
-    async fn flush(&mut self) -> io::Result<()> {
-        while let Some(frame) = self.unwritten.front_mut() {
-            while frame.written < frame.bytes.len() {
-                let written = self.writer.write(&frame.bytes[frame.written..]).await?;
-                if written == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero));
-                }
-                frame.written += written;
-            }
-            if let Some(then) = self.unwritten.pop_front().and_then(|f| f.then) {
-                self.unflushed.push(then);
-            }
+    /// Waits until all that was sent is written, for one of the core's requests, which fails if
+    /// Codex does not read it in time or has gone (D-066).
+    async fn flush(&mut self) -> Result<(), Refusal> {
+        while self.link.is_busy() {
+            let event = self.link.next(None, &self.ready).await;
+            self.take(event);
         }
-        self.writer.flush().await?;
-        for then in std::mem::take(&mut self.unflushed) {
-            self.written(then);
+        match self.link.exit() {
+            None => Ok(()),
+            Some(_) => Err(Refusal::new(Reason::Failed)),
         }
-        Ok(())
     }
 
     /// What follows a message once it is written: its request is kept until Codex answers, and
@@ -563,130 +485,32 @@ impl Codex {
         self.feed(&chat, who.as_deref(), Direction::Out, &text, settles);
     }
 
-    /// Sends a message for a chat and feeds it to that chat's translator; the events it makes
-    /// settle `settles`. A request is kept, with what it is for, until Codex answers it.
-    async fn send(
-        &mut self,
-        chat: &ChatId,
-        who: Option<&str>,
-        request: Option<(i64, Purpose)>,
-        text: &str,
-        settles: Vec<RequestId>,
-    ) -> Result<(), Refusal> {
-        if self.gone {
-            return Err(Refusal::new(Reason::Failed));
-        }
-        let then = Written {
-            chat: chat.clone(),
-            who: who.map(String::from),
-            text: text.to_string(),
-            request,
-            settles,
-        };
-        self.queue(text, Some(then));
-        if self.flush_in_time().await.is_err() {
-            self.stopped();
-            return Err(Refusal::new(Reason::Failed));
-        }
-        Ok(())
-    }
-
-    /// Writes what is queued, for one of the core's requests, giving up at its deadline. A Codex
-    /// that has not read it by then has stopped working: the connection ends, so a message cut
-    /// short is never finished, and nothing written later follows a request that failed (D-066).
-    async fn flush_in_time(&mut self) -> io::Result<()> {
-        // Safe to give up on: what is written is counted as it goes, and nothing follows a
-        // message until all of it is written.
-        match tokio::time::timeout_at(self.deadline, self.flush()).await {
-            Ok(flushed) => flushed,
-            Err(_) => {
-                self.give_up();
-                Err(io::Error::from(io::ErrorKind::TimedOut))
-            }
-        }
-    }
-
-    /// Reads one message from Codex and handles it. False once Codex has gone.
-    async fn read(&mut self) -> bool {
-        if self.gone {
-            return false;
-        }
-        loop {
-            while let Ok((chat, target, title)) = self.title_rx.try_recv() {
+    /// Reads on: does what follows from what comes next, or gives a session the title made for it.
+    /// Safe to drop.
+    async fn read(&mut self) {
+        let due = self.waits.iter().map(|wait| wait.due).min();
+        tokio::select! {
+            event = self.link.next(due, &self.ready) => self.take(event),
+            Some((chat, target, title)) = self.title_rx.recv() => {
                 self.apply_generated_title(&chat, &target, &title);
             }
-            if self.flush().await.is_err() {
-                self.stopped();
-                return false;
-            }
-            tokio::select! {
-                line = self.reader.next_line() => {
-                    match line {
-                        Ok(Some(line)) => {
-                            self.route(&line);
-                            self.send_waiting();
-                            return true;
-                        }
-                        Ok(None) | Err(_) => {
-                            self.stopped();
-                            return false;
-                        }
-                    }
-                }
-                Some((chat, target, title)) = self.title_rx.recv() => {
-                    self.apply_generated_title(&chat, &target, &title);
+        }
+    }
+
+    fn take(&mut self, event: LinkEvent<Written>) {
+        match event {
+            LinkEvent::Wrote(message) => {
+                if let Some(message) = message {
+                    self.written(message);
                 }
             }
-        }
-    }
-
-    /// Reads one message, for one of the core's requests, giving up at its deadline. A Codex that
-    /// has not answered by then has stopped working: the connection ends, so a reply that came
-    /// later cannot pick a session after the request failed (D-066). False once Codex has gone.
-    async fn read_in_time(&mut self) -> bool {
-        // Safe to give up on: a message cut short stays queued, and nothing of a line is lost.
-        match tokio::time::timeout_at(self.deadline, self.read()).await {
-            Ok(more) => more,
-            Err(_) => {
-                self.give_up();
-                false
+            LinkEvent::Line(at, line) => {
+                self.ready.read(at);
+                self.route(&line);
+                self.send_waiting();
             }
+            LinkEvent::Over(exit) => self.stopped(exit),
         }
-    }
-
-    /// Reads one message, while chats may wait for Codex. One that has not done in time what a chat
-    /// waits for has stopped working, as in [`Codex::read_in_time`].
-    async fn read_on(&mut self) {
-        let Some(due) = self.waits.iter().map(|wait| wait.due).min() else {
-            self.read().await;
-            return;
-        };
-        // What Codex wrote in time is read first, as the core may have been busy since. But one that
-        // writes without a pause is given up all the same, after as long again.
-        let late = now() > due + self.patience;
-        if late || (tokio::time::timeout_at(due.into(), self.read()).await).is_err() {
-            self.give_up();
-        }
-    }
-
-    /// One of the core's requests begins: it has the patience from now, for everything it waits
-    /// for, writing included.
-    fn begin(&mut self) {
-        self.deadline = tokio::time::Instant::now() + self.patience;
-    }
-
-    /// Ends the connection with a Codex that stopped working: it is stopped, nothing more is
-    /// written to it or read from it, and each chat closes what it had open. Nothing Codex says
-    /// later is read, even when the driver did not start it and cannot stop it.
-    fn give_up(&mut self) {
-        self.given_up = true;
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-        }
-        self.writer = Box::new(tokio::io::sink());
-        let nothing: Box<dyn AsyncRead + Unpin + Send> = Box::new(tokio::io::empty());
-        self.reader = BufReader::new(nothing).lines();
-        self.stopped();
     }
 
     /// Gives a message from Codex to the chat it is for: to the translator of the thread it names,
@@ -731,7 +555,7 @@ impl Codex {
                 None if calls_tool => {
                     self.unrouted += 1;
                     let refused = Err(Refusal::new(Reason::Invalid));
-                    self.queue(&tool_reply(&message["id"], &refused), None);
+                    self.link.queue(&tool_reply(&message["id"], &refused), None);
                 }
                 // A thread being picked, or a subagent's, can speak before what names it, as can
                 // a session being resumed. A request is held only while something may still name
@@ -880,14 +704,13 @@ impl Codex {
             };
             let purpose = Purpose::Prompt(Box::new(c.waiting[0].clone()), turn);
             self.next_id += 1;
-            let then = Written {
+            self.queue(Written {
                 chat,
                 who: None,
-                text: text.clone(),
+                text,
                 request: Some((id, purpose)),
                 settles: Vec::new(),
-            };
-            self.queue(&text, Some(then));
+            });
         }
     }
 
@@ -985,10 +808,12 @@ impl Codex {
             request,
             resolved: false,
         });
-        while self.held.len() > HELD {
+        let mut size: usize = self.held.iter().map(|h| h.line.len()).sum();
+        while self.held.len() > HELD || size > HELD_SIZE {
             let Some(held) = self.held.pop_front() else {
                 break;
             };
+            size -= held.line.len();
             self.unrouted += 1;
             if let Some(id) = held.request {
                 self.refuse_unrouted(&id, Some(&held.thread));
@@ -1032,7 +857,7 @@ impl Codex {
         if let Some(thread) = thread {
             error["data"] = json!({"threadId": thread});
         }
-        self.queue(&json!({"id": id, "error": error}).to_string(), None);
+        (self.link).queue(&json!({"id": id, "error": error}).to_string(), None);
     }
 
     /// Once nothing may name a thread no chat knows yet, a request still held for one is refused.
@@ -1106,14 +931,13 @@ impl Codex {
                 ended: false,
             });
             let reply = tool_reply(&id, &refused);
-            let then = Written {
+            self.queue(Written {
                 chat: chat.clone(),
                 who: who.map(String::from),
-                text: reply.clone(),
+                text: reply,
                 request: None,
                 settles: Vec::new(),
-            };
-            self.queue(&reply, Some(then));
+            });
             return;
         };
         // A path the agent gives relative to its working folder is made whole here: the core
@@ -1124,14 +948,11 @@ impl Codex {
         let key = id.to_string();
         self.calls
             .insert(key.clone(), (chat.clone(), who.map(String::from), id));
-        self.ready.push(
-            now(),
-            Output::SendFile(SendFile {
-                id: key,
-                chat: chat.clone(),
-                path,
-            }),
-        );
+        self.ready.push(Output::SendFile(SendFile {
+            id: key,
+            chat: chat.clone(),
+            path,
+        }));
     }
 
     /// No Stop of the chat waits for `part` any longer: Codex refused to stop it. Those that waited
@@ -1216,14 +1037,13 @@ impl Codex {
         let Some(Ok(text)) = built else {
             return; // it can always be built for a turn running; the Stop waits for its end
         };
-        let then = Written {
+        self.queue(Written {
             chat: chat.clone(),
             who: Some(thread.to_string()),
-            text: text.clone(),
+            text,
             request: Some((id, Purpose::Interrupt(part))),
             settles: Vec::new(),
-        };
-        self.queue(&text, Some(then));
+        });
     }
 
     /// Takes a control off the list of those waiting for their effect; false if it was not there.
@@ -1307,14 +1127,13 @@ impl Codex {
             self.stop_late(chat, thread, &turn);
         }
         for reply in replies {
-            let then = Written {
+            self.queue(Written {
                 chat: chat.clone(),
                 who: who.map(String::from),
-                text: reply.clone(),
+                text: reply,
                 request: None,
                 settles: Vec::new(),
-            };
-            self.queue(&reply, Some(then));
+            });
         }
     }
 
@@ -1356,14 +1175,13 @@ impl Codex {
                     subagent: None,
                 };
                 if let Ok(text) = translator.control(id, &action, &self.setup) {
-                    let then = Written {
+                    self.queue(Written {
                         chat: chat.clone(),
                         who: Some(thread.clone()),
-                        text: text.clone(),
+                        text,
                         request: Some((id, Purpose::Plain)),
                         settles: Vec::new(),
-                    };
-                    self.queue(&text, Some(then));
+                    });
                 }
             }
             closed.extend(translator.harness_stopped());
@@ -1490,15 +1308,12 @@ impl Codex {
             }
             _ => Vec::new(),
         };
-        self.ready.push(
-            now(),
-            Output::Event(Emitted {
-                event,
-                chat: Some(chat.clone()),
-                prompts,
-                settles,
-            }),
-        );
+        self.ready.push(Output::Event(Emitted {
+            event,
+            chat: Some(chat.clone()),
+            prompts,
+            settles,
+        }));
         for (request, refusal) in failed {
             self.ready_event(chat, refusal, vec![request], false, None);
         }
@@ -1522,14 +1337,10 @@ impl Codex {
     }
 
     /// Codex has gone: each translator closes what it can, and nothing more will come.
-    fn stopped(&mut self) {
-        if self.gone {
-            return;
-        }
-        self.gone = true;
+    fn stopped(&mut self, exit: Exit) {
         // A message whose session was being opened can fail the same way with the next Codex. Given
         // up, this one failed only the chats whose time is over.
-        let (chats, late) = (&self.chats, self.given_up.then(now));
+        let (chats, late) = (&self.chats, (exit == Exit::GivenUp).then(now));
         self.waits.ended(|wait| {
             chats.get(&wait.chat).is_some_and(|c| c.opening)
                 && late.is_none_or(|now| wait.due <= now)
@@ -1539,9 +1350,9 @@ impl Codex {
             task.abort();
         }
         // A message written whole may have reached Codex, also when flushing it failed.
-        let sent: Vec<MessageId> = (self.unflushed.drain(..))
-            .filter_map(|then| match then.request {
-                Some((_, Purpose::Prompt(prompt, _))) => Some(prompt.message),
+        let sent: Vec<MessageId> = (self.link.unwritten())
+            .filter_map(|(message, whole)| match message.request {
+                Some((_, Purpose::Prompt(prompt, _))) if whole => Some(prompt.message),
                 _ => None,
             })
             .collect();
@@ -1583,16 +1394,7 @@ impl Codex {
         self.spawning.clear();
         self.leaving.clear();
         self.calls.clear(); // a reply has nobody to go to
-        self.unwritten.clear(); // never written: nothing follows from them
     }
-}
-
-/// How a Codex that closed its output ended, unless it has not within a moment.
-async fn exit_status(child: &mut Child) -> Option<ExitStatus> {
-    tokio::time::timeout(EXIT_WAIT, child.wait())
-        .await
-        .ok()?
-        .ok()
 }
 
 /// The thread a message from Codex names, if it names one.
@@ -1661,36 +1463,29 @@ impl Codex {
         ] {
             let id = self.id();
             let text = list(id);
-            let then = Written {
+            self.queue(Written {
                 chat: chat.clone(),
                 who: None,
-                text: text.clone(),
+                text,
                 request: Some((id, purpose)),
                 settles: Vec::new(),
-            };
-            self.queue(&text, Some(then));
+            });
         }
     }
 
-    /// Whether Codex has yet to open the chat's session, or to answer what was sent before: only
-    /// then is it known what a message needs, and whether an earlier one waits, which goes first.
-    /// A message that is sent again with the next read counts as sent.
+    /// Whether Codex has yet to read or to answer what was sent before, or to open the chat's
+    /// session: only then is it known what a message needs, and whether an earlier one waits, which
+    /// goes first.
     fn blocked(&self, chat: &ChatId) -> bool {
         let waits = |c: &Chat| c.opening || c.translator.waiting_on_codex();
-        let unwritten = self
-            .unwritten
-            .iter()
-            .filter_map(|frame| frame.then.as_ref());
-        let again = unwritten.chain(&self.unflushed).any(|then| {
-            then.chat == *chat && matches!(then.request, Some((_, Purpose::Prompt(..))))
-        });
-        !self.gone && (again || self.chats.get(chat).is_some_and(waits))
+        let waits = self.link.is_busy() || self.chats.get(chat).is_some_and(waits);
+        waits && self.link.exit().is_none()
     }
 
     /// Whether the driver can take the message at once, or never will: [`Waits::refusal`] then says
     /// why. If not, Codex is asked for the chat's session, if that is what is missing.
     fn prepare(&mut self, prompt: &Prompt) -> bool {
-        if self.gone || self.waits.refuses(prompt) {
+        if self.link.exit().is_some() || self.waits.refuses(prompt) {
             return true;
         }
         let chat = &prompt.chat.id;
@@ -1702,10 +1497,10 @@ impl Codex {
             self.waits.refuse(chat, Refusal::new(Reason::Invalid));
             return true;
         }
-        self.chat(chat);
         if self.blocked(chat) {
             return false;
         }
+        self.chat(chat);
         let current = self.chats[chat].translator.session();
         if current.is_some() && (wanted.is_none() || wanted == current) {
             return true;
@@ -1719,69 +1514,50 @@ impl Codex {
         }
     }
 
-    /// Waits until the driver is ready for the message, for a caller that did not ask first. The
-    /// core does, and never waits here.
-    async fn until_ready(&mut self, prompt: &Prompt) -> Result<(), Refusal> {
-        let chat = &prompt.chat.id;
-        while !self.ready(Next::Prompt(prompt)) {
+    /// Waits until the driver is ready for `next`, for a caller that did not ask first. The core
+    /// does, and never waits here.
+    async fn until_ready(&mut self, next: Next<'_>) -> Result<(), Refusal> {
+        let chat = next.chat();
+        while !self.ready(next) {
             while self.blocked(chat) {
-                self.read_on().await;
+                self.read().await;
             }
-            self.waits.end(chat, now() + self.patience);
+            self.waits.end(chat, self.link.due());
         }
-        match self.waits.refusal(prompt) {
+        let refusal = match next {
+            Next::Prompt(prompt) => self.waits.refusal(prompt),
+            Next::Control(_) => None,
+        };
+        match refusal {
             Some(refusal) => Err(refusal),
-            None if self.gone => Err(Refusal::ended()),
+            None if self.link.exit().is_some() => Err(Refusal::ended()),
             None => Ok(()),
         }
     }
 
-    /// Builds a request with `build` and sends it, returning its id. While the translator refuses
-    /// it as busy only because Codex has yet to answer a request before it, reads on and asks
-    /// again. Refused as busy for any other reason, such as a turn running, it stays refused.
+    /// Builds a request with `build`, sends it, and waits until it is written: a request of the
+    /// chat's session, or, with `who`, of one of its subagents' threads.
     async fn ask(
-        &mut self,
-        chat: &ChatId,
-        purpose: impl Fn(&Translator, i64) -> Purpose,
-        build: impl Fn(&Translator, i64) -> Result<String, Refusal>,
-    ) -> Result<i64, Refusal> {
-        self.ask_in(chat, None, purpose, build).await
-    }
-
-    /// [`Codex::ask`], of the translator for one of the chat's subagents' threads, or, with none,
-    /// for its session.
-    async fn ask_in(
         &mut self,
         chat: &ChatId,
         who: Option<&str>,
         purpose: impl Fn(&Translator, i64) -> Purpose,
         build: impl Fn(&Translator, i64) -> Result<String, Refusal>,
-    ) -> Result<i64, Refusal> {
-        loop {
-            // A message cut short is finished first, so the translator builds from what was sent.
-            if self.flush_in_time().await.is_err() {
-                self.stopped();
-                return Err(Refusal::new(Reason::Failed));
-            }
-            let id = self.next_id;
-            let c = self.chats.get(chat).expect("a chat");
-            let translator = c.translator(who).ok_or(Refusal::new(Reason::NothingToDo))?;
-            match build(translator, id) {
-                Ok(text) => {
-                    let purpose = purpose(translator, id);
-                    self.next_id += 1;
-                    self.send(chat, who, Some((id, purpose)), &text, Vec::new())
-                        .await?;
-                    return Ok(id);
-                }
-                Err(refusal) if refusal.reason == Reason::Busy && translator.waiting_on_codex() => {
-                    if !self.read_in_time().await {
-                        return Err(Refusal::new(Reason::Failed));
-                    }
-                }
-                Err(refusal) => return Err(refusal),
-            }
-        }
+    ) -> Result<(), Refusal> {
+        let id = self.next_id;
+        let c = self.chats.get(chat).expect("a chat");
+        let translator = c.translator(who).ok_or(Refusal::new(Reason::NothingToDo))?;
+        let text = build(translator, id)?;
+        let purpose = purpose(translator, id);
+        self.next_id += 1;
+        self.queue(Written {
+            chat: chat.clone(),
+            who: who.map(String::from),
+            text,
+            request: Some((id, purpose)),
+            settles: Vec::new(),
+        });
+        self.flush().await
     }
 
     /// The setup for a session in `folder`, the chat's, or the driver's own when it is none
@@ -1819,14 +1595,13 @@ impl Codex {
             reserved,
             folder: folder.map(Path::to_path_buf),
         };
-        let then = Written {
+        self.queue(Written {
             chat: chat.clone(),
             who: None,
-            text: text.clone(),
+            text,
             request: Some((id, Purpose::Pick(pick))),
             settles: Vec::new(),
-        };
-        self.queue(&text, Some(then));
+        });
         Ok(())
     }
 
@@ -1926,7 +1701,7 @@ impl Codex {
         let frame = crate::send::thread_name_set(id, target, title);
         self.requests
             .insert(id, (chat.clone(), None, Purpose::SetName));
-        self.queue(&frame, None);
+        self.link.queue(&frame, None);
     }
 
     /// Whether `target` is still `chat`'s active session and still has no title.
@@ -2053,13 +1828,8 @@ impl Codex {
         let c = self.chats.get_mut(chat).expect("a chat");
         c.effects.push((request.clone(), Effect::Ended(stopping)));
         for part in parts {
-            // What is queued is written first: an interrupt of this turn already sent is joined.
-            if self.flush_in_time().await.is_err() {
-                self.stopped();
-                return Err(Refusal::new(Reason::Failed));
-            }
             if self.chats[chat].interrupting(&part) {
-                continue;
+                continue; // an interrupt of this turn already sent is joined
             }
             let (who, turn) = part.clone();
             let action = Action::Interrupt {
@@ -2069,7 +1839,7 @@ impl Codex {
             let setup = self.setup.clone();
             let build = |t: &Translator, id| t.control(id, &action, &setup);
             let purpose = |_: &Translator, _| Purpose::Interrupt(part.clone());
-            if let Err(refusal) = self.ask_in(chat, who.as_deref(), purpose, build).await {
+            if let Err(refusal) = self.ask(chat, who.as_deref(), purpose, build).await {
                 self.unsettled(chat, request); // refused: nothing settles it later
                 return Err(refusal);
             }
@@ -2105,7 +1875,7 @@ impl Driver for Codex {
     }
 
     fn ready(&mut self, next: Next<'_>) -> bool {
-        let due = now() + self.patience;
+        let due = self.link.due();
         if !self.waits.begin(next, due) {
             return false; // until the core is told to ask again
         }
@@ -2120,15 +1890,14 @@ impl Driver for Codex {
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        self.until_ready(&prompt).await?;
-        self.begin();
+        self.until_ready(Next::Prompt(&prompt)).await?;
         let chat = prompt.chat.id.clone();
         if self.chats[&chat].waiting.is_empty() {
             // Built during a turn, it joins that turn: the translator builds it that way.
             let purpose = |t: &Translator, _| {
                 Purpose::Prompt(Box::new(prompt.clone()), t.turn().map(String::from))
             };
-            self.ask(&chat, purpose, |t, id| t.prompt(id, &prompt))
+            self.ask(&chat, None, purpose, |t, id| t.prompt(id, &prompt))
                 .await?;
         } else {
             let c = self.chats.get_mut(&chat).expect("a chat");
@@ -2140,26 +1909,25 @@ impl Driver for Codex {
     }
 
     async fn answer(&mut self, answer: Answer) -> Result<(), Refusal> {
-        if self.gone {
+        if self.link.exit().is_some() {
             return Err(Refusal::ended());
         }
-        self.begin();
-        // A message cut short is finished first: it may be an answer to the same item.
-        if self.flush_in_time().await.is_err() {
-            self.stopped();
-            return Err(Refusal::new(Reason::Failed));
-        }
         let (chat, who, text) = self.chat_with_item(&answer)?;
-        // The reply's event, fed back, shows the answer: it settles it.
-        let settles = vec![answer.request];
-        self.send(&chat, who.as_deref(), None, &text, settles).await
+        self.queue(Written {
+            chat,
+            who,
+            text,
+            request: None,
+            settles: vec![answer.request], // by the reply's event, fed back, which shows the answer
+        });
+        self.flush().await
     }
 
     async fn control(&mut self, control: Control) -> Result<(), Refusal> {
-        if self.gone {
+        if self.link.exit().is_some() {
             return Err(Refusal::ended());
         }
-        self.begin();
+        self.flush().await?; // what is written first may be an interrupt of the same turn
         let request = control.request.clone();
         let (chat, effect) = match &control.action {
             // The turn and every subagent under it, which Codex does not stop with it (D-117).
@@ -2194,6 +1962,7 @@ impl Driver for Codex {
                 (chat, Effect::TurnStartedBy(0))
             }
         };
+        self.until_ready(Next::Control(&chat)).await?;
         // A new session starts in the chat's folder (D-101).
         let folder = match &effect {
             Effect::NewSession(_, folder) => folder.clone(),
@@ -2210,8 +1979,7 @@ impl Driver for Codex {
             };
             Purpose::Control(request.clone(), Some(effect))
         };
-        self.ask(&chat, purpose, build).await?;
-        Ok(())
+        self.ask(&chat, None, purpose, build).await
     }
 
     async fn next_event(&mut self) -> Option<Output> {
@@ -2221,25 +1989,18 @@ impl Driver for Codex {
             }
             let over = self.waits.iter().find(|wait| !self.blocked(&wait.chat));
             if let Some(chat) = over.map(|wait| wait.chat.clone()) {
-                self.waits.end(&chat, now() + self.patience);
-                self.ready.push(now(), Output::AskAgain(chat));
-            } else if self.gone {
+                self.waits.end(&chat, self.link.due());
+                self.ready.push(Output::AskAgain(chat));
+            } else if self.link.exit().is_some() {
                 return None;
             } else {
-                self.read_on().await;
+                self.read().await;
             }
         }
     }
 
     async fn exit(&mut self) -> Option<Exit> {
-        if self.given_up {
-            return Some(Exit::GivenUp);
-        }
-        let status = match &mut self.child {
-            Some(child) => exit_status(child).await,
-            None => None,
-        };
-        Some(Exit::Ended(status))
+        self.link.exit()
     }
 
     fn notes(&mut self) -> Vec<Note> {
@@ -2254,16 +2015,15 @@ impl Driver for Codex {
         let Some((chat, who, codex_id)) = self.calls.remove(&id) else {
             return;
         };
-        let reply = tool_reply(&codex_id, &result);
-        self.begin();
-        // A reply Codex cannot be given is lost with Codex, which `send` notes.
-        let _ = (self.send(&chat, who.as_deref(), None, &reply, Vec::new())).await;
+        self.queue(Written {
+            chat,
+            who,
+            text: tool_reply(&codex_id, &result),
+            request: None,
+            settles: Vec::new(),
+        });
+        let _ = self.flush().await; // a reply Codex cannot be given is lost with Codex
     }
-}
-
-/// Now, on the runtime's clock, as [`Driver::arrived`] gives it.
-fn now() -> std::time::Instant {
-    tokio::time::Instant::now().into_std()
 }
 
 /// Private temporary directory removed on drop, used to isolate `codex exec` naming calls.

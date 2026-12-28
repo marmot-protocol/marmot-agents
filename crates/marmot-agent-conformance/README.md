@@ -202,14 +202,13 @@ Twelve driver bugs were found, each fixed after its scenario failed:
   `thread/start`, and on a request before it. The core waits for every request (D-066), so every chat stopped. Now a
   request waits at most a minute, then the connection ends, as the ACP driver and the socket's do.
 - **The ACP and Codex drivers waited for ever on a harness that stopped reading** (`stops_reading`): ACP for the
-  writer task to say a request's message was written, Codex while writing it. Now writing counts against the same
-  minute: ACP's driver ends the connection and the writer task with it, and Codex's one minute covers everything a
-  request waits for, writing included. In both, nothing the harness says after that is read.
+  writer task to say a request's message was written, Codex while writing it. Now a harness has a minute to read a
+  message too, then the driver ends the connection. Nothing the harness says after that is read.
 - **Pi's driver waited for ever on a Pi that stopped reading** (`stops_reading`), for the task that writes to the
   chat's Pi to say a record was written, so one chat's stuck Pi held up every chat. Now a request waits at most a
-  minute (settable; 2 s in the suite), then that chat's Pi is stopped, as when it is let go: the task that writes
-  ends, so what was queued for it never reaches it or a later Pi, the chat's open items close, and the request is
-  refused as failed. Other chats' Pis run on, and the chat's next prompt takes its session up in a new Pi. Lines from
+  minute (settable; 2 s in the suite), then that chat's Pi is stopped, as when it is let go: what was queued for it
+  never reaches it or a later Pi, the chat's open items close, and the request is refused as failed. Other chats' Pis
+  run on, and the chat's next prompt takes its session up in a new Pi. Lines from
   the stopped Pi are dropped, as from any Pi the chat has let go. Shown to catch, besides the old driver: a driver that
   stops every chat's Pi, and one that refuses the request without stopping the Pi.
 
@@ -248,9 +247,8 @@ Twelve driver bugs were found, each fixed after its scenario failed:
 
 Not covered yet, and why:
 
-- **Codex's greeting** (`Codex::connect`) still waits for `initialize` with no limit. It runs before the core's loop, at
-  start. Not changed here.
-- **A Pi that never comes up.** The Pi driver's own test covers it (`a_pi_that_never_comes_up_is_given_up`).
+- **A harness that never comes up**, or that writes without a pause as it starts. The drivers' own tests cover it (such as
+  `a_codex_that_never_replies_fails_to_start_in_time` and `a_pi_that_never_comes_up_is_given_up`).
 - **The harness's own actions** (compacting), but for a message sent while Codex compacts and what becomes of it
   when Codex dies (`tests/codex.rs`), and **group chats**. That Pi ends every compaction it
   starts with `compaction_end`, failed or not, before it responds, is read in `fixtures/recordings/pi/compact.jsonl`

@@ -1,5 +1,5 @@
-//! The transport: runs an ACP agent on standard input and output, gives each chat a translator of
-//! its own, and is the driver the core holds.
+//! The driver the core holds: runs an ACP agent over a [`Link`], and gives each chat a translator of
+//! its own.
 //!
 //! One agent process serves every chat of one agent identity. ACP names the session in every
 //! notification and request from the agent, so each goes to the chat whose session it names, and a
@@ -28,28 +28,18 @@ use crate::{Direction, Translator};
 use agent_client_protocol_schema::v1 as acp;
 use base64::Engine as _;
 use marmot_agent_driver::{
-    Action, Answer, Capabilities, ChatId, Control, Driver, EXIT_WAIT, Emitted, Exit, FilesIn,
-    Harness, MessageId, MidTurn, Next, Note, Output, Prompt, Ready, Reason, Refusal, RequestId,
-    SendFile, Sessions, Unknown, Unstarted, Waits, mended,
+    Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, Ending, Exit, FilesIn, Harness,
+    Link, LinkEvent, MessageId, MidTurn, Next, Note, Output, Prompt, Ready, Reason, Refusal,
+    RequestId, SendFile, Sessions, Unknown, Unstarted, Waits, mended, now,
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, Command};
-
-type Reader = Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>;
-
-/// How long the driver waits for the agent to open a session, or to end a turn it was asked to
-/// cancel or a run it took up by itself, before it gives up.
-const ENDING: Duration = Duration::from_secs(60);
-
-/// A message for the agent's input, and who waits to hear whether it was written.
-type Line = (String, Option<tokio::sync::oneshot::Sender<bool>>);
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::process::Command;
 
 /// What a request the driver sent is for.
 enum Purpose {
@@ -103,24 +93,17 @@ enum Scope {
 /// Where the core's word on a file goes: the tool call waiting for it.
 type FileReply = tokio::sync::oneshot::Sender<Result<(), Refusal>>;
 
-/// What the driver read next: a line from the agent, or a call of its tool.
-enum Read {
-    Line(io::Result<Option<String>>),
-    Call(Call),
+/// A message for a chat, which its translator is fed once it is written. The events it makes
+/// settle `settles`.
+struct Sent {
+    chat: ChatId,
+    text: String,
+    settles: Vec<RequestId>,
 }
 
 /// The ACP driver: one agent process, serving every chat of one agent.
 pub struct Acp {
-    reader: Reader,
-    /// Each message for the agent goes whole to a task that writes it, so a future the core drops
-    /// never leaves half a message on the agent's input. A request's message comes with a channel
-    /// the task says on whether it was written.
-    writer: tokio::sync::mpsc::UnboundedSender<Line>,
-    /// The task that writes, which holds the agent's input. Ending the connection ends it, so a
-    /// message it has not finished writing never reaches the agent later.
-    writing: tokio::task::JoinHandle<()>,
-    /// The process, when the driver started it. It is killed when the driver is dropped.
-    child: Option<Child>,
+    link: Link<Sent>,
     /// The driver's name for the agent, until the agent names itself.
     name: String,
     version: Option<String>,
@@ -163,10 +146,6 @@ pub struct Acp {
     ready: Ready,
     /// The chats that wait for the agent to open a session, or to end what it is doing.
     waits: Waits,
-    /// The agent has gone.
-    gone: bool,
-    /// The driver gave up on it, before it had gone by itself.
-    given_up: bool,
     /// Messages for no chat.
     unrouted: u64,
     /// The kinds of message the driver does not know, from every chat.
@@ -180,9 +159,6 @@ pub struct Acp {
     /// Each tool call seen, by its id, with the session it was in. Cursor's `cursor/update_todos`
     /// names its tool call and no session.
     calls: HashMap<String, Vec<String>>,
-    /// How long the driver waits for the agent to take what it writes, answer a session request, end
-    /// a cancelled turn, or end a run of its own.
-    patience: Duration,
     /// Whether the agent takes MCP servers over HTTP, and which chats its tokens may send for.
     takes_http: bool,
     scope: Scope,
@@ -208,26 +184,11 @@ impl Acp {
         let (program, args) = command
             .split_first()
             .ok_or(Unstarted::Program(io::ErrorKind::NotFound))?;
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| Unstarted::run_in(Path::new(cwd), &error))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(Unstarted::Io(io::ErrorKind::BrokenPipe));
-        };
-        match Self::connect(stdout, stdin, cwd, name).await {
-            Ok(mut acp) => {
-                acp.child = Some(child);
-                Ok(acp)
-            }
-            Err(Unstarted::Ended(_)) => Err(Unstarted::Ended(exit_status(&mut child).await)),
-            Err(why) => Err(why),
-        }
+        let link = Link::start(
+            Command::new(program).args(args).current_dir(cwd),
+            Ending::Kill,
+        )?;
+        Self::greet(link, cwd, name).await
     }
 
     /// Greets an agent that is already running, over its output and input.
@@ -237,75 +198,16 @@ impl Acp {
         cwd: &str,
         name: &str,
     ) -> Result<Self, Unstarted> {
-        let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(output);
-        let (writer, mut lines) = tokio::sync::mpsc::unbounded_channel::<Line>();
-        let mut input = input;
-        let writing = tokio::spawn(async move {
-            while let Some((line, done)) = lines.recv().await {
-                let written = async {
-                    input.write_all(line.as_bytes()).await?;
-                    input.write_all(b"\n").await?;
-                    input.flush().await
-                };
-                let ok = written.await.is_ok();
-                if let Some(done) = done {
-                    let _ = done.send(ok);
-                }
-                if !ok {
-                    break; // the agent's input is closed: the driver learns it from the next send
-                }
-            }
-        });
+        Self::greet(Link::connect(output, input), cwd, name).await
+    }
+
+    async fn greet(mut link: Link<Sent>, cwd: &str, name: &str) -> Result<Self, Unstarted> {
         // Request ids start from the time, so a turn, which is named after the request that
         // started it, never takes the name of a turn from before a restart.
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
-        let mut acp = Self {
-            reader: BufReader::new(output).lines(),
-            writer,
-            writing,
-            child: None,
-            name: name.to_string(),
-            version: None,
-            load: false,
-            resume: false,
-            list_titles: false,
-            title_retries: HashMap::new(),
-            prompt_image: false,
-            cwd: cwd.to_string(),
-            next_id: millis * 1000,
-            greeting: Vec::new(),
-            chats: HashMap::new(),
-            sessions: HashMap::new(),
-            owners: HashMap::new(),
-            requests: HashMap::new(),
-            starting: HashMap::new(),
-            prompts: HashMap::new(),
-            steers: false,
-            steered: HashSet::new(),
-            folds: false,
-            early: Vec::new(),
-            ready: Ready::default(),
-            waits: Waits::default(),
-            gone: false,
-            given_up: false,
-            unrouted: 0,
-            unknown: Unknown::default(),
-            cancelling: HashSet::new(),
-            busy: HashSet::new(),
-            calls: HashMap::new(),
-            patience: ENDING,
-            takes_http: false,
-            scope: Scope::Chat,
-            names_caller: false,
-            mcp: None,
-            tokens: Tokens::default(),
-            issued: HashMap::new(),
-            files: HashMap::new(),
-            next_file: 0,
-        };
-        let id = acp.id();
+        let id = millis * 1000;
         let hello = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -323,26 +225,53 @@ impl Acp {
             },
         })
         .to_string();
-        acp.write(&hello).map_err(|_| Unstarted::Ended(None))?;
-        let deadline = Instant::now() + ENDING;
-        let greeting = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let read = tokio::time::timeout(left, acp.reader.next_line()).await;
-            let Ok(read) = read else {
-                return Err(Unstarted::Silent);
-            };
-            let Some(line) = read?.map(mended) else {
-                return Err(Unstarted::Ended(None));
-            };
-            let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            if message["id"] == id && message.get("method").is_none() {
-                break (line, message);
-            }
+        let answers = |line: String| {
+            let line = mended(line);
+            let message: Value = serde_json::from_str(&line).ok()?;
+            (message["id"] == id && message.get("method").is_none()).then_some((line, message))
         };
-        let (line, message) = greeting;
+        let (line, message) = link.greet(&hello, answers).await?;
         if let Some(error) = message.get("error") {
             return Err(Unstarted::Refused(error["code"].as_i64()));
         }
+        let mut acp = Self {
+            link,
+            name: name.to_string(),
+            version: None,
+            load: false,
+            resume: false,
+            list_titles: false,
+            title_retries: HashMap::new(),
+            prompt_image: false,
+            cwd: cwd.to_string(),
+            next_id: id + 1,
+            greeting: Vec::new(),
+            chats: HashMap::new(),
+            sessions: HashMap::new(),
+            owners: HashMap::new(),
+            requests: HashMap::new(),
+            starting: HashMap::new(),
+            prompts: HashMap::new(),
+            steers: false,
+            steered: HashSet::new(),
+            folds: false,
+            early: Vec::new(),
+            ready: Ready::default(),
+            waits: Waits::default(),
+            unrouted: 0,
+            unknown: Unknown::default(),
+            cancelling: HashSet::new(),
+            busy: HashSet::new(),
+            calls: HashMap::new(),
+            takes_http: false,
+            scope: Scope::Chat,
+            names_caller: false,
+            mcp: None,
+            tokens: Tokens::default(),
+            issued: HashMap::new(),
+            files: HashMap::new(),
+            next_file: 0,
+        };
         let result = &message["result"];
         acp.version = result["agentInfo"]["version"].as_str().map(String::from);
         acp.load = result["agentCapabilities"]["loadSession"].as_bool() == Some(true);
@@ -383,9 +312,10 @@ impl Acp {
         Ok(self.mcp.is_some())
     }
 
-    /// How long to wait for the agent before giving up on it: a minute unless set.
+    /// How long the agent has to read a message, to open a session, or to end a turn it was asked to
+    /// cancel or a run it took up by itself, before the driver gives up on it: a minute unless set.
     pub fn set_patience(&mut self, patience: Duration) {
-        self.patience = patience;
+        self.link.set_patience(patience);
     }
 
     /// Messages that went to no chat.
@@ -399,72 +329,13 @@ impl Acp {
         id
     }
 
-    /// Hands a message to the task that writes it, and does not wait.
-    fn write(&mut self, text: &str) -> io::Result<()> {
-        self.writer
-            .send((text.to_string(), None))
-            .map_err(|_| io::Error::other("the agent's input is closed"))
-    }
-
-    /// Hands a message to the task that writes it, and waits until it is written: a request
-    /// returns once the agent has it, and an answer the agent cannot read is not shown as given.
-    /// An agent that has not read it within the patience has stopped working: the connection
-    /// ends, so what was not written never reaches the agent after the request failed (D-066).
-    async fn write_whole(&mut self, text: &str) -> io::Result<()> {
-        let (done, written) = tokio::sync::oneshot::channel();
-        let closed = || io::Error::other("the agent's input is closed");
-        self.writer
-            .send((text.to_string(), Some(done)))
-            .map_err(|_| closed())?;
-        match tokio::time::timeout(self.patience, written).await {
-            Ok(Ok(true)) => Ok(()),
-            Ok(_) => Err(closed()),
-            Err(_) => {
-                self.end();
-                Err(io::Error::other("the agent stopped reading"))
-            }
-        }
-    }
-
-    /// Sends a message for a chat once it is written, and feeds it to that chat's translator; the
-    /// events it makes settle `settles`. A request is kept, with what it is for, until the agent
-    /// answers it. Only the core's requests send this way: the wait is not safe to drop.
-    async fn send(
+    /// Sends a message for a chat, without waiting until it is written; the events it makes settle
+    /// `settles`. A request is kept, with what it is for, until the agent answers it.
+    fn queue(
         &mut self,
         chat: &ChatId,
         request: Option<(String, Purpose)>,
-        text: &str,
-        settles: Vec<RequestId>,
-    ) -> Result<(), Refusal> {
-        if self.gone {
-            return Err(Refusal::new(Reason::Failed));
-        }
-        if self.write_whole(text).await.is_err() {
-            self.stopped();
-            return Err(Refusal::new(Reason::Failed));
-        }
-        self.sent(chat, request, text, settles);
-        Ok(())
-    }
-
-    /// [`Acp::send`], without waiting until it is written: for what the driver writes while it
-    /// reads, in a future the core may drop, or as the core asks whether it is ready.
-    fn pass(&mut self, chat: &ChatId, request: Option<(String, Purpose)>, text: &str) {
-        if self.gone {
-            return;
-        }
-        match self.write(text) {
-            Ok(()) => self.sent(chat, request, text, Vec::new()),
-            Err(_) => self.stopped(),
-        }
-    }
-
-    /// What follows a message for a chat once the agent has it, or will.
-    fn sent(
-        &mut self,
-        chat: &ChatId,
-        request: Option<(String, Purpose)>,
-        text: &str,
+        text: String,
         settles: Vec<RequestId>,
     ) {
         if let Some((id, purpose)) = request {
@@ -473,7 +344,27 @@ impl Acp {
             }
             self.requests.insert(id, (chat.clone(), purpose));
         }
-        self.feed(chat, Direction::Out, text, settles);
+        let sent = Sent {
+            chat: chat.clone(),
+            text: text.clone(),
+            settles,
+        };
+        if let Some(sent) = self.link.queue(&text, Some(sent)) {
+            self.feed(&sent.chat, Direction::Out, &sent.text, sent.settles);
+        }
+    }
+
+    /// Waits until all that was sent is written, for one of the core's requests, which fails if the
+    /// agent does not read it in time or has gone (D-066).
+    async fn flush(&mut self) -> Result<(), Refusal> {
+        while self.link.is_busy() {
+            let event = self.link.next(None, &self.ready).await;
+            self.take(event);
+        }
+        match self.link.exit() {
+            None => Ok(()),
+            Some(_) => Err(Refusal::new(Reason::Failed)),
+        }
     }
 
     /// Makes a request for a chat: its id, and the message to send.
@@ -491,7 +382,7 @@ impl Acp {
         (id, text)
     }
 
-    /// Sends a request for a chat and gives back its id.
+    /// Sends a request for a chat, waits until it is written, and gives back its id.
     async fn request(
         &mut self,
         chat: &ChatId,
@@ -500,41 +391,49 @@ impl Acp {
         purpose: Purpose,
     ) -> Result<String, Refusal> {
         let (id, text) = self.make(chat, method, params);
-        self.send(chat, Some((id.clone(), purpose)), &text, Vec::new())
-            .await?;
+        self.queue(chat, Some((id.clone(), purpose)), text, Vec::new());
+        self.flush().await?;
         Ok(id)
     }
 
-    /// Reads one message from the agent, or one call of its tool, and handles it. An agent that has
-    /// not done in time what a chat waits for has stopped working: the connection ends, so nothing
-    /// it says later is read (D-066). Safe to drop: nothing of a line, nor a call, is lost.
-    async fn read(&mut self) {
-        if self.gone {
-            return;
-        }
+    /// Reads on: does what follows from what comes next, takes a call of the agent's tool, or looks a
+    /// title up again. With `by`, this holds up everything else, and the agent is given up then for
+    /// sure. Safe to drop: nothing of a line, nor a call, is lost.
+    async fn read(&mut self, by: Option<Instant>) {
         // A cancelled turn can go on until its file has gone, which is not up to the agent.
         let due = (self.waits.iter().filter(|wait| !self.filing(&wait.chat)))
             .map(|wait| wait.due)
             .min();
-        // What the agent wrote in time is read first, as the core may have been busy since. But one
-        // that writes without a pause is given up all the same, after as long again.
-        if due.is_some_and(|due| now() > due + self.patience) {
-            return self.end();
+        let retry = (self.title_retries.iter()).min_by_key(|(_, at)| **at);
+        let retry = retry.map(|(chat, at)| (chat.clone(), *at));
+        tokio::select! {
+            event = async {
+                match by {
+                    Some(due) => self.link.next_by(due, &self.ready).await,
+                    None => self.link.next(due, &self.ready).await,
+                }
+            } => self.take(event),
+            Some(call) = async { self.mcp.as_mut()?.calls.recv().await } => self.tool_call(call),
+            Some(chat) = async {
+                let (chat, at) = retry?;
+                tokio::time::sleep_until(at).await;
+                Some(chat)
+            } => self.lookup_title(&chat, true),
         }
-        let retry = (self.title_retries.iter())
-            .map(|(chat, at)| (at.into_std(), chat.clone()))
-            .min_by_key(|(at, _)| *at);
-        let first = retry.iter().map(|(at, _)| *at).chain(due).min();
-        let read = match first {
-            Some(at) => tokio::time::timeout_at(at.into(), self.next_read()).await,
-            None => Ok(self.next_read().await),
-        };
-        match (read, retry) {
-            (Ok(read), _) => {
-                self.handle(read);
+    }
+
+    fn take(&mut self, event: LinkEvent<Sent>) {
+        match event {
+            LinkEvent::Wrote(sent) => {
+                if let Some(sent) = sent {
+                    self.feed(&sent.chat, Direction::Out, &sent.text, sent.settles);
+                }
             }
-            (Err(_), Some((at, chat))) if at <= now() => self.lookup_title(&chat, true),
-            (Err(_), _) => self.end(),
+            LinkEvent::Line(at, line) => {
+                self.ready.read(at);
+                self.route(&mended(line));
+            }
+            LinkEvent::Over(exit) => self.stopped(exit),
         }
     }
 
@@ -547,7 +446,7 @@ impl Acp {
         });
     }
 
-    /// Queue the request without waiting for the writer or the reply. The turn has already
+    /// Queue the request without waiting until it is written, or for the reply. The turn has already
     /// ended. The most recently active session should be on the first page for its folder.
     fn lookup_title(&mut self, chat: &ChatId, retry: bool) {
         self.forget_lookup(chat);
@@ -561,41 +460,11 @@ impl Acp {
         let id = self.id();
         let request = json!({"jsonrpc": "2.0", "id": id, "method": "session/list",
             "params": {"cwd": self.folder_of(chat)}});
-        if self.write(&request.to_string()).is_ok() {
-            self.requests.insert(
-                id.to_string(),
-                (chat.clone(), Purpose::Title { session, retry }),
-            );
-        }
-    }
-
-    /// The next line from the agent, or call of its tool, whichever comes first. Safe to drop.
-    async fn next_read(&mut self) -> Read {
-        match self.mcp.as_mut() {
-            Some(server) => tokio::select! {
-                line = self.reader.next_line() => Read::Line(line),
-                Some(call) = server.calls.recv() => Read::Call(call),
-            },
-            None => Read::Line(self.reader.next_line().await),
-        }
-    }
-
-    /// Handles what was read. False once the agent has gone.
-    fn handle(&mut self, read: Read) -> bool {
-        match read {
-            Read::Call(call) => {
-                self.tool_call(call);
-                true
-            }
-            Read::Line(Ok(Some(line))) => {
-                self.route(&mended(line));
-                true
-            }
-            Read::Line(Ok(None) | Err(_)) => {
-                self.stopped();
-                false
-            }
-        }
+        self.link.queue(&request.to_string(), None);
+        self.requests.insert(
+            id.to_string(),
+            (chat.clone(), Purpose::Title { session, retry }),
+        );
     }
 
     /// The agent calls the driver's tool. The call goes to the chat whose session it names, which
@@ -637,7 +506,7 @@ impl Acp {
         self.next_file += 1;
         let id = format!("file-{}", self.next_file);
         self.files.insert(id.clone(), (chat.clone(), call.reply));
-        (self.ready).push(now(), Output::SendFile(SendFile { id, chat, path }));
+        (self.ready).push(Output::SendFile(SendFile { id, chat, path }));
     }
 
     /// The folder a chat's session works in: the one the agent last opened it in, or else the
@@ -677,26 +546,6 @@ impl Acp {
             }
         };
         server.for_session(&token)
-    }
-
-    /// Reads one message, or one call of the agent's tool, for a request that waits until `deadline`
-    /// for the agent's word on it. An agent that has not done it by then has stopped working: the
-    /// connection ends, so nothing it says later is read (D-066). False once it has ended, or the
-    /// agent has gone. A call is made ready for the core, as when the core reads.
-    async fn read_until(&mut self, deadline: Instant) -> bool {
-        if self.gone {
-            return false;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        // Once no time is left nothing more is read, even if it is ready: an agent that writes
-        // without a pause would never be given up otherwise.
-        if !left.is_zero()
-            && let Ok(read) = tokio::time::timeout(left, self.next_read()).await
-        {
-            return self.handle(read);
-        }
-        self.end();
-        false
     }
 
     /// Gives a message from the agent to the chat it is for, and answers the agent's requests
@@ -753,6 +602,7 @@ impl Acp {
                 }
                 // A session being picked can speak before the reply that picks it.
                 (None, Some(s)) if self.picking() => {
+                    self.ready.keep(line);
                     self.early.push((s.clone(), line.to_string()));
                     return;
                 }
@@ -780,10 +630,8 @@ impl Acp {
                     "session/request_permission" | "elicitation/create" => Some(unreadable(id)),
                     _ => unclaimed(&message),
                 };
-                if let Some(reply) = reply
-                    && self.write(&reply.to_string()).is_err()
-                {
-                    self.stopped();
+                if let Some(reply) = reply {
+                    self.link.queue(&reply.to_string(), None);
                 }
                 // A turn being cancelled asks nobody: what it asks now is answered as cancelled.
                 if let Some(chat) = chat.filter(|c| self.cancelling.contains(c)) {
@@ -792,7 +640,7 @@ impl Acp {
                         .map(Translator::cancel_replies)
                         .unwrap_or_default();
                     for reply in replies {
-                        self.pass(&chat, None, &reply);
+                        self.queue(&chat, None, reply, Vec::new());
                     }
                 }
             }
@@ -874,27 +722,24 @@ impl Acp {
         if lookup {
             self.lookup_title(&chat, false);
         }
-        // What a session said before it was picked goes to it now; what names a session still
-        // unknown waits while a session is being picked.
-        let (known, unknown): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early)
-            .into_iter()
-            .partition(|(session, _)| self.sessions.contains_key(session));
-        self.early = unknown;
-        for (_, line) in known {
-            self.route(&line);
-        }
-        // Once no session is being picked, what is still held names a session no chat has: it
-        // is passed over, and a request among it answered, so the agent does not wait for ever.
-        if !self.picking() {
-            self.unrouted += self.early.len() as u64;
-            for (_, line) in std::mem::take(&mut self.early) {
-                let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                if let Some(reply) = unclaimed(&message)
-                    && self.write(&reply.to_string()).is_err()
-                {
-                    self.stopped();
-                    break;
-                }
+        // What a session said before it was picked goes to it now. What names a session still
+        // unknown waits while a session is being picked. Then no chat has that session: it is
+        // passed over, and a request among it answered, so the agent does not wait for ever.
+        for (session, line) in std::mem::take(&mut self.early) {
+            let known = self.sessions.contains_key(&session);
+            if !known && self.picking() {
+                self.early.push((session, line));
+                continue;
+            }
+            self.ready.let_go(&line);
+            if known {
+                self.route(&line);
+                continue;
+            }
+            self.unrouted += 1;
+            let message: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if let Some(reply) = unclaimed(&message) {
+                self.link.queue(&reply.to_string(), None);
             }
         }
         if let Some(wanted) = picked {
@@ -1008,27 +853,20 @@ impl Acp {
             }
             _ => Vec::new(),
         };
-        self.ready.push(
-            now(),
-            Output::Event(Emitted {
-                event,
-                chat: Some(chat.clone()),
-                prompts,
-                settles,
-            }),
-        );
+        self.ready.push(Output::Event(Emitted {
+            event,
+            chat: Some(chat.clone()),
+            prompts,
+            settles,
+        }));
     }
 
     /// The agent has gone: each translator closes what it can, and nothing more will come.
-    fn stopped(&mut self) {
-        if self.gone {
-            return;
-        }
-        self.gone = true;
+    fn stopped(&mut self, exit: Exit) {
         // What a message waited for can fail the same way with the next agent when it is the
         // message's own session, or a run that comes back after every restart. Given up, the agent
         // failed only the chats whose time is over.
-        let late = self.given_up.then(now);
+        let late = (exit == Exit::GivenUp).then(now);
         let (chats, requests, busy) = (&self.chats, &self.requests, &self.busy);
         self.waits.ended(|wait| {
             let Some(c) = chats.get(&wait.chat) else {
@@ -1055,14 +893,6 @@ impl Acp {
         self.steered.clear();
         self.early.clear();
     }
-}
-
-/// How an agent that closed its output ended, unless it has not within a moment.
-async fn exit_status(child: &mut Child) -> Option<ExitStatus> {
-    tokio::time::timeout(EXIT_WAIT, child.wait())
-        .await
-        .ok()?
-        .ok()
 }
 
 /// Whether an Antigravity of this version takes a second `session/prompt` into a running turn:
@@ -1133,10 +963,11 @@ impl Acp {
         self.chats.get(chat).map(|c| &c.translator)
     }
 
-    /// Whether the agent has yet to open the chat's session, or to end what it was asked to cancel
-    /// there.
+    /// Whether the agent has yet to read what was sent, to open the chat's session, or to end what it
+    /// was asked to cancel there.
     fn blocked(&self, chat: &ChatId) -> bool {
-        !self.gone && (self.picks(chat) || self.cancelling.contains(chat))
+        let waits = self.picks(chat) || self.cancelling.contains(chat);
+        (waits || self.link.is_busy()) && self.link.exit().is_none()
     }
 
     /// Whether the chat's session is being picked.
@@ -1147,7 +978,7 @@ impl Acp {
     /// Whether the driver can take `next` at once. If not, its chat waits, and what a message needs
     /// first is under way (D-244). A control waits only for a session that is being picked.
     fn ready_for(&mut self, next: Next<'_>, joins: bool) -> bool {
-        let due = now() + self.patience;
+        let due = self.link.due();
         if !self.waits.begin(next, due) {
             return false; // until the core is told to ask again
         }
@@ -1172,7 +1003,7 @@ impl Acp {
     /// prompt until it clears it. A restart closes that turn (D-070), so the driver cancels the run.
     /// Other agents say nothing of the kind, and are not waited for.
     fn prepare(&mut self, prompt: &Prompt, joins: bool) -> bool {
-        if self.gone || self.waits.refuses(prompt) {
+        if self.link.exit().is_some() || self.waits.refuses(prompt) {
             return true;
         }
         let chat = &prompt.chat.id;
@@ -1184,7 +1015,7 @@ impl Acp {
             return true;
         }
         self.chat(chat);
-        if self.picks(chat) {
+        if self.link.is_busy() || self.picks(chat) {
             return false;
         }
         let translator = &self.chats[chat].translator;
@@ -1199,7 +1030,7 @@ impl Acp {
             return true;
         }
         for message in self.cancellation(chat) {
-            self.pass(chat, None, &message);
+            self.queue(chat, None, message, Vec::new());
         }
         false
     }
@@ -1211,9 +1042,9 @@ impl Acp {
         while !self.ready_for(next, joins) {
             // Here too, one that waits on the core's word on a file would never end.
             while self.blocked(chat) && !self.filing(chat) {
-                self.read().await;
+                self.read(None).await;
             }
-            self.waits.end(chat, now() + self.patience);
+            self.waits.end(chat, self.link.due());
             if self.blocked(chat) {
                 return Err(Refusal::new(Reason::Busy));
             }
@@ -1224,23 +1055,9 @@ impl Acp {
         };
         match refusal {
             Some(refusal) => Err(refusal),
-            None if self.gone => Err(Refusal::ended()),
+            None if self.link.exit().is_some() => Err(Refusal::ended()),
             None => Ok(()),
         }
-    }
-
-    /// Ends the connection: the agent is stopped, nothing more is written to it or read from it,
-    /// and each chat closes what it had open. Nothing the agent says later is read, even when the
-    /// driver did not start it and cannot stop it.
-    fn end(&mut self) {
-        self.given_up = true;
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-        }
-        self.writing.abort();
-        let nothing: Box<dyn AsyncRead + Unpin + Send> = Box::new(tokio::io::empty());
-        self.reader = BufReader::new(nothing).lines();
-        self.stopped();
     }
 
     /// Asks the agent to make `session` the chat's session, or, if it is none, to start a new one. A
@@ -1270,7 +1087,7 @@ impl Acp {
         }
         let (id, text) = self.make(chat, method, params);
         let purpose = Purpose::Pick(session.map(String::from));
-        self.pass(chat, Some((id, purpose)), &text);
+        self.queue(chat, Some((id, purpose)), text, Vec::new());
         true
     }
 
@@ -1336,13 +1153,14 @@ impl Acp {
         let params = json!({"sessionId": session, "prompt": blocks});
         let purpose = Purpose::Steer(prompt.message.clone(), turn);
         let id = (self.request(chat, "_session/steering", params, purpose)).await?;
-        let deadline = Instant::now() + self.patience;
+        let due = self.link.due();
         while self.requests.contains_key(&id) {
-            if !self.read_until(deadline).await {
-                // The agent may have taken it, or may yet: nothing more is read from it, so a
-                // prompt the core is told failed is never answered (D-066).
-                return Err(Refusal::new(Reason::Failed));
-            }
+            self.read(Some(due)).await;
+        }
+        if self.link.exit().is_some() {
+            // The agent may have taken it, or may yet: nothing more is read from it, so a prompt
+            // the core is told failed is never answered (D-066).
+            return Err(Refusal::new(Reason::Failed));
         }
         Ok(self.steered.remove(&id))
     }
@@ -1442,7 +1260,7 @@ impl Driver for Acp {
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
-        if self.gone {
+        if self.link.exit().is_some() {
             let refusal = self.waits.refusal(&prompt);
             return Err(refusal.unwrap_or_else(Refusal::ended));
         }
@@ -1487,18 +1305,21 @@ impl Driver for Acp {
     }
 
     async fn answer(&mut self, answer: Answer) -> Result<(), Refusal> {
-        if self.gone {
+        if self.link.exit().is_some() {
             return Err(Refusal::ended());
         }
+        self.flush().await?; // what is written first may be an answer to the same item
         let (chat, text) = self.chat_with_item(&answer)?;
         // The reply's event, fed back, shows the answer: it settles it.
-        self.send(&chat, None, &text, vec![answer.request]).await
+        self.queue(&chat, None, text, vec![answer.request]);
+        self.flush().await
     }
 
     async fn control(&mut self, control: Control) -> Result<(), Refusal> {
-        if self.gone {
+        if self.link.exit().is_some() {
             return Err(Refusal::ended());
         }
+        self.flush().await?; // what is written first may cancel the same turn
         let request = control.request.clone();
         match &control.action {
             Action::Interrupt { turn, .. } => {
@@ -1511,9 +1332,9 @@ impl Driver for Acp {
                         .push((request, Effect::TurnEnded(turn.as_str().to_string())));
                 }
                 for message in self.cancellation(&chat) {
-                    self.send(&chat, None, &message, Vec::new()).await?;
+                    self.queue(&chat, None, message, Vec::new());
                 }
-                Ok(())
+                self.flush().await
             }
             Action::NewSession { chat, session } => {
                 let chat_folder = chat.folder.clone();
@@ -1569,25 +1390,18 @@ impl Driver for Acp {
             }
             let over = self.waits.iter().find(|wait| !self.blocked(&wait.chat));
             if let Some(chat) = over.map(|wait| wait.chat.clone()) {
-                self.waits.end(&chat, now() + self.patience);
-                self.ready.push(now(), Output::AskAgain(chat));
-            } else if self.gone {
+                self.waits.end(&chat, self.link.due());
+                self.ready.push(Output::AskAgain(chat));
+            } else if self.link.exit().is_some() {
                 return None;
             } else {
-                self.read().await;
+                self.read(None).await;
             }
         }
     }
 
     async fn exit(&mut self) -> Option<Exit> {
-        if self.given_up {
-            return Some(Exit::GivenUp);
-        }
-        let status = match &mut self.child {
-            Some(child) => exit_status(child).await,
-            None => None,
-        };
-        Some(Exit::Ended(status))
+        self.link.exit()
     }
 
     fn notes(&mut self) -> Vec<Note> {
@@ -1606,7 +1420,7 @@ impl Driver for Acp {
         // The agent hears it as the tool's result. One that has gone hears nothing.
         if let Some((chat, reply)) = self.files.remove(&id) {
             let _ = reply.send(result);
-            self.waits.renew(&chat, now() + self.patience);
+            self.waits.renew(&chat, self.link.due());
         }
     }
 }
@@ -1691,9 +1505,4 @@ fn file_uri(path: &Path) -> String {
         }
     }
     uri
-}
-
-/// Now, on the runtime's clock, as [`Driver::arrived`] gives it.
-fn now() -> std::time::Instant {
-    tokio::time::Instant::now().into_std()
 }

@@ -12,18 +12,18 @@ marmot-agent-driver = { path = "../marmot-agent-driver" }
 marmot-agent-events = { path = "../marmot-agent-events" }
 # `raw_value` keeps Pi's own record as the exact text it arrived as.
 serde_json = { version = "1", features = ["raw_value"] }
-# Asks a Pi to stop with SIGTERM, which a script that runs Pi elsewhere cleans up on.
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
 # Names each chat's own state by a hash of its id.
 sha2 = "0.10"
 # A private folder for the driver's extension, which each Pi loads.
 tempfile = "3"
-# Runs Pi and reads it without blocking the core.
-tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
+# Runs Pi.
+tokio = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 # Checks the translator against each recording's expected events.
 marmot-agent-conformance = { path = "../marmot-agent-conformance" }
+# Asks the launcher script to stop with SIGTERM.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

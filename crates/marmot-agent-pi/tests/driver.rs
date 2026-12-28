@@ -348,6 +348,132 @@ async fn a_pi_that_stops_reading_is_given_up() {
     );
 }
 
+/// While the driver waits for one chat's Pi, it goes on reading the others, so that what they say
+/// meanwhile counts as said then, and is handed on in that order. What the first says comes before it,
+/// and never counts as said later (D-156). Catches a control that is settled as without effect because
+/// another chat's Pi stood still when its effect came, or because a third one's said something after it.
+#[tokio::test]
+async fn what_a_pi_says_while_another_stops_reading_is_not_late() {
+    let (mut pi, _work) = start().await;
+    let mut sessions = Vec::new();
+    for (chat, message, text) in [
+        ("c-1", "m-1", "hello"),
+        ("c-2", "m-2", "hello"),
+        ("c-3", "m-3", "hello"),
+        ("c-4", "m-4", "deaf"),
+    ] {
+        pi.prompt(prompt(chat, message, text)).await.unwrap();
+        sessions.push(session_of(
+            &until(&mut pi, |e| is_turn(e, State::Done)).await,
+        ));
+    }
+    let waits = Duration::from_secs(2);
+    pi.set_patience(waits);
+    let start = std::time::Instant::now();
+    // The first takes half a second, and its Pi, heard from longest ago, is read first.
+    let compact = Action::Own {
+        session: sessions[0].clone(),
+        id: "compact".into(),
+    };
+    let compact = Control {
+        request: "r-1".into(),
+        by: person(),
+        action: compact,
+    };
+    pi.control(compact).await.unwrap();
+    pi.control(set("r-2", &sessions[1], "thinking", "high"))
+        .await
+        .unwrap();
+    // The driver takes the answers of a fifth Pi as that one starts.
+    pi.prompt(prompt("c-5", "m-5", "hello")).await.unwrap();
+    let longer_than_a_pipe = "x".repeat(1 << 20);
+    let refused = pi.prompt(prompt("c-4", "m-6", &longer_than_a_pipe)).await;
+    assert_eq!(refused.unwrap_err().reason, Reason::Failed);
+    assert!(start.elapsed() >= waits, "the driver did not wait");
+    // A Pi that had nothing to say until now has written something before the core asks on.
+    pi.control(set("r-3", &sessions[2], "thinking", "high"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (mut arrived, mut settled) = (Vec::new(), std::collections::HashMap::new());
+    while settled.len() < 3 {
+        let event = next(&mut pi).await;
+        let at = pi.arrived().unwrap().saturating_duration_since(start);
+        settled.extend(event.settles.into_iter().map(|request| (request, at)));
+        arrived.push(at);
+    }
+    assert!(arrived.is_sorted(), "{arrived:?}");
+    let [compacted, set, last] = ["r-1", "r-2", "r-3"].map(|request| settled[&request.into()]);
+    assert!(set < waits && last >= waits, "{settled:?}");
+    let half = Duration::from_millis(500);
+    assert!((half..waits).contains(&compacted), "{settled:?}");
+}
+
+/// A Pi that writes without a pause holds up no other chat's: of those that have something, the one
+/// read longest ago comes next. Catches chats that stand still for good because of another's.
+#[tokio::test]
+async fn a_pi_that_never_pauses_holds_up_no_other_chat() {
+    let (mut pi, _work) = start().await;
+    pi.prompt(prompt("c-1", "m-1", "chatter")).await.unwrap();
+    for (chat, message) in [("c-2", "m-2"), ("c-3", "m-3"), ("c-4", "m-4")] {
+        pi.prompt(prompt(chat, message, "hello")).await.unwrap();
+        let done = until(&mut pi, |e| is_turn(e, State::Done)).await;
+        assert_eq!(done.chat, Some(chat.into()));
+    }
+}
+
+/// A Pi that is going takes nothing more. A message that comes just then waits until it has gone, and
+/// goes to a new one. Catches a message that is refused only because of when it came.
+#[tokio::test]
+async fn a_message_that_comes_as_a_pi_goes_gets_a_new_one() {
+    let (mut pi, work) = start().await;
+    pi.prompt(prompt("c-1", "m-1", "leave")).await.unwrap();
+    until(&mut pi, |e| is_turn(e, State::Done)).await;
+    while !work.path().join(".fake-left").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The driver learns that nothing more comes from this Pi, which runs on for a moment.
+    let moment = Duration::from_millis(50);
+    while (tokio::time::timeout(moment, pi.next_event()).await).is_ok() {}
+    pi.prompt(prompt("c-1", "m-2", "hello")).await.unwrap();
+    let answered = until(&mut pi, |e| is_turn(e, State::Done)).await;
+    assert_eq!(answered.prompts, ["m-2".into()]);
+}
+
+/// What a Pi writes while the core is busy elsewhere waits in Pi's pipe, and not in the driver, so a
+/// Pi that writes a great deal fills no memory (#501). It goes on once it is read again.
+#[tokio::test]
+async fn a_pi_that_nobody_reads_waits() {
+    let (mut pi, work) = start().await;
+    pi.prompt(prompt("c-1", "m-1", "flood")).await.unwrap();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = flooded(work.path());
+        assert!(read < 5, "the driver kept {read} MiB");
+    }
+    until(&mut pi, |e| is_turn(e, State::Done)).await;
+    assert_eq!(flooded(work.path()), 64);
+}
+
+/// How many MiB of its flood the fake in `work` has written, which it can only as fast as it is read.
+fn flooded(work: &Path) -> usize {
+    let flood = std::fs::read_to_string(work.join(".fake-flood"));
+    flood.unwrap_or_default().lines().count()
+}
+
+/// What a Pi writes as it starts, while a message waits for it, is held for later, but not without
+/// end: one that writes far more than any chat needs is given up (#501).
+#[tokio::test]
+async fn a_pi_that_floods_a_request_is_given_up() {
+    let (mut pi, work) = start().await;
+    std::fs::write(work.path().join(".fake-start"), "flood").unwrap();
+    pi.set_patience(Duration::from_secs(20));
+    let refused = pi.prompt(prompt("c-1", "m-1", "hello")).await;
+    assert_eq!(refused.unwrap_err(), Refusal::new(Reason::Failed));
+    let read = flooded(work.path());
+    assert!(read < 200, "the driver read {read} MiB in one request");
+}
+
 /// Every kind of record the driver does not know is noted for the log once, whichever chat's Pi
 /// sends it (D-228).
 #[tokio::test]
@@ -411,6 +537,28 @@ async fn a_pi_that_never_says_its_version_is_given_up() {
     let started = tokio::time::timeout(Duration::from_secs(3600), started).await;
     let why = started.expect("the driver gives it up").err();
     assert_eq!(why, Some(Unstarted::Silent));
+}
+
+/// One that writes without a pause instead is given up in time as well: that there is always another
+/// line does not keep the wait going (#501).
+#[tokio::test(start_paused = true)]
+async fn a_pi_that_never_pauses_fails_to_start_in_time() {
+    let work = tempfile::tempdir().unwrap();
+    let started = tokio::spawn(Pi::start(Setup {
+        program: "sh".into(),
+        args: vec!["-c".into(), "yes & echo >up; wait".into()],
+        cwd: work.path().into(),
+        held: work.path().join(".held"),
+    }));
+    while !work.path().join("up").exists() {
+        tokio::task::yield_now().await; // never idle, so the paused clock stands still
+    }
+    tokio::time::advance(Duration::from_secs(61)).await;
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert!(started.is_finished(), "start-up goes on reading");
+    assert_eq!(started.await.unwrap().err(), Some(Unstarted::Silent));
 }
 
 #[tokio::test]
