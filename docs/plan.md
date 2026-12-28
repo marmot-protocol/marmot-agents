@@ -145,8 +145,8 @@ What was built for it, provisional until the owner accepts what others can see:
   pull request that moves it to the next one, a release candidate after each nightly run that passes, stable
   releases from a `release/vX.Y` branch on production MDK, and an installer channel for release candidates
   ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
-  Built on 2026-12-11; release candidates of 0.2.0 are cut from it (`v0.2.0-rc.7` on 2026-12-19). No
-  `release/vX.Y` branch, and so no stable release from one, exists yet.
+  Built on 2026-12-11. `release/v0.2` is the first such branch, and 0.2.0 of 2026-12-28 the first stable release from
+  one. Since then the release candidates cut from `master` are of 0.3.0.
 - **An agent sending a file.** A driver asks the core to send a file, and the core sends it from an allowed
   folder as an encrypted attachment tagged with its turn. Codex, Claude Code, Pi and the ACP agents (OpenCode,
   Goose, Cursor and Antigravity, through an MCP server the ACP driver serves on the loopback address,
