@@ -173,13 +173,10 @@ fn home(args: &[String]) -> ExitCode {
 async fn init(config: &Config) -> Result<(), String> {
     // Read from MDK's account records alone, before the store is opened: a newer core moves a store
     // forward as it opens it, out of reach of the older core an upgrade may put back (D-159).
-    if AccountHome::open(&config.home)
-        .accounts()
-        .is_ok_and(|a| a.iter().any(|a| a.local_signing))
-    {
-        return Err("the home already has an identity".into());
-    }
-    let (_, _, runtime) = marmot::open(config)?;
+    no_identity(&AccountHome::open(&config.home))?;
+    let (home, _, runtime) = marmot::open(config)?;
+    // And once more with MDK's lock, as a restore may have put one back until then (D-245).
+    no_identity(&home)?;
     let relays: Vec<cgka_traits::TransportEndpoint> = config
         .relays
         .iter()
@@ -196,6 +193,15 @@ async fn init(config: &Config) -> Result<(), String> {
     runtime.shutdown().await;
     // The agent's own public key, for its owner to invite it.
     println!("{}", made.account.account_id_hex);
+    Ok(())
+}
+
+/// Refuses a home that has an identity, as a core runs only one (D-072).
+fn no_identity(home: &AccountHome) -> Result<(), String> {
+    let has_one = (home.accounts()).is_ok_and(|a| a.iter().any(|a| a.local_signing));
+    if has_one {
+        return Err("the home already has an identity".into());
+    }
     Ok(())
 }
 

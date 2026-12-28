@@ -28,6 +28,7 @@ pub mod next;
 pub mod services;
 
 use crate::config::Config;
+use crate::home;
 use crate::keys::PubKey;
 use crate::rights::Who;
 use marmot_account::AccountHome;
@@ -449,6 +450,10 @@ fn read(options: &Options, services: &mut dyn Services) -> Result<Plan, String> 
     }
     if !home.is_absolute() {
         return Err("give the old home as an absolute path".into());
+    }
+    // What is still aside in it may be the lists of who may invite and prompt, and without them that is nobody (D-245).
+    if home::in_parts(home).map_err(|why| why.to_string())? {
+        return Err(format!("the old home {}", home::IN_PARTS));
     }
     let accounts = AccountHome::open(home)
         .accounts()
@@ -2034,6 +2039,28 @@ mod tests {
 
     fn plan_err(options: &Options) -> String {
         plan(options).unwrap_err()
+    }
+
+    /// A home that a restore left in parts may lack the lists of who may invite and prompt, which are in `dev`, and
+    /// that would count as nobody. So it is refused, for the plan and again once the import holds it.
+    #[test]
+    fn a_home_in_parts_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, _, people) = installed(root.path());
+        let mut asked = options(root.path(), &home);
+        asked.owner = Some(people[0].clone());
+        let whole = plan(&asked).unwrap();
+        let aside = home.join(".marmot-agent-restore");
+        std::fs::create_dir_all(aside.join("old")).unwrap();
+        std::fs::create_dir(aside.join("rest")).unwrap();
+        std::fs::rename(home.join("dev"), aside.join("rest/dev")).unwrap();
+
+        let why = plan_err(&asked);
+        assert!(why.contains(home::IN_PARTS), "{why}");
+        let carried = carry_out(&asked, &whole, &mut Noted(Vec::new()), &mut Vec::new());
+        let why = carried.unwrap_err();
+        assert!(why.contains(home::IN_PARTS), "{why}");
+        assert!(!whole.backup.exists() && !whole.settings.exists());
     }
 
     #[test]

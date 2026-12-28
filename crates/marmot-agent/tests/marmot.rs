@@ -1528,28 +1528,7 @@ async fn the_groups_command_reads_the_agents_home() {
 #[test]
 fn init_refuses_a_home_with_an_identity_before_it_opens_its_store() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("agent");
-    let record = home.join("accounts/agent/account.json");
-    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
-    std::fs::write(
-        &record,
-        format!(
-            "{{\"label\":\"agent\",\"account_id_hex\":\"{}\",\"local_signing\":true}}",
-            "ab".repeat(32)
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&record, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let settings = dir.path().join("settings.toml");
-    std::fs::write(
-        &settings,
-        format!(
-            "home = {home:?}\nrelays = []\nowner = \"{owner}\"\n\n[connector]\n",
-            home = home.display().to_string(),
-            owner = "cd".repeat(32),
-        ),
-    )
-    .unwrap();
+    let (home, settings) = a_home_with_an_identity(dir.path());
     let init = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
         .arg("init")
         .arg(&settings)
@@ -1569,6 +1548,67 @@ fn init_refuses_a_home_with_an_identity_before_it_opens_its_store() {
         ["accounts", "accounts/agent", "accounts/agent/account.json"],
         "nothing else in the home was made or opened"
     );
+}
+
+// It looks once more when it has the home for itself: until then a restore may have put the identity back
+// (D-245), and `init` would make another one beside it. Here the accounts come back once the first look is over, which
+// MDK's lock file tells, and `init` waits meanwhile for a database that MDK opens next and the test holds.
+#[test]
+fn init_refuses_an_identity_that_came_back_after_its_first_look() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, settings) = a_home_with_an_identity(dir.path());
+    let aside = dir.path().join("accounts");
+    std::fs::rename(home.join("accounts"), &aside).unwrap();
+    marmot_agent::marmot::start_sqlite();
+    let held = rusqlite::Connection::open(home.join("shared.sqlite3")).unwrap();
+    held.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let mut init = std::process::Command::new(env!("CARGO_BIN_EXE_marmot-agent"))
+        .arg("init")
+        .arg(&settings)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lock = home.join(marmot_app::MARMOT_ROOT_RUNTIME_LOCK_FILE);
+    while !lock.exists() && init.try_wait().unwrap().is_none() {}
+    std::fs::rename(&aside, home.join("accounts")).unwrap();
+    assert!(init.try_wait().unwrap().is_none(), "it waits");
+    drop(held);
+    let ended = init.wait_with_output().unwrap();
+    let identities = std::fs::read_dir(home.join("accounts")).unwrap().count();
+    assert_eq!(identities, 1, "{ended:?}");
+    assert!(!ended.status.success());
+    assert!(
+        String::from_utf8_lossy(&ended.stderr).contains("the home already has an identity"),
+        "{ended:?}"
+    );
+}
+
+/// An account home that holds one identity, as far as MDK's account records say, and the settings of an agent
+/// on it.
+fn a_home_with_an_identity(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = dir.join("agent");
+    let record = home.join("accounts/agent/account.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        format!(
+            "{{\"label\":\"agent\",\"account_id_hex\":\"{}\",\"local_signing\":true}}",
+            "ab".repeat(32)
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&record, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let settings = dir.join("settings.toml");
+    std::fs::write(
+        &settings,
+        format!(
+            "home = {home:?}\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\n[connector]\n",
+            home = home.display().to_string(),
+            owner = "cd".repeat(32),
+        ),
+    )
+    .unwrap();
+    (home, settings)
 }
 
 /// Every path under a folder, sorted.

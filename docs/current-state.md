@@ -489,9 +489,9 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   one back first. A copy that cannot go back leaves the new core in place. The scripts do the copying in shell. The core
   has commands made for it, `marmot-agent home copy` and `home restore`, which the scripts use once the latest stable
   release has them: a copy counts once it is compared with the home and on disk, and the home keeps what it holds until
-  all of the copy is in it. The core opens no home that a stopped `home restore` left in parts, until the next one has
-  finished it. A script counts on a command of the core only once that release has it, or where it can do
-  without ([D-245](decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)).
+  all of the copy is in it. The core opens no home that a stopped `home restore` left in parts, and imports none, until
+  the next one has finished it. A script counts on a command of the core only once that release has it, or where it can
+  do without ([D-245](decisions.md#d-245-the-install-scripts-leave-copying-a-home-and-checking-keys-to-marmot-agent)).
   `marmot-agent init` refuses a home that holds an identity before it opens the store, and the agent's start
   refuses a home while it is being put back ([D-173](decisions.md#d-173-marmot-agent-init-refuses-a-home-with-an-identity-before-it-opens-its-store-and-no-core-starts-on-a-home-being-put-back)).
   An upgrade that started the agent and ended cannot be undone: the old core cannot open the store the new one

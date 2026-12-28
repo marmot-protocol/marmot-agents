@@ -6543,8 +6543,8 @@ How the commands work:
   but the home is whole: as it was before, or as the copy if only clearing up failed or an earlier run had begun to put
   it back. With 3, the home may hold parts of both.
 - **The core opens no home in parts.** What is still aside in it would be missed, or made anew: `init` would give the
-  agent another identity. So `run`, `init` and `groups` refuse such a home until `home restore` has finished it, and so
-  does `home copy`.
+  agent another identity, and `import` would write settings by which nobody may invite. So `run`, `init`, `groups` and
+  `import` refuse such a home until `home restore` has finished it, and so does `home copy`.
 - **What failed is said with the name of the file it was about,** because nobody can fix it otherwise. It goes to the
   terminal of the person who installs, as the words of `cp` do.
 
