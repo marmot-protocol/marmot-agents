@@ -35,6 +35,8 @@
 //! :quit
 //! ```
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_account::AccountHome;
 use marmot_agent::carrier::{self, Asked, AskedReply, EDIT_KIND, ITEM_KIND, Read};

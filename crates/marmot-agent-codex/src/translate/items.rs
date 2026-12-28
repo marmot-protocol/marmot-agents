@@ -9,6 +9,7 @@ use marmot_agent_events::{AgentEvent, Body, Native, State};
 use serde_json::{Value, json};
 
 impl Translator {
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     pub(super) fn item(&mut self, method: &str, params: &str, out: &mut Vec<AgentEvent>) {
         let Some(note) = self.read::<ItemNote<'_>>(method, params) else {
             return;

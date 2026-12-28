@@ -228,6 +228,7 @@ enum State {
 
 /// systemd's reading, state for state. Whitespace is space, tab and both line ends, and a line
 /// ends at `\n` or `\r`.
+#[expect(clippy::too_many_lines, reason = "#518: it goes with the import")]
 fn entries(text: &str, before_254: bool) -> Vec<Entry> {
     use State::*;
     let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');

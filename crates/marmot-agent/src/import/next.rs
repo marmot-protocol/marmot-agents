@@ -111,6 +111,7 @@ fn free_name(installer: &str, agents: &Path) -> String {
 
 /// What is left after the import that `plan` is for. `cwd` is the folder the harness works in, as
 /// the person gave it or by default.
+#[expect(clippy::too_many_lines, reason = "#518: it goes with the import")]
 pub(super) fn after(plan: &Plan, cwd: &str, places: &Places) -> Next {
     let title = plan.connector.title();
     let Some(installer) = plan.connector.installer() else {

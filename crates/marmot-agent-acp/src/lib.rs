@@ -11,6 +11,8 @@
 //! each. [`Acp`] is the transport: it runs the agent, gives each chat a translator, and implements
 //! the driver trait.
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 mod driver;
 mod mcp;
 mod translate;

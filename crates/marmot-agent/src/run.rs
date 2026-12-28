@@ -995,6 +995,7 @@ impl<D: Driver, M: Side> Core<D, M> {
     }
 
     /// Runs until the driver or MDK ends, or a save fails. A stop drops it at what it waits for.
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     async fn run_loop(&mut self, mut events: M::Events) -> Result<End, Unsaved> {
         // What a stopped core left queued goes first, then what it left open is closed.
         self.flush_all().await?;

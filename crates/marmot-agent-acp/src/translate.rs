@@ -516,6 +516,7 @@ impl Translator {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn client_answer(
         &mut self,
         id: Option<&RawValue>,
@@ -667,6 +668,7 @@ impl Translator {
 
     // -- what the agent sends
 
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn update(&mut self, params: &str, out: &mut Vec<AgentEvent>) {
         let Ok(note) = serde_json::from_str::<SessionNotification>(params) else {
             // An update the official types do not know, or one they cannot read.
@@ -858,6 +860,7 @@ impl Translator {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn tool(
         &mut self,
         session: &str,
@@ -1036,6 +1039,7 @@ impl Translator {
         );
     }
 
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn agent_request(
         &mut self,
         id: Option<&RawValue>,
@@ -1368,6 +1372,7 @@ impl Translator {
         );
     }
 
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn response(&mut self, m: &Envelope<'_>, out: &mut Vec<AgentEvent>) {
         let id = m.id.map(key).unwrap_or_default();
         let sent = self.sent.remove(&id);

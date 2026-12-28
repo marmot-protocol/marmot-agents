@@ -30,6 +30,8 @@
 //!
 //! The trait asks for no async runtime. The connection runs on tokio.
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 mod capabilities;
 mod items;
 mod line;

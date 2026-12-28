@@ -10,6 +10,8 @@
 //! [`Pi`] is the transport: it runs one Pi for each chat, feeds each chat's translator, and
 //! implements the driver trait.
 
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
 mod driver;
 mod translate;
 

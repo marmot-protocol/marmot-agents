@@ -550,6 +550,7 @@ impl Acp {
 
     /// Gives a message from the agent to the chat it is for, and answers the agent's requests
     /// that nobody in the chat is asked about.
+    #[expect(clippy::too_many_lines, reason = "#506: split it before you change it")]
     fn route(&mut self, line: &str) {
         let message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if let Some(method) = message.get("method").and_then(Value::as_str) {
