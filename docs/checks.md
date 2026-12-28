@@ -279,7 +279,8 @@ built-in drivers for `DriverTransport`, and the install scripts for `InstallUpgr
 `formal/tla/`. The summary of a pull request's run into `master`, and of `canary`'s, names them.
 
 The nightly workflow runs `python3 tools/tla/check.py` as above, and with `--bounds larger`, safety on
-`CoreLifecycle`'s larger bounds in `formal/tla/README.md`, which takes longer than a pull request may.
+`CoreLifecycle`'s larger bounds in `formal/tla/README.md`, which takes longer than a pull request may. It adds
+`--limit 25`, so that a case in which TLC hangs is stopped after 25 minutes and runs once more.
 
 ## A diagram
 
