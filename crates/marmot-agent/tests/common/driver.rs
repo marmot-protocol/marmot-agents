@@ -2,15 +2,17 @@
 //! hands the core its events, and sees what the core handed it. It takes everything at once,
 //! unless the test says otherwise.
 
+use super::taken::Taken;
+use futures_util::future::BoxFuture;
 use marmot_agent_driver::{
-    Answer, Capabilities, ChatId, Connector, Control, Driver, Emitted, FilesIn, Harness, MidTurn,
-    Output, Prompt, Refusal, Sessions,
+    Answer, Capabilities, ChatId, Connector, Control, Driver, Emitted, Exit, FilesIn, Harness,
+    MidTurn, Next, Note, Output, Prompt, Refusal, Sessions,
 };
 use marmot_agent_events::body::{Body, Message, StartedBy, Turn};
 use marmot_agent_events::{AgentEvent, Header, State};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// A harness that takes prompts and can do nothing else, for a test to add to.
@@ -53,7 +55,10 @@ pub fn scripted(name: &str, capabilities: Capabilities) -> (Scripted, Script) {
     let script = Script {
         name: name.into(),
         handed: Arc::default(),
+        took: Arc::default(),
         outputs: Arc::new(Mutex::new(Some(send))),
+        taken: Arc::default(),
+        notes: Arc::default(),
         seq: Arc::default(),
     };
     let driver = Scripted {
@@ -61,7 +66,12 @@ pub fn scripted(name: &str, capabilities: Capabilities) -> (Scripted, Script) {
         capabilities,
         connector: None,
         restarts: false,
+        exit: None,
+        arrived: None,
+        ready: Box::new(|_| true),
+        not_ready: Vec::new(),
         takes: Box::new(|_| Takes::Now),
+        first: None,
         outputs,
     };
     (driver, script)
@@ -73,7 +83,13 @@ pub struct Scripted {
     capabilities: Capabilities,
     connector: Option<Connector>,
     restarts: bool,
+    exit: Option<Exit>,
+    arrived: Option<Instant>,
+    ready: Box<dyn FnMut(Next) -> bool + Send>,
+    /// The chats it said no about, until the core has read that it may ask again.
+    not_ready: Vec<ChatId>,
     takes: Box<dyn FnMut(&Handed) -> Takes + Send>,
+    first: Option<Box<dyn FnMut() -> BoxFuture<'static, ()> + Send>>,
     outputs: mpsc::UnboundedReceiver<Output>,
 }
 
@@ -82,6 +98,19 @@ impl Scripted {
     /// saying something.
     pub fn takes(mut self, takes: impl FnMut(&Handed) -> Takes + Send + 'static) -> Self {
         self.takes = Box::new(takes);
+        self
+    }
+
+    /// Asks `ready` whether it is ready for each thing. Once it is, after a no, the test has it say
+    /// so ([`Output::AskAgain`]), and until the core has read that, the answer stays no.
+    pub fn ready_when(mut self, ready: impl FnMut(Next) -> bool + Send + 'static) -> Self {
+        self.ready = Box::new(ready);
+        self
+    }
+
+    /// Does `first` each time the core asks it for its next output.
+    pub fn first(mut self, first: impl FnMut() -> BoxFuture<'static, ()> + Send + 'static) -> Self {
+        self.first = Some(Box::new(first));
         self
     }
 
@@ -97,17 +126,28 @@ impl Scripted {
         self
     }
 
+    /// Once the harness has ended, this is how it went.
+    pub fn exits(mut self, exit: Option<Exit>) -> Self {
+        self.exit = exit;
+        self
+    }
+
+    /// All that it says reached it at `at` ([`Driver::arrived`]), however late the core reads it.
+    pub fn arrived_at(mut self, at: Instant) -> Self {
+        self.arrived = Some(at);
+        self
+    }
+
     async fn handed(&mut self, handed: Handed) -> Result<(), Refusal> {
         self.script.handed.lock().unwrap().push(handed.clone());
         match (self.takes)(&handed) {
-            Takes::Now => Ok(()),
-            Takes::After(wait) => {
-                tokio::time::sleep(wait).await;
-                Ok(())
-            }
-            Takes::Refuses(refusal) => Err(refusal),
+            Takes::Now => {}
+            Takes::After(wait) => tokio::time::sleep(wait).await,
+            Takes::Refuses(refusal) => return Err(refusal),
             Takes::Never => std::future::pending().await,
         }
+        self.script.took.lock().unwrap().push(handed);
+        Ok(())
     }
 }
 
@@ -125,6 +165,14 @@ impl Driver for Scripted {
 
     fn connector(&self) -> Option<Connector> {
         self.connector.clone()
+    }
+
+    fn ready(&mut self, next: Next<'_>) -> bool {
+        let ready = (self.ready)(next) && !self.not_ready.contains(next.chat());
+        if !ready {
+            self.not_ready.push(next.chat().clone());
+        }
+        ready
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
@@ -148,7 +196,33 @@ impl Driver for Scripted {
     }
 
     async fn next_event(&mut self) -> Option<Output> {
-        self.outputs.recv().await
+        if let Some(first) = &mut self.first {
+            first().await;
+        }
+        self.script.taken.lock().unwrap().waits();
+        // What is there goes at once, as from a real driver's own queue. A channel that is waited on
+        // looks empty once tokio's budget for the task is used up, and gives way in the core's place.
+        let output = match self.outputs.try_recv() {
+            Ok(output) => output,
+            Err(_) => self.outputs.recv().await?,
+        };
+        self.script.taken.lock().unwrap().took_one();
+        if let Output::AskAgain(chat) = &output {
+            self.not_ready.retain(|no| no != chat);
+        }
+        Some(output)
+    }
+
+    fn arrived(&self) -> Option<Instant> {
+        self.arrived
+    }
+
+    async fn exit(&mut self) -> Option<Exit> {
+        self.exit
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        std::mem::take(&mut *self.script.notes.lock().unwrap())
     }
 
     async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
@@ -162,8 +236,14 @@ impl Driver for Scripted {
 pub struct Script {
     name: String,
     handed: Arc<Mutex<Vec<Handed>>>,
+    /// What it has taken of that: the core waits for it no longer.
+    took: Arc<Mutex<Vec<Handed>>>,
     /// Where its outputs go, until it ends.
     outputs: Arc<Mutex<Option<mpsc::UnboundedSender<Output>>>>,
+    /// How far the core is with its outputs.
+    pub taken: Arc<Mutex<Taken>>,
+    /// What it has for the core's log.
+    pub notes: Arc<Mutex<Vec<Note>>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -239,10 +319,18 @@ impl Script {
 
     /// The texts of the prompts.
     pub fn texts(&self) -> Vec<String> {
-        self.of(|handed| match handed {
-            Handed::Prompt(prompt) => Some(prompt.text.clone()),
-            _ => None,
-        })
+        self.prompts().into_iter().map(|p| p.text).collect()
+    }
+
+    /// The texts of the prompts that it has taken, and the core waits for no longer.
+    pub fn texts_taken(&self) -> Vec<String> {
+        let took = self.took.lock().unwrap();
+        (took.iter())
+            .filter_map(|taken| match taken {
+                Handed::Prompt(prompt) => Some(prompt.text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn answers(&self) -> Vec<Answer> {
@@ -259,10 +347,10 @@ impl Script {
         })
     }
 
-    /// How each file went that it asked to send.
-    pub fn files(&self) -> Vec<Result<(), Refusal>> {
+    /// How each file went that it asked to send, by the id it asked under.
+    pub fn files(&self) -> Vec<(String, Result<(), Refusal>)> {
         self.of(|handed| match handed {
-            Handed::File(_, result) => Some(result.clone()),
+            Handed::File(id, result) => Some((id.clone(), result.clone())),
             _ => None,
         })
     }

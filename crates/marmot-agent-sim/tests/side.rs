@@ -49,6 +49,12 @@ impl rules::Scene for SimSide {
         world.store(new);
     }
 
+    async fn edited(&self, _group: &GroupKey, edit: &EventKey) -> EventKey {
+        let world = lock(&self.world);
+        let row = world.rows.iter().find(|row| row.event == *edit);
+        (row.expect("it went out").edits.clone()).expect("an edit")
+    }
+
     /// Nothing disappears in the simulated MDK.
     async fn disappear(&self, _group: &GroupKey, _event: &EventKey) -> bool {
         false

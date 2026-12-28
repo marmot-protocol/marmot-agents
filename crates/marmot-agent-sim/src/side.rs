@@ -392,11 +392,15 @@ fn send(
     let (tags, edits) = match (edits, &token.edits) {
         (Some(named), Some(original)) => {
             let Some(kept) = world.tokens.get(&(chat, original.clone())) else {
+                // It looks at the edit's own token first, which it can have taken for another edit.
+                if world.tokens.contains_key(&(chat, token.mdk.clone())) {
+                    return (Err(token_taken(world, chat, dropped)), false);
+                }
+                // It keeps every token it took, so the core named one that it never sent under.
                 let why = format!("an edit under a token MDK does not keep in c{chat}");
-                world.note(format!("Send(c{chat}): Refused, {why}"));
+                world.note(format!("Send(c{chat}): FirstGone, {why}"));
                 world.misshapen.push(why);
-                world.refused.push(dropped);
-                return (Err(SendFailed::Refused { gone: false }), false);
+                return (Err(SendFailed::FirstGone), false);
             };
             let target = kept.event.clone();
             let tags = if carrier::edit_target(&tags) == Some(named.as_str()) {
@@ -493,10 +497,7 @@ fn answer_again(
     dropped: RefusedSend,
 ) -> Result<EventKey, SendFailed> {
     if kept.request != *request {
-        // Never made by the core: a token names one send. The core drops it as refused.
-        world.refused.push(dropped);
-        world.note(format!("Send(c{chat}): Refused, token taken"));
-        return Err(SendFailed::Refused { gone: false });
+        return Err(token_taken(world, chat, dropped));
     }
     if kept.rejected {
         world.note(format!("Send(c{chat}): Rejected again"));
@@ -512,6 +513,14 @@ fn answer_again(
     }
     world.note(format!("Send(c{chat}): still to land, same token"));
     Err(SendFailed::Unknown)
+}
+
+/// MDK's answer to a send under a token it took for another. Never made by the core: a token names
+/// one send. The core drops it as refused.
+fn token_taken(world: &mut World, chat: usize, dropped: RefusedSend) -> SendFailed {
+    world.refused.push(dropped);
+    world.note(format!("Send(c{chat}): Refused, token taken"));
+    SendFailed::Refused { gone: false }
 }
 
 /// MDK dropped a try of the send named `send`: the core tries it again under a new token, until

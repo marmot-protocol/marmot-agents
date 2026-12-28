@@ -325,13 +325,13 @@ From cheapest to most thorough. Each lists what it owns.
 The replay tests, hand-written cases and stand-in harnesses stay. Each regression from review keeps its test. New
 rule: every unit test of a state machine checks the properties above on every step, not only the end state.
 
-The core's integration tests share one stand-in for MDK and one scripted driver (`crates/marmot-agent/tests/common`);
-only `tests/saves.rs` still has its own, as the unit tests in `src/run.rs` do. One set of checks, `rules.rs` there, says
-what the core takes for granted of its Marmot side. It runs on MDK itself over its test relay, on the stand-in and on the
-simulator's side, so that the last two stay true to the first. In the simulator no message disappears, so what follows
-from that is not checked on its side. No rule there covers a chat that moves to a new group (`ReInit`), since MDK does
-that when it sees fit. The stand-in moves one when a test says so, once the test has put the agent in the new group:
-that order is read in MDK's code.
+The core's integration tests, the unit tests of its run loop (`src/run.rs`) and the measurements in `tests/saves.rs`
+share one stand-in for MDK and one scripted driver (`crates/marmot-agent/tests/common`). One set of checks, `rules.rs`
+there, says what the core takes for granted of its Marmot side. It runs on MDK itself over its test relay, on the
+stand-in and on the simulator's side, so that the last two stay true to the first. In the simulator no message
+disappears, so what follows from that is not checked on its side. No rule there covers files, nor a chat that moves to a
+new group (`ReInit`), since MDK does that when it sees fit. The stand-in moves one when a test says so, once the test
+has put the agent in the new group: that order is read in MDK's code.
 
 **The socket's messages are checked in every language** (built 2026-11-23). The core writes and reads them through
 types, and the JSON Schema made from those types is committed with an example of each message,
@@ -807,6 +807,10 @@ takes 0.3 to 0.5 ms with 62 chats in both (the median of 1,000).
 With 2,000 messages waiting in the outbox, as for issue #155, building that backlog wrote 7.5 MB in all, and 7.4 GB
 before. The answer reached the driver after 2.7 ms, and after 31 ms before, and a stop took 18 ms, and 249 ms before.
 The state then took 12 MB on the disk, where the old file took 7.4 MB.
+
+Since issue #503 this bench uses the stand-in for MDK that the other tests share. It writes out each send, as the real
+side does, so an event takes a little longer: 4.7 ms instead of 4.4 ms, run in turns on this disk, and 0.15 ms instead of
+0.12 ms with the state in memory. What the core writes is the same.
 
 ## In CI
 

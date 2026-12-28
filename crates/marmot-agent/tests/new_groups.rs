@@ -156,11 +156,14 @@ impl Running {
         self.harness.texts()
     }
 
-    /// The group's read mark, as saved: how many of its messages are at or before it.
+    /// The group's read mark, as saved: which of its messages it is on, counted from 1, or 0 when it
+    /// is before the first.
     fn mark(&self) -> Option<i64> {
-        let mark = state_in(self.state.path())["read"][chat().as_str()].as_i64();
+        let mark = state_in(self.state.path())["read"][chat().as_str()].as_i64()?;
         let messages = self.mdk.messages(&chat());
-        mark.map(|mark| (messages.iter()).filter(|m| m.order <= Some(mark)).count() as i64)
+        let mut places = std::iter::once(0).chain(messages.iter().filter_map(|m| m.order));
+        let on = places.position(|place| place == mark);
+        Some(on.expect("the mark is on a message") as i64)
     }
 
     /// Gives the core time to read, try again and deliver: far more than it needs, and two of
@@ -401,7 +404,7 @@ async fn a_long_catch_up_lets_a_stop_through() {
     );
     let core = Running::start_in(mdk, state, SINCE + 60, None);
     core.settle().await;
-    let mut prompts = first_run.texts();
+    let mut prompts = first_run.texts_taken();
     assert!(prompts.len() < 60, "the first run stopped part of the way");
     prompts.extend(core.prompts());
     let expected: Vec<String> = (0..60).map(|n| n.to_string()).collect();
