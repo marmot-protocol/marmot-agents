@@ -114,7 +114,7 @@ async fn the_agent_sends_a_file_from_its_folder_and_nothing_from_outside() {
     assert_eq!(reference.media_type, "text/plain");
 
     // The refusals: the harness heard why, and the person saw it, without a path.
-    let results = harness.files();
+    let results: Vec<_> = harness.files().into_iter().map(|(_, r)| r).collect();
     assert!(results[0].is_ok());
     for refused in &results[1..] {
         let refusal = refused.as_ref().unwrap_err();

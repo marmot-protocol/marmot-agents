@@ -23,6 +23,10 @@
 
 #![cfg_attr(not(test), warn(clippy::too_many_lines))]
 
+// The stand-ins in `tests/common`, which the run loop's own tests use too, name the crate so.
+#[cfg(test)]
+extern crate self as marmot_agent;
+
 pub mod activity;
 pub mod answers;
 pub mod carrier;

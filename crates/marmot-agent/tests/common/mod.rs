@@ -8,6 +8,7 @@ pub mod driver;
 pub mod mdk;
 pub mod rules;
 pub mod state_file;
+pub mod taken;
 
 use cgka_traits::GroupId;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND, Read};

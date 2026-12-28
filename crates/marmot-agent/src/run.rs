@@ -2850,319 +2850,82 @@ async fn serve_on(
     Ok(())
 }
 
+/// The stand-ins for MDK and for a harness that the tests in `tests` share.
+#[cfg(test)]
+#[path = "../tests/common"]
+#[allow(dead_code)]
+mod common {
+    pub mod driver;
+    pub mod mdk;
+    pub mod taken;
+}
+
 #[cfg(test)]
 mod tests {
+    use super::common::driver::{Handed, Script, Scripted, Takes, plain, scripted};
+    use super::common::mdk::{Call, Goes, Mdk, config, group, owner, someone, written};
     use super::*;
     use crate::carrier::Asked;
-    use crate::conversation::LATE_SECS;
+    use crate::conversation::{EFFECT_LIMIT_SECS, LATE_SECS};
     use crate::keys::{EventKey, PubKey};
-    use crate::marmot::Page;
     use marmot_agent_events::State;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-    use tokio::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    use tokio::sync::{mpsc, watch};
 
-    /// How each file went, as a driver was told, in order.
-    type Told = Arc<Mutex<Vec<(String, Result<(), Refusal>)>>>;
-
-    /// A stand-in for MDK that answers each file it is offered with the next of `answers`, and
-    /// counts the offers. It does nothing else.
-    #[derive(Clone)]
-    struct Uploads {
-        agent: PubKey,
-        answers: Arc<Mutex<VecDeque<Result<EventKey, FileFailed>>>>,
-        offers: Arc<Mutex<u32>>,
-    }
-
-    impl Uploads {
-        fn answering(answers: Vec<Result<EventKey, FileFailed>>) -> Self {
-            Self {
-                agent: PubKey::from("agent"),
-                answers: Arc::new(Mutex::new(answers.into())),
-                offers: Arc::default(),
+    /// The agent in a group, where the owner said `stored` things in second 1, none of them to it.
+    /// Notes the place of each that the core reads, and counts the pages of them that it asks for.
+    fn backlog(stored: usize) -> (Mdk, Arc<Mutex<Vec<i64>>>, Arc<AtomicU32>) {
+        let (side, group) = (Mdk::new(), GroupKey::from("g"));
+        side.joins(&group, &[owner(), someone()]);
+        for _ in 0..stored {
+            side.owner_writes(&group, "to somebody else", 1);
+        }
+        let (read, pages) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let (reads, asks) = (read.clone(), pages.clone());
+        side.goes(move |call| {
+            match call {
+                Call::Incoming(message) => reads.lock().unwrap().extend(message.order),
+                Call::Stored => drop(asks.fetch_add(1, SeqCst)),
+                _ => {}
             }
-        }
-
-        fn offers(&self) -> u32 {
-            *self.offers.lock().unwrap()
-        }
+            Goes::Well
+        });
+        (side, read, pages)
     }
 
-    impl Side for Uploads {
-        type Events = ();
-
-        fn agent(&self) -> &PubKey {
-            &self.agent
-        }
-
-        async fn next(&self, _events: &mut ()) -> Live {
-            unreachable!("only files are sent")
-        }
-
-        async fn publish_name(&self, _name: &str, _relays: &[String]) -> Result<(), NotNow> {
-            Ok(())
-        }
-
-        async fn incoming(&self, _message: Message) -> Result<Option<Incoming>, NotNow> {
-            unreachable!("only files are sent")
-        }
-
-        fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-            Vec::new()
-        }
-
-        async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
-            unreachable!("only files are sent")
-        }
-
-        fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-            Ok(Vec::new())
-        }
-
-        fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-            unreachable!("only files are sent")
-        }
-
-        fn stored(&self, _group: &GroupKey, _after: i64, _limit: usize) -> Result<Page, NotNow> {
-            unreachable!("only files are sent")
-        }
-
-        async fn send(
-            &self,
-            _group: &GroupKey,
-            _what: &Sending,
-            _token: &crate::Token,
-        ) -> Result<EventKey, SendFailed> {
-            unreachable!("only files are sent")
-        }
-
-        async fn send_file(
-            &self,
-            _group: &GroupKey,
-            _file: &crate::files::Outgoing,
-            _turn: Option<&marmot_agent_events::TurnId>,
-        ) -> Result<EventKey, FileFailed> {
-            *self.offers.lock().unwrap() += 1;
-            let next = self.answers.lock().unwrap().pop_front();
-            next.unwrap_or(Err(FileFailed::Busy))
-        }
-
-        fn outcome(&self, _group: &GroupKey, _token: &crate::Token) -> Result<Outcome, NotNow> {
-            unreachable!("only files are sent")
-        }
-    }
-
-    /// A stand-in for MDK with one group, whose `messages` were stored while the core was down,
-    /// each read as nothing for the agent, and noted in `read`, by its place. It counts the
-    /// `pages` of them it gave. Nothing arrives live, and nothing is sent. The agent is `invited`
-    /// to groups, by nobody it knows, each with whether MDK can decide on it now.
-    #[derive(Clone)]
-    struct Backlog {
-        agent: PubKey,
-        messages: u32,
-        read: Arc<Mutex<Vec<i64>>>,
-        pages: Arc<Mutex<u32>>,
-        invited: Arc<Mutex<Vec<(GroupKey, bool)>>>,
-    }
-
-    impl Side for Backlog {
-        type Events = ();
-
-        fn agent(&self) -> &PubKey {
-            &self.agent
-        }
-
-        async fn next(&self, _events: &mut ()) -> Live {
-            std::future::pending().await
-        }
-
-        async fn publish_name(&self, _name: &str, _relays: &[String]) -> Result<(), NotNow> {
-            Ok(())
-        }
-
-        fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-            Ok(None)
-        }
-
-        async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
-            self.read.lock().unwrap().extend(message.order);
-            Ok(None)
-        }
-
-        fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-            let invited = self.invited.lock().unwrap();
-            invited.iter().map(|(g, _)| (g.clone(), None)).collect()
-        }
-
-        async fn decide(&self, group: &GroupKey, _accept: bool) -> bool {
-            let mut invited = self.invited.lock().unwrap();
-            let before = invited.len();
-            invited.retain(|(g, can)| g != group || !can);
-            invited.len() < before
-        }
-
-        fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-            Ok(vec![GroupKey::from("g")])
-        }
-
-        fn stored(&self, group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
-            *self.pages.lock().unwrap() += 1;
-            let messages: Vec<Message> = (1..=i64::from(self.messages))
-                .filter(|&order| order > after)
-                .take(limit)
-                .map(|order| Message {
-                    group: group.clone(),
-                    event: EventKey::from(format!("e{order}").as_str()),
-                    sender: PubKey::from("person"),
-                    sender_name: None,
-                    kind: 9,
-                    content: String::new(),
-                    tags: Vec::new(),
-                    recorded_at: 1,
-                    received_at: 1,
-                    order: Some(order),
-                    source_epoch: None,
-                })
-                .collect();
-            let last = messages.last().and_then(|m| m.order);
-            let more = messages.len() == limit;
-            Ok(Page {
-                messages,
-                last,
-                more,
-            })
-        }
-
-        async fn send(
-            &self,
-            _group: &GroupKey,
-            _what: &Sending,
-            _token: &crate::Token,
-        ) -> Result<EventKey, SendFailed> {
-            unreachable!("nothing is sent")
-        }
-
-        async fn send_file(
-            &self,
-            _group: &GroupKey,
-            _file: &crate::files::Outgoing,
-            _turn: Option<&marmot_agent_events::TurnId>,
-        ) -> Result<EventKey, FileFailed> {
-            unreachable!("no file reaches MDK")
-        }
-
-        fn outcome(&self, _group: &GroupKey, _token: &crate::Token) -> Result<Outcome, NotNow> {
-            unreachable!("nothing is sent")
-        }
-    }
-
-    /// A driver with `ready` files to send waiting, each for a chat the core does not know, which
-    /// it refuses; it counts the refusals it was told of. Then it waits for good.
-    struct Burst {
-        ready: u32,
-        told: Arc<Mutex<u32>>,
-    }
-
-    impl Driver for Burst {
-        fn harness(&self) -> marmot_agent_driver::Harness {
-            marmot_agent_driver::Harness {
-                name: "burst".into(),
-                version: None,
-            }
-        }
-
-        fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-            marmot_agent_driver::Capabilities {
-                interrupt: false,
-                mid_turn: marmot_agent_driver::MidTurn::Queue,
-                sessions: marmot_agent_driver::Sessions::Core,
-                resume: false,
-                approvals: false,
-                files_in: marmot_agent_driver::FilesIn::None,
-                subagents: false,
-                stop_subagent: false,
-                approval_commands: Vec::new(),
-            }
-        }
-
-        async fn prompt(&mut self, _prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
-            unreachable!("no prompt")
-        }
-
-        async fn answer(&mut self, _answer: marmot_agent_driver::Answer) -> Result<(), Refusal> {
-            unreachable!("no answer")
-        }
-
-        async fn control(&mut self, _control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            unreachable!("no control")
-        }
-
-        async fn next_event(&mut self) -> Option<Output> {
-            if self.ready == 0 {
-                return std::future::pending().await;
-            }
-            self.ready -= 1;
-            Some(Output::SendFile(SendFile {
-                id: format!("f{}", self.ready),
+    /// A core with `stored` messages waiting in its one group, and a harness with `ready` files to
+    /// send waiting, each for a chat the core does not know, which it refuses. It runs until `stop`,
+    /// which is handed what MDK was asked to read, by place, and the harness. Gives what was read,
+    /// and how many of the files the core took.
+    async fn catch_up_with_a_burst(
+        stored: usize,
+        ready: usize,
+        stop: impl FnOnce(Arc<Mutex<Vec<i64>>>, Script) -> Pin<Box<dyn Future<Output = ()>>>,
+    ) -> (Vec<i64>, usize) {
+        let (side, read, _) = backlog(stored);
+        let (driver, harness) = scripted("burst", plain());
+        for n in 0..ready {
+            harness.emit(Output::SendFile(SendFile {
+                id: format!("f{n}"),
                 chat: marmot_agent_driver::ChatId::from("nowhere"),
                 path: PathBuf::from("/nowhere"),
-            }))
+            }));
         }
-
-        async fn file_sent(&mut self, _id: String, _result: Result<(), Refusal>) {
-            *self.told.lock().unwrap() += 1;
-        }
-    }
-
-    /// A core with `stored` messages waiting in its one group, and a driver with `ready` outputs
-    /// waiting, run until `stop`, which is handed what is given back: what MDK was asked to read,
-    /// by place, and how many of the driver's outputs the core took.
-    async fn catch_up_with_a_burst(
-        stored: u32,
-        ready: u32,
-        stop: impl FnOnce(
-            Arc<Mutex<Vec<i64>>>,
-            Arc<Mutex<u32>>,
-        ) -> std::pin::Pin<Box<dyn Future<Output = ()>>>,
-    ) -> (Vec<i64>, u32) {
-        let read = Arc::new(Mutex::new(Vec::new()));
-        let told = Arc::new(Mutex::new(0));
-        let driver = Burst {
-            ready,
-            told: told.clone(),
-        };
-        let stop = stop(read.clone(), told.clone());
-        run_behind(stored, read.clone(), Arc::default(), driver, 0, stop).await;
+        let stop = stop(read.clone(), harness.clone());
+        run_behind(side, driver, 0, stop).await;
         let read = read.lock().unwrap().clone();
-        let told = *told.lock().unwrap();
-        (read, told)
+        (read, harness.files().len())
     }
 
-    /// Runs a core with `stored` messages waiting in its one group, which it subscribed to at
-    /// `since`, until `stop`. What it reads of them is noted in `read` and `pages`.
-    async fn run_behind(
-        stored: u32,
-        read: Arc<Mutex<Vec<i64>>>,
-        pages: Arc<Mutex<u32>>,
-        driver: Burst,
-        since: u64,
-        stop: impl Future<Output = ()>,
-    ) {
+    /// Runs a core on `side`, which it subscribed to in second `since`, until `stop`.
+    async fn run_behind(side: Mdk, driver: Scripted, since: u64, stop: impl Future<Output = ()>) {
         let dir = tempfile::tempdir().unwrap();
-        let settings = format!(
-            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n[connector]\n",
-            "ab".repeat(32)
-        );
-        let config = Config::parse(&settings).unwrap();
-        let side = Backlog {
-            agent: PubKey::from("agent"),
-            messages: stored,
-            read,
-            pages,
-            invited: Arc::default(),
-        };
-        let core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
-        let live = Subscribed { events: (), since };
+        let live = side.subscribe(since);
+        let core = Core::new(side, driver, &config(""), Store::new(dir.path())).unwrap();
         let stop = async {
             stop.await;
             Instant::now()
@@ -3186,8 +2949,8 @@ mod tests {
     // stop that comes with the first of the burst finds at most one more taken (#472).
     #[tokio::test(start_paused = true)]
     async fn a_stop_that_comes_in_a_burst_waits_for_no_more_of_it() {
-        let (_, told) = catch_up_with_a_burst(1, 50, |_, told| {
-            Box::pin(once(move || *told.lock().unwrap() > 0))
+        let (_, told) = catch_up_with_a_burst(1, 50, |_, harness| {
+            Box::pin(once(move || !harness.files().is_empty()))
         })
         .await;
         assert!((1..=2).contains(&told), "{told} of the burst were taken");
@@ -3207,15 +2970,12 @@ mod tests {
     // the core looks at the stop before each page of it (#472).
     #[tokio::test(start_paused = true)]
     async fn a_stop_that_comes_in_a_long_history_waits_for_no_more_of_it() {
-        let pages = Arc::new(Mutex::new(0));
-        let driver = Burst {
-            ready: 0,
-            told: Arc::default(),
-        };
+        let (side, _, pages) = backlog(1000);
+        let (driver, _) = scripted("idle", plain());
         let begun = pages.clone();
-        let stop = once(move || *begun.lock().unwrap() > 0);
-        run_behind(100_000, Arc::default(), pages.clone(), driver, 1, stop).await;
-        let pages = *pages.lock().unwrap();
+        let stop = once(move || begun.load(SeqCst) > 0);
+        run_behind(side, driver, 1, stop).await;
+        let pages = pages.load(SeqCst);
         assert!((1..=2).contains(&pages), "{pages} pages were read");
     }
 
@@ -3257,7 +3017,7 @@ mod tests {
         .await;
         assert_eq!(read, (1..=20).collect::<Vec<i64>>());
         assert!(
-            told <= 20 * WAITS as u32,
+            told <= 20 * WAITS,
             "{told} of the burst went before the 20 stored messages"
         );
     }
@@ -3267,25 +3027,8 @@ mod tests {
     // loop, and the rest of it in the next (#106).
     #[tokio::test(start_paused = true)]
     async fn a_listing_tried_again_and_a_group_behind_share_one_turns_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = format!(
-            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n[connector]\n",
-            "ab".repeat(32)
-        );
-        let config = Config::parse(&settings).unwrap();
-        let read = Arc::new(Mutex::new(Vec::new()));
-        let side = Backlog {
-            agent: PubKey::from("agent"),
-            messages: 40,
-            read: read.clone(),
-            pages: Arc::default(),
-            invited: Arc::default(),
-        };
-        let driver = Burst {
-            ready: 0,
-            told: Arc::default(),
-        };
-        let mut core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
+        let (side, read, _) = backlog(40);
+        let (_dir, mut core) = idle(side);
         let group = GroupKey::from("g");
         core.conversation.marks_mut(&group).read = Some(0);
         core.conversation.progress_mut(&group).behind = true;
@@ -3297,26 +3040,12 @@ mod tests {
         assert!(chat.behind, "the rest in the next turn");
     }
 
-    /// A core with nothing to do, and the folder of its state, which lasts as long as it is held.
-    fn idle() -> (tempfile::TempDir, Core<Burst, Backlog>) {
+    /// A core on `side` that is not running, and the folder of its state, which lasts as long as it
+    /// is held.
+    fn idle(side: Mdk) -> (tempfile::TempDir, Core<Scripted, Mdk>) {
         let dir = tempfile::tempdir().unwrap();
-        let settings = format!(
-            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n[connector]\n",
-            "ab".repeat(32)
-        );
-        let config = Config::parse(&settings).unwrap();
-        let side = Backlog {
-            agent: PubKey::from("agent"),
-            messages: 0,
-            read: Arc::default(),
-            pages: Arc::default(),
-            invited: Arc::default(),
-        };
-        let driver = Burst {
-            ready: 0,
-            told: Arc::default(),
-        };
-        let core = Core::new(side, driver, &config, Store::new(dir.path())).unwrap();
+        let (driver, _) = scripted("idle", plain());
+        let core = Core::new(side, driver, &config(""), Store::new(dir.path())).unwrap();
         (dir, core)
     }
 
@@ -3324,20 +3053,32 @@ mod tests {
     // group it declined, which every turn of the loop and every save would go over.
     #[tokio::test(start_paused = true)]
     async fn nothing_is_kept_of_a_group_the_agent_declined() {
-        let (_dir, mut core) = idle();
-        let invited = core.marmot.invited.clone();
+        let side = Mdk::new();
+        let (_dir, mut core) = idle(side.clone());
         let [at_once, later, gone] = ["at once", "later", "gone"].map(GroupKey::from);
 
-        *invited.lock().unwrap() = vec![(at_once, true), (later.clone(), false), (gone, false)];
+        for group in [&at_once, &later, &gone] {
+            side.invite(group, &someone());
+        }
+        let mut can = 1;
+        side.goes(move |call| match call {
+            Call::Decide(_) if can == 0 => Goes::NotNow,
+            Call::Decide(_) => {
+                can -= 1;
+                Goes::Well
+            }
+            _ => Goes::Well,
+        });
         core.reconcile_invitations().await.unwrap();
         let waiting = core.conversation.each_progress().count();
         assert_eq!(waiting, 2, "those MDK could not decide on yet");
 
-        // MDK can decide on one of them now, and the other is no longer there.
-        *invited.lock().unwrap() = vec![(later, true)];
+        // MDK can decide on one of them now, and the agent has been let into the other meanwhile.
+        side.recovers();
+        side.joins(&gone, &[someone()]);
         tokio::time::advance(Duration::from_secs(1)).await;
         core.reconcile_invitations().await.unwrap();
-        assert!(invited.lock().unwrap().is_empty());
+        assert!(side.invitations().is_empty());
         assert_eq!(core.conversation.each_progress().count(), 0);
     }
 
@@ -3346,7 +3087,7 @@ mod tests {
     // the chat from being read on once it has ended.
     #[tokio::test]
     async fn files_under_way_go_to_the_chats_new_group() {
-        let (_dir, mut core) = idle();
+        let (_dir, mut core) = idle(Mdk::new());
         let [old, new, other] = ["old", "new", "other"].map(GroupKey::from);
         let chat = marmot_agent_driver::ChatId("chat".into());
         for group in [old.clone(), other.clone()] {
@@ -3378,9 +3119,22 @@ mod tests {
         assert_eq!(under_way, [&new, &other].into());
     }
 
+    /// MDK, which answers each file it is offered with the next of `answers`, and is busy for any
+    /// after them.
+    fn answering(answers: Vec<Goes>) -> Mdk {
+        let side = Mdk::new();
+        side.joins(&GroupKey::from("g"), &[owner()]);
+        let mut answers = answers.into_iter();
+        side.goes(move |call| match call {
+            Call::SendFile => answers.next().unwrap_or(Goes::NotNow),
+            _ => Goes::Well,
+        });
+        side
+    }
+
     /// Uploads a small file from a folder of its own to `side`, and says how it went and how long
     /// it took on tokio's clock.
-    async fn upload_to(side: &Uploads) -> (Result<(), Refusal>, Duration) {
+    async fn upload_to(side: &Mdk) -> (Result<(), Refusal>, Duration) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
         std::fs::write(&path, "hello").unwrap();
@@ -3396,14 +3150,10 @@ mod tests {
     // goes out once (D-090).
     #[tokio::test(start_paused = true)]
     async fn a_file_mdk_is_busy_for_is_offered_again_until_taken() {
-        let side = Uploads::answering(vec![
-            Err(FileFailed::Busy),
-            Err(FileFailed::Busy),
-            Ok(EventKey::from("e1")),
-        ]);
+        let side = answering(vec![Goes::NotNow, Goes::NotNow, Goes::Well]);
         let (result, took) = upload_to(&side).await;
         assert!(result.is_ok());
-        assert_eq!(side.offers(), 3);
+        assert_eq!(side.uploads().all, 3);
         assert_eq!(took, Duration::from_millis(300), "100 ms, then 200 ms");
     }
 
@@ -3411,11 +3161,11 @@ mod tests {
     // not waited for after the last one.
     #[tokio::test(start_paused = true)]
     async fn a_file_mdk_stays_busy_for_is_given_up_as_busy() {
-        let side = Uploads::answering(Vec::new());
+        let side = answering(Vec::new());
         let (result, took) = upload_to(&side).await;
         let refusal = result.expect_err("given up");
         assert_eq!(refusal.reason, Reason::Busy);
-        assert_eq!(side.offers(), FILE_BUSY_TRIES);
+        assert_eq!(side.uploads().all, FILE_BUSY_TRIES as usize);
         assert!(
             took < Duration::from_secs(35),
             "no wait after the last try: {took:?}"
@@ -3426,173 +3176,114 @@ mod tests {
     // could post it twice. The refusal says it failed, and names no path (D-071).
     #[tokio::test(start_paused = true)]
     async fn a_file_whose_send_failed_is_not_offered_again() {
-        let side = Uploads::answering(vec![Err(FileFailed::Failed), Ok(EventKey::from("e1"))]);
+        let side = answering(vec![Goes::Lost, Goes::Well]);
         let (result, _) = upload_to(&side).await;
         let refusal = result.expect_err("failed");
         assert_eq!(refusal.reason, Reason::Failed);
         assert!(!refusal.detail.unwrap_or_default().contains('/'));
-        assert_eq!(side.offers(), 1);
+        assert_eq!(side.uploads().all, 1);
     }
 
-    /// A stand-in for MDK whose groups, one unless the test says otherwise, are each the owner's
-    /// chat with the agent, holding what the test stores there. Each file offered waits until the
-    /// test opens the gate, counting how many wait at once; a wait that is dropped counts as
-    /// ended. Every send is taken, unless the test has it do otherwise, and the text of each
-    /// notice sent is kept. Reading a file to send waits while the test holds reads, and is
-    /// counted too.
-    #[derive(Clone)]
-    struct Desk {
-        agent: PubKey,
-        owner: PubKey,
-        groups: Arc<Mutex<Vec<&'static str>>>,
-        stored: Arc<Mutex<Vec<Message>>>,
-        stored_now: Arc<tokio::sync::Notify>,
-        /// The second it is, as MDK tells the time: a core that starts now subscribes in it, and
-        /// what is said now arrives in the one after it.
-        second: Arc<AtomicU64>,
-        /// What it does with each send.
-        sends: Arc<Mutex<Sends>>,
-        /// What was posted, in order: the group, the token, and what it was.
-        posted: Arc<Mutex<Vec<(GroupKey, String, String)>>>,
-        /// Whether it never says what a message is.
-        unreadable: Arc<AtomicBool>,
-        /// Whether it says who is in each chat, so the core sends the chat its session and status.
-        says_members: Arc<AtomicBool>,
-        /// The two in each chat, if it is one of two people: the agent and its owner, unless the
-        /// test says otherwise.
-        two: Arc<Mutex<Result<Option<Vec<PubKey>>, NotNow>>>,
-        gate: tokio::sync::watch::Receiver<bool>,
-        uploading: Arc<Mutex<(usize, usize)>>,
-        /// Whether a file of a message was asked for: it is given once the gate is open.
-        downloading: Arc<AtomicBool>,
-        offers: Arc<Mutex<u32>>,
-        notices: Arc<Mutex<Vec<String>>>,
-        /// Whether reads may go on, and the files being read now, and in all.
-        reads_open: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        reading: Arc<Mutex<(usize, usize)>>,
-    }
-
-    /// What a [`Desk`] does with a send.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Sends {
-        /// It posts it.
-        Post,
-        /// It keeps it under its token, and its engine does not take it, as when the account is
-        /// not ready.
-        Queue,
-        /// It does not answer.
-        Silent,
-    }
-
-    /// One read of a file under way, for as long as it lives.
-    struct Reading(Arc<Mutex<(usize, usize)>>);
-
-    impl Drop for Reading {
-        fn drop(&mut self) {
-            self.0.lock().unwrap().0 -= 1;
-        }
-    }
-
-    /// One upload under way, for as long as it lives.
-    struct Uploading(Arc<Mutex<(usize, usize)>>);
-
-    impl Uploading {
-        fn new(counts: &Arc<Mutex<(usize, usize)>>) -> Self {
-            let mut now = counts.lock().unwrap();
-            now.0 += 1;
-            now.1 = now.1.max(now.0);
-            Self(counts.clone())
-        }
-    }
-
-    impl Drop for Uploading {
-        fn drop(&mut self) {
-            self.0.lock().unwrap().0 -= 1;
-        }
-    }
-
-    impl Desk {
-        /// One that holds nothing yet, for `agent` and its `owner`.
-        fn new(agent: PubKey, owner: PubKey, gate: tokio::sync::watch::Receiver<bool>) -> Self {
-            Self {
-                two: Arc::new(Mutex::new(Ok(Some(vec![agent.clone(), owner.clone()])))),
-                agent,
-                owner,
-                groups: Arc::new(Mutex::new(vec!["g"])),
-                stored: Arc::default(),
-                stored_now: Arc::default(),
-                second: Arc::default(),
-                sends: Arc::new(Mutex::new(Sends::Post)),
-                posted: Arc::default(),
-                unreadable: Arc::default(),
-                says_members: Arc::default(),
-                gate,
-                uploading: Arc::default(),
-                downloading: Arc::default(),
-                offers: Arc::default(),
-                notices: Arc::default(),
-                reads_open: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
-                reading: Arc::default(),
-            }
-        }
-
+    /// What the tests below say to the stand-in and read of it. Their chats have short names, and
+    /// each is the owner's with the agent, from the first message in it on, unless the test says
+    /// otherwise.
+    impl Mdk {
         /// The owner says `text` in the chat.
         fn say(&self, text: &str) {
             self.say_in("g", text);
         }
 
         /// The owner says `text` in the chat `group`.
-        fn say_in(&self, group: &'static str, text: &str) {
-            self.say_as(&self.owner, group, text);
+        fn say_in(&self, group: &str, text: &str) {
+            let message = self.said_in(group, text, 1);
+            self.announce(Live::Message(message));
         }
 
-        /// `author` says `text` in the chat `group`.
-        fn say_as(&self, author: &PubKey, group: &'static str, text: &str) {
-            let mut stored = self.stored.lock().unwrap();
-            let order = stored.len() as i64 + 1;
-            let mut groups = self.groups.lock().unwrap();
-            if !groups.contains(&group) {
-                groups.push(group);
+        /// What the owner says in the chat `group`, with a file if it is `/file`, arrives in second
+        /// `arrived`. No core is told.
+        fn said_in(&self, group: &str, text: &str, arrived: u64) -> Message {
+            let group = GroupKey::from(group);
+            if !self.groups().unwrap().contains(&group) {
+                self.joins(&group, &[owner()]);
             }
-            stored.push(Message {
-                group: GroupKey::from(group),
-                event: EventKey::from(format!("m{order}").as_str()),
-                sender: author.clone(),
-                sender_name: None,
-                kind: 9,
-                content: text.into(),
-                tags: Vec::new(),
-                recorded_at: 1,
-                received_at: self.second.load(SeqCst) + 1,
-                order: Some(order),
-                source_epoch: None,
-            });
-            self.stored_now.notify_one();
+            let tags = match text {
+                "/file" => vec![vec!["imeta".into()]],
+                _ => Vec::new(),
+            };
+            self.arrives(Message {
+                tags,
+                ..written(&owner(), &group, text, arrived)
+            })
         }
 
-        /// How many files are uploading now, and the most that were at once.
-        fn uploading(&self) -> (usize, usize) {
-            *self.uploading.lock().unwrap()
+        /// The owner asks for `asked` in the chat `group`.
+        fn ask_in(&self, group: &str, asked: Asked) {
+            let request = self.owner_asks(&GroupKey::from(group), None, &asked, 1);
+            self.announce(Live::Message(request));
+        }
+
+        /// From now on, it never says what a message is.
+        fn unreadable(&self) {
+            self.goes(|call| match call {
+                Call::Incoming(_) => Goes::Never,
+                _ => Goes::Well,
+            });
         }
 
         /// What it does with each send from now on.
         fn sends(&self, how: Sends) {
-            *self.sends.lock().unwrap() = how;
+            self.goes(move |call| match (how, call) {
+                (Sends::Queue, Call::Send(..)) => Goes::Queued,
+                (Sends::Queue, Call::Queued) => Goes::NotNow,
+                (Sends::Silent, Call::Send(..) | Call::Queued) => Goes::Never,
+                _ => Goes::Well,
+            });
         }
 
-        /// What was posted in `group`, in order.
+        /// What was posted in `group`, in order, but the session item that the core makes itself.
         fn posted_in(&self, group: &str) -> Vec<String> {
-            (self.posted.lock().unwrap().iter())
-                .filter(|(g, ..)| g.as_str() == group)
-                .map(|(_, _, what)| what.clone())
+            let of_the_core = |item: &carrier::Item| {
+                let is_session = matches!(item.event.body(), marmot_agent_events::Body::Session(_));
+                is_session && item.event.header().session.is_none()
+            };
+            (self.sent().iter())
+                .filter(|sent| sent.group.as_str() == group)
+                .filter_map(|sent| match &sent.what {
+                    Sending::Item { item, .. } if of_the_core(item) => None,
+                    Sending::Item { item, .. } => {
+                        let header = item.event.header();
+                        let item = header.item.as_str();
+                        Some(format!("{item} {:?}: {}", header.state, header.text))
+                    }
+                    Sending::Words { text, .. } => Some(format!("words: {text}")),
+                })
                 .collect()
+        }
+
+        /// The text of each notice that the chats were sent, in order.
+        fn notices(&self) -> Vec<String> {
+            (self.sent().iter())
+                .filter_map(|sent| match &sent.what {
+                    Sending::Item { item, .. } => Some(&item.event),
+                    Sending::Words { .. } => None,
+                })
+                .filter(|event| matches!(event.body(), marmot_agent_events::Body::Notice(_)))
+                .map(|event| event.header().text.clone())
+                .collect()
+        }
+
+        /// How many notices the chat was sent that a file was not sent.
+        fn not_sent(&self) -> usize {
+            (self.notices().iter())
+                .filter(|text| text.starts_with("The agent's file was not sent."))
+                .count()
         }
 
         /// Waits until a file is being read. The read runs on a thread of its own, which the
         /// paused clock does not wait for.
         async fn a_read_begins(&self) {
             for _ in 0..5_000 {
-                if self.reading().0 == 1 {
+                if self.reads().now == 1 {
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -3600,261 +3291,19 @@ mod tests {
             }
             panic!("no file is being read");
         }
-
-        /// How many files are being read now, and how many reads started in all.
-        fn reading(&self) -> (usize, usize) {
-            *self.reading.lock().unwrap()
-        }
-
-        /// How many files MDK was offered.
-        fn offers(&self) -> usize {
-            *self.offers.lock().unwrap() as usize
-        }
-
-        /// How many notices the chat was sent that a file was not sent.
-        fn not_sent(&self) -> usize {
-            (self.notices.lock().unwrap().iter())
-                .filter(|text| text.starts_with("The agent's file was not sent."))
-                .count()
-        }
-
-        /// Holds every read of a file from now, or lets them go on.
-        fn hold_reads(&self, held: bool) {
-            let (open, changed) = &*self.reads_open;
-            *open.lock().unwrap() = !held;
-            changed.notify_all();
-        }
-
-        /// Holds every read of a file until the guard given back is dropped, if nothing lets
-        /// them go before. A test that fails meanwhile lets them go as it unwinds, so it reports
-        /// the failure: its runtime, as it ends, waits for every read still held.
-        fn reads_held(&self) -> ReadsHeld {
-            self.hold_reads(true);
-            ReadsHeld(self.clone())
-        }
     }
 
-    /// Lets every read of a file go on when dropped.
-    struct ReadsHeld(Desk);
-
-    impl Drop for ReadsHeld {
-        fn drop(&mut self) {
-            self.0.hold_reads(false);
-        }
+    /// What MDK does with a send that it does not post.
+    #[derive(Clone, Copy, Debug)]
+    enum Sends {
+        /// It keeps it under its token, and its engine does not take it, as when the account is
+        /// not ready.
+        Queue,
+        /// It does not answer.
+        Silent,
     }
 
-    impl Side for Desk {
-        type Events = ();
-
-        fn agent(&self) -> &PubKey {
-            &self.agent
-        }
-
-        async fn next(&self, _events: &mut ()) -> Live {
-            self.stored_now.notified().await;
-            let last = self.stored.lock().unwrap().last().cloned();
-            // Woken with nothing stored, it has ended.
-            last.map_or(Live::Closed, |last| {
-                Live::Message(Message {
-                    order: None,
-                    ..last
-                })
-            })
-        }
-
-        async fn publish_name(&self, _name: &str, _relays: &[String]) -> Result<(), NotNow> {
-            Ok(())
-        }
-
-        async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
-            if self.unreadable.load(SeqCst) {
-                std::future::pending::<()>().await;
-            }
-            let chat = crate::conversation::Where {
-                group: message.group,
-                name: None,
-                direct: true,
-                members: 2,
-            };
-            // `/new` stands for a request for a new session, a control, and `/stop` for a Stop that
-            // names no item: with `late` before it, one that is too old to act on.
-            let (age_secs, words) = match message.content.strip_prefix("late ") {
-                Some(words) => (LATE_SECS + 1, words),
-                None => (0, message.content.as_str()),
-            };
-            let asked = match words {
-                "/new" => Some(Asked::NewSession),
-                "/stop" => Some(Asked::Interrupt),
-                _ => None,
-            };
-            if let Some(asked) = asked {
-                return Ok(Some(Incoming::Asked(crate::conversation::HeardRequest {
-                    chat,
-                    event: message.event,
-                    author: message.sender,
-                    author_name: "Owner".into(),
-                    age_secs,
-                    target: None,
-                    asked: Ok(asked),
-                })));
-            }
-            // `/file` stands for a message with a file.
-            let file = || crate::conversation::IncomingFile {
-                name: "notes.txt".into(),
-                media_type: "text/plain".into(),
-                imeta: Vec::new(),
-                source_epoch: None,
-            };
-            let incoming_files = (message.content == "/file").then(file);
-            Ok(Some(Incoming::Heard(crate::conversation::Heard {
-                chat,
-                event: message.event,
-                author: message.sender,
-                author_name: "Owner".into(),
-                text: message.content,
-                reply_to: None,
-                mentions_agent: false,
-                attachments: Vec::new(),
-                incoming_files: incoming_files.into_iter().collect(),
-            })))
-        }
-
-        fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-            Vec::new()
-        }
-
-        async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
-            unreachable!("no invitations")
-        }
-
-        fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-            let groups = self.groups.lock().unwrap();
-            Ok(groups.iter().map(|g| GroupKey::from(*g)).collect())
-        }
-
-        fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-            self.two.lock().unwrap().clone()
-        }
-
-        async fn members(&self, group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-            if self.says_members.load(SeqCst) {
-                self.two_people(group)
-            } else {
-                Ok(None)
-            }
-        }
-
-        // Every send went at once, as the event named after its token.
-        fn outcome(&self, _group: &GroupKey, token: &crate::Token) -> Result<Outcome, NotNow> {
-            Ok(Outcome::Went(EventKey::from(token.mdk.as_str())))
-        }
-
-        fn stored(&self, group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
-            let stored = self.stored.lock().unwrap();
-            let messages: Vec<Message> = (stored.iter())
-                .filter(|m| m.group == *group && m.order > Some(after))
-                .take(limit)
-                .cloned()
-                .collect();
-            let last = messages.last().and_then(|m| m.order);
-            let more = messages.len() == limit;
-            Ok(Page {
-                messages,
-                last,
-                more,
-            })
-        }
-
-        async fn send(
-            &self,
-            group: &GroupKey,
-            what: &Sending,
-            token: &crate::Token,
-        ) -> Result<EventKey, SendFailed> {
-            let event = EventKey::from(format!("sent-{}", token.mdk).as_str());
-            let how = *self.sends.lock().unwrap();
-            match how {
-                Sends::Post => {}
-                Sends::Queue => return Err(SendFailed::Pending(event)),
-                Sends::Silent => return std::future::pending().await,
-            }
-            if let Sending::Item { item, .. } = what
-                && matches!(item.event.body(), marmot_agent_events::Body::Notice(_))
-            {
-                let text = item.event.header().text.clone();
-                self.notices.lock().unwrap().push(text);
-            }
-            let said = match what {
-                Sending::Item { item, .. } => {
-                    let header = item.event.header();
-                    let item = header.item.as_str();
-                    format!("{item} {:?}: {}", header.state, header.text)
-                }
-                Sending::Words { text, .. } => format!("words: {text}"),
-            };
-            (self.posted.lock().unwrap()).push((group.clone(), token.mdk.clone(), said));
-            // A send to MDK waits on its engine, and lets other tasks run meanwhile.
-            tokio::task::yield_now().await;
-            Ok(event)
-        }
-
-        async fn send_file(
-            &self,
-            _group: &GroupKey,
-            _file: &crate::files::Outgoing,
-            _turn: Option<&marmot_agent_events::TurnId>,
-        ) -> Result<EventKey, FileFailed> {
-            *self.offers.lock().unwrap() += 1;
-            let _uploading = Uploading::new(&self.uploading);
-            let mut gate = self.gate.clone();
-            let _ = gate.wait_for(|open| *open).await;
-            Ok(EventKey::from("file"))
-        }
-
-        async fn download_media(
-            &self,
-            _group: &GroupKey,
-            _file: &crate::conversation::IncomingFile,
-            _allow_loopback: bool,
-        ) -> Result<Vec<u8>, MediaDownloadFailed> {
-            self.downloading.store(true, SeqCst);
-            let mut gate = self.gate.clone();
-            let _ = gate.wait_for(|open| *open).await;
-            Ok(b"hello".to_vec())
-        }
-
-        fn read_file(
-            &self,
-            folders: &Folders,
-            path: &std::path::Path,
-        ) -> Result<crate::files::Outgoing, Refusal> {
-            {
-                let mut reading = self.reading.lock().unwrap();
-                reading.0 += 1;
-                reading.1 += 1;
-            }
-            let _reading = Reading(self.reading.clone());
-            let (open, changed) = &*self.reads_open;
-            let _open = changed.wait_while(open.lock().unwrap(), |open| !*open);
-            folders.read(path)
-        }
-    }
-
-    /// A driver the test hands outputs to, which passes on each prompt it is given and notes how
-    /// each file went. It ends when the test drops its sender, and says of its harness what `exit`
-    /// holds by then. What `notes` holds is for the core's log. It is ready for everything and
-    /// refuses nothing, unless `gate` says otherwise, or `controls`, its answers to the next controls.
-    struct Hand {
-        outputs: mpsc::UnboundedReceiver<Output>,
-        prompts: mpsc::UnboundedSender<marmot_agent_driver::Prompt>,
-        controls: VecDeque<Result<(), Refusal>>,
-        told: Told,
-        exit: Option<Exit>,
-        notes: Arc<Mutex<Vec<Note>>>,
-        gate: Arc<Mutex<Gate>>,
-    }
-
-    /// What a [`Hand`] does with a message, by its words, or with a new session, as `/new`.
+    /// What a [`hand`] does with a message, by its words, or with a control, as `/new`.
     #[derive(Default)]
     struct Gate {
         /// It is not ready for these until it says to ask again about their chat.
@@ -3863,87 +3312,16 @@ mod tests {
         refused: HashMap<&'static str, Refusal>,
         /// The chat of each it was asked about.
         asked: HashMap<String, marmot_agent_driver::ChatId>,
-        /// The controls it was handed.
-        controls: Vec<Control>,
     }
 
-    impl Driver for Hand {
-        fn harness(&self) -> marmot_agent_driver::Harness {
-            marmot_agent_driver::Harness {
-                name: "hand".into(),
-                version: None,
-            }
-        }
-
-        fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-            marmot_agent_driver::Capabilities {
-                interrupt: false,
-                mid_turn: marmot_agent_driver::MidTurn::Queue,
-                sessions: marmot_agent_driver::Sessions::Core,
-                resume: false,
-                approvals: false,
-                files_in: marmot_agent_driver::FilesIn::Any,
-                approval_commands: Vec::new(),
-                subagents: false,
-                stop_subagent: false,
-            }
-        }
-
-        fn ready(&mut self, next: Next<'_>) -> bool {
-            let words = match next {
-                Next::Prompt(prompt) => prompt.text.as_str(),
-                Next::Control(_) => "/new",
-            };
-            let mut gate = self.gate.lock().unwrap();
-            gate.asked.insert(words.into(), next.chat().clone());
-            !gate.shut.contains(&words)
-        }
-
-        async fn prompt(&mut self, prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
-            let refused = (self.gate.lock().unwrap().refused).remove(prompt.text.as_str());
-            let _ = self.prompts.send(prompt);
-            refused.map_or(Ok(()), Err)
-        }
-
-        async fn answer(&mut self, _answer: marmot_agent_driver::Answer) -> Result<(), Refusal> {
-            unreachable!("no answer")
-        }
-
-        async fn control(&mut self, control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            self.gate.lock().unwrap().controls.push(control);
-            self.controls.pop_front().unwrap_or(Ok(()))
-        }
-
-        async fn next_event(&mut self) -> Option<Output> {
-            let output = self.outputs.recv().await;
-            if let Some(Output::AskAgain(chat)) = &output {
-                let Gate { shut, asked, .. } = &mut *self.gate.lock().unwrap();
-                shut.retain(|words| asked.get(*words) != Some(chat));
-            }
-            output
-        }
-
-        async fn exit(&mut self) -> Option<Exit> {
-            self.exit
-        }
-
-        fn notes(&mut self) -> Vec<Note> {
-            std::mem::take(&mut *self.notes.lock().unwrap())
-        }
-
-        async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
-            self.told.lock().unwrap().push((id, result));
-        }
-    }
-
-    /// A core on a [`Desk`], driving a [`Hand`], running until `stop` is sent, with what the
+    /// A core on the stand-in, driving a [`hand`], running until `stop` is sent, with what the
     /// test needs to steer and watch it.
     struct Desked {
-        side: Desk,
-        open: tokio::sync::watch::Sender<bool>,
-        outputs: mpsc::UnboundedSender<Output>,
-        prompts: mpsc::UnboundedReceiver<marmot_agent_driver::Prompt>,
-        told: Told,
+        side: Mdk,
+        open: watch::Sender<bool>,
+        reads: watch::Sender<bool>,
+        harness: Script,
+        prompts: mpsc::UnboundedReceiver<Prompt>,
         gate: Arc<Mutex<Gate>>,
         stop: tokio::sync::oneshot::Sender<Instant>,
         running: tokio::task::JoinHandle<Result<(), String>>,
@@ -3952,11 +3330,15 @@ mod tests {
         config: Config,
     }
 
-    /// A core on a [`Desk`], with a folder it may send `notes.txt` from, driving `driver` until
+    /// A core on the stand-in, with a folder it may send `notes.txt` from, driving `driver` until
     /// it ends or the stop is sent.
     struct OnDesk {
-        side: Desk,
-        open: tokio::sync::watch::Sender<bool>,
+        side: Mdk,
+        /// Whether files get through, those the agent sends and those it is sent: they wait until
+        /// the test says so.
+        open: watch::Sender<bool>,
+        /// Whether a file that the agent sends can be read. It can, until the test says otherwise.
+        reads: watch::Sender<bool>,
         stop: tokio::sync::oneshot::Sender<Instant>,
         running: tokio::task::JoinHandle<Result<(), String>>,
         folder: tempfile::TempDir,
@@ -3964,11 +3346,21 @@ mod tests {
         config: Config,
     }
 
+    /// The settings `more`, with a home that is really there, in `dir`: the core keeps the files there
+    /// that it is sent, and copies each file it sends into it.
+    fn at_home(dir: &Path, more: &str) -> Config {
+        let home = dir.join("home");
+        Config {
+            home,
+            ..config(more)
+        }
+    }
+
     /// Runs a core on `side` with `config`, keeping its state in `store`, driving `driver`, and
     /// sharing `reads` with the cores before and after it, as [`serve`] does, if given. It runs
     /// until the stop given back is sent.
     fn run_on_desk(
-        side: &Desk,
+        side: &Mdk,
         config: &Config,
         store: Store,
         driver: impl Driver + 'static,
@@ -3978,24 +3370,23 @@ mod tests {
         tokio::task::JoinHandle<Result<(), String>>,
     ) {
         let core = Core::new(side.clone(), driver, config, store).unwrap();
-        run_core(match reads {
+        let core = match reads {
             Some(reads) => core.sharing_reads(reads),
             None => core,
-        })
+        };
+        run_core(core, 0)
     }
 
-    /// Runs `core`, which works on a [`Desk`], until the stop given back is sent.
+    /// Runs `core`, which subscribed in second `since`, until the stop given back is sent.
     fn run_core(
-        core: Core<impl Driver + 'static, Desk>,
+        core: Core<impl Driver + 'static, Mdk>,
+        since: u64,
     ) -> (
         tokio::sync::oneshot::Sender<Instant>,
         tokio::task::JoinHandle<Result<(), String>>,
     ) {
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let live = Subscribed {
-            events: (),
-            since: core.marmot.second.load(SeqCst),
-        };
+        let live = core.marmot.subscribe(since);
         let running = tokio::spawn(core.run(live, async {
             stopped.await.unwrap_or_else(|_| Instant::now())
         }));
@@ -4017,23 +3408,27 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             std::fs::write(folder.path().join("notes.txt"), "hello").unwrap();
             let state = tempfile::tempdir().unwrap();
-            let (owner, someone) = ("ab".repeat(32), "ef".repeat(32));
-            // One person besides the owner may prompt. The home is real, as the core copies each
-            // file it sends into it.
+            // One person besides the owner may prompt.
             let settings = format!(
-                "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
-                 prompt = {{ people = [\"{someone}\"] }}\nfiles_from = [\"{}\"]\n[connector]\n",
-                state.path().join("home").display(),
+                "prompt = {{ people = [\"{}\"] }}\nfiles_from = [\"{}\"]\n",
+                someone().as_str(),
                 folder.path().display()
             );
-            let config = Config::parse(&settings).unwrap();
-            let (open, gate) = tokio::sync::watch::channel(false);
-            let agent = PubKey::from("cd".repeat(32).as_str());
-            let side = Desk::new(agent, PubKey::from(owner.as_str()), gate);
+            let config = at_home(state.path(), &settings);
+            let (open, files) = watch::channel(false);
+            let (disk, read) = watch::channel(true);
+            let side = Mdk::new();
+            side.joins(&GroupKey::from("g"), &[owner()]);
+            side.goes(move |call| match call {
+                Call::SendFile | Call::Download => Goes::Held(files.clone()),
+                Call::ReadFile => Goes::Held(read.clone()),
+                _ => Goes::Well,
+            });
             let (stop, running) = run_on_desk(&side, &config, store(state.path()), driver, reads);
             Self {
                 side,
                 open,
+                reads: disk,
                 stop,
                 running,
                 folder,
@@ -4057,26 +3452,45 @@ mod tests {
         }
     }
 
-    /// A [`Hand`], and what the test keeps to steer and watch it.
+    /// A harness that passes on each prompt it is handed. It is ready for everything and refuses
+    /// nothing, unless the gate given with it says otherwise.
     fn hand() -> (
-        Hand,
-        mpsc::UnboundedSender<Output>,
-        mpsc::UnboundedReceiver<marmot_agent_driver::Prompt>,
-        Told,
+        Scripted,
+        Script,
+        mpsc::UnboundedReceiver<Prompt>,
+        Arc<Mutex<Gate>>,
     ) {
-        let (outputs, outputs_in) = mpsc::unbounded_channel();
-        let (prompts_out, prompts) = mpsc::unbounded_channel();
-        let told = Arc::new(Mutex::new(Vec::new()));
-        let driver = Hand {
-            outputs: outputs_in,
-            prompts: prompts_out,
-            controls: VecDeque::new(),
-            told: told.clone(),
-            exit: None,
-            notes: Arc::default(),
-            gate: Arc::default(),
+        let capabilities = marmot_agent_driver::Capabilities {
+            files_in: marmot_agent_driver::FilesIn::Any,
+            ..plain()
         };
-        (driver, outputs, prompts, told)
+        let (driver, harness) = scripted("hand", capabilities);
+        let (prompts_out, prompts) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new(Gate::default()));
+        let (asked, handed_to) = (gate.clone(), gate.clone());
+        let driver = driver
+            .ready_when(move |next| {
+                let words = match next {
+                    Next::Prompt(prompt) => prompt.text.as_str(),
+                    Next::Control(_) => "/new",
+                };
+                let mut gate = asked.lock().unwrap();
+                gate.asked.insert(words.into(), next.chat().clone());
+                !gate.shut.contains(&words)
+            })
+            .takes(move |handed| {
+                let words = match handed {
+                    Handed::Prompt(prompt) => {
+                        let _ = prompts_out.send(prompt.clone());
+                        prompt.text.as_str()
+                    }
+                    Handed::Control(_) => "/new",
+                    Handed::Answer(_) | Handed::File(..) => return Takes::Now,
+                };
+                let refused = handed_to.lock().unwrap().refused.remove(words);
+                refused.map_or(Takes::Now, Takes::Refuses)
+            });
+        (driver, harness, prompts, gate)
     }
 
     impl Desked {
@@ -4088,25 +3502,25 @@ mod tests {
         /// for a folder, and sharing `reads`, if given.
         fn start_with(
             store: impl FnOnce(&Path) -> Store,
-            reads: Option<Arc<tokio::sync::Semaphore>>,
+            shared: Option<Arc<tokio::sync::Semaphore>>,
         ) -> Self {
-            let (driver, outputs, prompts, told) = hand();
-            let gate = driver.gate.clone();
+            let (driver, harness, prompts, gate) = hand();
             let OnDesk {
                 side,
                 open,
+                reads,
                 stop,
                 running,
                 folder,
                 state,
                 config,
-            } = OnDesk::start_with(driver, store, reads);
+            } = OnDesk::start_with(driver, store, shared);
             Self {
                 side,
                 open,
-                outputs,
+                reads,
+                harness,
                 prompts,
-                told,
                 gate,
                 stop,
                 running,
@@ -4116,29 +3530,24 @@ mod tests {
             }
         }
 
-        /// The next core on the same desk, folder and state, driving a new [`Hand`] and sharing
-        /// `reads`, as the next connector's is: what this one's driver was told stays in
-        /// `told`, as the earlier driver's.
-        fn again(self, reads: Arc<tokio::sync::Semaphore>) -> (Self, Told) {
-            let (driver, outputs, prompts, told) = hand();
-            let gate = driver.gate.clone();
+        /// The next core on the same stand-in, folder and state, driving a new [`hand`] and sharing
+        /// `reads`, as the next connector's is.
+        fn again(self, reads: Arc<tokio::sync::Semaphore>) -> Self {
+            let (driver, harness, prompts, gate) = hand();
             let store = Store::new(self.state.path());
             let (stop, running) = run_on_desk(&self.side, &self.config, store, driver, Some(reads));
-            let earlier = self.told;
-            let next = Self {
-                outputs,
+            Self {
+                harness,
                 prompts,
-                told,
                 gate,
                 stop,
                 running,
                 ..self
-            };
-            (next, earlier)
+            }
         }
 
         /// The next prompt the driver is given, within a few seconds.
-        async fn prompted(&mut self) -> marmot_agent_driver::Prompt {
+        async fn prompted(&mut self) -> Prompt {
             tokio::time::timeout(Duration::from_secs(5), self.prompts.recv())
                 .await
                 .expect("a prompt in time")
@@ -4153,12 +3562,13 @@ mod tests {
         /// The driver, once it was asked about `words`, is ready for them, and says to ask again.
         async fn readies(&self, words: &str) {
             let chat = self.asked(words).await;
-            self.outputs.send(Output::AskAgain(chat)).unwrap();
+            self.gate.lock().unwrap().shut.retain(|shut| *shut != words);
+            self.harness.emit(Output::AskAgain(chat));
         }
 
         /// The driver shows `output`, whose text is `text`, and the core posts it.
         async fn shows(&self, output: Output, text: &str) {
-            self.outputs.send(output).unwrap();
+            self.harness.emit(output);
             let posted = || self.side.posted_in("g").iter().any(|p| p.contains(text));
             until(|| posted().then_some(())).await;
         }
@@ -4166,19 +3576,18 @@ mod tests {
         /// The agent asks to send `count` files to `chat`, numbered from `from`.
         fn send_files(&self, chat: &marmot_agent_driver::ChatId, from: usize, count: usize) {
             for n in from..from + count {
-                let file = SendFile {
+                self.harness.emit(Output::SendFile(SendFile {
                     id: format!("f{n}"),
                     chat: chat.clone(),
                     path: self.folder.path().join("notes.txt"),
-                };
-                self.outputs.send(Output::SendFile(file)).unwrap();
+                }));
             }
         }
 
         /// How each file went, as the driver was told, once `count` were.
         async fn told(&self, count: usize) -> Vec<(String, Result<(), Refusal>)> {
-            until(|| (self.told.lock().unwrap().len() >= count).then_some(())).await;
-            self.told.lock().unwrap().clone()
+            until(|| (self.harness.files().len() >= count).then_some(())).await;
+            self.harness.files()
         }
     }
 
@@ -4209,26 +3618,35 @@ mod tests {
     #[tokio::test]
     async fn a_prompt_says_whether_the_owner_wrote_it_in_their_own_chat() {
         let mut desk = Desked::start();
-        let (agent, owner) = (desk.side.agent.clone(), desk.side.owner.clone());
-        let someone = PubKey::from("ef".repeat(32).as_str());
-        let (own, theirs) = (
-            vec![agent.clone(), owner.clone()],
-            vec![agent, someone.clone()],
-        );
+        let group = GroupKey::from("g");
         for (who, author, now, owners_chat) in [
-            ("the owner", &owner, Ok(Some(own.clone())), true),
-            ("a group", &owner, Ok(None), false),
-            ("somebody else", &someone, Ok(Some(theirs)), false),
-            ("nobody knows", &owner, Err(NotNow), false),
-            ("somebody who left", &someone, Ok(Some(own)), false),
+            ("the owner", owner(), Some(vec![owner()]), true),
+            ("a group", owner(), Some(vec![owner(), someone()]), false),
+            ("somebody else", someone(), Some(vec![someone()]), false),
+            ("nobody knows", owner(), None, false),
+            ("somebody who left", someone(), Some(vec![owner()]), false),
         ] {
-            *desk.side.two.lock().unwrap() = now;
-            desk.side.say_as(author, "g", who);
+            // Its author is alone with the agent as it comes in, and `now` are there by the time
+            // the core asks who is.
+            desk.side.joins(&group, std::slice::from_ref(&author));
+            let side = desk.side.clone();
+            desk.side.goes(move |call| match (call, &now) {
+                (Call::TwoPeople(_), None) => Goes::NotNow,
+                (Call::TwoPeople(group), Some(now)) => {
+                    side.joins(group, now);
+                    Goes::Well
+                }
+                _ => Goes::Well,
+            });
+            let message = desk.side.arrives(written(&author, &group, who, 1));
+            desk.side.announce(Live::Message(message));
             let prompt = desk.prompted().await;
             assert_eq!(
                 (prompt.text.as_str(), prompt.owners_chat),
                 (who, owners_chat)
             );
+            // The closure holds the stand-in that holds it.
+            desk.side.recovers();
         }
     }
 
@@ -4240,9 +3658,9 @@ mod tests {
         for joined in [false, true] {
             desk.open.send(false).unwrap();
             desk.side.say("/file");
-            until(|| desk.side.downloading.swap(false, SeqCst).then_some(())).await;
+            until(|| (desk.side.downloads().now == 1).then_some(())).await;
             if joined {
-                *desk.side.two.lock().unwrap() = Ok(None);
+                (desk.side).joins(&GroupKey::from("g"), &[owner(), someone()]);
             }
             desk.open.send(true).unwrap();
             let prompt = desk.prompted().await;
@@ -4256,16 +3674,15 @@ mod tests {
     // after each request says that the core is done with it.
     #[tokio::test]
     async fn a_new_session_removes_the_chats_files_once_the_driver_has_taken_it() {
-        let (mut driver, _outputs, mut prompts, _) = hand();
-        driver.controls = [Err(Refusal::new(Reason::Busy)), Ok(())].into();
-        let desk = OnDesk::start(driver);
+        let mut desk = Desked::start();
+        desk.gate.lock().unwrap().refused = [("/new", Refusal::new(Reason::Busy))].into();
         desk.open.send(true).unwrap();
         desk.side.say("/file");
-        let file = recv_in_time(&mut prompts).await.attachments.remove(0).path;
+        let file = desk.prompted().await.attachments.remove(0).path;
         for (answer, kept) in [("refused", true), ("taken", false)] {
-            desk.side.say("/new");
+            desk.side.ask_in("g", Asked::NewSession);
             desk.side.say(answer);
-            assert_eq!(recv_in_time(&mut prompts).await.text, answer);
+            assert_eq!(desk.prompted().await.text, answer);
             assert_eq!(file.exists(), kept, "{answer}");
         }
     }
@@ -4296,15 +3713,15 @@ mod tests {
         desk.gate.lock().unwrap().shut = vec!["/new"];
         desk.side.say_in("a", "before");
         assert_eq!(desk.prompted().await.text, "before");
-        desk.side.say_in("a", "/new");
+        desk.side.ask_in("a", Asked::NewSession);
         desk.asked("/new").await;
         desk.side.say_in("a", "after");
         desk.side.say_in("b", "other");
         assert_eq!(desk.prompted().await.text, "other");
-        assert_eq!(desk.gate.lock().unwrap().controls.len(), 0);
+        assert_eq!(desk.harness.controls().len(), 0);
         desk.readies("/new").await;
         assert_eq!(desk.prompted().await.text, "after");
-        assert_eq!(desk.gate.lock().unwrap().controls.len(), 1);
+        assert_eq!(desk.harness.controls().len(), 1);
     }
 
     // A request that the core does not pass on waits for nothing, and the driver never hears of it.
@@ -4315,19 +3732,22 @@ mod tests {
         desk.gate.lock().unwrap().shut = vec!["/new"];
         desk.side.say_in("a", "before");
         assert_eq!(desk.prompted().await.text, "before");
+        let group = GroupKey::from("a");
         let guest = PubKey::from("12".repeat(32).as_str());
-        for (author, words) in [
-            (&guest, "/new"),
-            (&guest, "/stop"),
-            (&desk.side.owner, "late /new"),
-            (&desk.side.owner, "late /stop"),
-            (&desk.side.owner, "after"),
-        ] {
-            desk.side.say_as(author, "a", words);
+        let arrived = 2 * LATE_SECS;
+        for (author, sent) in [(guest, arrived), (owner(), arrived - LATE_SECS - 1)] {
+            for asked in [Asked::NewSession, Asked::Interrupt] {
+                let request = desk.side.arrives(Message {
+                    recorded_at: sent,
+                    ..(desk.side).request(&author, &group, None, &asked, arrived)
+                });
+                desk.side.announce(Live::Message(request));
+            }
         }
+        desk.side.say_in("a", "after");
         assert_eq!(desk.prompted().await.text, "after");
         assert!(!desk.gate.lock().unwrap().asked.contains_key("/new"));
-        let told = until(|| desk.side.notices.lock().unwrap().first().cloned()).await;
+        let told = until(|| desk.side.notices().first().cloned()).await;
         assert_eq!(told, "Only people the owner chose can direct this agent.");
     }
 
@@ -4344,11 +3764,11 @@ mod tests {
             let (chat, message) = (&prompt.chat.id, prompt.message.clone());
             shown(chat, turn, seq, State::Running, vec![message])
         };
-        desk.outputs.send(running(&first, "t1", 1)).unwrap();
+        desk.harness.emit(running(&first, "t1", 1));
         desk.side.say("second");
-        desk.side.say("/stop");
+        desk.side.ask_in("g", Asked::Interrupt);
         let ended = shown(&first.chat.id, "t1", 2, State::Done, Vec::new());
-        desk.outputs.send(ended).unwrap();
+        desk.harness.emit(ended);
         desk.readies("second").await;
         let second = desk.prompted().await;
         desk.side.say_in("b", "other");
@@ -4357,10 +3777,10 @@ mod tests {
             "other",
             "it holds up its own chat alone"
         );
-        desk.outputs.send(running(&second, "t2", 3)).unwrap();
+        desk.harness.emit(running(&second, "t2", 3));
         desk.side.say("third");
         assert_eq!(desk.prompted().await.text, "third");
-        let controls = std::mem::take(&mut desk.gate.lock().unwrap().controls);
+        let controls = desk.harness.controls();
         let stopped: Vec<_> = (controls.iter())
             .map(|control| match &control.action {
                 Action::Interrupt { turn, .. } => turn.as_str(),
@@ -4368,7 +3788,7 @@ mod tests {
             })
             .collect();
         assert_eq!(stopped, ["t2"], "that turn, once");
-        assert!(desk.side.notices.lock().unwrap().is_empty());
+        assert!(desk.side.notices().is_empty());
     }
 
     // A message can start no turn, such as a command that a gateway answers itself. A Stop behind it
@@ -4377,16 +3797,16 @@ mod tests {
     async fn a_stop_behind_a_message_that_starts_no_turn_is_answered() {
         let mut desk = Desked::start();
         desk.side.say("a command");
-        desk.side.say("/stop");
+        desk.side.ask_in("g", Asked::Interrupt);
         desk.side.say("next");
         assert_eq!(desk.prompted().await.text, "a command");
         let mut next =
             async |secs| tokio::time::timeout(Duration::from_secs(secs), desk.prompts.recv()).await;
         assert!(next(9).await.is_err(), "it waits for the Stop");
         assert_eq!(next(21).await.expect("in time").unwrap().text, "next");
-        let told = desk.side.notices.lock().unwrap().clone();
+        let told = desk.side.notices();
         assert_eq!(told, ["There is nothing to act on."]);
-        assert_eq!(desk.gate.lock().unwrap().controls.len(), 0);
+        assert_eq!(desk.harness.controls().len(), 0);
     }
 
     // The driver cannot be made ready for a chat, as when its session does not open: it refuses each
@@ -4409,18 +3829,15 @@ mod tests {
             desk.readies("one").await;
             desk.readies("two").await;
             if ends {
-                drop(desk.outputs);
+                desk.harness.end();
                 let ran = tokio::time::timeout(Duration::from_secs(5), desk.running).await;
                 ran.expect("the core ends").unwrap().unwrap();
             } else {
-                until(|| (desk.side.notices.lock().unwrap().len() == 2).then_some(())).await;
+                until(|| (desk.side.notices().len() == 2).then_some(())).await;
                 stopped(desk.stop, desk.running).await;
             }
-            // By their tokens: a stop can come as one goes, which is then sent again.
-            let posted = desk.side.posted.lock().unwrap().clone();
-            let told: HashSet<_> = (posted.into_iter())
-                .filter(|(_, _, said)| said.contains("Your message was not passed"))
-                .collect();
+            let mut told = desk.side.notices();
+            told.retain(|said| said.contains("Your message was not passed"));
             assert_eq!(told.len(), 2, "{told:?}");
             let next = handed_next(&desk.side, &desk.config, desk.state.path()).await;
             assert!(next.is_empty(), "{next:?}");
@@ -4444,7 +3861,7 @@ mod tests {
                     assert!(desk.running.await.unwrap_err().is_cancelled());
                 }
                 _ => {
-                    drop(desk.outputs);
+                    desk.harness.end();
                     desk.running.await.unwrap().unwrap();
                 }
             }
@@ -4462,7 +3879,7 @@ mod tests {
     // and also when a person asked for the session right before the message.
     // Catches a session saved as the chat's as it shows, as its item changes, as the core closes it
     // or as the driver takes the message, one saved for settling a request, and one never saved.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_session_is_the_chats_to_resume_once_a_turn_shows_in_it() {
         for (message, then) in [
             ("waits", ("first", None)),
@@ -4479,11 +3896,11 @@ mod tests {
                     desk.gate.lock().unwrap().refused = [("first", refused)].into();
                 }
                 if message == "waits behind a request for a new one" {
-                    desk.side.say("/new");
+                    desk.side.ask_in("g", Asked::NewSession);
                 }
                 desk.side.say("first");
                 let chat = desk.asked("first").await;
-                let controls = std::mem::take(&mut desk.gate.lock().unwrap().controls);
+                let controls = desk.harness.controls();
                 let asked_for = controls.into_iter().map(|c| c.request).collect();
                 desk.shows(session_shown(&chat, 1, "opened", asked_for), "opened")
                     .await;
@@ -4504,9 +3921,9 @@ mod tests {
                 } else {
                     stopped(desk.stop, desk.running).await;
                 }
-                desk.side.say("second");
+                desk.side.said_in("g", "second", 1);
                 let store = Store::new(desk.state.path());
-                let (driver, _outputs, mut prompts, _) = hand();
+                let (driver, _, mut prompts, _) = hand();
                 let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
                 let next = recv_in_time(&mut prompts).await;
                 stopped(stop, running).await;
@@ -4519,11 +3936,11 @@ mod tests {
     /// A core under which MDK has just moved a chat from the group `old` to `new` (`ReInit`), and what
     /// a test needs to run it on.
     struct Moved {
-        core: Core<Hand, Desk>,
-        side: Desk,
+        core: Core<Scripted, Mdk>,
+        side: Mdk,
         config: Config,
         state: tempfile::TempDir,
-        outputs: mpsc::UnboundedSender<Output>,
+        harness: Script,
         prompts: mpsc::UnboundedReceiver<Prompt>,
         gate: Arc<Mutex<Gate>>,
     }
@@ -4531,29 +3948,26 @@ mod tests {
     /// Moves a chat under a core that has looked at `said`, two messages, each with the group it is
     /// in. Until the move the driver was not ready for "words", and no file was there.
     async fn moved(said: [(&'static str, &'static str); 2]) -> Moved {
-        let (state, owner) = (tempfile::tempdir().unwrap(), "ab".repeat(32));
-        // The home is real, as the core keeps the file it downloads there.
-        let settings = format!(
-            "home = \"{}\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{owner}\"\n\
-             [connector]\n",
-            state.path().join("home").display()
-        );
-        let config = Config::parse(&settings).unwrap();
-        let (open, files) = tokio::sync::watch::channel(false);
-        let side = Desk::new(PubKey::from("agent"), PubKey::from(owner.as_str()), files);
+        let state = tempfile::tempdir().unwrap();
+        let config = at_home(state.path(), "");
+        let (open, files) = watch::channel(false);
+        let side = Mdk::new();
+        side.goes(move |call| match call {
+            Call::Download => Goes::Held(files.clone()),
+            _ => Goes::Well,
+        });
         for (group, words) in said {
-            side.say_in(group, words);
+            side.said_in(group, words, 1);
         }
-        let (driver, outputs, prompts, _) = hand();
-        let gate = driver.gate.clone();
+        let (driver, harness, prompts, gate) = hand();
         gate.lock().unwrap().shut = vec!["words"];
         let mut core = Core::new(side.clone(), driver, &config, Store::new(state.path())).unwrap();
         let [old, new] = ["old", "new"].map(GroupKey::from);
         core.catch_up_group(old.clone()).await.unwrap();
         core.catch_up_group(new.clone()).await.unwrap();
 
+        side.moves(&old, &new);
         core.rebind_group(&old, &new);
-        *side.groups.lock().unwrap() = vec!["new"];
         gate.lock().unwrap().shut.clear();
         open.send(true).unwrap();
         Moved {
@@ -4561,7 +3975,7 @@ mod tests {
             side,
             config,
             state,
-            outputs,
+            harness,
             prompts,
             gate,
         }
@@ -4585,7 +3999,7 @@ mod tests {
             if stops_between {
                 moved.gate.lock().unwrap().shut = vec![second.1];
             }
-            let (stop, running) = run_core(moved.core);
+            let (stop, running) = run_core(moved.core, 0);
             let one = recv_in_time(&mut moved.prompts).await;
             assert_eq!(one.text, first.1);
             if stops_between {
@@ -4616,7 +4030,7 @@ mod tests {
         drop(moved.core);
 
         let store = Store::new(moved.state.path());
-        let (driver, _outputs, mut prompts, _) = hand();
+        let (driver, _, mut prompts, _) = hand();
         let (stop, running) = run_on_desk(&moved.side, &moved.config, store, driver, None);
         let next = recv_in_time(&mut prompts).await;
         stopped(stop, running).await;
@@ -4632,12 +4046,12 @@ mod tests {
         let before = recv_in_time(&mut moved.prompts).await;
         assert_eq!(before.text, "read before the move");
         moved.gate.lock().unwrap().refused = [("/file", Refusal::ended())].into();
-        let (_stop, running) = run_core(moved.core);
+        let (_stop, running) = run_core(moved.core, 0);
         assert_eq!(recv_in_time(&mut moved.prompts).await.text, "/file");
-        drop(moved.outputs);
+        moved.harness.end();
         let ran = tokio::time::timeout(Duration::from_secs(5), running).await;
         ran.expect("the core ends").unwrap().unwrap();
-        let told = moved.side.notices.lock().unwrap().clone();
+        let told = moved.side.notices();
         assert_eq!(
             told,
             ["Your message was not passed to the agent. The agent tried and it failed."]
@@ -4662,16 +4076,17 @@ mod tests {
             (busy.iter()).all(|(_, r)| r.as_ref().is_err_and(|r| r.reason == Reason::Busy)),
             "the files past those held are refused as busy: {busy:?}"
         );
-        until(|| (desk.side.uploading().0 == FILES_AT_ONCE).then_some(())).await;
+        until(|| (desk.side.uploads().now == FILES_AT_ONCE).then_some(())).await;
         // The chat is not held up by the files.
         desk.side.say("still there?");
         assert_eq!(desk.prompted().await.text, "still there?");
-        assert_eq!(*desk.side.offers.lock().unwrap() as usize, FILES_AT_ONCE);
+        assert_eq!(desk.side.uploads().all, FILES_AT_ONCE);
         desk.open.send(true).unwrap();
         let told = desk.told(asked).await;
         let sent = told.iter().filter(|(_, r)| r.is_ok()).count();
         assert_eq!(sent, FILES_HELD, "every file held went");
-        assert_eq!(desk.side.uploading(), (0, FILES_AT_ONCE));
+        let uploads = desk.side.uploads();
+        assert_eq!((uploads.now, uploads.most), (0, FILES_AT_ONCE));
         let _ = desk.stop.send(Instant::now());
         tokio::time::timeout(Duration::from_secs(5), desk.running)
             .await
@@ -4690,9 +4105,9 @@ mod tests {
             desk.side.say("go");
             let chat = desk.prompted().await.chat.id;
             desk.send_files(&chat, 0, FILES_AT_ONCE + 3);
-            until(|| (desk.side.uploading().0 == FILES_AT_ONCE).then_some(())).await;
+            until(|| (desk.side.uploads().now == FILES_AT_ONCE).then_some(())).await;
             if driver_ends {
-                drop(desk.outputs);
+                desk.harness.end();
             } else {
                 let _ = desk.stop.send(Instant::now());
             }
@@ -4701,15 +4116,15 @@ mod tests {
                 .expect("the core ends at once")
                 .unwrap()
                 .unwrap();
-            assert_eq!(desk.side.uploading().0, 0, "no upload goes on");
+            assert_eq!(desk.side.uploads().now, 0, "no upload goes on");
             desk.open.send(true).unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(
-                *desk.side.offers.lock().unwrap() as usize,
+                desk.side.uploads().all,
                 FILES_AT_ONCE,
                 "no file waiting was offered after the core ended"
             );
-            let told = desk.told.lock().unwrap().clone();
+            let told = desk.harness.files();
             assert_eq!(told.len(), FILES_AT_ONCE + 3, "each file was answered");
             assert!(told.iter().all(|(_, r)| r.is_err()), "none was sent");
             // MDK may have taken a file that was uploading, so only the driver hears of those;
@@ -4734,7 +4149,7 @@ mod tests {
         let chat = desk.prompted().await.chat.id;
         let asked = FILES_AT_ONCE + 3;
         desk.send_files(&chat, 0, asked);
-        until(|| (desk.side.uploading().0 == FILES_AT_ONCE).then_some(())).await;
+        until(|| (desk.side.uploads().now == FILES_AT_ONCE).then_some(())).await;
         failing.store(true, SeqCst);
         let _ = desk.stop.send(Instant::now());
         let ran = tokio::time::timeout(Duration::from_secs(5), desk.running)
@@ -4746,7 +4161,7 @@ mod tests {
             Err(UNSAVED.to_string()),
             "the save's error is the core's"
         );
-        let told = desk.told.lock().unwrap().clone();
+        let told = desk.harness.files();
         assert_eq!(told.len(), asked, "each file was answered: {told:?}");
         assert!(told.iter().all(|(_, r)| r.is_err()), "none was sent");
     }
@@ -4760,31 +4175,32 @@ mod tests {
             let mut desk = Desked::start();
             desk.side.say("go");
             let chat = desk.prompted().await.chat.id;
-            let _reads = desk.side.reads_held();
+            desk.reads.send(false).unwrap();
             desk.send_files(&chat, 0, FILES_AT_ONCE);
-            until(|| (desk.side.reading().0 == FILES_AT_ONCE).then_some(())).await;
+            until(|| (desk.side.reads().now == FILES_AT_ONCE).then_some(())).await;
             if driver_ends {
-                drop(desk.outputs);
+                desk.harness.end();
             } else {
                 let _ = desk.stop.send(Instant::now());
             }
-            let side = desk.side.clone();
             let slow_disk = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                side.hold_reads(false);
+                desk.reads.send(true).unwrap();
             });
             let ended = tokio::time::timeout(Duration::from_secs(5), desk.running).await;
-            let reading = desk.side.reading().0;
-            // Let any read still held go, so a failure is reported and does not hang the test.
-            desk.side.hold_reads(false);
+            let reading = desk.side.reads().now;
             slow_disk.await.unwrap();
             ended
                 .expect("the core ends once the reads have")
                 .unwrap()
                 .unwrap();
             assert_eq!(reading, 0, "no read goes on after the core");
-            assert_eq!(desk.side.offers(), 0, "no file read was offered to MDK");
-            let told = desk.told.lock().unwrap().clone();
+            assert_eq!(
+                desk.side.uploads().all,
+                0,
+                "no file read was offered to MDK"
+            );
+            let told = desk.harness.files();
             assert_eq!(told.len(), FILES_AT_ONCE, "each file was answered");
             assert!(told.iter().all(|(_, r)| r.is_err()), "none was sent");
             assert_eq!(desk.side.not_sent(), 0, "the chat is told nothing of them");
@@ -4802,20 +4218,18 @@ mod tests {
         let mut desk = Desked::start_with(store, None);
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
-        let _reads = desk.side.reads_held();
+        desk.reads.send(false).unwrap();
         desk.send_files(&chat, 0, FILES_AT_ONCE);
-        until(|| (desk.side.reading().0 == FILES_AT_ONCE).then_some(())).await;
+        until(|| (desk.side.reads().now == FILES_AT_ONCE).then_some(())).await;
         // The disk fills, and the next message read is a save the core cannot make.
         failing.store(true, SeqCst);
         desk.side.say("and then");
-        let side = desk.side.clone();
         let slow_disk = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            side.hold_reads(false);
+            desk.reads.send(true).unwrap();
         });
         let ended = tokio::time::timeout(Duration::from_secs(5), desk.running).await;
-        let reading = desk.side.reading().0;
-        desk.side.hold_reads(false);
+        let reading = desk.side.reads().now;
         slow_disk.await.unwrap();
         let ran = ended.expect("the core ends once the reads have").unwrap();
         assert_eq!(
@@ -4824,7 +4238,11 @@ mod tests {
             "the save's error is the core's"
         );
         assert_eq!(reading, 0, "no read goes on after the core");
-        assert_eq!(desk.side.offers(), 0, "no file read was offered to MDK");
+        assert_eq!(
+            desk.side.uploads().all,
+            0,
+            "no file read was offered to MDK"
+        );
     }
 
     // A read left going when a connector goes holds up no next connector: the core it drove
@@ -4838,24 +4256,19 @@ mod tests {
         desk.open.send(true).unwrap();
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
-        let _reads = desk.side.reads_held();
+        desk.reads.send(false).unwrap();
         desk.send_files(&chat, 0, 1);
-        until(|| (desk.side.reading().0 == 1).then_some(())).await;
+        until(|| (desk.side.reads().now == 1).then_some(())).await;
         // The connector goes.
-        let (outputs, _) = mpsc::unbounded_channel();
-        drop(std::mem::replace(&mut desk.outputs, outputs));
-        let running = std::mem::replace(&mut desk.running, tokio::spawn(async { Ok(()) }));
-        let ended = tokio::time::timeout(Duration::from_secs(2), running).await;
-        if ended.is_err() {
-            // Let the read go, so the failure is reported and does not hang the test.
-            desk.side.hold_reads(false);
-        }
+        desk.harness.end();
+        let ended = tokio::time::timeout(Duration::from_secs(2), &mut desk.running).await;
         ended
             .expect("the core ends with the read still going")
             .unwrap()
             .unwrap();
-        assert_eq!(desk.side.reading().0, 1, "the read goes on");
-        let (mut desk, earlier) = desk.again(reads.clone());
+        assert_eq!(desk.side.reads().now, 1, "the read goes on");
+        let earlier = desk.harness.clone();
+        let mut desk = desk.again(reads.clone());
         desk.side.say("still there?");
         let prompt = desk.prompted().await;
         assert_eq!(prompt.text, "still there?");
@@ -4865,15 +4278,15 @@ mod tests {
             "the read holds its permit"
         );
         // The disk comes back: the read returns, and its file goes nowhere.
-        desk.side.hold_reads(false);
-        until(|| (desk.side.reading().0 == 0).then_some(())).await;
+        desk.reads.send(true).unwrap();
+        until(|| (desk.side.reads().now == 0).then_some(())).await;
         until(|| (reads.available_permits() == FILES_AT_ONCE).then_some(())).await;
         assert_eq!(
-            desk.side.offers(),
+            desk.side.uploads().all,
             0,
             "the file read was not offered to MDK"
         );
-        let told = earlier.lock().unwrap().clone();
+        let told = earlier.files();
         assert!(
             matches!(told.as_slice(), [(_, Err(_))]),
             "the driver it was for heard it failed: {told:?}"
@@ -4882,7 +4295,7 @@ mod tests {
         desk.send_files(&prompt.chat.id, 1, 1);
         let told = desk.told(1).await;
         assert!(told[0].1.is_ok(), "its file was sent: {told:?}");
-        assert_eq!(desk.side.offers(), 1);
+        assert_eq!(desk.side.uploads().all, 1);
         let _ = desk.stop.send(Instant::now());
         tokio::time::timeout(Duration::from_secs(5), desk.running)
             .await
@@ -4992,8 +4405,8 @@ mod tests {
         let side = desk.side.clone();
         desk.ended().await;
         flooding.await.unwrap();
-        assert_eq!(side.reading().1, 0, "the file was not read");
-        assert_eq!(side.offers(), 0, "nor offered to MDK");
+        assert_eq!(side.reads().all, 0, "the file was not read");
+        assert_eq!(side.uploads().all, 0, "nor offered to MDK");
         assert_eq!(side.not_sent(), 1, "the chat is told it was not sent");
     }
 
@@ -5011,7 +4424,7 @@ mod tests {
         for id in 2..2 + files {
             connector.send_file(id, &chat, &desk.notes()).await;
         }
-        until(|| (desk.side.uploading().0 == FILES_AT_ONCE).then_some(())).await;
+        until(|| (desk.side.uploads().now == FILES_AT_ONCE).then_some(())).await;
         // It reads nothing more, so the core cannot tell it how its files went.
         let Connector { lines, write } = connector;
         let read = lines.into_inner().into_inner();
@@ -5022,95 +4435,43 @@ mod tests {
         desk.ended().await;
         drop(stream);
         assert_eq!(
-            side.reading().1,
+            side.reads().all,
             FILES_AT_ONCE,
             "only the first files were read"
         );
-        assert_eq!(side.offers(), FILES_AT_ONCE, "and offered");
+        assert_eq!(side.uploads().all, FILES_AT_ONCE, "and offered");
         assert_eq!(side.not_sent(), 1, "the chat is told the last was not sent");
     }
 
-    /// A driver that takes every control at once, and each prompt but `go` at once too, which it
-    /// takes only after `slow`. It hands the core what the test gives it, and counts the files
-    /// among them it handed over. It says each output reached it at `at`, if given. A `deaf` one
-    /// never takes how a file went.
-    struct Slowed {
-        outputs: mpsc::UnboundedReceiver<Output>,
-        slow: Duration,
-        /// Each request it takes, by its kind, and the chat of each prompt.
-        seen: mpsc::UnboundedSender<(&'static str, Option<marmot_agent_driver::ChatId>)>,
-        handed: Arc<Mutex<usize>>,
-        told: Told,
-        deaf: bool,
-        at: Option<std::time::Instant>,
-    }
+    /// Something a [`slowed`] harness was handed: its kind, and the chat of a prompt.
+    type Seen = (&'static str, Option<marmot_agent_driver::ChatId>);
 
-    impl Driver for Slowed {
-        fn harness(&self) -> marmot_agent_driver::Harness {
-            marmot_agent_driver::Harness {
-                name: "slowed".into(),
-                version: None,
+    /// A harness that takes everything at once but the prompt `go`, which it takes only after
+    /// `slow`, and what it is handed.
+    fn slowed(slow: Duration) -> (Scripted, Script, mpsc::UnboundedReceiver<Seen>) {
+        let (driver, harness) = scripted("slowed", plain());
+        let (seen_out, seen) = mpsc::unbounded_channel();
+        let driver = driver.takes(move |handed| {
+            let (kind, chat) = match handed {
+                Handed::Prompt(prompt) if prompt.text == "go" => ("slow", Some(&prompt.chat.id)),
+                Handed::Prompt(prompt) => ("prompt", Some(&prompt.chat.id)),
+                Handed::Control(_) => ("control", None),
+                Handed::Answer(_) | Handed::File(..) => return Takes::Now,
+            };
+            let _ = seen_out.send((kind, chat.cloned()));
+            match kind {
+                "slow" => Takes::After(slow),
+                _ => Takes::Now,
             }
-        }
-
-        fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-            marmot_agent_driver::Capabilities {
-                interrupt: false,
-                mid_turn: marmot_agent_driver::MidTurn::Queue,
-                sessions: marmot_agent_driver::Sessions::Core,
-                resume: false,
-                approvals: false,
-                files_in: marmot_agent_driver::FilesIn::None,
-                approval_commands: Vec::new(),
-                subagents: false,
-                stop_subagent: false,
-            }
-        }
-
-        async fn prompt(&mut self, prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
-            let slow = prompt.text == "go";
-            let kind = if slow { "slow" } else { "prompt" };
-            let _ = self.seen.send((kind, Some(prompt.chat.id)));
-            if slow {
-                tokio::time::sleep(self.slow).await;
-            }
-            Ok(())
-        }
-
-        async fn answer(&mut self, _answer: marmot_agent_driver::Answer) -> Result<(), Refusal> {
-            unreachable!("no answer")
-        }
-
-        async fn control(&mut self, _control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            let _ = self.seen.send(("control", None));
-            Ok(())
-        }
-
-        async fn next_event(&mut self) -> Option<Output> {
-            let output = self.outputs.recv().await;
-            if let Some(Output::SendFile(_)) = &output {
-                *self.handed.lock().unwrap() += 1;
-            }
-            output
-        }
-
-        async fn file_sent(&mut self, id: String, result: Result<(), Refusal>) {
-            self.told.lock().unwrap().push((id, result));
-            if self.deaf {
-                std::future::pending::<()>().await;
-            }
-        }
-
-        fn arrived(&self) -> Option<std::time::Instant> {
-            self.at
-        }
+        });
+        (driver, harness, seen)
     }
 
     // Review of #198: when a control was overdue, the `no_effect` net took what the driver had
     // ready, to read before it settled, and a stop that came then dropped the files among them:
     // the driver was never told how they went, nor the chat that they were not sent (D-145).
     // Here a control waits past its deadline while a prompt holds the core, the agent asks to
-    // send files meanwhile, and the core is asked to stop a few of its waits after the prompt. The
+    // send files after it, and the core is asked to stop a few of its waits after the prompt. The
     // prompts before shift where in the loop's turn the core comes out of the slow prompt, so the
     // tick, the driver's files and the stop meet in many orders: the core has none of the files
     // yet, or a few, with or without one it took to look at. Every file the driver handed over is
@@ -5121,35 +4482,23 @@ mod tests {
         let slow = Duration::from_secs(150);
         for after in 0..2 * WAITS {
             let before = after % WAITS;
-            let (outputs, outputs_in) = mpsc::unbounded_channel();
-            let (seen_out, mut seen) = mpsc::unbounded_channel();
-            let (handed, told) = (Arc::new(Mutex::new(0)), Told::default());
-            let driver = Slowed {
-                outputs: outputs_in,
-                slow,
-                seen: seen_out,
-                handed: handed.clone(),
-                told: told.clone(),
-                deaf: false,
-                at: None,
-            };
+            let (driver, harness, mut seen) = slowed(slow);
             let desk = OnDesk::start(driver);
             for n in 0..before {
                 desk.side.say(&format!("hi {n}"));
                 assert_eq!(recv_in_time(&mut seen).await.0, "prompt");
             }
-            desk.side.say("/new");
+            desk.side.ask_in("g", Asked::NewSession);
             assert_eq!(recv_in_time(&mut seen).await.0, "control");
             desk.side.say("go");
             let (kind, chat) = recv_in_time(&mut seen).await;
             assert_eq!(kind, "slow");
             for n in 0..asked {
-                let file = SendFile {
+                harness.emit(Output::SendFile(SendFile {
                     id: format!("f{n}"),
                     chat: chat.clone().unwrap(),
                     path: desk.notes(),
-                };
-                outputs.send(Output::SendFile(file)).unwrap();
+                }));
             }
             tokio::time::sleep(slow).await;
             for _ in 0..after {
@@ -5160,8 +4509,8 @@ mod tests {
                 took <= stop::CORE,
                 "{before} before, {after} after: {took:?}"
             );
-            let handed = *handed.lock().unwrap();
-            let told = told.lock().unwrap().clone();
+            let handed = harness.taken.lock().unwrap().count;
+            let told = harness.files();
             assert_eq!(
                 told.len(),
                 handed,
@@ -5170,10 +4519,9 @@ mod tests {
             assert!(told.iter().all(|(_, r)| r.is_err()), "none was sent");
             assert_eq!(
                 desk.side.not_sent(),
-                handed - desk.side.offers(),
+                handed - desk.side.uploads().all,
                 "{before} before, {after} after: the chat hears of each file never offered"
             );
-            drop(outputs);
         }
     }
 
@@ -5201,14 +4549,13 @@ mod tests {
 
     // Review of #198: on a stop, the core reads the output the net held to look at, and a save that
     // failed then returned at once, before the files were ended, so a file being read went on after
-    // the core (D-145). Here a file is being read, a control waits past its deadline while a prompt
-    // holds the core, the agent says something meanwhile, which reached the driver in time, the
-    // disk fills, and the core is asked to stop a few of its waits after the prompt, in many orders
-    // as above. However it ends, it waits for the read, the read's file reaches no MDK, and the
-    // driver hears that it was not sent.
+    // the core (D-145). Here a file is being read, a prompt holds the core until a control's deadline,
+    // the agent says something meanwhile, which is still in time, the disk fills, and the core is
+    // asked to stop a few of its waits after the prompt, in many orders as above. However it ends, it
+    // waits for the read, the read's file reaches no MDK, and the driver hears that it was not sent.
     #[tokio::test(start_paused = true)]
     async fn a_failed_save_of_what_the_net_held_as_the_core_stops_still_ends_every_read() {
-        let slow = Duration::from_secs(150);
+        let slow = Duration::from_secs(EFFECT_LIMIT_SECS);
         let mut full = 0;
         for after in 0..2 * WAITS {
             let before = 1 + after % WAITS;
@@ -5218,42 +4565,30 @@ mod tests {
                 rows.iter().any(|(.., value)| value.contains("\"w1\""))
             };
             let store = move |dir: &Path| Store::failing_when(dir, words_kept).0;
-            let (outputs, outputs_in) = mpsc::unbounded_channel();
-            let (seen_out, mut seen) = mpsc::unbounded_channel();
-            let told = Told::default();
-            let driver = Slowed {
-                outputs: outputs_in,
-                slow,
-                seen: seen_out,
-                handed: Arc::default(),
-                told: told.clone(),
-                deaf: false,
-                at: Some(Instant::now().into_std()),
-            };
+            let (driver, harness, mut seen) = slowed(slow);
             let desk = OnDesk::start_with(driver, store, None);
-            let reads = desk.side.reads_held();
+            desk.reads.send(false).unwrap();
             desk.side.say("hi 0");
             let (kind, chat) = recv_in_time(&mut seen).await;
             assert_eq!(kind, "prompt");
             let chat = chat.unwrap();
-            let file = SendFile {
+            harness.emit(Output::SendFile(SendFile {
                 id: "f0".into(),
                 chat: chat.clone(),
                 path: desk.notes(),
-            };
-            outputs.send(Output::SendFile(file)).unwrap();
+            }));
             desk.side.a_read_begins().await;
             for n in 1..before {
                 desk.side.say(&format!("hi {n}"));
                 assert_eq!(recv_in_time(&mut seen).await.0, "prompt");
             }
-            desk.side.say("/new");
+            desk.side.ask_in("g", Asked::NewSession);
             assert_eq!(recv_in_time(&mut seen).await.0, "control");
             desk.side.say("go");
             assert_eq!(recv_in_time(&mut seen).await.0, "slow");
             // The net takes the second to look at once the core has read the first.
-            outputs.send(words(chat.clone(), 2)).unwrap();
-            outputs.send(words(chat, 1)).unwrap();
+            harness.emit(words(chat.clone(), 2));
+            harness.emit(words(chat, 1));
             // A read under way keeps the paused clock from moving on by itself.
             tokio::time::advance(slow).await;
             for _ in 0..after {
@@ -5267,7 +4602,7 @@ mod tests {
                 !desk.running.is_finished(),
                 "{before} before, {after} after: a read went on after the core"
             );
-            drop(reads);
+            desk.reads.send(true).unwrap();
             let ran = tokio::time::timeout(stop::LIMIT, desk.running)
                 .await
                 .expect("the core ends in time")
@@ -5277,14 +4612,13 @@ mod tests {
                 "{before} before, {after} after: {ran:?}"
             );
             full += usize::from(ran.is_err());
-            assert_eq!(desk.side.reading().0, 0, "the read has returned");
-            assert_eq!(desk.side.offers(), 0, "its file reaches no MDK");
-            let told = told.lock().unwrap().clone();
+            assert_eq!(desk.side.reads().now, 0, "the read has returned");
+            assert_eq!(desk.side.uploads().all, 0, "its file reaches no MDK");
+            let told = harness.files();
             assert!(
                 matches!(told.as_slice(), [(_, Err(_))]),
                 "{before} before, {after} after: the driver hears that it was not sent: {told:?}"
             );
-            drop(outputs);
         }
         assert!(full > 0, "a save failed as the core stopped");
     }
@@ -5371,10 +4705,12 @@ mod tests {
         })
     }
 
-    /// What the next core on `side`, with its state in `dir`, hands its driver within a second.
-    async fn handed_next(side: &Desk, config: &Config, dir: &Path) -> Vec<String> {
-        let (driver, _outputs, mut prompts, _) = hand();
-        let (stop, running) = run_on_desk(side, config, Store::new(dir), driver, None);
+    /// What the next core on `side`, with its state in `dir`, hands its driver within a second. It
+    /// subscribes in second 9, after all that was said before.
+    async fn handed_next(side: &Mdk, config: &Config, dir: &Path) -> Vec<String> {
+        let (driver, _, mut prompts, _) = hand();
+        let core = Core::new(side.clone(), driver, config, Store::new(dir)).unwrap();
+        let (stop, running) = run_core(core, 9);
         tokio::time::sleep(Duration::from_secs(1)).await;
         stopped(stop, running).await;
         let mut handed = Vec::new();
@@ -5403,14 +4739,14 @@ mod tests {
             for group in CHATS {
                 desk.side.say_in(group, "go");
                 let chat = desk.prompted().await.chat.id;
-                desk.outputs.send(working(&chat)).unwrap();
+                desk.harness.emit(working(&chat));
                 chats.push(chat);
             }
-            let posted = |side: &Desk, n| CHATS.iter().all(|g| side.posted_in(g).len() == n);
+            let posted = |side: &Mdk, n| CHATS.iter().all(|g| side.posted_in(g).len() == n);
             until(|| posted(&desk.side, 1).then_some(())).await;
             desk.side.sends(Sends::Queue);
             for chat in &chats {
-                desk.outputs.send(words(chat.clone(), 2)).unwrap();
+                desk.harness.emit(words(chat.clone(), 2));
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
             desk.side.sends(how);
@@ -5424,9 +4760,9 @@ mod tests {
                 "{how:?}: the words and the close of each chat's turn are saved"
             );
 
-            desk.side.sends(Sends::Post);
+            desk.side.recovers();
             let store = Store::new(desk.state.path());
-            let (driver, _outputs, _prompts, _) = hand();
+            let (driver, ..) = hand();
             let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
             tokio::time::sleep(Duration::from_secs(1)).await;
             let took = stopped(stop, running).await;
@@ -5443,9 +4779,6 @@ mod tests {
                     "{how:?}: each once, in order"
                 );
             }
-            let posted = desk.side.posted.lock().unwrap();
-            let tokens: HashSet<&String> = posted.iter().map(|(_, token, _)| token).collect();
-            assert_eq!(tokens.len(), posted.len(), "{how:?}: no token twice");
         }
     }
 
@@ -5460,18 +4793,18 @@ mod tests {
             assert_eq!(desk.prompted().await.text, "go");
         }
         stopped(desk.stop, desk.running).await;
-        desk.side.say_in("a", "one");
-        desk.side.say_in("b", "two");
+        desk.side.said_in("a", "one", 1);
+        desk.side.said_in("b", "two", 1);
 
-        desk.side.unreadable.store(true, SeqCst);
+        desk.side.unreadable();
         let store = Store::new(desk.state.path());
-        let (driver, _outputs, mut prompts, _) = hand();
+        let (driver, _, mut prompts, _) = hand();
         let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(stopped(stop, running).await, Duration::ZERO);
         assert!(prompts.recv().await.is_none(), "nothing was handed over");
 
-        desk.side.unreadable.store(false, SeqCst);
+        desk.side.recovers();
         let handed = handed_next(&desk.side, &desk.config, desk.state.path()).await;
         assert_eq!(handed, ["one", "two"]);
     }
@@ -5486,16 +4819,18 @@ mod tests {
             let desk = Desked::start();
             stopped(desk.stop, desk.running).await;
             for group in ["a", "b"] {
-                desk.side.say_in(group, "old");
+                desk.side.said_in(group, "old", 1);
             }
 
-            desk.side.second.store(5, SeqCst);
-            desk.side.unreadable.store(true, SeqCst);
+            desk.side.unreadable();
             let store = Store::new(desk.state.path());
-            let (driver, _outputs, mut prompts, _) = hand();
-            let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
-            desk.side.say_in("a", "one");
-            desk.side.say_in("b", "two");
+            let (driver, _, mut prompts, _) = hand();
+            let core = Core::new(desk.side.clone(), driver, &desk.config, store).unwrap();
+            let (stop, running) = run_core(core, 5);
+            for (group, words) in [("a", "one"), ("b", "two")] {
+                let message = desk.side.said_in(group, words, 6);
+                desk.side.announce(Live::Message(message));
+            }
             if reads {
                 // It is at the first new message, and has not looked at the second chat.
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -5503,8 +4838,7 @@ mod tests {
             stopped(stop, running).await;
             assert!(prompts.recv().await.is_none(), "nothing was handed over");
 
-            desk.side.second.store(9, SeqCst);
-            desk.side.unreadable.store(false, SeqCst);
+            desk.side.recovers();
             let handed = handed_next(&desk.side, &desk.config, desk.state.path()).await;
             assert_eq!(handed, ["one", "two"], "stopped as it reads: {reads}");
         }
@@ -5517,7 +4851,7 @@ mod tests {
         let mut desk = Desked::start();
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
-        desk.outputs.send(working(&chat)).unwrap();
+        desk.harness.emit(working(&chat));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let before = desk.side.posted_in("g");
 
@@ -5544,29 +4878,20 @@ mod tests {
             (moment, moment),
             (Duration::from_secs(86_400), stop::DRIVER),
         ] {
-            let (_outputs, outputs_in) = mpsc::unbounded_channel();
-            let (seen_out, mut seen) = mpsc::unbounded_channel();
-            let desk = OnDesk::start(Slowed {
-                outputs: outputs_in,
-                slow,
-                seen: seen_out,
-                handed: Arc::default(),
-                told: Told::default(),
-                deaf: false,
-                at: None,
-            });
+            let (driver, _, mut seen) = slowed(slow);
+            let desk = OnDesk::start(driver);
             desk.side.say("go");
             assert_eq!(recv_in_time(&mut seen).await.0, "slow");
             desk.side.say("next");
             assert_eq!(stopped(desk.stop, desk.running).await, takes);
             assert!(seen.recv().await.is_none(), "the driver is given no more");
-            let told = desk.side.notices.lock().unwrap().clone();
+            let told = desk.side.notices();
             let lost = |n: &String| n.starts_with("Your message may not have been passed");
             assert_eq!(told.iter().filter(|n| lost(n)).count(), told.len());
             assert_eq!(told.len(), usize::from(slow > moment), "{told:?}");
 
             let store = Store::new(desk.state.path());
-            let (driver, _outputs, mut prompts, _) = hand();
+            let (driver, _, mut prompts, _) = hand();
             let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
             assert_eq!(recv_in_time(&mut prompts).await.text, "next");
             stopped(stop, running).await;
@@ -5578,27 +4903,24 @@ mod tests {
     // (D-066), and the core goes on to send what is left in the time it still has.
     #[tokio::test(start_paused = true)]
     async fn a_stop_gives_up_a_driver_that_never_takes_how_a_file_went() {
-        let (outputs, outputs_in) = mpsc::unbounded_channel();
+        let (driver, harness) = scripted("deaf", plain());
         let (seen_out, mut seen) = mpsc::unbounded_channel();
-        let desk = OnDesk::start(Slowed {
-            outputs: outputs_in,
-            slow: Duration::ZERO,
-            seen: seen_out,
-            handed: Arc::default(),
-            told: Told::default(),
-            deaf: true,
-            at: None,
-        });
+        let desk = OnDesk::start(driver.takes(move |handed| match handed {
+            Handed::Prompt(prompt) => {
+                let _ = seen_out.send(prompt.chat.id.clone());
+                Takes::Now
+            }
+            _ => Takes::Never,
+        }));
         desk.side.say("hi");
-        let chat = recv_in_time(&mut seen).await.1.unwrap();
-        outputs.send(working(&chat)).unwrap();
-        let file = SendFile {
+        let chat = recv_in_time(&mut seen).await;
+        harness.emit(working(&chat));
+        harness.emit(Output::SendFile(SendFile {
             id: "f0".into(),
             chat,
             path: desk.notes(),
-        };
-        outputs.send(Output::SendFile(file)).unwrap();
-        until(|| (desk.side.offers() == 1).then_some(())).await;
+        }));
+        until(|| (desk.side.uploads().all == 1).then_some(())).await;
         desk.side.sends(Sends::Queue);
 
         let asked = Instant::now();
@@ -5606,7 +4928,7 @@ mod tests {
         assert_eq!(seen.recv().await, None, "the driver is given up");
         assert_eq!(asked.elapsed(), stop::DRIVER);
         assert!(!desk.running.is_finished(), "the core still sends");
-        desk.side.sends(Sends::Post);
+        desk.side.recovers();
         let ran = tokio::time::timeout(stop::CORE, desk.running).await;
         ran.expect("the core ends in time").unwrap().unwrap();
         assert_eq!(
@@ -5620,10 +4942,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stop_that_nothing_holds_up_says_stopped_last() {
         let mut desk = Desked::start();
-        desk.side.says_members.store(true, SeqCst);
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
-        desk.outputs.send(working(&chat)).unwrap();
+        desk.harness.emit(working(&chat));
         tokio::time::sleep(2 * START_GRACE).await;
         assert_eq!(stopped(desk.stop, desk.running).await, Duration::ZERO);
         let posted = desk.side.posted_in("g");
@@ -5640,26 +4961,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stop_as_the_core_starts_says_stopped_where_it_shows_as_running() {
         let mut desk = Desked::start();
-        desk.side.says_members.store(true, SeqCst);
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
         tokio::time::sleep(2 * START_GRACE).await;
         desk.side.sends(Sends::Queue);
-        desk.outputs.send(words(chat, 1)).unwrap();
+        desk.harness.emit(words(chat, 1));
         tokio::time::sleep(Duration::from_secs(1)).await;
         desk.running.abort();
         assert!(desk.running.await.is_err(), "it crashed");
 
         desk.side.sends(Sends::Silent);
         let store = Store::new(desk.state.path());
-        let (driver, _outputs, _prompts, _) = hand();
+        let (driver, ..) = hand();
         let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(stopped(stop, running).await, stop::CORE);
 
-        desk.side.sends(Sends::Post);
+        desk.side.recovers();
         let store = Store::new(desk.state.path());
-        let (driver, _outputs, _prompts, _) = hand();
+        let (driver, ..) = hand();
         let (stop, running) = run_on_desk(&desk.side, &desk.config, store, driver, None);
         tokio::time::sleep(Duration::from_secs(1)).await;
         let posted = desk.side.posted_in("g");
@@ -5677,11 +4997,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_core_whose_driver_ended_does_not_say_stopped() {
         let mut desk = Desked::start();
-        desk.side.says_members.store(true, SeqCst);
         desk.side.say("go");
         desk.prompted().await;
         tokio::time::sleep(2 * START_GRACE).await;
-        drop(desk.outputs);
+        desk.harness.end();
         let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
         ran.expect("the core ends").unwrap().unwrap();
         let posted = desk.side.posted_in("g");
@@ -5720,12 +5039,11 @@ mod tests {
             (Some(Exit::GivenUp), Some(STOP_HEARD / 2), Ok(())),
             (None, None, Ok(())),
         ] {
-            let (mut driver, outputs, _prompts, _) = hand();
-            driver.exit = exit;
-            let desk = OnDesk::start(driver);
+            let (driver, harness, ..) = hand();
+            let desk = OnDesk::start(driver.exits(exit));
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(!desk.running.is_finished());
-            drop(outputs);
+            harness.end();
             if let Some(after) = stopped_after {
                 tokio::time::sleep(after).await;
                 desk.stop.send(Instant::now()).unwrap();
@@ -5743,15 +5061,14 @@ mod tests {
         let failing = Arc::new(AtomicBool::new(false));
         let fail = failing.clone();
         let store = move |dir: &Path| Store::failing_when(dir, move |_| fail.load(SeqCst)).0;
-        let (mut driver, outputs, mut prompts, _) = hand();
-        driver.exit = Some(Exit::GivenUp);
-        let desk = OnDesk::start_with(driver, store, None);
+        let (driver, harness, mut prompts, _) = hand();
+        let desk = OnDesk::start_with(driver.exits(Some(Exit::GivenUp)), store, None);
         desk.side.say("go");
         let chat = prompts.recv().await.unwrap().chat.id;
-        outputs.send(working(&chat)).unwrap();
+        harness.emit(working(&chat));
         until(|| (desk.side.posted_in("g").len() == 1).then_some(())).await;
         failing.store(true, SeqCst);
-        drop(outputs);
+        harness.end();
         let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
         let ran = ran.expect("the core ends").unwrap();
         let why = "the harness stopped answering, so the core stopped";
@@ -5764,15 +5081,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stop_loses_no_note_from_before_it() {
         for (asked_before, left) in [(Duration::ZERO, 0), (STOP_HEARD, 1)] {
-            let (driver, _outputs, _prompts, _) = hand();
-            let notes = driver.notes.clone();
+            let (driver, harness, ..) = hand();
             let desk = OnDesk::start(driver);
             tokio::time::sleep(Duration::from_secs(1)).await;
-            notes.lock().unwrap().push(Note::Unknown(None));
+            harness.notes.lock().unwrap().push(Note::Unknown(None));
             desk.stop.send(Instant::now() - asked_before).unwrap();
             let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
             ran.expect("the core ends").unwrap().unwrap();
-            let unlogged = notes.lock().unwrap().len();
+            let unlogged = harness.notes.lock().unwrap().len();
             assert_eq!(unlogged, left, "a stop asked for {asked_before:?} ago");
         }
     }
@@ -5782,7 +5098,7 @@ mod tests {
     async fn a_core_whose_mdk_ended_fails() {
         let desk = Desked::start();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        desk.side.stored_now.notify_one();
+        desk.side.announce(Live::Closed);
         let ran = tokio::time::timeout(stop::LIMIT, desk.running).await;
         let ran = ran.expect("the core ends").unwrap();
         assert_eq!(ran, Err("MDK ended, so the core stopped".into()));
@@ -5795,10 +5111,10 @@ mod tests {
         let mut desk = Desked::start();
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
-        desk.outputs.send(working(&chat)).unwrap();
+        desk.harness.emit(working(&chat));
         until(|| (desk.side.posted_in("g").len() == 1).then_some(())).await;
         desk.side.sends(Sends::Queue);
-        drop(desk.outputs);
+        desk.harness.end();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(!desk.running.is_finished(), "MDK may take it yet");
         let took = stopped(desk.stop, desk.running).await;
@@ -5814,7 +5130,7 @@ mod tests {
         let mut desk = Desked::start();
         desk.side.say("go");
         let chat = desk.prompted().await.chat.id;
-        let _reads = desk.side.reads_held();
+        desk.reads.send(false).unwrap();
         desk.send_files(&chat, 0, 1);
         desk.side.a_read_begins().await;
         let asked = Instant::now();
@@ -5826,67 +5142,10 @@ mod tests {
         }
         assert!(desk.running.is_finished(), "the core ends in time");
         assert!(asked.elapsed() <= stop::CORE + Duration::from_millis(200));
-        assert_eq!(desk.side.reading().0, 1, "the read still goes on");
-        let told = desk.told.lock().unwrap().clone();
+        assert_eq!(desk.side.reads().now, 1, "the read still goes on");
+        let told = desk.harness.files();
         assert!(matches!(told.as_slice(), [(_, Err(_))]), "{told:?}");
-        assert_eq!(desk.side.offers(), 0);
-    }
-
-    /// A driver that takes every control at once, and, once a control names a chat, reads lines
-    /// that give nothing, one at a time, for as long as `noisy` says: a connector that keeps its
-    /// socket readable. Each prompt's text goes to `seen`.
-    struct Noisy {
-        chat: Option<marmot_agent_driver::ChatId>,
-        noisy: Arc<AtomicBool>,
-        lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::Repeat>>,
-        seen: mpsc::UnboundedSender<String>,
-    }
-
-    impl Driver for Noisy {
-        fn harness(&self) -> marmot_agent_driver::Harness {
-            marmot_agent_driver::Harness {
-                name: "noisy".into(),
-                version: None,
-            }
-        }
-
-        fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-            marmot_agent_driver::Capabilities {
-                interrupt: false,
-                mid_turn: marmot_agent_driver::MidTurn::Queue,
-                sessions: marmot_agent_driver::Sessions::Core,
-                resume: false,
-                approvals: false,
-                files_in: marmot_agent_driver::FilesIn::None,
-                approval_commands: Vec::new(),
-                subagents: false,
-                stop_subagent: false,
-            }
-        }
-
-        async fn prompt(&mut self, prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
-            let _ = self.seen.send(prompt.text);
-            Ok(())
-        }
-
-        async fn answer(&mut self, _answer: marmot_agent_driver::Answer) -> Result<(), Refusal> {
-            unreachable!("no answer")
-        }
-
-        async fn control(&mut self, control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            if let marmot_agent_driver::Action::NewSession { chat, .. } = control.action {
-                self.chat = Some(chat.id);
-                let _ = self.seen.send("/new".into());
-            }
-            Ok(())
-        }
-
-        async fn next_event(&mut self) -> Option<Output> {
-            while self.chat.is_some() && self.noisy.load(SeqCst) {
-                let _ = self.lines.next_line().await;
-            }
-            std::future::pending().await
-        }
+        assert_eq!(desk.side.uploads().all, 0);
     }
 
     // Review of #198: the `no_effect` net looked whether the driver had anything ready with tokio's
@@ -5907,21 +5166,38 @@ mod tests {
                 .unwrap();
             for before in 0..2 * WAITS {
                 runtime.block_on(async {
-                    let noisy = Arc::new(AtomicBool::new(true));
+                    // Once it has taken the control, it reads lines while it is `noisy`. Each read
+                    // costs some of tokio's budget, and gives nothing.
+                    let noisy = Arc::new(AtomicBool::new(false));
+                    let (starts, reads) = (noisy.clone(), noisy.clone());
                     let (seen_out, mut seen) = mpsc::unbounded_channel();
-                    let lines = tokio::io::BufReader::with_capacity(1, tokio::io::repeat(b'\n'));
-                    let driver = Noisy {
-                        chat: None,
-                        noisy: noisy.clone(),
-                        lines: tokio::io::AsyncBufReadExt::lines(lines),
-                        seen: seen_out,
-                    };
+                    let (driver, _) = scripted("noisy", plain());
+                    let driver = driver
+                        .takes(move |handed| {
+                            let words = match handed {
+                                Handed::Prompt(prompt) => prompt.text.clone(),
+                                _ => {
+                                    starts.store(true, SeqCst);
+                                    "/new".into()
+                                }
+                            };
+                            let _ = seen_out.send(words);
+                            Takes::Now
+                        })
+                        .first(move || {
+                            let reads = reads.clone();
+                            Box::pin(async move {
+                                while reads.load(SeqCst) {
+                                    tokio::task::coop::consume_budget().await;
+                                }
+                            })
+                        });
                     let desk = OnDesk::start(driver);
                     for n in 0..before {
                         desk.side.say(&format!("hi {n}"));
                         assert_eq!(seen.recv().await.unwrap(), format!("hi {n}"));
                     }
-                    desk.side.say("/new");
+                    desk.side.ask_in("g", Asked::NewSession);
                     assert_eq!(seen.recv().await.unwrap(), "/new");
                     // The clock moves on only when told: the core always has more to read.
                     for _ in 0..130 {
@@ -5931,8 +5207,7 @@ mod tests {
                     assert_eq!(seen.recv().await.unwrap(), "still there?");
                     noisy.store(false, SeqCst);
                     let settled = || {
-                        (desk.side.notices.lock().unwrap().iter())
-                            .any(|n| n.starts_with("The agent took this"))
+                        (desk.side.notices().iter()).any(|n| n.starts_with("The agent took this"))
                     };
                     for _ in 0..30 {
                         if settled() {
@@ -5964,70 +5239,6 @@ mod tests {
         }
     }
 
-    /// A driver that takes every control at once, and, once a control names a chat, always has
-    /// the agent's words for it ready, so it is never idle, until `ends`.
-    struct Chatty {
-        chat: Option<marmot_agent_driver::ChatId>,
-        said: u64,
-        ends: Instant,
-    }
-
-    impl Driver for Chatty {
-        fn harness(&self) -> marmot_agent_driver::Harness {
-            marmot_agent_driver::Harness {
-                name: "chatty".into(),
-                version: None,
-            }
-        }
-
-        fn capabilities(&self) -> marmot_agent_driver::Capabilities {
-            marmot_agent_driver::Capabilities {
-                interrupt: false,
-                mid_turn: marmot_agent_driver::MidTurn::Queue,
-                sessions: marmot_agent_driver::Sessions::Core,
-                resume: false,
-                approvals: false,
-                files_in: marmot_agent_driver::FilesIn::None,
-                approval_commands: Vec::new(),
-                subagents: false,
-                stop_subagent: false,
-            }
-        }
-
-        async fn prompt(&mut self, _prompt: marmot_agent_driver::Prompt) -> Result<(), Refusal> {
-            Ok(())
-        }
-
-        async fn answer(&mut self, _answer: marmot_agent_driver::Answer) -> Result<(), Refusal> {
-            unreachable!("no answer")
-        }
-
-        async fn control(&mut self, control: marmot_agent_driver::Control) -> Result<(), Refusal> {
-            if let marmot_agent_driver::Action::NewSession { chat, .. } = control.action {
-                self.chat = Some(chat.id);
-            }
-            Ok(())
-        }
-
-        async fn next_event(&mut self) -> Option<Output> {
-            // Cap total events so a broken core that stops yielding between saves fails loudly
-            // instead of spinning indefinitely while the paused clock never reaches `ends`.
-            const MAX_EVENTS: u64 = 1_000;
-            let Some(chat) = self.chat.clone() else {
-                return std::future::pending().await;
-            };
-            if Instant::now() >= self.ends {
-                return None;
-            }
-            assert!(
-                self.said < MAX_EVENTS,
-                "the core took {MAX_EVENTS} events without letting the clock move"
-            );
-            self.said += 1;
-            Some(words(chat, self.said))
-        }
-    }
-
     // Review of #198: a driver that is never idle, whose output keeps reaching the core after a
     // control's deadline, does not hold off the `no_effect` net (D-087, L1): what reached the core
     // after the deadline is not waited for. Here the driver talks for 200 s after it takes a
@@ -6035,13 +5246,39 @@ mod tests {
     // the clock moves on two seconds each time the core lets the test run.
     #[tokio::test(start_paused = true)]
     async fn a_driver_never_idle_after_the_deadline_does_not_hold_off_the_net() {
-        let driver = Chatty {
-            chat: None,
-            said: 0,
-            ends: Instant::now() + Duration::from_secs(200),
-        };
+        // Caps what it says, so a broken core that stops yielding between saves fails loudly
+        // instead of spinning indefinitely while the paused clock never reaches `ends`.
+        const MAX_EVENTS: u64 = 1_000;
+        let ends = Instant::now() + Duration::from_secs(200);
+        let (driver, harness) = scripted("chatty", plain());
+        let (talks_in, mut said) = (Arc::new(Mutex::new(None)), 0);
+        let chat = talks_in.clone();
+        let driver = driver
+            .takes(move |handed| {
+                if let Handed::Control(control) = handed
+                    && let Action::NewSession { chat, .. } = &control.action
+                {
+                    *talks_in.lock().unwrap() = Some(chat.id.clone());
+                }
+                Takes::Now
+            })
+            .first(move || {
+                match chat.lock().unwrap().clone() {
+                    Some(_) if Instant::now() >= ends => harness.end(),
+                    Some(chat) => {
+                        assert!(
+                            said < MAX_EVENTS,
+                            "the core took {MAX_EVENTS} events without letting the clock move"
+                        );
+                        said += 1;
+                        harness.emit(words(chat, said));
+                    }
+                    None => {}
+                }
+                Box::pin(std::future::ready(()))
+            });
         let desk = OnDesk::start(driver);
-        desk.side.say("/new");
+        desk.side.ask_in("g", Asked::NewSession);
         let side = desk.side.clone();
         let mut running = desk.running;
         let mut ended = false;
@@ -6056,7 +5293,7 @@ mod tests {
             }
         }
         assert!(ended, "the core ended once the driver stopped");
-        let notices = side.notices.lock().unwrap().clone();
+        let notices = side.notices();
         assert!(
             notices.iter().any(|n| n.starts_with("The agent took this")),
             "the net fired while the driver talked: {notices:?}"
@@ -6069,11 +5306,9 @@ mod tests {
     // allowing a peer the owner explicitly listed by key (D-175).
     #[tokio::test]
     async fn stored_history_and_late_stored_session_items_mark_peer_agents() {
-        let agent = PubKey::from("cd".repeat(32).as_str());
-        let owner = PubKey::from("ab".repeat(32).as_str());
+        let human = someone();
         let peer_a = PubKey::from("11".repeat(32).as_str());
         let peer_b = PubKey::from("22".repeat(32).as_str());
-        let human = PubKey::from("33".repeat(32).as_str());
         let group = GroupKey::from("g");
 
         let tag = |parts: [&str; 2]| vec![parts[0].to_string(), parts[1].to_string()];
@@ -6091,23 +5326,10 @@ mod tests {
         let session_fields = r#"{"type":"session","body":{"harness_version":"1","rights":{"prompt":"everyone","approve":"everyone"}}}"#;
         let tool_fields = r#"{"type":"tool","body":{"kind":"shell","name":"sh"}}"#;
 
-        let msg = |order: i64,
-                   received_at: u64,
-                   sender: &PubKey,
-                   kind: u64,
-                   content: &str,
-                   tags: Vec<Vec<String>>| Message {
-            group: group.clone(),
-            event: EventKey::from(format!("e{order}").as_str()),
-            sender: sender.clone(),
-            sender_name: None,
+        let msg = |received_at: u64, sender: &PubKey, kind: u64, content: &str, tags| Message {
             kind,
-            content: content.to_string(),
             tags,
-            recorded_at: received_at,
-            received_at,
-            order: Some(order),
-            source_epoch: None,
+            ..written(sender, &group, content, received_at)
         };
 
         let mut edit_session_tags = session_tags(session_fields);
@@ -6115,10 +5337,9 @@ mod tests {
 
         let initial_stored = vec![
             // Historical chat message: must never reach the harness.
-            msg(1, 50, &owner, 9, "old prompt", Vec::new()),
+            msg(50, &owner(), 9, "old prompt", Vec::new()),
             // Historical valid session item from peer_a, on the same page before the first new msg.
             msg(
-                2,
                 60,
                 &peer_a,
                 crate::carrier::ITEM_KIND,
@@ -6127,7 +5348,6 @@ mod tests {
             ),
             // Historical non-session item from human: must NOT mark human as an agent.
             msg(
-                3,
                 70,
                 &human,
                 crate::carrier::ITEM_KIND,
@@ -6135,10 +5355,9 @@ mod tests {
                 session_tags(tool_fields),
             ),
             // First new message (> since=100): peer_a mentions the agent.
-            msg(4, 105, &peer_a, 9, "from peer a", Vec::new()),
-            // Late-stored historical session edit (<= since=100) from peer_b, stored after order 4.
+            msg(105, &peer_a, 9, "from peer a", Vec::new()),
+            // Late-stored historical session edit (<= since=100) from peer_b, stored after that.
             msg(
-                5,
                 80,
                 &peer_b,
                 crate::carrier::EDIT_KIND,
@@ -6146,28 +5365,24 @@ mod tests {
                 edit_session_tags,
             ),
             // New message from peer_b after its late-stored historical session item.
-            msg(6, 110, &peer_b, 9, "from peer b", Vec::new()),
+            msg(110, &peer_b, 9, "from peer b", Vec::new()),
             // New message from human (not an agent).
-            msg(7, 115, &human, 9, "from human", Vec::new()),
+            msg(115, &human, 9, "from human", Vec::new()),
         ];
 
         let run_case = |prompt_setting: &str, stored: Vec<Message>| {
-            let prompt_setting = prompt_setting.to_string();
-            let agent = agent.clone();
-            let owner = owner.clone();
+            let settings = format!("prompt = {prompt_setting}\n");
             let group = group.clone();
             async move {
                 let state = tempfile::tempdir().unwrap();
-                let settings = format!(
-                    "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n\
-                     prompt = {prompt_setting}\n[connector]\n",
-                    owner.as_str(),
-                );
-                let config = Config::parse(&settings).unwrap();
-                let (_open, gate) = tokio::sync::watch::channel(false);
-                let side = Desk::new(agent, owner, gate);
-                *side.stored.lock().unwrap() = stored;
-                let (driver, _outputs, mut prompts_rx, _) = hand();
+                let config = config(&settings);
+                let side = Mdk::new();
+                // A direct chat, so every message in it is for the agent.
+                side.joins(&group, &[owner()]);
+                for message in stored {
+                    side.arrives(message);
+                }
+                let (driver, _, mut prompts_rx, _) = hand();
                 let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
                 core.since = 100;
                 core.catch_up_group(group).await.unwrap();
@@ -6193,162 +5408,13 @@ mod tests {
 
     #[tokio::test]
     async fn reinit_migrates_group_state_without_replaying_prompts() {
-        type LineageMap = HashMap<GroupKey, Result<Option<GroupKey>, NotNow>>;
-
-        #[derive(Clone)]
-        struct ReInitSide {
-            agent: PubKey,
-            owner: PubKey,
-            accepted: Arc<Mutex<Vec<GroupKey>>>,
-            stored: Arc<Mutex<Vec<Message>>>,
-            lineage: Arc<Mutex<LineageMap>>,
-        }
-
-        impl Side for ReInitSide {
-            type Events = mpsc::UnboundedReceiver<Live>;
-
-            fn agent(&self) -> &PubKey {
-                &self.agent
-            }
-
-            async fn next(&self, events: &mut Self::Events) -> Live {
-                events.recv().await.unwrap_or(Live::Closed)
-            }
-
-            async fn publish_name(&self, _name: &str, _relays: &[String]) -> Result<(), NotNow> {
-                Ok(())
-            }
-
-            async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
-                Ok(Some(Incoming::Heard(crate::conversation::Heard {
-                    chat: crate::conversation::Where {
-                        group: message.group,
-                        name: None,
-                        direct: true,
-                        members: 2,
-                    },
-                    event: message.event,
-                    author: message.sender,
-                    author_name: "Owner".into(),
-                    text: message.content,
-                    reply_to: None,
-                    mentions_agent: true,
-                    attachments: Vec::new(),
-                    incoming_files: Vec::new(),
-                })))
-            }
-
-            fn invitations(&self) -> Vec<(GroupKey, Option<PubKey>)> {
-                Vec::new()
-            }
-
-            async fn decide(&self, _group: &GroupKey, _accept: bool) -> bool {
-                true
-            }
-
-            fn groups(&self) -> Result<Vec<GroupKey>, NotNow> {
-                Ok(self.accepted.lock().unwrap().clone())
-            }
-
-            async fn members(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-                Ok(Some(vec![self.agent.clone(), self.owner.clone()]))
-            }
-
-            fn lineage_head(&self, group: &GroupKey) -> Result<Option<GroupKey>, NotNow> {
-                self.lineage
-                    .lock()
-                    .unwrap()
-                    .get(group)
-                    .cloned()
-                    .unwrap_or_else(|| Ok(Some(group.clone())))
-            }
-
-            fn two_people(&self, _group: &GroupKey) -> Result<Option<Vec<PubKey>>, NotNow> {
-                Ok(Some(vec![self.agent.clone(), self.owner.clone()]))
-            }
-
-            fn stored(&self, _group: &GroupKey, after: i64, limit: usize) -> Result<Page, NotNow> {
-                // MDK stitches predecessor and successor rows into one insert_order timeline.
-                let rows: Vec<Message> = self
-                    .stored
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|m| m.order.unwrap_or(0) > after)
-                    .take(limit)
-                    .cloned()
-                    .collect();
-                let last = rows.last().and_then(|m| m.order);
-                let more = rows.len() >= limit;
-                Ok(Page {
-                    messages: rows,
-                    last,
-                    more,
-                })
-            }
-
-            async fn send(
-                &self,
-                _group: &GroupKey,
-                _what: &Sending,
-                token: &crate::Token,
-            ) -> Result<EventKey, SendFailed> {
-                Ok(EventKey::from(format!("sent-{}", token.mdk).as_str()))
-            }
-
-            async fn send_file(
-                &self,
-                _group: &GroupKey,
-                _file: &crate::files::Outgoing,
-                _turn: Option<&marmot_agent_events::TurnId>,
-            ) -> Result<EventKey, FileFailed> {
-                Ok(EventKey::from("file"))
-            }
-
-            fn outcome(&self, _group: &GroupKey, token: &crate::Token) -> Result<Outcome, NotNow> {
-                Ok(Outcome::Went(EventKey::from(token.mdk.as_str())))
-            }
-        }
-
-        let agent = PubKey::from("aa".repeat(32).as_str());
-        let owner = PubKey::from("bb".repeat(32).as_str());
-        let old = GroupKey::from("11".repeat(32).as_str());
-        let new = GroupKey::from("22".repeat(32).as_str());
-
+        let [old, new] = [1, 2].map(group);
         let state = tempfile::tempdir().unwrap();
-        let settings = format!(
-            "home = \"/unused\"\nrelays = [\"wss://relay.invalid\"]\nowner = \"{}\"\n\
-             full_activity = [\"{}\"]\n[connector]\n",
-            owner.as_str(),
-            old.as_str(),
-        );
-        let config = Config::parse(&settings).unwrap();
-
-        let stored = Arc::new(Mutex::new(vec![Message {
-            group: old.clone(),
-            event: EventKey::from("e1"),
-            sender: owner.clone(),
-            sender_name: Some("Owner".into()),
-            kind: 9,
-            content: "before reinit".into(),
-            tags: Vec::new(),
-            recorded_at: 110,
-            received_at: 110,
-            order: Some(1),
-            source_epoch: None,
-        }]));
-        let lineage: Arc<Mutex<LineageMap>> = Arc::default();
-
-        let accepted = Arc::new(Mutex::new(vec![old.clone()]));
-        let side = ReInitSide {
-            agent,
-            owner: owner.clone(),
-            accepted: accepted.clone(),
-            stored: stored.clone(),
-            lineage: lineage.clone(),
-        };
-        let (driver, _outputs, mut prompts_rx, _) = hand();
-        let mut core = Core::new(side, driver, &config, Store::new(state.path())).unwrap();
+        let config = config(&format!("full_activity = [\"{}\"]\n", old.as_str()));
+        let side = Mdk::with(&[owner()]);
+        side.owner_writes(&old, "before reinit", 110);
+        let (driver, _, mut prompts_rx, _) = hand();
+        let mut core = Core::new(side.clone(), driver, &config, Store::new(state.path())).unwrap();
         core.since = 100;
 
         // Establish read mark and chat_id on the classical predecessor group.
@@ -6358,40 +5424,27 @@ mod tests {
         let chat_id = first.chat.clone();
         assert_eq!(core.mark(&old), Some(1));
 
-        // Now MDK performs ReInit: `accepted` switches from `old` to `new`. An unread message
-        // from before ReInit (`e2`, still carrying `group = old`) is stitched into `new`'s
-        // timeline ahead of a new message in `new` (`e3`).
-        *accepted.lock().unwrap() = vec![new.clone()];
-        stored.lock().unwrap().push(Message {
-            group: old.clone(),
-            event: EventKey::from("e2"),
-            sender: owner.clone(),
-            sender_name: Some("Owner".into()),
-            kind: 9,
-            content: "unread before reinit".into(),
-            tags: Vec::new(),
-            recorded_at: 115,
-            received_at: 115,
-            order: Some(2),
-            source_epoch: None,
-        });
-        stored.lock().unwrap().push(Message {
-            group: new.clone(),
-            event: EventKey::from("e3"),
-            sender: owner,
-            sender_name: Some("Owner".into()),
-            kind: 9,
-            content: "after reinit".into(),
-            tags: Vec::new(),
-            recorded_at: 120,
-            received_at: 120,
-            order: Some(3),
-            source_epoch: None,
-        });
+        // An unread message from before the ReInit (place 2) is stitched into `new`'s timeline
+        // ahead of a new message in `new` (place 3).
+        side.joins(&new, &[owner()]);
+        side.owner_writes(&old, "unread before reinit", 115);
+        side.owner_writes(&new, "after reinit", 120);
 
         // 1. Simulate a stale predecessor read where ReInit completes between lineage_head and
-        //    stored(): catch_up_group(old) sees a row keyed by `new`, must NOT advance `read[old]`
-        //    past `e2`/`e3`, and queues `new` for catch-up instead.
+        //    stored(), and MDK cannot say from then on what became of `old`: catch_up_group(old)
+        //    sees a row keyed by `new`, must NOT advance `read[old]` past places 2 and 3, and
+        //    queues `new` for catch-up instead.
+        let (mdk, from, to) = (side.clone(), old.clone(), new.clone());
+        let mut moved = false;
+        side.goes(move |call| match call {
+            Call::Stored if !moved => {
+                moved = true;
+                mdk.moves(&from, &to);
+                Goes::Well
+            }
+            Call::Head(group) if moved && **group == from => Goes::NotNow,
+            _ => Goes::Well,
+        });
         core.catch_up_group(old.clone()).await.unwrap();
         assert_eq!(core.mark(&old), Some(1));
         assert!(prompts_rx.try_recv().is_err());
@@ -6400,7 +5453,6 @@ mod tests {
         // 2. Simulate a transient NotNow on lineage_head(old): show_rights() must defer rather
         //    than minting a fresh chat_id for `new`, and catch_up_group(new) must defer rather
         //    than calling start_of(new) and replaying `before reinit`.
-        lineage.lock().unwrap().insert(old.clone(), Err(NotNow));
         core.show_rights().await.unwrap();
         assert!(core.members_again);
         core.catch_up_group(new.clone()).await.unwrap();
@@ -6411,12 +5463,13 @@ mod tests {
         assert!(core.waits(&new));
 
         // 3. Once lineage_head resolves `old` -> `new`, show_rights() and retrying the deferred
-        //    group migrate state, deliver the stitched unread predecessor row (`e2`) AND the
-        //    successor row (`e3`) under the exact same chat_id, and never replay `e1`.
-        lineage
-            .lock()
-            .unwrap()
-            .insert(old.clone(), Ok(Some(new.clone())));
+        //    group migrate state, deliver the stitched unread predecessor row (place 2) AND the
+        //    successor row (place 3) under the exact same chat_id, and never replay place 1.
+        //    MDK takes nothing that the core sends, which would have a place too.
+        side.goes(|call| match call {
+            Call::Send(..) => Goes::NotNow,
+            _ => Goes::Well,
+        });
         core.show_rights().await.unwrap();
         assert!(!core.members_again);
         if let Some(again) = &mut core.conversation.progress_mut(&new).unread {
