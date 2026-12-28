@@ -769,25 +769,21 @@ pub async fn new_session_unnamed<S: Subject>(subject: S) -> Result<(), Violation
     });
     let (set, set_result) = run.set("c-1", &old).await?;
     let (request, result) = run.new_session("c-1", None).await?;
+    run.patience = Duration::from_secs(10);
+    if set_result.is_ok() {
+        // Also when the new session is refused: the harness is slow, and the setting is on its way.
+        let settled = |e: &Emitted| e.settles.contains(&set);
+        run.wait("L1", "the setting's effect", settled).await?;
+    }
     if result.is_err() {
         return run.end().await; // refused: nothing settles it
     }
-    run.patience = Duration::from_secs(10);
     let is_new = |e: &Emitted| {
         matches!(e.event.body(), Body::Session(_))
             && e.event.header().state == State::Running
             && (e.event.header().session.as_ref()).is_some_and(|s| s.as_str() != old)
     };
     run.wait("L1", "the new session", is_new).await?;
-    if set_result.is_ok() {
-        let deadline = tokio::time::Instant::now() + run.patience;
-        while !run.seen.iter().any(|e| e.settles.contains(&set)) {
-            if tokio::time::Instant::now() > deadline {
-                return Err(broke("L1", "the setting was never settled"));
-            }
-            run.drain(Duration::from_millis(20)).await;
-        }
-    }
     run.checkpoint().await?;
     let settled_by = (run.seen.iter()).find(|e| e.settles.contains(&request));
     match settled_by {

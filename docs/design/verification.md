@@ -442,8 +442,8 @@ against the simulator, to show the code takes the same steps (trace validation).
 
 For small pure functions where every input of a bounded size can be checked: cutting an item to fit (S7: never
 splits a character, always shrinks, always ends), matching typed commands (S6), the rights check (the owner always
-passes, nobody else is ever the owner), token comparison, the socket's line reader, Codex's frame resumption, and
-how request and item ids are formed (S13).
+passes, nobody else is ever the owner), token comparison, the socket's line reader, how a message cut short is
+finished, and how request and item ids are formed (S13).
 
 **Built** (2026-11-24), with Kani 0.68.0, in `proofs` modules of the core that only `cargo kani -p marmot-agent`
 builds. Each proof is over every input up to its bound:
@@ -455,9 +455,9 @@ builds. Each proof is over every input up to its bound:
 | `s11_a_take_ends_lines_at_newlines_and_holds_no_more_than_the_limit` | S11, D-033: the line reader ends a line at its first newline only, never over the limit, and holds no more than it | two parts of up to 3 bytes, a limit of up to 3 |
 | `s7_a_cut_keeps_whole_characters` | S7: where a cut keeps a text's start and end falls on whole characters, keeps no more than it means to, and the two never overlap | every text of up to 8 bytes, of any characters, and every amount kept short of all of it |
 
-Not built: **Codex's frame resumption**, three lines inside the driver's asynchronous write to Codex over
-tokio's pipe, which Kani cannot run; taking them out to prove a counter is worth less than the conformance suite's
-death and dropped wait at every frame, which owns S11 there. **How ids are formed** (S13): an item's key is the
+Not built: **how a message cut short is finished**, a few lines inside the asynchronous write to a harness (`Link`) over
+tokio's pipe, which Kani cannot run; taking them out to prove a counter is worth less than the test that drops the wait
+at every byte, and the conformance suite's death and dropped wait at every frame, which own S11 there. **How ids are formed** (S13): an item's key is the
 chat's id and the harness's item id joined, and a request's id a counter, each made with `format!`, whose
 machinery is too large for a bound that says anything; the conformance suite and the simulator own S13. **That a
 cut always shrinks and keeps its marker**, over whole items: a proof of it, on 140 bytes of text, did not finish in

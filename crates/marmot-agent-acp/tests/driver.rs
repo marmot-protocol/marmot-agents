@@ -44,6 +44,12 @@ impl Stand {
             .await;
     }
 
+    /// Replies when the driver has given the agent up, and may read nothing any more.
+    async fn reply_late(&mut self, to: &Value, result: Value) {
+        let reply = json!({"jsonrpc": "2.0", "id": to["id"], "result": result});
+        let _ = self.out.write_all(format!("{reply}\n").as_bytes()).await;
+    }
+
     async fn update(&mut self, update: Value) {
         self.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": update}}))
             .await;
@@ -55,7 +61,12 @@ async fn connected() -> (Acp, Stand) {
 }
 
 async fn connected_agent(name: &'static str, session_caps: Value) -> (Acp, Stand) {
-    let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
+    connected_over(1 << 16, name, session_caps).await
+}
+
+/// The same, over a pipe that holds `room` bytes each way.
+async fn connected_over(room: usize, name: &'static str, session_caps: Value) -> (Acp, Stand) {
+    let (driver_side, stand_side) = tokio::io::duplex(room);
     let (read, write) = tokio::io::split(stand_side);
     let mut stand = Stand {
         lines: BufReader::new(read).lines(),
@@ -235,28 +246,6 @@ async fn an_approval_is_answered_and_an_interrupt_settled_by_the_turn_ending() {
     agent.await.unwrap();
     assert_eq!(ended.event.header().state, State::Cancelled);
     assert_eq!(ended.settles, vec![RequestId::from("r-2")]);
-}
-
-/// A stand-in over a pipe that holds only `buffer` bytes, so a write can be left waiting.
-async fn connected_with(buffer: usize) -> (Acp, Stand) {
-    let (driver_side, stand_side) = tokio::io::duplex(buffer);
-    let (read, write) = tokio::io::split(stand_side);
-    let mut stand = Stand {
-        lines: BufReader::new(read).lines(),
-        out: write,
-    };
-    let (driver_read, driver_write) = tokio::io::split(driver_side);
-    let greeting = tokio::spawn(async move {
-        let hello = stand.next().await;
-        let agent = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true},
-                           "agentInfo": {"name": "Stand In", "version": "1.0.0"}});
-        stand.reply(&hello, agent).await;
-        stand
-    });
-    let acp = Acp::connect(driver_read, driver_write, "/work/demo", "standin")
-        .await
-        .unwrap();
-    (acp, greeting.await.unwrap())
 }
 
 impl Stand {
@@ -501,34 +490,6 @@ async fn a_prompt_waits_for_goose_to_end_the_run_it_took_up() {
     agent.await.unwrap();
 }
 
-/// What the driver answers by itself goes whole to the agent, even when the core gives up waiting
-/// for an event while the answer is still being written.
-#[tokio::test]
-async fn a_dropped_wait_leaves_no_half_message() {
-    let (mut acp, stand) = connected_with(48).await;
-    let Stand { mut lines, mut out } = stand;
-    // The stand-in writes from a task of its own: the pipe holds less than one message.
-    let writing = tokio::spawn(async move {
-        for id in [1, 2] {
-            let ask = json!({"jsonrpc": "2.0", "id": id, "method": "cursor/update_todos", "params": {"todos": []}});
-            out.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
-        }
-        out
-    });
-    for _ in 0..4 {
-        let waited = tokio::time::timeout(Duration::from_millis(50), acp.next_event()).await;
-        assert!(waited.is_err(), "no event comes");
-    }
-    for id in [1, 2] {
-        // A whole message, or this fails to read.
-        let line = lines.next_line().await.unwrap().expect("a reply");
-        let reply: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply["id"], id);
-        assert_eq!(reply["result"], json!({}));
-    }
-    writing.await.unwrap();
-}
-
 /// A message during a turn cancels it. A permission the agent asks for after the cancel is
 /// answered as cancelled at once, so the turn can end and the new prompt go.
 #[tokio::test]
@@ -562,6 +523,79 @@ async fn a_permission_asked_while_cancelling_is_answered_as_cancelled() {
     };
     acp.prompt(again).await.unwrap();
     agent.await.unwrap();
+}
+
+/// The agent reads what every chat sends from one pipe. While it has yet to read what the driver sent
+/// by itself, no other chat is ready: the core would wait in it until the agent has (D-244). An answer
+/// or a Stop that comes then waits before it is built, so that no permission the driver has answered
+/// itself is answered twice.
+#[tokio::test]
+async fn what_the_agent_has_yet_to_read_goes_first() {
+    for stops in [false, true] {
+        let (mut acp, mut stand) = connected_over(64, "Stand In", json!({})).await;
+        let agent = tokio::spawn(async move {
+            let new = stand.next().await;
+            stand.reply(&new, json!({"sessionId": "s1"})).await;
+            let idle = stand.next().await;
+            stand.reply(&idle, json!({"stopReason": "end_turn"})).await;
+            let new = stand.next().await;
+            stand.reply(&new, json!({"sessionId": "s2"})).await;
+            let _running = stand.next().await;
+            stand.ask_permission(7, "s2", "call_001").await;
+            stand
+        });
+        acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+        acp.prompt(prompt_in("c-2", "m-2", None)).await.unwrap();
+        let (approval, choice) = loop {
+            let e = event(&mut acp).await;
+            if let Body::Approval(a) = e.event.body() {
+                break (e.event.header().clone(), a.choices[0].id.clone());
+            }
+        };
+        let mut stand = agent.await.unwrap();
+
+        // It restarts the turn: the driver answers the permission as cancelled, and cancels the turn.
+        assert!(!acp.ready(Next::Prompt(&prompt_in("c-2", "m-3", None))));
+        let other = prompt_in("c-1", "m-4", None);
+        assert!(!acp.ready(Next::Prompt(&other)));
+        let asked = tokio::spawn(async move {
+            let request = RequestId::from("r-1");
+            let taken = if stops {
+                let action = Action::Interrupt {
+                    turn: approval.turn.unwrap(),
+                    subagent: None,
+                };
+                acp.control(Control {
+                    request,
+                    by: person(),
+                    action,
+                })
+                .await
+            } else {
+                let given = Given::Choice(choice);
+                acp.answer(Answer {
+                    request,
+                    item: approval.item,
+                    by: person(),
+                    given,
+                })
+                .await
+            };
+            (taken.is_ok(), acp)
+        });
+        let answered = stand.next().await;
+        assert_eq!(
+            (&answered["id"], &answered["result"]["outcome"]["outcome"]),
+            (&json!(7), &json!("cancelled"))
+        );
+        for _ in 0..=usize::from(stops) {
+            assert_eq!(stand.next().await["method"], "session/cancel");
+        }
+        let (taken, mut acp) = asked.await.unwrap();
+        assert_eq!(taken, stops, "the answer comes too late");
+        while let Output::Event(_) = acp.next_event().await.expect("the agent is there") {}
+        assert!(acp.ready(Next::Prompt(&other)));
+    }
 }
 
 /// A setting changed to the value it has is settled by the agent's reply.
@@ -693,7 +727,7 @@ async fn a_session_request_never_answered_ends_the_connection() {
     assert!(matches!(&output, Some(Output::AskAgain(chat)) if chat.as_str() == "c-1"));
     let new = stand.next().await;
     assert_eq!(new["method"], "session/new");
-    stand.reply(&new, json!({"sessionId": "s1"})).await;
+    stand.reply_late(&new, json!({"sessionId": "s1"})).await;
     assert!(acp.ready(Next::Prompt(&first)));
     let told = acp.prompt(first).await;
     assert_eq!(told, Err(Refusal::new(Reason::Failed)));
@@ -739,6 +773,40 @@ async fn an_agent_that_does_not_start_says_why() {
     let command = ["sh".into(), "-c".into(), refuses.into()];
     let refused = Acp::start(&command, "/", "standin").await.err();
     assert_eq!(refused, Some(Unstarted::Refused(Some(-32000))));
+}
+
+/// What an agent writes that never pauses: there is always another line.
+struct Chatter(tokio::io::Repeat);
+
+impl tokio::io::AsyncRead for Chatter {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let read = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+        if let Some(end) = buf.filled_mut().last_mut() {
+            *end = b'\n';
+        }
+        read
+    }
+}
+
+/// An agent that writes without a pause as it starts is given up in time as well: that there is
+/// always another line does not keep the wait going, and the log can say why it did not start.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_never_pauses_fails_to_start_in_time() {
+    let endless = Chatter(tokio::io::repeat(b' '));
+    let started = tokio::spawn(async move {
+        Acp::connect(endless, tokio::io::sink(), "/work/demo", "standin").await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(61)).await;
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert!(started.is_finished(), "start-up goes on reading");
+    assert_eq!(started.await.unwrap().err(), Some(Unstarted::Silent));
 }
 
 /// The first line an agent writes can hold half of an emoji as well as any other, and the agent starts.
@@ -918,14 +986,15 @@ async fn a_request_from_a_session_no_chat_has_is_refused_as_not_found() {
 }
 
 /// What a session being picked says before the reply that picks it goes to its chat once the reply
-/// comes, whether it names its session or only a tool call of it. Here Cursor's to-do list, which
-/// names only its tool call, comes after that call and before the reply to `session/new`: it is
-/// the chat's plan, and taken.
+/// comes, whether it names its session or only a tool call of it, and whether or not another chat gets
+/// its session in between. Here Cursor's to-do list, which names only its tool call, comes after that
+/// call and before the reply to `session/new`: it is the chat's plan, and taken.
 #[tokio::test]
 async fn a_message_naming_only_its_tool_call_before_the_session_is_picked_reaches_the_chat() {
     let (mut acp, mut stand) = connected().await;
     let agent = tokio::spawn(async move {
         let wait = Duration::from_secs(5);
+        let another = stand.next().await;
         let new = stand.next().await;
         assert_eq!(new["method"], "session/new");
         stand
@@ -941,6 +1010,7 @@ async fn a_message_naming_only_its_tool_call_before_the_session_is_picked_reache
                 "todos": [{"id": "1", "content": "Read", "status": "in_progress"}]}}),
             )
             .await;
+        stand.reply(&another, json!({"sessionId": "s2"})).await;
         stand.reply(&new, json!({"sessionId": "s1"})).await;
         let mut heard = Vec::new();
         while heard.len() < 2 {
@@ -959,10 +1029,14 @@ async fn a_message_naming_only_its_tool_call_before_the_session_is_picked_reache
             .await;
         stand
     });
+    assert!(!acp.ready(Next::Prompt(&prompt_in("c-2", "m-2", None))));
     acp.prompt(prompt("hello")).await.unwrap();
     let mut planned = false;
     loop {
-        let e = event(&mut acp).await;
+        let output = acp.next_event().await.expect("the agent is there");
+        let Some(e) = output.into_event() else {
+            continue; // the other chat is ready
+        };
         planned |= matches!(e.event.body(), Body::Plan(_));
         if matches!(e.event.body(), Body::Turn(_)) && e.event.header().state == State::Done {
             break;
@@ -1163,7 +1237,7 @@ async fn a_steer_never_answered_ends_the_connection() {
     assert!(refused.is_err());
     let (mut stand, steer) = agent.await.unwrap();
     assert_eq!(steer["method"], "_session/steering");
-    stand.reply(&steer, json!({"outcome": "injected"})).await;
+    (stand.reply_late(&steer, json!({"outcome": "injected"}))).await;
     let refused = acp.prompt(prompt_in("c-1", "m-3", None)).await;
     assert_eq!(refused.unwrap_err(), Refusal::ended());
 }
@@ -1196,37 +1270,111 @@ async fn a_steer_not_taken_in_a_turn_that_never_ends_is_refused_as_failed() {
 }
 
 /// An agent that writes without a pause is given up in time as well: that there is always more to
-/// read does not keep the wait going.
-#[tokio::test]
+/// read does not keep the wait going. The wait for a steer, which holds up every chat, ends after a
+/// minute even so, and the wait for a cancelled turn after two at the latest.
+#[tokio::test(start_paused = true)]
 async fn an_agent_that_never_pauses_does_not_outlast_the_wait() {
-    let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
-    let (read, write) = tokio::io::split(stand_side);
-    let mut stand = Stand {
-        lines: BufReader::new(read).lines(),
-        out: write,
-    };
+    let failed = Refusal::new(Reason::Failed);
+    for (steers, minutes, told) in [(true, 1, failed), (false, 2, Refusal::ended())] {
+        let (driver_side, stand_side) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(stand_side);
+        let mut stand = Stand {
+            lines: BufReader::new(read).lines(),
+            out: write,
+        };
+        let agent = tokio::spawn(async move {
+            let hello = stand.next().await;
+            let steering = json!({"steering": {"supported": steers}});
+            let agent = json!({"protocolVersion": 1, "_meta": steering});
+            stand.reply(&hello, agent).await;
+            let new = stand.next().await;
+            stand.reply(&new, json!({"sessionId": "s1"})).await;
+            let _first = stand.next().await;
+            stand.out.shutdown().await.unwrap();
+            stand
+        });
+        // Once the stand-in has closed its side, there are lines without end.
+        let (driver_read, driver_write) = tokio::io::split(driver_side);
+        let output = driver_read.chain(Chatter(tokio::io::repeat(b' ')));
+        let mut acp = Acp::connect(output, driver_write, "/work/demo", "standin")
+            .await
+            .unwrap();
+        acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+        let _stand = agent.await.unwrap();
+        let next = tokio::spawn(async move { acp.prompt(prompt_in("c-1", "m-2", None)).await });
+        for _ in 0..minutes {
+            tokio::task::yield_now().await;
+            assert!(!next.is_finished(), "it is given up too early");
+            tokio::time::advance(Duration::from_secs(61)).await;
+        }
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(next.is_finished(), "the driver goes on reading");
+        assert_eq!(next.await.unwrap().unwrap_err(), told);
+    }
+}
+
+/// What an agent writes while one of the core's requests waits for its word is held for later, but
+/// not without end: one that writes far more than any answer needs is given up (#501). That counts
+/// also what it says of a session that no chat has yet, while one is being opened.
+#[tokio::test]
+async fn an_agent_that_floods_a_request_is_given_up() {
+    for session in ["s1", "no chat's yet"] {
+        let (mut acp, mut stand) = connected_steering().await;
+        acp.set_patience(Duration::from_secs(20));
+        let flood = tokio::spawn(async move {
+            let new = stand.next().await;
+            stand.reply(&new, json!({"sessionId": "s1"})).await;
+            let _first = stand.next().await;
+            assert_eq!(stand.next().await["method"], "session/new"); // it answers neither this
+            assert_eq!(stand.next().await["method"], "_session/steering"); // nor this
+            let command = "x".repeat(1 << 20);
+            for taken in 0..300 {
+                let call = json!({"sessionUpdate": "tool_call", "toolCallId": format!("t{taken}"),
+                                  "title": "yes", "kind": "execute", "status": "pending",
+                                  "rawInput": {"command": command}});
+                let line = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": call}});
+                let written = stand.out.write_all(format!("{line}\n").as_bytes()).await;
+                if written.is_err() {
+                    return taken;
+                }
+            }
+            300
+        });
+        acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
+        assert!(!acp.ready(Next::Prompt(&prompt_in("c-2", "m-2", None))));
+        let refused = acp.prompt(prompt_in("c-1", "m-3", None)).await;
+        assert_eq!(refused.unwrap_err(), Refusal::new(Reason::Failed));
+        let taken = flood.await.unwrap();
+        assert!(taken < 200, "the driver read {taken} MiB of {session}");
+    }
+}
+
+/// What an agent says of a session before the driver knows whose it is counts only until that is
+/// known, whether a chat gets the session or none does. Catches a healthy agent that is given up for all
+/// it said, session by session, since it started.
+#[tokio::test]
+async fn what_is_said_before_a_session_is_open_counts_only_until_then() {
+    let (mut acp, mut stand) = connected().await;
     let agent = tokio::spawn(async move {
-        let hello = stand.next().await;
-        stand.reply(&hello, json!({"protocolVersion": 1})).await;
-        let new = stand.next().await;
-        stand.reply(&new, json!({"sessionId": "s1"})).await;
-        let _first = stand.next().await;
-        stand.out.shutdown().await.unwrap();
-        stand
+        let long = json!({"sessionUpdate": "filler", "filler": "x".repeat(1 << 20)});
+        for (opened, named) in [("s1", "s1"), ("s2", "no chat's"), ("s3", "s3")] {
+            let new = stand.next().await;
+            assert_eq!(new["method"], "session/new");
+            // Two such floods are more than the driver keeps.
+            for _ in 0..33 {
+                stand.update_in(named, long.clone()).await;
+            }
+            stand.reply(&new, json!({"sessionId": opened})).await;
+            assert_eq!(stand.next().await["method"], "session/prompt");
+        }
     });
-    // Once the stand-in has closed its side, there are empty lines without end.
-    let (driver_read, driver_write) = tokio::io::split(driver_side);
-    let output = driver_read.chain(tokio::io::repeat(b'\n'));
-    let mut acp = Acp::connect(output, driver_write, "/work/demo", "standin")
-        .await
-        .unwrap();
-    acp.prompt(prompt_in("c-1", "m-1", None)).await.unwrap();
-    let _stand = agent.await.unwrap();
-    acp.set_patience(Duration::from_millis(200));
-    let next = acp.prompt(prompt_in("c-1", "m-2", None));
-    let refused = tokio::time::timeout(Duration::from_secs(5), next).await;
-    let refused = refused.expect("the driver gives the agent up");
-    assert_eq!(refused.unwrap_err(), Refusal::ended());
+    for chat in ["c-1", "c-2", "c-3"] {
+        let opened = acp.prompt(prompt_in(chat, "m-1", None)).await;
+        assert_eq!(opened, Ok(()), "in {chat}");
+    }
+    agent.await.unwrap();
 }
 
 /// A stand-in that names itself as Antigravity at `version`.

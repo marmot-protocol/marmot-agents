@@ -380,110 +380,6 @@ async fn a_new_session_during_a_waiting_turn_is_refused_so_the_approval_can_be_a
     assert_eq!(fake.receive().await["result"]["decision"], "accept");
 }
 
-/// A writer that takes only `allowed` more bytes, then waits until given more.
-struct Choke {
-    inner: WriteHalf<DuplexStream>,
-    allowed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl tokio::io::AsyncWrite for Choke {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        use std::sync::atomic::Ordering;
-        let allowed = self.allowed.load(Ordering::SeqCst);
-        if allowed == 0 {
-            cx.waker().wake_by_ref(); // checked again when polled
-            return std::task::Poll::Pending;
-        }
-        let n = buf.len().min(allowed);
-        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, &buf[..n]);
-        if let std::task::Poll::Ready(Ok(written)) = polled {
-            self.allowed.fetch_sub(written, Ordering::SeqCst);
-        }
-        polled
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-// The core drops a request's future to do something else. A message cut short in the middle is
-// finished, whole, before the next one, so Codex never reads half a line.
-#[tokio::test]
-async fn a_message_cut_short_is_finished_before_the_next() {
-    use std::sync::atomic::Ordering;
-    let (driver_side, fake_side) = duplex(1 << 16);
-    let (from_driver, to_driver) = tokio::io::split(fake_side);
-    let (driver_reads, driver_writes) = tokio::io::split(driver_side);
-    let allowed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX / 2));
-    let choke = Choke {
-        inner: driver_writes,
-        allowed: allowed.clone(),
-    };
-    let (tx, heard) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(from_driver).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let _ = tx.send(serde_json::from_str::<Value>(&line).expect("whole lines only"));
-        }
-    });
-    let mut fake = Fake { heard, to_driver };
-    let codex = tokio::spawn(Codex::connect(driver_reads, choke, Setup::new("/w")));
-    let hello = fake.receive().await;
-    fake.say(json!({"id": hello["id"], "result": {"userAgent": "codex_cli_rs/0.169.0"}}))
-        .await;
-    let mut codex = codex.await.unwrap().unwrap();
-    assert_eq!(fake.receive().await["method"], "initialized");
-
-    allowed.store(10, Ordering::SeqCst); // the next message gets ten bytes out, then stalls
-    let cut = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        codex.prompt(prompt("m-1", "hi")),
-    );
-    assert!(
-        cut.await.is_err(),
-        "the write stalls and the core gives up on it"
-    );
-    allowed.store(usize::MAX / 2, Ordering::SeqCst);
-    let driver = tokio::spawn(async move {
-        codex.prompt(prompt("m-1", "hi")).await.unwrap();
-        codex
-    });
-    let first = fake.receive().await;
-    assert_eq!(
-        first["method"], "model/list",
-        "the cut message arrives whole, first"
-    );
-    let second = fake.receive().await;
-    assert_eq!(
-        second["method"], "collaborationMode/list",
-        "and what was queued with it"
-    );
-    fake.say(json!({"id": first["id"], "result": {"data": []}}))
-        .await;
-    fake.say(json!({"id": second["id"], "result": {"data": []}}))
-        .await;
-    fake.answer("thread/start", json!({"thread": {"id": "th1"}}))
-        .await;
-    fake.answer("turn/start", json!({"turn": {"id": "t1"}}))
-        .await;
-    driver.await.unwrap();
-}
-
 fn set_model(request: &str, value: &str) -> Control {
     Control {
         request: request.into(),
@@ -1052,11 +948,29 @@ async fn a_waiting_prompt_written_as_codex_goes_may_have_reached_it() {
         codex.prompt(prompt("m-2", "second")).await.unwrap();
         fake.refuse("turn/steer").await;
         codex.prompt(prompt("m-3", "third")).await.unwrap();
-        fake.say(turn("turn/completed", "completed")).await;
-        until(&mut codex, is_turn(State::Done)).await; // `m-2` is written after this
         broken.store(failure, std::sync::atomic::Ordering::SeqCst);
+        fake.say(turn("turn/completed", "completed")).await; // `m-2` is written as this is read
+        until(&mut codex, is_turn(State::Done)).await;
         assert_eq!(told(&gone(codex, fake).await), [first, LOST]);
     }
+}
+
+// Codex reads what every chat sends from one pipe. While it has yet to read a message, no chat is
+// ready: the core would wait in the next one until it has (D-244).
+#[tokio::test]
+async fn no_chat_is_ready_while_codex_has_yet_to_read_a_message() {
+    let (codex, fake, writer) = breakable().await;
+    let (mut codex, mut fake) = running_on(codex, fake).await;
+    codex.prompt(prompt("m-2", "second")).await.unwrap();
+    fake.refuse("turn/steer").await;
+    writer.store(SLOW_FLUSH, std::sync::atomic::Ordering::SeqCst);
+    fake.say(turn("turn/completed", "completed")).await; // `m-2` is sent again as this is read
+    until(&mut codex, is_turn(State::Done)).await;
+    let other = "c-2".into();
+    assert!(!codex.ready(Next::Control(&other)));
+    writer.store(WHOLE, std::sync::atomic::Ordering::SeqCst);
+    while let Output::Event(_) = codex.next_event().await.expect("Codex is there") {}
+    assert!(codex.ready(Next::Control(&other)));
 }
 
 async fn never_received(failure: u8) {
@@ -1318,6 +1232,21 @@ async fn a_codex_that_never_replies_fails_to_start_in_time() {
     assert_eq!(error, Unstarted::Silent);
 }
 
+/// A Codex that writes without a pause as it starts is given up in time as well: that there is
+/// always another line does not keep the wait going, and the log can say why Codex did not start.
+#[tokio::test(start_paused = true)]
+async fn a_codex_that_never_pauses_fails_to_start_in_time() {
+    let endless = tokio::io::repeat(b'\n');
+    let started = tokio::spawn(Codex::connect(endless, tokio::io::sink(), Setup::new("/w")));
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert!(started.is_finished(), "start-up goes on reading");
+    assert_eq!(started.await.unwrap().err(), Some(Unstarted::Silent));
+}
+
 /// A stand-in for the `codex` program: a shell script, in a folder that goes with the first value.
 /// The shell writes it, since a test beside this one that starts a program while this one has the
 /// file open for writing would keep it from being run.
@@ -1389,6 +1318,51 @@ async fn a_codex_that_never_answers_is_given_up() {
     assert!(codex.next_event().await.is_none(), "chat 2 is not told");
     assert_eq!(codex.prompt(later).await, Err(Refusal::ended()));
     assert_eq!(codex.exit().await, Some(Exit::GivenUp));
+}
+
+/// What Codex writes while one of the core's requests waits for its word is held for later, but not
+/// without end: a Codex that writes far more than any answer needs is given up (#501).
+#[tokio::test]
+async fn a_codex_that_floods_a_request_is_given_up() {
+    let (mut codex, mut fake) = running().await;
+    codex.control(set_model("r-1", "m2")).await.unwrap(); // which Codex never answers
+    let delta = "x".repeat(1 << 20);
+    let flood = tokio::spawn(async move {
+        let mut taken = 0;
+        let item = json!({"type": "commandExecution", "id": "c", "command": "yes", "aggregatedOutput": delta});
+        let line = json!({"method": "item/started", "params": {"threadId": "th1", "turnId": "t1", "item": item}});
+        let line = format!("{line}\n");
+        while taken < 300 && fake.to_driver.write_all(line.as_bytes()).await.is_ok() {
+            taken += 1;
+        }
+        taken
+    });
+    let next = codex.control(set_model("r-2", "m3")).await;
+    assert_eq!(next.unwrap_err().reason, Reason::Failed);
+    let taken = flood.await.unwrap();
+    assert!(taken < 200, "the driver read {taken} MiB in one request");
+}
+
+/// What Codex says of a thread that no chat knows yet is held until something names the thread, but
+/// not without end: past a number of messages, or 64 MiB of them, the oldest are let go (#501). Catches
+/// a Codex that fills the memory with what nobody in a chat will ever see.
+#[tokio::test]
+async fn what_is_held_for_a_thread_no_chat_knows_has_a_limit() {
+    for (said, length, let_go) in [(600, 1, 88), (70, 1 << 20, 7)] {
+        let (mut codex, mut fake) = running().await;
+        let params = json!({"threadId": "sub1", "message": "x".repeat(length)});
+        let flood = tokio::spawn(async move {
+            for _ in 0..said {
+                fake.say(json!({"method": "warning", "params": params}))
+                    .await;
+            }
+            fake.say(turn("turn/completed", "completed")).await;
+            fake
+        });
+        until(&mut codex, is_turn(State::Done)).await;
+        assert_eq!(codex.unrouted(), let_go, "of {said} with {length} bytes");
+        flood.await.unwrap();
+    }
 }
 
 /// Every kind of message the driver does not know is noted for the log once: a method, an item's
@@ -2423,6 +2397,29 @@ async fn a_second_stop_joins_the_interrupt_already_written() {
         assert_eq!(settling.len(), 1, "{request} settled once");
         assert!(matches!(settling[0].event.body(), Body::Task(_)));
     }
+}
+
+// So does one that comes while Codex has yet to read that interrupt: here the driver's own, of a
+// subagent's turn that started after the first Stop.
+#[tokio::test]
+async fn a_second_stop_joins_an_interrupt_still_to_be_written() {
+    let (codex, fake, writer) = breakable().await;
+    let (mut codex, mut fake) = running_on(codex, fake).await;
+    fake.say(started_by("a1", "sub1")).await;
+    until(&mut codex, |e| matches!(e.event.body(), Body::Tool(_))).await;
+    codex.control(stop_t1()).await.unwrap();
+    writer.store(SLOW_FLUSH, std::sync::atomic::Ordering::SeqCst);
+    fake.say(sub_turn("turn/started", "sub1", "st1", "inProgress"))
+        .await;
+    until(&mut codex, is_task(State::Running)).await;
+    writer.store(WHOLE, std::sync::atomic::Ordering::SeqCst);
+    codex.control(stop_of("r2", "t1")).await.unwrap();
+    let (sent, _) = read_so_far(&mut codex, &mut fake).await;
+    assert_eq!(
+        interrupted(&sent),
+        [("sub1".into(), "st1".into()), ("th1".into(), "t1".into())],
+        "each once: {sent:?}"
+    );
 }
 
 // A Stop of the chat's next turn does not stop a subagent left working by the turn before: it is

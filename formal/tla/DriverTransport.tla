@@ -346,8 +346,8 @@ Prompt(c) ==
                    coreVars, histVars>>
 
 -----------------------------------------------------------------------------
-(* The driver reads what the harness wrote: Codex's and ACP's `route`, Pi's *)
-(* `handle`, each one step, so the core dropping the wait between steps    *)
+(* The driver reads what the harness wrote, a line at a time: each         *)
+(* driver's `route`, one step, so the core dropping the wait between steps *)
 (* loses nothing (D-066).                                                  *)
 
 \* The reply that picks a session: the chat is in it from now on, and its session item shows
@@ -512,7 +512,7 @@ Route(p) ==
             [] msg.m = "eof" -> RouteEof(p)
 
 \* The deliberate defect LoseOnDrop: a line is taken off the pipe and the wait it was read in is
-\* dropped before it is handled. The code reads a whole line (`next_line` is safe to drop) and
+\* dropped before it is handled. The code takes a whole line (`Link::next` is safe to drop) and
 \* handles it without waiting on anything.
 DropWait(p) ==
     /\ Bug = "LoseOnDrop"

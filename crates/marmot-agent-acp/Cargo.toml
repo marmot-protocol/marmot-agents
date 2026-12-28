@@ -17,8 +17,8 @@ marmot-agent-events = { path = "../marmot-agent-events" }
 serde = { version = "1", features = ["derive"] }
 # `raw_value` keeps the agent's own message as the exact text it arrived as.
 serde_json = { version = "1", features = ["raw_value"] }
-# Runs the agent and reads it without blocking the core.
-tokio = { version = "1", features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
+# Runs the agent, and reads the files it is sent and the calls of its tool without blocking the core.
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt", "sync", "time"] }
 # Encodes inbound image attachments for ACP `image` content blocks.
 base64 = "0.23"
 # The driver's own MCP server, which gives the agent its `send_file` tool (D-090), with the official
@@ -38,5 +38,5 @@ getrandom = "0.3"
 # Its MCP client calls the driver's tool in the tests, as it does in the suite, and it checks the
 # translator against each recording's expected events.
 marmot-agent-conformance = { path = "../marmot-agent-conformance" }
-# The transport is tested against a stand-in agent over an in-memory pipe.
+# The driver is tested against a stand-in agent over an in-memory pipe.
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }

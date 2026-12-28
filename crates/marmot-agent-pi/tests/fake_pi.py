@@ -16,6 +16,11 @@ What a prompt does depends on its words:
 - "auto": Pi compacts the conversation of its own accord before it replies;
 - "odd": Pi sends records of kinds the driver does not know before it replies, each twice;
 - "deaf": Pi replies, and then reads no more of its standard input, which stays open;
+- "leave": Pi replies, reads no more either, closes its standard output, writes `.fake-left`, and exits
+  half a second later;
+- "flood": Pi writes 64 records of 1 MiB before it replies, and adds a line to `.fake-flood` after
+  each, so a test can see how many of them were read;
+- "chatter": Pi writes short records without a pause, and never replies;
 - any other prompt that starts with "/": an extension command, handled with no run;
 - "file:<path>": calls the driver's `send_file` tool with <path>, as Pi does once it has loaded the
   driver's extension (`--extension <file>`, which must be the driver's own); the reply is "sent:"
@@ -34,8 +39,9 @@ and exits if it has no file; `--session-id <id>` resumes it, or starts an empty 
 id; an id that starts with "other" comes up as a session of another id. `--ask-at-start` makes an
 extension ask a question as Pi starts, before it reads anything, as Pi 1.6.0 does when an extension
 asks in its start-up handler; it then waits for good. A `.fake-start` file in the working folder says
-how the next fake to start fails, which takes the file away: with "exit" it exits at once, and with
-"silent" it reads, and never answers. Each fake writes its process id to `.fake-pid`, so a test can see that it was stopped, and adds each prompt's text it hears, as one
+how the next fake to start fails, which takes the file away: with "exit" it exits at once, with
+"silent" it reads, and never answers, and with "flood" it writes 300 records of 1 MiB, noted as above,
+and never answers. Each fake writes its process id to `.fake-pid`, so a test can see that it was stopped, and adds each prompt's text it hears, as one
 JSON string per line, to `.fake-prompts`, so a test can see every prompt that reached a Pi, and a
 line to `.fake-settled` each time a run has settled.
 """
@@ -131,6 +137,13 @@ def send_file(text):
     return f"sent: {answer.get('text')}"
 
 
+def flood(record, times):
+    for _ in range(times):
+        send(record)
+        with open(".fake-flood", "a") as written:
+            written.write("written\n")
+
+
 def extension_loaded():
     """Whether Pi was started with the driver's extension: a file that registers the tool."""
     args = sys.argv[1:]
@@ -157,6 +170,12 @@ def run(text):
         send({"type": "compaction_start", "reason": "threshold"})
         send({"type": "compaction_end", "reason": "threshold", "result": {"summary": "s"},
               "aborted": False, "willRetry": False})
+    if "flood" in text:
+        partial = {"type": "text_delta", "delta": "x" * (1 << 20)}
+        flood({"type": "message_update", "assistantMessageEvent": partial}, 64)
+    while "chatter" in text:
+        with out_lock:
+            sys.stdout.write(json.dumps({"type": "turn_start"}) + "\n")
     if "odd" in text:
         for _ in range(2):
             send({"type": "mood"})
@@ -197,6 +216,11 @@ def run(text):
     state["steered"].clear()
     assistant([{"type": "text", "text": reply}])
     finish(False)
+    if "leave" in text:
+        os.close(1)
+        open(".fake-left", "w").close()
+        time.sleep(0.5)
+        os._exit(0)
 
 
 def ask_command(cmd):
@@ -233,7 +257,9 @@ def main():
         with open(".fake-start") as f:
             how = f.read()
         os.remove(".fake-start")
-        if how == "silent":
+        if how == "flood":
+            flood({"type": "extension_error", "error": "x" * (1 << 20)}, 300)
+        if how in ("silent", "flood"):
             sys.stdin.read()
         sys.exit(1)
     if "--session" in args and args[args.index("--session") + 1].startswith("other"):
@@ -288,7 +314,7 @@ def main():
                 state["crash_on_abort"] = "crash" in text
                 respond(cmd, data={"disposition": "started"})
                 threading.Thread(target=run, args=(text,), daemon=True).start()
-                if "deaf" in text:
+                if "deaf" in text or "leave" in text:
                     while True:
                         time.sleep(60)
         elif t == "abort":

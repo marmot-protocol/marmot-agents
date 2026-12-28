@@ -22,15 +22,17 @@
 //! (D-090) is built on it, and is a proposal until the project owner accepts it. Nothing here
 //! says how these values are written on the socket; that is for the socket to define.
 //!
-//! Beside the trait stands what every driver built into the core does alike: a prompt's words
-//! ([`Prompt::words`]), an event's number and the items still open ([`Items`]), what was read and
-//! is not handed over yet ([`Ready`]), and the chats that wait for the harness ([`Waits`]).
+//! Beside the trait stands what every driver built into the core does alike: the connection to its
+//! harness ([`Link`]), a prompt's words ([`Prompt::words`]), an event's number and the items still
+//! open ([`Items`]), what was read and is not handed over yet ([`Ready`]), and the chats that wait
+//! for the harness ([`Waits`]).
 //!
-//! This crate needs no async runtime. A driver chooses its own.
+//! The trait asks for no async runtime. The connection runs on tokio.
 
 mod capabilities;
 mod items;
 mod line;
+mod link;
 mod log;
 mod request;
 mod waits;
@@ -38,7 +40,8 @@ mod waits;
 pub use capabilities::{ApprovalCommand, Capabilities, FilesIn, MidTurn, Position, Sessions};
 pub use items::{Items, show, tool_title};
 pub use line::mended;
-pub use log::{EXIT_WAIT, Exit, Note, STOP_HEARD, Unknown, Unstarted};
+pub use link::{Ending, Link, LinkEvent, PATIENCE, now};
+pub use log::{Exit, Note, STOP_HEARD, Unknown, Unstarted};
 use marmot_agent_events::AgentEvent;
 pub use request::{
     Action, Answer, Attachment, Chat, ChatId, Control, Given, MessageId, Person, PersonId, Prompt,
@@ -381,21 +384,64 @@ pub trait Driver: Send {
 /// What a driver has read from its harness and not yet handed to the core, oldest first, each
 /// with when it was read, so that the driver can say when the output it handed over last
 /// arrived ([`Driver::arrived`]).
-#[derive(Debug, Default)]
+///
+/// An output that no line led to, as one that shows what a request wrote, counts as read with the
+/// last line before it. So no output seems to have come later than a line that still waits.
+#[derive(Debug)]
 pub struct Ready {
     outputs: VecDeque<(Instant, Output)>,
+    /// When the last line was read that the driver took.
+    read: Instant,
+    /// About how much memory the outputs take, and the lines that the driver keeps.
+    size: usize,
     handed: Option<Instant>,
 }
 
+impl Default for Ready {
+    fn default() -> Self {
+        Self {
+            outputs: VecDeque::new(),
+            read: now(),
+            size: 0,
+            handed: None,
+        }
+    }
+}
+
 impl Ready {
-    /// Holds `output`, read at `at`.
-    pub fn push(&mut self, at: Instant, output: Output) {
-        self.outputs.push_back((at, output));
+    /// The driver takes a line that was read at `at`: what it holds from now on came with it.
+    pub fn read(&mut self, at: Instant) {
+        self.read = at;
+    }
+
+    /// Holds `output`.
+    pub fn push(&mut self, output: impl Into<Output>) {
+        let output = output.into();
+        self.size += size(&output);
+        self.outputs.push_back((self.read, output));
+    }
+
+    /// Counts a line that the driver keeps to take later, as no chat is known for it yet, until
+    /// [`Ready::let_go`].
+    pub fn keep(&mut self, line: &str) {
+        self.size += link::size(line);
+    }
+
+    /// The driver takes a line that it kept, or passes it over.
+    pub fn let_go(&mut self, line: &str) {
+        self.size -= link::size(line);
+    }
+
+    /// Whether the driver holds as much as it may while it goes on reading and can hand nothing on.
+    /// See [`Link::next`].
+    pub fn is_full(&self) -> bool {
+        self.size >= link::ROOM
     }
 
     /// The oldest output held, which is then handed over.
     pub fn pop(&mut self) -> Option<Output> {
         let (at, output) = self.outputs.pop_front()?;
+        self.size -= size(&output);
         self.handed = Some(at);
         Some(output)
     }
@@ -419,6 +465,15 @@ impl Ready {
     pub fn iter(&self) -> impl Iterator<Item = &Output> {
         self.outputs.iter().map(|(_, output)| output)
     }
+}
+
+/// About how much memory an output takes: most is in what the harness sent, and in its words.
+fn size(output: &Output) -> usize {
+    let Output::Event(Emitted { event, .. }) = output else {
+        return 1024;
+    };
+    let native = event.native().map_or(0, |n| n.payload.get().len());
+    1024 + native + event.header().text.len()
 }
 
 #[cfg(test)]
