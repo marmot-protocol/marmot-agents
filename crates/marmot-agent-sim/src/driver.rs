@@ -87,6 +87,15 @@ impl Driver for SimDriver {
         self.hand(Handed::Control(&control)).await
     }
 
+    /// As Codex's driver says, since this harness ignores a Stop too (`Ignore`).
+    fn restart_ends_turns(&self) -> bool {
+        true
+    }
+
+    fn give_up(&mut self) {
+        lock(&self.world).gives_up();
+    }
+
     async fn next_event(&mut self) -> Option<Output> {
         let (at, output) = self.events.recv().await?;
         self.arrived = Some(at);

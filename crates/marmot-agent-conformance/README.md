@@ -41,6 +41,8 @@ the same words in every harness: `#ask` (an approval; Pi, which has none, asks a
 send a file, D-090, with a relative path that carries the prompt's mark, and goes on once told how it went),
 `#context` (reports how full the context window is, where the harness can, then answers in words); anything else is
 answered in words. With `#half` beside them, what the fake says holds half of an emoji, written as JavaScript writes it.
+With `#ignore`, a turn of the fake Codex takes an interrupt and runs on. No recording shows a Codex that does so. No
+scenario here uses it: what follows from it is the core's to decide, so the core's own test does (`ignored_stop.rs`, D-247).
 
 ## The properties
 

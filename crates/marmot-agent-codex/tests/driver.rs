@@ -645,6 +645,11 @@ async fn a_prompt_codex_starts_no_turn_for_is_reported() {
 /// Codex goes, and every event the driver still hands over.
 async fn gone(mut codex: Codex, mut fake: Fake) -> Vec<Emitted> {
     fake.to_driver.shutdown().await.unwrap(); // Codex's output ends
+    rest(&mut codex).await
+}
+
+/// Every event the driver hands over until it ends.
+async fn rest(codex: &mut Codex) -> Vec<Emitted> {
     let mut rest = Vec::new();
     while let Some(output) = codex.next_event().await {
         rest.extend(output.into_event());
@@ -692,6 +697,37 @@ async fn prompts_codex_had_not_started_on_are_reported_when_it_goes() {
 
     let (codex, fake) = running().await;
     assert!(told(&gone(codex, fake).await).is_empty());
+}
+
+// The core has a Codex given up that ignored a Stop (D-247). It goes like one that ended by itself:
+// the turn is closed, and the chat is told of a message that Codex may not have got. Catches a Codex
+// that is ended while all of that stays open and nobody is told.
+#[tokio::test]
+async fn a_codex_that_the_core_gives_up_goes_like_one_that_ended() {
+    let (mut codex, _fake) = running().await;
+    until(&mut codex, is_turn(State::Running)).await;
+    codex.prompt(prompt("m-2", "second")).await.unwrap();
+    codex.give_up();
+    let rest = rest(&mut codex).await;
+    assert!(rest.iter().any(is_turn(State::Cancelled)));
+    assert_eq!(told(&rest), [PERHAPS_LOST]);
+    assert_eq!(codex.exit().await, Some(Exit::GivenUp));
+}
+
+// Codex can end by itself just before the core has it given up. The chat whose session it was
+// opening is still told then that its message failed (D-180), and the log what really happened.
+#[tokio::test]
+async fn a_codex_that_has_ended_is_not_given_up() {
+    let (mut codex, mut fake) = running().await;
+    let mut waits = prompt("m-2", "hello");
+    waits.chat.id = "c-2".into();
+    assert!(!codex.ready(Next::Prompt(&waits)));
+    fake.to_driver.shutdown().await.unwrap();
+    until(&mut codex, is_turn(State::Cancelled)).await;
+    codex.give_up();
+    let output = codex.next_event().await;
+    assert!(matches!(&output, Some(Output::AskAgain(chat)) if chat.as_str() == "c-2"));
+    assert_eq!(codex.exit().await, Some(Exit::Ended(None)));
 }
 
 // A turn that ends before Codex handles the interrupt settles it; Codex's later refusal does not
@@ -2364,6 +2400,25 @@ async fn a_new_session_during_a_stop_codex_refuses_leaves_it_failed() {
         .await;
     let more = within(&mut codex, settles_r1).await;
     assert!(more.is_none(), "settled once");
+}
+
+// Another Stop for that subagent, as the owner's second one when Codex ignored the first (D-247). It
+// joins the first, whether it is for the whole turn or for the subagent alone. Catches one refused as
+// having nothing to stop, since the chat has left that session, and one that asks Codex again.
+#[tokio::test]
+async fn a_second_stop_after_a_new_session_joins_the_first() {
+    for second in [stop_of("r3", "t1"), stop_one("r3", "task:sub1")] {
+        let (mut codex, mut fake, _) = new_session_during_a_stop().await;
+        codex.control(second).await.unwrap();
+        let (more, events) = read_so_far(&mut codex, &mut fake).await;
+        assert_eq!(interrupted(&more), [], "interrupted once");
+        assert!(events.iter().all(|e| e.settles.is_empty()), "{events:?}");
+        fake.say(sub_turn("turn/completed", "sub1", "st1", "interrupted"))
+            .await;
+        let events = within(&mut codex, settles_r1).await;
+        let events = events.expect("the subagent's end settles them");
+        assert_eq!(events.last().unwrap().settles, ["r1".into(), "r3".into()]);
+    }
 }
 
 // A second Stop of a turn whose interrupt is already written joins it: one interrupt, and both

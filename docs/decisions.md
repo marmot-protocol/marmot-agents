@@ -1091,6 +1091,10 @@ the Codex driver takes a message sent after one that Codex refused before Codex 
 Extended by [D-244](#d-244-opening-a-session-delays-only-its-own-chat): the core asks a driver whether it is
 ready (`ready`), and a driver can ask it to ask again, as an output of `next_event`.
 
+Extended by [D-247](#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first): a driver says whether only
+a restart ends a turn that its harness does not stop (`restart_ends_turns`), and gives the harness up when the core
+tells it to (`give_up`).
+
 Decided 2026-11-19. The project owner accepted the trait, and then the seven flags.
 
 ## D-059 Eight points about what an agent event carries
@@ -1617,6 +1621,9 @@ Replaced in part by
 [D-156](#d-156-the-no_effect-net-counts-when-output-reached-the-core-not-when-the-core-read-it): the two minutes
 count when the effect reached the core, not when the core read it, and an effect the core reads before it settles
 the control still settles it, even after the two minutes. The two minutes and the `no_effect` reason stand.
+
+Replaced in part by [D-247](#d-247-the-owners-second-stop-restarts-a-codex-that-ignored-the-first): with Codex, a Stop
+is settled so after 15 seconds, and the chat is told how to end the turn after all.
 
 Decided 2026-11-21. The project owner accepted the recommendation.
 
@@ -6544,3 +6551,57 @@ Decided 2026-12-28. The project owner asked for it on 2026-12-24 in
 [#499](https://github.com/marmot-protocol/marmot-agents/issues/499): what one event writes must not grow with the number
 of chats or finished items, and the old file is taken over once. The builder chose SQLite, which saves could go, what an
 older core finds in the old file's place, and that a lost database stops the core.
+
+## D-247 The owner's second Stop restarts a Codex that ignored the first
+
+**Decision.** When Codex has not ended a turn 15 seconds after a Stop, the chat is told so. From then on, a second Stop
+from the owner restarts Codex.
+
+- **The chat is told first.** A notice says that the agent has not stopped yet, and that a second Stop from its owner
+  restarts it, which also ends what it is doing in other chats. Like the notice of
+  [D-087](#d-087-the-core-settles-a-request-whose-effect-never-shows) it settles the Stop as one with no effect, so an
+  app can offer the button again. It comes after 15 to 25 seconds, as the core looks every ten. Two Stops in a row get
+  one notice.
+- **Only the owner's Stop restarts Codex, and only after that notice**, whoever sent the first one. A double tap changes
+  nothing. A Stop from somebody else, or one sent before the notice, is a first Stop: if it has no effect either, the
+  chat is told again. When it was sent is what its sender's clock says, but no later than when it arrived here. One within
+  a second or two of the notice counts as sent before it, since both are known only in whole seconds.
+- **A restart ends all that Codex is doing.** One Codex runs every chat of an agent, and their subagents. Each chat
+  where it was at work is told why that ended. The core ends as well, as it does whenever Codex goes, and the service
+  starts both again. The next message in each chat takes its session up
+  ([D-070](#d-070-a-restart-closes-the-turn-as-interrupted)). Nothing that Codex was sent is sent again
+  ([D-037](#d-037-a-prompt-is-delivered-at-most-once)).
+- **A turn that has ended after all costs no other chat its own.** Before it restarts Codex, the core reads all that
+  Codex has said by then
+  ([D-156](#d-156-the-no_effect-net-counts-when-output-reached-the-core-not-when-the-core-read-it)). If the end of the
+  turn is in it, nothing is restarted.
+- **A Stop in a subagent's thread** is a second one only after one for the same subagent. A Stop for the whole turn is
+  one after either ([D-149](#d-149-stop-in-a-subagents-thread-stops-that-subagent-alone)). But if the first was for one
+  subagent, and that one has ended by then, the Stop for the turn is a first one, with 15 seconds of its own. A new
+  session changes none of this. A subagent that ignored a Stop is still shown at work, and can be stopped again
+  ([D-132](#d-132-a-stop-waiting-for-a-subagent-is-settled-by-codex-after-a-new-session)).
+- **The core holds the rule**, since only it knows who asked and which chats are touched
+  ([D-004](#d-004-four-layers-with-drivers-behind-one-trait),
+  [D-010](#d-010-the-owner-sets-who-may-prompt-and-who-may-approve)). A driver only says whether a restart is the one
+  way to end a turn that its harness does not stop, and it gives the harness up when the core tells it to. Only Codex's
+  says yes. Nothing changes for any other harness, and nothing on the socket.
+- **Nothing of it is saved.** A core that starts again leaves no turn open, so the next Stop is a first one.
+
+**Why.** Codex has one way to end a turn, `turn/interrupt`. When it took that and went on, nothing in the chat could end
+the turn: a second Stop joined the first. In the recordings Codex ended a turn 1 to 108 milliseconds after the
+interrupt. So 15 seconds are far past any Stop that works, while two minutes are long for somebody who wants the agent
+to stop. A restart costs other chats their turns. So only the owner can ask for one, and they are told what it does
+before.
+
+**The other design** restarted Codex as soon as the core read the second Stop. That is a little simpler. But a turn that
+had just ended, with the core still to read it, would have cost every other chat its turn. The core could also have
+dropped the driver by itself, but only the driver knows which messages Codex may have lost
+([D-218](#d-218-a-message-codex-refuses-gets-a-turn-of-its-own-and-the-chat-is-told-of-a-lost-one)).
+
+**The cost.** If the end of the turn is still on its way from Codex when the core reads the second Stop, Codex is
+restarted all the same. And this is only for a Codex that takes the interrupt and goes on. When it refuses to stop a
+turn, the Stop has failed, as before, and the next one asks Codex again.
+
+Decided 2026-12-28. The project owner accepted [#517](https://github.com/marmot-protocol/marmot-agents/issues/517) on
+2026-12-24, that a second Stop restarts Codex once the chat has been warned, and on 2026-12-25 that only the owner's
+does. The builder chose the 15 seconds, the words of the notices, and how the core and the driver share the work.

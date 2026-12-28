@@ -12,11 +12,17 @@
 //! It compacts a thread as `fixtures/recordings/codex/compact.jsonl` shows: a turn of its own with
 //! one item. A real one takes seconds, so this one runs until the test ends it
 //! ([`Store::compacted`]). A message sent into it is refused, as Codex 0.180.0 was seen to do.
+//!
+//! A turn whose prompt says [`IGNORES_STOP`] takes `turn/interrupt` and runs on. No recording shows a
+//! Codex that does so.
 
 use super::{Heard, Outbox, Protocol, Script, file_for, fresh};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+/// The word in a prompt that has its turn ignore a Stop. The turn says nothing of it.
+pub const IGNORES_STOP: &str = "#ignore";
 
 /// What outlives one Codex process: the threads it can resume, and those started with the
 /// driver's `send_file` tool, which Codex keeps with the thread.
@@ -585,16 +591,20 @@ impl Protocol for Codex {
                 out.reply(json!({"id": id, "result": {"turnId": turn.id}}));
             }
             "turn/interrupt" => {
-                let running = matches!(self.threads.get(&thread), Some(Some(t)) if params["turnId"] == t.id.as_str());
-                if !running {
-                    return Self::refuse(id, out);
-                }
+                let ignores = match self.threads.get(&thread) {
+                    Some(Some(t)) if params["turnId"] == t.id.as_str() => {
+                        t.text.contains(IGNORES_STOP)
+                    }
+                    _ => return Self::refuse(id, out),
+                };
                 out.reply(json!({"id": id, "result": {}}));
                 heard.push(Heard::Control {
                     session: Some(self.root_of(&thread)),
                     what: "interrupt".into(),
                 });
-                self.finish(&thread, "stopped", "interrupted", out);
+                if !ignores {
+                    self.finish(&thread, "stopped", "interrupted", out);
+                }
             }
             "thread/compact/start" => {
                 if !matches!(self.threads.get(&thread), Some(None)) {

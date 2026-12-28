@@ -60,6 +60,7 @@ pub fn scripted(name: &str, capabilities: Capabilities) -> (Scripted, Script) {
         script: script.clone(),
         capabilities,
         connector: None,
+        restarts: false,
         takes: Box::new(|_| Takes::Now),
         outputs,
     };
@@ -71,6 +72,7 @@ pub struct Scripted {
     script: Script,
     capabilities: Capabilities,
     connector: Option<Connector>,
+    restarts: bool,
     takes: Box<dyn FnMut(&Handed) -> Takes + Send>,
     outputs: mpsc::UnboundedReceiver<Output>,
 }
@@ -86,6 +88,12 @@ impl Scripted {
     /// The harness is behind `connector`, a program of its own.
     pub fn connected(mut self, connector: Connector) -> Self {
         self.connector = Some(connector);
+        self
+    }
+
+    /// Only a restart ends a turn that it does not stop.
+    pub fn restarts(mut self) -> Self {
+        self.restarts = true;
         self
     }
 
@@ -131,6 +139,14 @@ impl Driver for Scripted {
         self.handed(Handed::Control(control)).await
     }
 
+    fn restart_ends_turns(&self) -> bool {
+        self.restarts
+    }
+
+    fn give_up(&mut self) {
+        self.script.end();
+    }
+
     async fn next_event(&mut self) -> Option<Output> {
         self.outputs.recv().await
     }
@@ -171,6 +187,19 @@ impl Script {
 
     /// Emits an item of the harness's turn `n`, which answers `prompt`, in its one session.
     pub fn say(&self, prompt: &Prompt, n: usize, item: &str, state: State, body: Body, text: &str) {
+        self.emit(self.item(prompt, n, item, state, body, text));
+    }
+
+    /// The item that [`Script::say`] emits.
+    pub fn item(
+        &self,
+        prompt: &Prompt,
+        n: usize,
+        item: &str,
+        state: State,
+        body: Body,
+        text: &str,
+    ) -> Emitted {
         let header = Header {
             harness: self.name.clone(),
             session: Some("s1".into()),
@@ -187,12 +216,12 @@ impl Script {
             Body::Turn(_) => vec![prompt.message.clone()],
             _ => Vec::new(),
         };
-        self.emit(Emitted {
+        Emitted {
             event: AgentEvent::new(header, body, None).unwrap(),
             chat: Some(prompt.chat.id.clone()),
             prompts,
             settles: Vec::new(),
-        });
+        }
     }
 
     /// The harness goes, once the core has what it emitted.

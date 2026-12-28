@@ -15,7 +15,7 @@ use marmot_agent::{
 };
 use marmot_agent_driver::{
     Action, ApprovalCommand, Capabilities, ChatId, Emitted, FilesIn, Given, MidTurn, Position,
-    Prompt, Reason, Refusal, Sessions,
+    Prompt, Reason, Refusal, RequestId, Sessions,
 };
 use marmot_agent_events::body::{
     self, Approval, Body, Choice, Effect, Message, NoticeKind, Setting, StartedBy, Task, Turn,
@@ -23,6 +23,7 @@ use marmot_agent_events::body::{
 use marmot_agent_events::{AgentEvent, Header, SessionId, State};
 use state_file::read_again;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const AGENT: &str = "agent-key";
 const OWNER: &str = "owner-key";
@@ -1570,6 +1571,332 @@ fn a_control_whose_effect_never_shows_is_settled_in_the_end() {
     assert_eq!(settled, vec![EventKey::from("r1"), EventKey::from("r2")]);
     assert!(!talk.is_overdue(5_000), "each settled once");
     assert!(talk.overdue(5_000).is_empty(), "each settled once");
+}
+
+/// The owner's two-person chat, with the turn `t1` running there, sent as `e-t1`, and its subagents
+/// `s1` and `s2`, sent as `e-s1` and `e-s2`. Only a restart ends a turn that ignores a Stop.
+fn ignores_stops() -> (Conversation, String) {
+    let mut talk = conversation(Saved::default()).with_restarts(true);
+    let chat = the_prompt(talk.heard(heard(direct(), "e1", OWNER, "hello")));
+    let chat = chat.chat.id.0;
+    let shown = [
+        ("t1", turn(), "e-t1"),
+        ("s1", subagent_task(), "e-s1"),
+        ("s2", subagent_task(), "e-s2"),
+    ];
+    for (item, body, first) in shown {
+        sent(&mut talk, &chat, event(item, State::Running, body), first);
+    }
+    (talk, chat)
+}
+
+/// The driver takes the control that `asked` becomes, which is given back by its id.
+fn takes(talk: &mut Conversation, asked: HeardRequest, now: u64) -> RequestId {
+    let acts = talk.asked(asked);
+    let [Act::Control(control)] = acts.as_slice() else {
+        panic!("not one control: {acts:?}");
+    };
+    assert!(talk.requested(&control.request, Ok(()), now).is_empty());
+    control.request.clone()
+}
+
+/// The driver takes a Stop that `author` sent in the owner's chat, `age` seconds before, about the
+/// item sent as `target`.
+fn stop(
+    talk: &mut Conversation,
+    id: &str,
+    author: &str,
+    age: u64,
+    target: Option<&str>,
+    now: u64,
+) -> RequestId {
+    let asked = HeardRequest {
+        age_secs: age,
+        ..request(direct(), id, author, target, Asked::Interrupt)
+    };
+    takes(talk, asked, now)
+}
+
+/// The one notice that says that Stops had no effect, by its key, with what it settles. It warns of
+/// what the owner's next one does.
+fn told(talk: &mut Conversation, now: u64) -> (String, Vec<EventKey>) {
+    let (group, key, item) = the_item(talk, |t| t.overdue(now));
+    assert_eq!(group, direct().group);
+    assert!(is_refused(&item, "no_effect"));
+    let Header { title, text, .. } = item.event.header();
+    assert_eq!(title, "Not stopped yet");
+    for words in ["second Stop from its owner", "restarts", "other chats"] {
+        assert!(text.contains(words), "{text}");
+    }
+    (key, item.settles)
+}
+
+fn restarts(talk: &mut Conversation, now: u64) -> bool {
+    matches!(talk.overdue(now).as_slice(), [Act::GiveUp, ..])
+}
+
+// Where only a restart ends a turn that ignores a Stop, the chat is told after 15 seconds, once for a
+// double tap, and never again. A Stop for something else has its own 15 seconds. Any other control
+// still has its two minutes, and so has a Stop with any other harness (D-247, D-087).
+#[test]
+fn a_stop_without_an_effect_is_told_soon_where_only_a_restart_helps() {
+    let (mut talk, _) = ignores_stops();
+    let new = request(direct(), "r0", OWNER, None, Asked::NewSession);
+    takes(&mut talk, new, 1_000);
+    stop(&mut talk, "r1", OWNER, 0, None, 1_000);
+    stop(&mut talk, "r2", OWNER, 0, None, 1_001);
+    stop(&mut talk, "r3", OWNER, 0, Some("e-s1"), 1_002);
+
+    assert!(!talk.is_overdue(1_014));
+    let (_, settles) = told(&mut talk, 1_015);
+    assert_eq!(settles, ["r1", "r2"].map(EventKey::from));
+    assert!(!talk.is_overdue(1_016));
+    let (_, settles) = told(&mut talk, 1_017);
+    assert_eq!(settles, [EventKey::from("r3")]);
+    assert!(!talk.is_overdue(1_119));
+    let (_, _, item) = the_item(&mut talk, |t| t.overdue(1_120));
+    assert_eq!(item.settles, [EventKey::from("r0")]);
+    assert!(!talk.is_overdue(9_000));
+
+    let mut talk = ignores_stops().0.with_restarts(false);
+    stop(&mut talk, "r1", OWNER, 0, None, 1_000);
+    assert!(!talk.is_overdue(1_119));
+    let (_, _, item) = the_item(&mut talk, |t| t.overdue(1_120));
+    assert!(is_refused(&item, "no_effect"));
+}
+
+// Only the owner's Stop restarts the harness, whoever sent the first, and only once the chat has
+// been told and the owner can have read it. Any other is a first Stop again, and the chat is told
+// again (D-247, D-010).
+#[tokio::test(start_paused = true)]
+async fn only_the_owners_stop_after_the_chat_was_told_restarts_the_harness() {
+    let cases = [
+        // Who sent the first Stop and the second, whether the notice between them has gone out, and how
+        // many of the five seconds since then the second took to arrive.
+        (OWNER, OWNER, true, 0, true),
+        (FRIEND, OWNER, true, 4, true),
+        (OWNER, FRIEND, true, 0, false),
+        (OWNER, OWNER, false, 0, false),
+        (OWNER, OWNER, true, 5, false),
+    ];
+    for (first, second, out, age, expected) in cases {
+        let (mut talk, chat) = ignores_stops();
+        stop(&mut talk, "r1", first, 0, None, 1_000);
+        let (key, _) = told(&mut talk, 1_015);
+        if out {
+            talk.sent(&key, EventKey::from("e-told"));
+        } else {
+            // What the agent goes on with does go out.
+            let work = event("s3", State::Running, subagent_task());
+            sent(&mut talk, &chat, work, "e-s3");
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        stop(&mut talk, "r2", second, age, None, 1_020);
+        let case = format!("{first}, {second}, {out}, {age}");
+        assert_eq!(restarts(&mut talk, 1_020), expected, "{case}");
+        if !expected {
+            let (_, settles) = told(&mut talk, 1_035);
+            assert_eq!(settles, [EventKey::from("r2")], "{case}");
+        }
+    }
+}
+
+// The second Stop has to ask for what the first did not get. One for the whole turn asks for all of
+// it. One in a subagent's thread is for that subagent alone, and never becomes more (D-149).
+#[tokio::test(start_paused = true)]
+async fn a_stop_for_one_subagent_restarts_only_after_one_for_the_same() {
+    let (s1, s2) = (Some("e-s1"), Some("e-s2"));
+    let cases = [
+        (s1, s1, true),
+        (s1, None, true),
+        (None, s1, false),
+        (s1, s2, false),
+    ];
+    for (first, second, expected) in cases {
+        let (mut talk, _) = ignores_stops();
+        stop(&mut talk, "r1", OWNER, 0, first, 1_000);
+        let (key, _) = told(&mut talk, 1_015);
+        talk.sent(&key, EventKey::from("e-told"));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        stop(&mut talk, "r2", OWNER, 0, second, 1_020);
+        let case = format!("{first:?}, {second:?}");
+        assert_eq!(restarts(&mut talk, 1_020), expected, "{case}");
+    }
+}
+
+// Once what the first Stop was for has ended, late or by itself, the next Stop is a first one, with 15
+// seconds of its own. It is so too if that end came before the next Stop and is read after it. So is
+// one for a new turn, also while a subagent of the old one still ignores its Stop. And a second Stop
+// that has its effect by the time that the driver has said all restarts nothing (D-247).
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_had_its_effect_restarts_nothing() {
+    let new_turn = |talk: &mut Conversation, chat: &str| {
+        let t2 = event("t2", State::Running, turn());
+        let header = Header {
+            turn: Some("t2".into()),
+            seq: 9,
+            ..t2.header().clone()
+        };
+        let t2 = AgentEvent::new(header, turn(), None).unwrap();
+        sent(talk, chat, event("t1", State::Done, turn()), "e-t1-done");
+        sent(talk, chat, t2, "e-t2");
+    };
+    let cases = [
+        "subagent ended",
+        "subagent ended at last",
+        "new turn",
+        "ended at last",
+    ];
+    for case in cases {
+        let (mut talk, chat) = ignores_stops();
+        let target = case.starts_with("subagent").then_some("e-s1");
+        let first = stop(&mut talk, "r1", OWNER, 0, target, 1_000);
+        let (key, _) = told(&mut talk, 1_015);
+        talk.sent(&key, EventKey::from("e-told"));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let ends = |talk: &mut Conversation, item: &str, body: Body, request: &RequestId| {
+            let mut ended = emitted(&chat, event(item, State::Cancelled, body));
+            ended.settles = vec![request.clone()];
+            talk.emitted(ended);
+        };
+        match case {
+            "subagent ended" => ends(&mut talk, "s1", subagent_task(), &first),
+            "new turn" => new_turn(&mut talk, &chat),
+            _ => {}
+        }
+        let second = stop(&mut talk, "r2", OWNER, 0, None, 1_020);
+        match case {
+            "subagent ended at last" => ends(&mut talk, "s1", subagent_task(), &first),
+            "ended at last" => ends(&mut talk, "t1", turn(), &second),
+            _ => {}
+        }
+        assert!(!restarts(&mut talk, 1_034), "{case}");
+        if case != "ended at last" {
+            let (_, settles) = told(&mut talk, 1_035);
+            assert_eq!(settles, [EventKey::from("r2")], "{case}");
+        }
+    }
+}
+
+// A restart ends the work of every chat, so each chat that has some is told why, before the driver
+// closes it, and no other is. The notice settles every Stop that still waits there, once (S1), and
+// nothing else, as an app would show that as done. A Stop in a chat that was told nothing yet asks for
+// no restart, also if its turn has the same id.
+#[tokio::test(start_paused = true)]
+async fn a_restart_is_told_in_each_chat_that_it_ends_something_in() {
+    let (mut talk, _) = ignores_stops();
+    let mention = |talk: &mut Conversation, chat: Where, id: &str| {
+        let message = heard(chat, id, OWNER, "hello");
+        let message = Heard {
+            mentions_agent: true,
+            ..message
+        };
+        the_prompt(talk.heard(message)).chat.id.0
+    };
+    let named = |name: &str| Where {
+        group: GroupKey::from(name),
+        ..group()
+    };
+    let chat = mention(&mut talk, named("g-idle"), "e2");
+    let session = Body::Session(session_item(false));
+    talk.emitted(emitted(&chat, event("th2", State::Running, session)));
+    talk.emitted(emitted(&chat, event("t2", State::Done, turn())));
+    // A subagent still works after its turn, which the chat is not sent (D-136). Nobody stops it.
+    let chat = mention(&mut talk, named("g-subagent"), "e3");
+    let task = event("s9", State::Running, subagent_task());
+    talk.emitted(emitted(&chat, task));
+    let chat = mention(&mut talk, group(), "e4");
+    talk.emitted(emitted(&chat, event("t9", State::Running, turn())));
+
+    let in_group = |id, asked| request(group(), id, OWNER, None, asked);
+    stop(&mut talk, "r1", OWNER, 0, None, 1_000);
+    takes(&mut talk, in_group("r0", Asked::NewSession), 1_010);
+    takes(&mut talk, in_group("r3", Asked::Interrupt), 1_010);
+    let (key, _) = told(&mut talk, 1_015);
+    talk.sent(&key, EventKey::from("e-told"));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    takes(&mut talk, in_group("r5", Asked::Interrupt), 1_020);
+    assert!(!talk.is_overdue(1_020), "first Stops there");
+    stop(&mut talk, "r2", OWNER, 0, None, 1_020);
+    stop(&mut talk, "r4", FRIEND, 0, None, 1_020);
+
+    let mut acts = talk.overdue(1_020);
+    assert!(matches!(acts.remove(0), Act::GiveUp));
+    let mut told: Vec<_> = (sends(&talk, acts).into_iter())
+        .map(|(group, what)| match what {
+            Sending::Item { item, .. } => {
+                let settles: Vec<String> = item.settles.iter().map(|e| e.0.clone()).collect();
+                let Header { title, text, .. } = item.event.header().clone();
+                assert!(text.contains("did not stop"), "says why: {text}");
+                let warns = |notice: &body::Notice| notice.kind == NoticeKind::Warning;
+                assert!(matches!(item.event.body(), Body::Notice(notice) if warns(notice)));
+                (group.0, title, settles)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let restarted = |group: Where, settles: &[&str]| {
+        let settles = settles.iter().map(|s| s.to_string()).collect();
+        (group.group.0, "Restarted".to_string(), settles)
+    };
+    let mut expected = vec![
+        restarted(direct(), &["r2", "r4"]),
+        restarted(named("g-subagent"), &[]),
+        restarted(group(), &["r3", "r5"]),
+    ];
+    told.sort();
+    expected.sort();
+    assert_eq!(told, expected);
+    // The rest is settled as the driver ends, as for any driver that does.
+    let ended = talk.ended();
+    let left = (items_of(&talk, ended).into_iter()).flat_map(|item| item.settles);
+    assert_eq!(left.collect::<Vec<_>>(), [EventKey::from("r0")]);
+}
+
+// Others can go on tapping Stop while the owner does, more often than one notice may settle. Each Stop
+// is settled once (S1). A notice for theirs leaves the owner's second alone, and that one restarts the
+// harness once, also as a double tap.
+#[tokio::test(start_paused = true)]
+async fn the_owners_second_stop_restarts_once_however_many_wait() {
+    let (mut talk, _) = ignores_stops();
+    let crowd = |talk: &mut Conversation, name: &str, now| {
+        for n in 0..2 * carrier::SETTLES_MAX {
+            stop(talk, &format!("{name}{n}"), FRIEND, 0, None, now);
+        }
+    };
+    crowd(&mut talk, "a", 1_000);
+    let mut notices = Vec::new();
+    while talk.is_overdue(1_015) {
+        let (key, settles) = told(&mut talk, 1_015);
+        talk.sent(&key, EventKey::from(key.as_str()));
+        notices.push(settles);
+    }
+    tokio::time::advance(Duration::from_secs(20)).await;
+    stop(&mut talk, "b", FRIEND, 0, None, 1_016);
+    stop(&mut talk, "c", OWNER, 0, None, 1_035);
+    // The net looks only as far as before an output that has just come, which can be the end of the turn
+    // (D-156).
+    let (_, settles) = told(&mut talk, 1_034);
+    assert_eq!(settles, [EventKey::from("b")]);
+    assert!(!talk.is_overdue(1_034), "the driver took the owner's later");
+    notices.push(settles);
+    crowd(&mut talk, "d", 1_035);
+    stop(&mut talk, "e", OWNER, 0, None, 1_035);
+
+    let mut acts = Vec::new();
+    while talk.is_overdue(1_035) {
+        acts.extend(talk.overdue(1_035));
+    }
+    let restarts = acts.iter().filter(|act| matches!(act, Act::GiveUp));
+    assert_eq!(restarts.count(), 1);
+    acts.extend(talk.ended());
+    notices.extend(items_of(&talk, acts).into_iter().map(|item| item.settles));
+    assert!((notices.iter()).all(|settles| settles.len() <= carrier::SETTLES_MAX));
+    let mut settled = notices.concat();
+    settled.sort();
+    settled.dedup();
+    let asked = 4 * carrier::SETTLES_MAX + 3;
+    assert_eq!((notices.concat().len(), settled.len()), (asked, asked));
 }
 
 // Someone without the right a request needs learns nothing about the item it names: whether the

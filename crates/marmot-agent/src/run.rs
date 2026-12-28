@@ -521,6 +521,13 @@ impl<D: Driver> Driven<D> {
         self.driver.as_ref()?.arrived()
     }
 
+    /// Has the driver give its harness up (D-247): what it closes then is still taken from it.
+    fn restart(&mut self) {
+        if let Some(driver) = &mut self.driver {
+            driver.give_up();
+        }
+    }
+
     /// Gives up the driver with the request it has not answered, if there is one: that request.
     fn give_up(&mut self) -> Option<Request> {
         let request = self.under_way.lock().take()?;
@@ -580,8 +587,9 @@ pub struct Core<D: Driver, M: Side = Marmot> {
     members_again: bool,
     /// The welcome the owner is to be sent in their two-person chat, until it is queued (D-192).
     welcome: Option<Welcome>,
-    /// Whether the driver refused a prompt as one that has ended: nothing more is read for it,
-    /// and what it still has is taken until it ends (D-139, D-180).
+    /// Whether the driver refused a prompt as one that has ended, or had to give its harness up
+    /// (D-247): nothing more is read for it, and what it still has is taken until it ends (D-139,
+    /// D-180).
     gone: bool,
     /// Where the update check lists the releases: GitHub, unless a test stands in (D-210).
     releases: Arc<dyn Releases>,
@@ -665,6 +673,7 @@ impl<D: Driver, M: Side> Core<D, M> {
         .with_activity(config.full_activity.clone())
         .with_chat_rights(config.allow_chat_rights)
         .with_answers(config.answers)
+        .with_restarts(driver.restart_ends_turns())
         .with_update_check(
             config.update_check,
             updates::running(driver.connector().as_ref()),
@@ -2095,6 +2104,8 @@ impl<D: Driver, M: Side> Core<D, M> {
                 self.conversation.marks_mut(&group).read = Some(order);
                 // Saved before the first act, or at the end when there is none.
                 self.carry_out(acts).await?;
+                // The owner's second Stop is not to wait for its effect (D-247).
+                self.settle_overdue().await?;
                 return Ok(true);
             }
         };
@@ -2234,6 +2245,15 @@ impl<D: Driver, M: Side> Core<D, M> {
                     self.inbox.clear_chat(&chat);
                 }
                 self.conversation.requested(&request, result, self.clock())
+            }
+            // The loop takes what the driver still has, and then its end.
+            Act::GiveUp => {
+                eprintln!(
+                    "marmot-agent: a turn did not stop, so the owner had the harness restarted"
+                );
+                self.driver.restart();
+                self.gone = true;
+                Vec::new()
             }
             // Sent once everything is closed and saved.
             Act::Send { .. } if self.closing => Vec::new(),

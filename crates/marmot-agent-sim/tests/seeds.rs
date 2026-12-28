@@ -130,6 +130,7 @@ fn driver() {
             "harness slow",
             "harness hangs",
             "driver stops",
+            "second Stop gives the harness up",
             "core down while a message waits for the harness",
         ],
     );

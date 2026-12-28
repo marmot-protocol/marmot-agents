@@ -22,7 +22,7 @@ use tokio::time::Instant;
 /// The kind of a chat message.
 const CHAT: u64 = 9;
 
-/// The agent's owner, who writes everything that arrives.
+/// The agent's owner, who writes everything that arrives but what [`Mdk::asks`] sends.
 pub fn owner() -> PubKey {
     PubKey(format!("0e{:062x}", 1))
 }
@@ -221,7 +221,7 @@ impl Mdk {
     /// The owner writes to `group`, and it arrives in second `arrived`. Gives the message as MDK
     /// announces it, with no place.
     pub fn owner_writes(&self, group: &GroupKey, text: &str, arrived: u64) -> Message {
-        self.arrives(group, CHAT, text, Vec::new(), arrived)
+        self.arrives(&owner(), group, CHAT, text, Vec::new(), arrived)
     }
 
     /// The owner sends a control to `group`, about the item `target` if they name one, and it
@@ -233,12 +233,25 @@ impl Mdk {
         asked: &Asked,
         arrived: u64,
     ) -> Message {
+        self.asks(&owner(), group, target, asked, arrived)
+    }
+
+    /// As [`Mdk::owner_asks`], from `author`.
+    pub fn asks(
+        &self,
+        author: &PubKey,
+        group: &GroupKey,
+        target: Option<&EventKey>,
+        asked: &Asked,
+        arrived: u64,
+    ) -> Message {
         let out = carrier::request(&self.agent, target, asked, "asked");
-        self.arrives(group, out.kind, &out.content, out.tags, arrived)
+        self.arrives(author, group, out.kind, &out.content, out.tags, arrived)
     }
 
     fn arrives(
         &self,
+        sender: &PubKey,
         group: &GroupKey,
         kind: u64,
         content: &str,
@@ -250,7 +263,7 @@ impl Mdk {
         let message = Message {
             group: group.clone(),
             event,
-            sender: owner(),
+            sender: sender.clone(),
             sender_name: None,
             kind,
             content: content.into(),
