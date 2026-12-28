@@ -8,7 +8,8 @@
 use marmot_agent_acp::Acp;
 use marmot_agent_conformance::fake::mcp::Server;
 use marmot_agent_driver::{
-    Action, Chat, Control, Driver, Output, Person, Prompt, Reason, Refusal, RequestId, SendFile,
+    Action, Chat, Control, Driver, Exit, Next, Output, Person, Prompt, Reason, Refusal, RequestId,
+    SendFile,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -461,6 +462,61 @@ async fn a_relative_path_after_a_refused_move_is_from_the_old_folder() {
     assert_eq!(file.path, PathBuf::from("/work/demo/notes.txt"));
     acp.file_sent(file.id, Ok(())).await;
     call.await.unwrap();
+}
+
+// A turn cancelled for the chat's next message may end only once its file has gone, which is up to the
+// core and not to the agent: the agent's time begins with the core's word on the file (D-244).
+// Catches an agent given up, and every chat's turn with it, because one chat's file is slow.
+#[tokio::test]
+async fn an_agent_whose_turn_waits_for_a_file_is_not_given_up() {
+    let (mut acp, stand) = connected(STAND_IN).await;
+    let (mut stand, [first, _]) = two_chats(&mut acp, stand, None).await;
+    let (server, _) = server_of(&first);
+    let call = tokio::spawn(async move { call_tool(&server, "notes.txt", Value::Null).await });
+    let file = next_file(&mut acp).await;
+    let patience = Duration::from_millis(200);
+    acp.set_patience(patience);
+    let next = prompt("c-1", "m-3", None, None);
+    assert!(!acp.ready(Next::Prompt(&next)), "the turn runs");
+    assert_eq!(stand.next().await["method"], "session/cancel");
+    let waited = tokio::time::timeout(3 * patience, acp.next_event()).await;
+    assert!(waited.is_err(), "the agent is kept: {waited:?}");
+
+    acp.file_sent(file.id, Ok(())).await;
+    call.await.unwrap();
+    let cancelled = json!({"stopReason": "cancelled"});
+    let turn = stand.prompts[0].clone();
+    stand.reply(&turn, cancelled).await;
+    let again = async {
+        loop {
+            match acp.next_event().await.expect("the agent is kept") {
+                Output::AskAgain(chat) => return chat,
+                Output::Event(_) | Output::SendFile(_) => {}
+            }
+        }
+    };
+    let again = tokio::time::timeout(Duration::from_secs(5), again).await;
+    assert_eq!(again.expect("the core is told").as_str(), "c-1");
+    assert!(acp.ready(Next::Prompt(&next)));
+}
+
+// Only the chat whose file is on its way has that time. Catches an agent that does not end another
+// chat's turn, and is kept for as long as any file takes.
+#[tokio::test]
+async fn a_file_on_its_way_gives_no_other_chat_more_time() {
+    let (mut acp, stand) = connected(STAND_IN).await;
+    let (_stand, [first, _]) = two_chats(&mut acp, stand, None).await;
+    let (server, _) = server_of(&first);
+    let _call = tokio::spawn(async move { call_tool(&server, "notes.txt", Value::Null).await });
+    next_file(&mut acp).await;
+    acp.set_patience(Duration::from_millis(200));
+    for chat in ["c-1", "c-2"] {
+        assert!(!acp.ready(Next::Prompt(&prompt(chat, "m-3", None, None))));
+    }
+    let ends = async { while acp.next_event().await.is_some() {} };
+    let ended = tokio::time::timeout(Duration::from_secs(5), ends).await;
+    ended.expect("the other chat's time runs");
+    assert_eq!(acp.exit().await, Some(Exit::GivenUp));
 }
 
 #[tokio::test]

@@ -62,6 +62,13 @@ impl Waits {
         }
     }
 
+    /// The chat has until `due` from now on: what the harness has to do for it begins only now.
+    pub fn renew(&mut self, chat: &ChatId, due: Instant) {
+        if let Some(wait) = self.waits.iter_mut().find(|wait| wait.chat == *chat) {
+            wait.due = due;
+        }
+    }
+
     /// The message that waits in the chat will be refused with `refusal`. A control that waits
     /// there is not: it had no part in what failed.
     pub fn refuse(&mut self, chat: &ChatId, refusal: Refusal) {

@@ -64,9 +64,9 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
   driver has not answered gets one more second, and a message given up so is told as perhaps not delivered ([D-220](decisions.md#d-220-the-core-ends-a-stop-by-itself-within-4-seconds)).
 - Opening a session delays only its own chat. The core asks a built-in driver first whether it is ready for a chat's
   next message. While the harness opens the chat's session, or ends a turn that was cancelled there, the message waits
-  in the core, and the other chats go on. The harness has a minute for each step. If the session does not open, the chat
-  is told, once for each message. A Stop that names no item waits up to 20 seconds for the turn of the message before
-  it ([D-244](decisions.md#d-244-opening-a-session-delays-only-its-own-chat)).
+  in the core, and the other chats go on. The harness has a minute for each step, not counting the time the core needs
+  to send a file. If the session does not open, the chat is told, once for each message. A Stop that names no item waits
+  up to 20 seconds for the turn of the message before it ([D-244](decisions.md#d-244-opening-a-session-delays-only-its-own-chat)).
 - The core waits for every request it hands a driver. A harness that stops reading for a minute is stopped, and
   its requests are refused as failed; a connector on the socket, after 30 seconds ([D-066](decisions.md#d-066-the-core-finishes-every-request-it-starts), [D-098](decisions.md#d-098-a-harness-that-stops-reading-ends-its-connection), [D-138](decisions.md#d-138-a-connector-that-stops-reading-is-given-up-in-a-requests-time)).
   A connector is given up at once when what the core holds for it while a request waits, the lines it sent

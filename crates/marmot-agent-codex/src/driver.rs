@@ -1674,9 +1674,17 @@ impl Codex {
 
     /// Whether Codex has yet to open the chat's session, or to answer what was sent before: only
     /// then is it known what a message needs, and whether an earlier one waits, which goes first.
+    /// A message that is sent again with the next read counts as sent.
     fn blocked(&self, chat: &ChatId) -> bool {
         let waits = |c: &Chat| c.opening || c.translator.waiting_on_codex();
-        !self.gone && self.chats.get(chat).is_some_and(waits)
+        let unwritten = self
+            .unwritten
+            .iter()
+            .filter_map(|frame| frame.then.as_ref());
+        let again = unwritten.chain(&self.unflushed).any(|then| {
+            then.chat == *chat && matches!(then.request, Some((_, Purpose::Prompt(..))))
+        });
+        !self.gone && (again || self.chats.get(chat).is_some_and(waits))
     }
 
     /// Whether the driver can take the message at once, or never will: [`Waits::refusal`] then says

@@ -636,6 +636,40 @@ async fn a_prompt_does_not_overtake_one_codex_refused() {
     assert_eq!(events.last().unwrap().prompts, ["m-2".into(), "m-3".into()]);
 }
 
+// A message Codex refused is sent again with the driver's next read after its turn has ended. Nothing
+// else can be sent in the chat until its own turn starts, and the driver says so (D-244). Catches a
+// core that waits in the driver for that turn, and every other chat with it, also when it dropped
+// the read that was sending the message.
+#[tokio::test]
+async fn a_chat_is_not_ready_while_a_refused_prompt_is_sent_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for dropped in [false, true] {
+        let (codex, fake, writer) = breakable().await;
+        let (mut codex, mut fake) = running_on(codex, fake).await;
+        codex.prompt(prompt("m-2", "and this")).await.unwrap();
+        fake.refuse("turn/steer").await;
+        fake.say(turn("turn/completed", "completed")).await;
+        until(&mut codex, is_turn(State::Done)).await;
+        if dropped {
+            writer.store(SLOW_FLUSH, SeqCst);
+            let wait = std::time::Duration::from_millis(50);
+            let read = tokio::time::timeout(wait, codex.next_event()).await;
+            assert!(read.is_err(), "{read:?}");
+            writer.store(WHOLE, SeqCst);
+        }
+        assert!(!codex.ready(Next::Control(&"c-1".into())), "{dropped}");
+        let again = tokio::spawn(async move {
+            fake.answer("turn/start", json!({"turn": {"id": "t2"}}))
+                .await;
+            fake.say(turn_of("t2", "turn/started", "inProgress")).await;
+            fake
+        });
+        while let Output::Event(_) = codex.next_event().await.expect("Codex is there") {}
+        again.await.unwrap();
+        assert!(codex.ready(Next::Control(&"c-1".into())));
+    }
+}
+
 // A message Codex can never take is refused at once behind one that waits too. Kept, it would never
 // be sent, and neither would anything after it.
 #[tokio::test]
@@ -914,6 +948,8 @@ async fn a_chat_cannot_take_another_chats_session() {
 const WHOLE: u8 = 0;
 const ON_WRITE: u8 = 1;
 const ON_FLUSH: u8 = 2;
+/// Not at all: what it took stays on its way.
+const SLOW_FLUSH: u8 = 3;
 
 /// A writer that fails once it is told to, as Codex's input does when Codex has gone: either at
 /// once, or after taking some bytes, when they are flushed.
@@ -936,7 +972,7 @@ impl tokio::io::AsyncWrite for Breakable {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.mode() {
-            WHOLE => std::pin::Pin::new(&mut self.inner).poll_write(cx, buf),
+            WHOLE | SLOW_FLUSH => std::pin::Pin::new(&mut self.inner).poll_write(cx, buf),
             ON_WRITE => {
                 let gone = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
                 std::task::Poll::Ready(Err(gone))
@@ -955,6 +991,9 @@ impl tokio::io::AsyncWrite for Breakable {
         if self.mode() == ON_FLUSH && self.taken {
             let gone = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
             return std::task::Poll::Ready(Err(gone));
+        }
+        if self.mode() == SLOW_FLUSH {
+            return std::task::Poll::Pending;
         }
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
