@@ -28,6 +28,9 @@ pub trait Scene {
     /// Asks for a new session there, and waits for the same.
     async fn ask(&self, group: &GroupKey);
 
+    /// The event that `edit` names, which the agent sent there, once it is out.
+    async fn edited(&self, group: &GroupKey, edit: &EventKey) -> EventKey;
+
     /// Has what the agent sent there as `event` disappear, unless nothing can on this side.
     async fn disappear(&self, group: &GroupKey, event: &EventKey) -> bool;
 }
@@ -113,7 +116,7 @@ async fn reads_in_order(scene: &impl Scene, group: &GroupKey) {
 }
 
 /// A send becomes one event, however often it is tried under its token, and an edit goes by the
-/// token of what it edits.
+/// token of what it edits, whatever event it names.
 async fn sends_once(scene: &impl Scene, group: &GroupKey) {
     let side = scene.side();
     let end = || side.stored(group, i64::MIN, 100).unwrap().last;
@@ -132,9 +135,12 @@ async fn sends_once(scene: &impl Scene, group: &GroupKey) {
         event
     };
     let said = goes(words("words", None), token("said", None)).await;
-    goes(words("others", Some(&said)), token("said 2", Some("said"))).await;
     let shown = goes(item(1, None), token("shown", None)).await;
-    goes(item(2, Some(&shown)), token("shown 2", Some("shown"))).await;
+    // Each edit names the other's event.
+    let edit = goes(words("others", Some(&shown)), token("said 2", Some("said"))).await;
+    assert_eq!(scene.edited(group, &edit).await, said);
+    let edit = goes(item(2, Some(&said)), token("shown 2", Some("shown"))).await;
+    assert_eq!(scene.edited(group, &edit).await, shown);
 
     // MDK dates an event in whole seconds, and the same event made anew in this one would not show.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -146,7 +152,7 @@ async fn sends_once(scene: &impl Scene, group: &GroupKey) {
         let other = send(&side, group, &words("something else", None), token).await;
         assert_eq!(other, refused, "a token is for one send");
     }
-    let (edit, once, _) = &sent[1];
+    let (edit, once, _) = &sent[2];
     let elsewhere = Token {
         edits: Some("shown".into()),
         ..once.clone()
@@ -156,17 +162,17 @@ async fn sends_once(scene: &impl Scene, group: &GroupKey) {
     assert_eq!(end(), before, "nothing went out again");
     let unreadable = send(&side, group, &item(0, None), &token("unreadable", None)).await;
     assert_eq!(unreadable, refused);
+    let has_no_first = async |token: Token| {
+        let lost = send(&side, group, &item(3, Some(&said)), &token).await;
+        assert_eq!(lost, Err(SendFailed::FirstGone));
+        assert_eq!(side.outcome(group, &token), Ok(Outcome::NotTaken));
+    };
+    has_no_first(token("no first", Some("never used"))).await;
 
     if scene.disappear(group, &shown).await {
-        // An edit goes by its token, though the event it names is there.
-        let there = send(&side, group, &words("new", None), &token("new", None)).await;
-        let edit = item(3, Some(&there.unwrap()));
-        let late = token("shown 3", Some("shown"));
-        let sent_late = send(&side, group, &edit, &late).await;
-        assert_eq!(sent_late, Err(SendFailed::FirstGone));
-        assert_eq!(side.outcome(group, &late), Ok(Outcome::NotTaken));
+        has_no_first(token("shown 3", Some("shown"))).await;
         // Its token went with it, so whether it had gone out cannot be told any more.
-        let (what, token, _) = &sent[2];
+        let (what, token, _) = &sent[1];
         let long_ago = Token {
             tried_at: Some(1),
             ..token.clone()

@@ -392,11 +392,11 @@ fn send(
     let (tags, edits) = match (edits, &token.edits) {
         (Some(named), Some(original)) => {
             let Some(kept) = world.tokens.get(&(chat, original.clone())) else {
+                // It keeps every token it took, so the core named one that it never sent under.
                 let why = format!("an edit under a token MDK does not keep in c{chat}");
-                world.note(format!("Send(c{chat}): Refused, {why}"));
+                world.note(format!("Send(c{chat}): FirstGone, {why}"));
                 world.misshapen.push(why);
-                world.refused.push(dropped);
-                return (Err(SendFailed::Refused { gone: false }), false);
+                return (Err(SendFailed::FirstGone), false);
             };
             let target = kept.event.clone();
             let tags = if carrier::edit_target(&tags) == Some(named.as_str()) {
