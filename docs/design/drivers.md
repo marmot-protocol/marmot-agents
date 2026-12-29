@@ -840,8 +840,9 @@ args = []                            # for pi.sh: ["<model key file>", "<Pi's st
   WebP image of up to 5 MiB in base64 also goes along in the command's `images`. Pi makes it smaller where the
   model needs that, and leaves it out for a model that takes no images. The files of a slash command follow it on
   its own line, as its arguments. A picture that cannot be read refuses the prompt as failed. In the container,
-  `pi.sh` mounts the core's inbox read-only at the same path, which it finds by the agent's home, named in
-  `MARMOT_AGENT_HOME`; asking the version mounts none.
+  `pi.sh` mounts the folder of the chat's own files read-only at the same path, and no other chat's. It finds the
+  folder by the agent's home, named in `MARMOT_AGENT_HOME`, and the chat, named in `MARMOT_AGENT_CHAT`; asking
+  the version mounts none.
 - **Approvals.** Pi has none: it asks nobody before a tool runs, so `approvals` is no. An extension can ask
   through Pi's extension UI. A `select`, `confirm`, `input` or `editor` request becomes a question item,
   answered by the label chosen or the text typed; `notify` becomes a notice. With Pi's example permission

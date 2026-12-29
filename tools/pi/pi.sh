@@ -19,8 +19,9 @@
 #   extension, which is mounted read-only at the name given, so that `--extension <it>` loads it. It
 #   must be an ordinary file outside the state folder.
 # - MARMOT_AGENT_HOME, when set (install/pi.sh --container sets it), names the agent's home. The folder
-#   where the core puts the files people send, which is outside that home, is then mounted read-only at
-#   the same path, so that Pi can open a file by the path a prompt gives.
+#   where the core puts the files people send in the chat that MARMOT_AGENT_CHAT names, which is outside
+#   that home, is then mounted read-only at the same path, so that Pi can open a file by the path a
+#   prompt gives. No other chat's files are, and none at all when no chat is named.
 # - The model key is mounted read-only. It is never built into the image, never put in an
 #   environment variable, and never written anywhere.
 # - Docker keeps no log of the container: what Pi writes holds prompts, replies and tool output.
@@ -31,7 +32,7 @@
 #
 # MODEL_BASE_URL and MODEL_NAME, both required, name the endpoint and the model; PI_IMAGE the image.
 set -eu
-[ $# -ge 2 ] || { sed -n '2,32p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,33p' "$0"; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 key=$(realpath "$1"); state=$(realpath -m "$2"); shift 2
 image=${PI_IMAGE:-marmot-agents-pi}
@@ -108,22 +109,25 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The files people send, read-only: the folder the core stages them in (`Inbox::for_home`). Asking Pi
-# its version needs none.
+# The files people sent in this chat, read-only: the chat's own folder in the one the core stages files
+# in (`Inbox` in crates/marmot-agent/src/files.rs). Asking Pi its version needs none.
+own_folder() {
+    if [ -L "$1" ]; then
+        echo "error: the folder of received files must not be a symlink" >&2; exit 2
+    fi
+    # The core, or another chat's Pi, can make it at the same moment.
+    [ -e "$1" ] || mkdir -m 0700 "$1" 2>/dev/null || true
+    if [ -L "$1" ] || [ ! -d "$1" ] || [ ! -O "$1" ]; then
+        echo "error: the folder of received files must be an owned directory" >&2; exit 2
+    fi
+}
 inbox=""
-if [ -n "${MARMOT_AGENT_HOME:-}" ] && [ "$last" != "--version" ]; then
+if [ -n "${MARMOT_AGENT_HOME:-}" ] && [ -n "${MARMOT_AGENT_CHAT:-}" ] && [ "$last" != "--version" ]; then
     agent_home=$(realpath -m "$MARMOT_AGENT_HOME")
     inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
     inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$agent_home" | sha256sum | cut -c1-16)"
     case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
-    if [ -L "$inbox" ]; then
-        echo "error: the inbound attachment inbox must not be a symlink" >&2; exit 2
-    fi
-    # Another chat's Pi can start at the same moment and make it first.
-    [ -e "$inbox" ] || mkdir -m 0700 "$inbox" 2>/dev/null || true
-    if [ -L "$inbox" ] || [ ! -d "$inbox" ] || [ ! -O "$inbox" ]; then
-        echo "error: the inbound attachment inbox must be an owned directory" >&2; exit 2
-    fi
+    own_folder "$inbox"
     inbox_real=$(realpath "$inbox")
     if inside "$inbox_real" "$agent_home" || inside "$agent_home" "$inbox_real"; then
         echo "error: the inbound attachment inbox must stay outside the agent's home" >&2; exit 2
@@ -133,6 +137,9 @@ if [ -n "${MARMOT_AGENT_HOME:-}" ] && [ "$last" != "--version" ]; then
             echo "error: the inbound attachment inbox must stay outside MARMOT_AGENT_DATA" >&2; exit 2
         fi
     fi
+    chmod 0700 "$inbox"
+    inbox="$inbox/$MARMOT_AGENT_CHAT"
+    own_folder "$inbox"
     chmod 0700 "$inbox"
 fi
 

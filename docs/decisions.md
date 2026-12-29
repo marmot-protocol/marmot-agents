@@ -4780,8 +4780,8 @@ Provisional, 2026-12-08, recommended by the builder for the project owner's revi
 Replaced in part by [D-236](#d-236-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file):
 Codex now advertises `files_in = "any"` and passes non-image files as staged path notes in the prompt text.
 
-Extended by [D-253](#d-253-pi-takes-any-file-by-its-path-and-pictures-as-images-too): Pi takes any file too, and its
-container gets the inbox.
+Extended by [D-253](#d-253-pi-takes-any-file-by-its-path-and-pictures-as-images-too): Pi takes any file too, and each
+chat's files are staged in a folder of its own.
 
 ## D-198 The session item carries how full the context window is, and the core throttles mid-turn edits
 
@@ -6884,13 +6884,19 @@ under which Pi took no files. The Pi driver advertises `files_in = "any"`.
   5 MiB in base64, the limit Claude Code and the ACP agents have. A larger one is only named.
 - **A slash command's files follow it on the same line**, as its arguments. A slash command without files goes exactly as
   typed ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness)).
-- **Pi in a container** gets the core's inbox mounted read-only at the same path, as Goose, Hermes and OpenClaw do.
+- **Each chat's files are staged in a folder of its own** in the core's inbox, for every harness. The folder is named by
+  the hash of the chat's id that names a chat's Pi already, and stays while the core runs, also when the chat starts a
+  new session.
+- **Pi in a container** gets its own chat's folder mounted read-only at the same path, and no other chat's.
   `install/pi.sh --container` names the agent's home in `MARMOT_AGENT_HOME`, from which `tools/pi/pi.sh` finds the inbox.
   An agent installed before this gets it when the installer runs again.
 
 **Why.** Pi reads files with its own tools and takes images in its prompt command, so nothing on its side was missing.
 Pictures are named as well as shown for two reasons. Pi leaves an image out for a model that takes none, and the agent
 would then not know where the file is. And people ask for something to be done with a picture, not only what is on it.
+
+Each chat's Pi has a container of its own, which cannot read another chat's sessions, so it must not read the files sent
+in another chat either. Goose, Hermes and OpenClaw run one container for all their chats, and get the whole inbox.
 
 Pi's command has one text, unlike Codex's input, so the files of a slash command cannot go beside it. As arguments they
 reach a skill, a prompt template that takes arguments, and an extension's command. They stay on its line because Pi

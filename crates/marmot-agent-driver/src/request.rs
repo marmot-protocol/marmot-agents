@@ -12,6 +12,7 @@
 //! was asked. Nor is a session's or an item's: the harness made them.
 
 use marmot_agent_events::{ItemId, SessionId, TurnId};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -56,6 +57,17 @@ core_id!(
     /// for (D-028, D-046).
     RequestId
 );
+
+impl ChatId {
+    /// The name a chat's own folders on the disk go by: a hash of its id in lowercase hex, so the id
+    /// itself is not in it. Pi's driver names a chat's Pi by it, and the core the folder with the
+    /// files people sent in that chat, so that a container gets one chat's and no other's.
+    pub fn key(&self) -> String {
+        (Sha256::digest(self.0.as_bytes()).iter())
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
 
 /// A chat, as a driver sees it. Printed for debugging, it shows the chat's id and whether it is a
 /// group, and neither its name nor its folder (D-071).

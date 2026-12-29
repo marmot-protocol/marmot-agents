@@ -37,7 +37,6 @@ use marmot_agent_driver::{
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
@@ -105,18 +104,10 @@ impl Setup {
         command
             .args(&self.args)
             .current_dir(folder.unwrap_or(&self.cwd))
-            .env(CHAT_VARIABLE, chat_key(chat))
+            .env(CHAT_VARIABLE, chat.key())
             .env(EXTENSION_VARIABLE, extension);
         command
     }
-}
-
-/// The name a chat's own state goes by: a hash of its id, so the id itself is not in it.
-fn chat_key(chat: &ChatId) -> String {
-    Sha256::digest(chat.0.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// What shows that a control has had its effect.
