@@ -26,6 +26,7 @@ use cgka_traits::engine::{GroupEvent, GroupStateChange};
 use cgka_traits::{EpochId, GroupId, MemberId, MessageId};
 use common::driver::{Handed, Script, Takes, plain, scripted, turn};
 use common::mdk::{Call, Goes, Mdk, owner, someone};
+use common::spins::unless_it_spins;
 use common::state_file::store_in;
 use common::taken::Taken;
 use futures_util::FutureExt;
@@ -611,10 +612,10 @@ impl Started {
         });
         let core = Core::new(mdk.side.clone(), driver, &settings(), store).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
-        let running = tokio::spawn(core.run(mdk.side.subscribe(0), async {
+        let running = tokio::spawn(unless_it_spins(core.run(mdk.side.subscribe(0), async {
             let _ = stopped.await;
             tokio::time::Instant::now()
-        }));
+        })));
         Self {
             harness,
             prompts,
@@ -698,7 +699,9 @@ async fn a_message_reads_no_chats_members_and_a_change_of_them_edits_that_chat_a
 }
 
 /// What the store writes for one event of the harness that ends in one message, the agent's words,
-/// when the core keeps `finished` finished items and the agent is in `chats` more chats.
+/// when the core keeps `finished` finished items and the agent is in `chats` more chats. With the
+/// clock paused, the core has nothing left to do as the event comes. If it still had a mark to move,
+/// that would be written with the event in some runs, and after it in others (#674).
 async fn one_message(chats: usize, finished: usize) -> Count {
     let mdk = Bench::new();
     let groups = mdk.in_groups(chats);
@@ -775,7 +778,7 @@ async fn all_go(talk: &mut Conversation, mdk: &Mdk, group: &GroupKey) {
 // Contract (#499): what one event of the harness writes does not grow with the chats the agent is
 // in, nor with the finished items it keeps. Only the digits of what counts them differ. Regression:
 // a save that writes all that is kept, or a list that is written whole.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_event_writes_no_more_however_much_is_kept() {
     let few = one_message(1, 10).await;
     let many = one_message(100, 1000).await;
@@ -788,7 +791,7 @@ async fn an_event_writes_no_more_however_much_is_kept() {
 // Contract (#499): an event that ends in one message is written twice: the send before MDK gets it
 // (S1, S3), and that it went. Regression: a write for each step in between, as there was one before
 // the act and one more when the send was marked as handed over.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_event_that_ends_in_one_message_is_written_twice() {
     assert_eq!(one_message(1, 0).await.writes, 2);
 }
