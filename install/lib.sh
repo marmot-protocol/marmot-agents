@@ -537,16 +537,30 @@ $1
 EOF
 }
 
+# An older manual install can still have a backup of a path that OpenClaw now owns through ClawHub.
+check_registry_change() {
+    local record=$1 kind path
+    [ -f "$record" ] || return 0
+    while IFS='	' read -r kind path _; do
+        case $kind in folder | own) ;; *) continue ;; esac
+        if [ "$(json_file_field "$path/package.json" name)" = "@marmot-protocol/marmot-agent-openclaw" ]; then
+            printf 'error: %s\n' "an interrupted manual install still holds OpenClaw backups in $record. To recover the manual install, first remove the ClawHub plugin with OpenClaw." >&2
+            return 1
+        fi
+    done <"$record"
+}
+
 # Puts back what the record names (that of this run's change, or the one given), in its order; fails if
 # any of it could not be put back.
 put_back_change() {
-    local kind path copy ok=0
+    local kind path copy ok=0 record=${1:-$MA_CHANGE}
+    check_registry_change "$record" || return 1
     while IFS='	' read -r kind path copy; do
         case $kind in
             file) put_back_file "$copy" "$path" || ok=1 ;;
             folder | own) replace_dir "$copy" "$path" || ok=1 ;;
         esac
-    done <"${1:-$MA_CHANGE}"
+    done <"$record"
     return "$ok"
 }
 
@@ -1133,6 +1147,12 @@ upgrade_put_back() {
     local did="took the marmot-agent core out again, as there was none before it, and put the support files back as they were"
     # Gone already: upgrade_end took it away, and the upgrade is done.
     [ -f "$MA_UPGRADE/list" ] || return 0
+    while IFS= read -r record; do
+        check_registry_change "$record" || return 1
+    done < <(
+        printf '%s\n' "$MA_UPGRADE/plugin-change"
+        if [ -f "$MA_UPGRADE/plugin-changes" ]; then cat "$MA_UPGRADE/plugin-changes"; fi
+    )
     who="a run of another installer, or for another agent, before this one"
     [ "$why" != core ] || who="a run before this one, with another marmot-agent core, which kept a copy of an account home for that core,"
     records=$(store_records)
@@ -1666,6 +1686,16 @@ core_protocol_in() {
     fi
 }
 
+# A binary supplied on its own may keep its metadata beside it or one folder up, as in a release.
+selected_core_protocol() {
+    local protocol
+    protocol=$(core_protocol_in "$MA_CORE_PROTOCOL_ROOT")
+    if [ -z "$protocol" ] && [ -n "$BINARY_FROM" ]; then
+        protocol=$(core_protocol_in "$MA_CORE_PROTOCOL_ROOT/..")
+    fi
+    printf '%s' "$protocol"
+}
+
 # Reads the connector version bundled inside a core tree, if present.
 bundled_connector_version() {
     local tree=$1
@@ -2035,16 +2065,11 @@ install_core() {
         MA_STAGE=$MA_LIB
         return 0
     fi
+    MA_CORE_PROTOCOL_ROOT=$tree
+    if [ -n "$BINARY_FROM" ]; then MA_CORE_PROTOCOL_ROOT=$(dirname "$BINARY_FROM"); fi
     if [ -n "$CONNECTOR_VERSION" ] || { [ "$downloaded_core" -eq 1 ] && [ -n "${CONNECTOR_TRACK:-}" ]; }; then
         [ -n "${MA_WORK:-}" ] || MA_WORK=$(mktemp -d)
-        if [ -n "$BINARY_FROM" ]; then
-            local bin_dir
-            bin_dir=$(dirname "$BINARY_FROM")
-            core_protocol=$(core_protocol_in "$bin_dir")
-            [ -n "$core_protocol" ] || core_protocol=$(core_protocol_in "$bin_dir/..")
-        else
-            core_protocol=$(core_protocol_in "$tree")
-        fi
+        core_protocol=$(selected_core_protocol)
         connector_tree=$(resolve_connector_tree "$MA_WORK" "$core_protocol" "$downloaded_core" "$(bundled_connector_version "$tree")")
     fi
     # Nothing is written before the checks above, and nothing is read that another install changes

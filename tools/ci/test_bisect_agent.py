@@ -487,6 +487,36 @@ class UnitParsingTests(unittest.TestCase):
         for name, spec in ba.JOB_SPECS.items():
             self.assertNotRegex(spec.command, r"[()]", name)
 
+    def test_shellcheck_replays_before_and_after_clawhub_packaging(self):
+        command = ba.JOB_SPECS["ShellCheck"].command
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn(command, workflow)
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            for path in ("install/lib.sh", "tools/release/archive.sh", "tools/release/package.sh",
+                         "tools/release/package_connector.sh", "tools/tla/run.sh"):
+                script = tree / path
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.touch()
+            shellcheck = tree / "shellcheck"
+            shellcheck.write_text('''#!/bin/sh
+shift
+for file do
+    test -f "$file" || exit 1
+    printf '%s\\n' "$file"
+done
+''')
+            shellcheck.chmod(0o755)
+            clawhub = "tools/release/package_clawhub.sh"
+            for present in (False, True):
+                with self.subTest(present=present):
+                    if present:
+                        (tree / clawhub).touch()
+                    run = subprocess.run(["bash", "-c", command], cwd=tree, text=True, capture_output=True,
+                                         env={**os.environ, "PATH": f"{tree}:{os.environ['PATH']}"})
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(clawhub in run.stdout.splitlines(), present)
+
     def test_canary_events_are_the_triggers_of_canary_yml(self):
         canary_yml = Path(__file__).resolve().parents[2] / ".github/workflows/canary.yml"
         workflow, _ = fr._block(fr._lines(canary_yml.read_text(encoding="utf-8")), 0, 0)

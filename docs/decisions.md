@@ -6834,3 +6834,16 @@ list of fields for each harness, and whatever a new release adds would go out un
 ([What each chat sees](using.md#what-each-chat-sees)).
 
 Decided 2026-12-28 by the project owner.
+
+## D-251 OpenClaw manages its ClawHub plugin
+
+**Decision.** When OpenClaw has installed a compatible `@marmot-protocol/marmot-agent-openclaw` from ClawHub,
+`install/openclaw.sh` pairs it with the local core. OpenClaw manages plugin installs and updates. Repeating the
+installer updates the core and its pairing settings. Uninstalling the Marmot agent removes the pairing and
+preserves the registry package. Manual install and GitHub artifacts keep their existing behavior.
+
+**Why.** Keeping package management in OpenClaw prevents the installer from overwriting or removing registry-owned
+files during pairing. The installer refuses ambiguous plugin state. If interrupted manual work left a backup
+that would overwrite a registry plugin, it stops before replay and keeps the backup.
+
+Decided 2026-12-28 for [#666](https://github.com/marmot-protocol/marmot-agents/issues/666).
