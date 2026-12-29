@@ -902,7 +902,7 @@ async fn message(prompt: &Prompt) -> Result<(String, Vec<Value>), Refusal> {
         }
         text.push_str(&file.note()?);
         if file.is_picture()
-            && let Some(data) = picture(&file.path).await?
+            && let Some(data) = picture(&file.path).await
         {
             images.push(json!({"type": "image", "data": data, "mimeType": file.kind()}));
         }
@@ -910,17 +910,16 @@ async fn message(prompt: &Prompt) -> Result<(String, Vec<Value>), Refusal> {
     Ok((text, images))
 }
 
-/// A picture as Pi takes it, in base64, or `None` for one that is empty or too large to go along.
-async fn picture(path: &Path) -> Result<Option<String>, Refusal> {
-    let unread = |_| Refusal::new(Reason::Failed);
-    let size = tokio::fs::metadata(path).await.map_err(unread)?.len();
+/// A picture as Pi takes it, in base64, or `None` for one that does not go along: it is empty or too
+/// large, or it has gone. The core drops the oldest files when it holds too many, which can happen while
+/// a prompt waits for its Pi to start, and the words must still arrive.
+async fn picture(path: &Path) -> Option<String> {
+    let size = tokio::fs::metadata(path).await.ok()?.len();
     if size == 0 || size > MAX_PICTURE {
-        return Ok(None);
+        return None;
     }
-    let bytes = tokio::fs::read(path).await.map_err(unread)?;
-    Ok(Some(
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-    ))
+    let bytes = tokio::fs::read(path).await.ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// The driver's answer to the `send_file` tool's dialog: whether the file was sent, and if not, why,
@@ -989,6 +988,10 @@ impl Driver for Pi {
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
+        // Checked first, so that a prompt which is refused starts no Pi.
+        for file in &prompt.attachments {
+            file.place()?;
+        }
         self.until_ready(&prompt).await?;
         let chat = prompt.chat.id.clone();
         let (message, images) = message(&prompt).await?;

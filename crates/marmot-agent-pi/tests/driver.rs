@@ -1294,25 +1294,42 @@ async fn a_picture_that_is_too_large_is_only_named() {
     assert_eq!(images[0]["data"].as_str().unwrap().len(), 5 * 1024 * 1024);
 }
 
-// A picture that has gone by the time the prompt is handed over, and a path that is not whole, are
-// refused, and nothing reaches Pi.
+// A picture that has gone by the time the prompt is handed over, as when the core had to make room, is
+// only named: the words still arrive.
 #[tokio::test]
-async fn a_prompt_whose_file_cannot_be_read_is_refused() {
+async fn a_picture_that_has_gone_is_only_named() {
     let (mut pi, work) = start().await;
-    let mut prompts = [prompt("c-1", "m-1", "hello"), prompt("c-1", "m-2", "hello")];
-    prompts[0].attachments = vec![Attachment {
-        path: work.path().join("gone.png"),
+    let path = work.path().join("gone.png");
+    let mut gone = prompt("c-1", "m-1", "hello");
+    gone.attachments = vec![Attachment {
+        path: path.clone(),
         name: "gone.png".into(),
         media_type: "image/png".into(),
     }];
-    prompts[1].attachments = vec![Attachment {
+    pi.prompt(gone).await.unwrap();
+    until(&mut pi, |e| is_turn(e, State::Done)).await;
+    assert_eq!(
+        heard(work.path(), ".fake-prompts"),
+        [format!(
+            "hello\n[attached file: gone.png (image/png) at {}]",
+            path.display()
+        )]
+    );
+    assert!(heard(work.path(), ".fake-images").is_empty());
+}
+
+// A path that is not whole is refused, and starts no Pi.
+#[tokio::test]
+async fn a_file_whose_path_is_not_whole_is_refused() {
+    let (mut pi, work) = start().await;
+    let pid = work.path().join(".fake-pid");
+    let _ = std::fs::remove_file(&pid);
+    let mut part = prompt("c-1", "m-1", "hello");
+    part.attachments = vec![Attachment {
         path: "spec.pdf".into(),
         name: "spec.pdf".into(),
         media_type: "application/pdf".into(),
     }];
-    let [gone, part] = prompts;
-    let reason = |refused: Result<(), Refusal>| refused.unwrap_err().reason;
-    assert_eq!(reason(pi.prompt(gone).await), Reason::Failed);
-    assert_eq!(reason(pi.prompt(part).await), Reason::Invalid);
-    assert!(heard(work.path(), ".fake-prompts").is_empty());
+    assert_eq!(pi.prompt(part).await.unwrap_err().reason, Reason::Invalid);
+    assert!(!pid.exists());
 }

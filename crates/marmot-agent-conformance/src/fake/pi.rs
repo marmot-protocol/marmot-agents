@@ -380,10 +380,12 @@ impl Protocol for Pi {
     }
 }
 
-/// The files of a prompt: each picture that came along, and each other file its text names.
+/// The files of a prompt: each picture that came along, and each other file its text names, which a slash
+/// command has on its own line. A picture that is only named, as one that is too large, is not counted.
 fn count_attachments(command: &Value, text: &str) -> usize {
-    let named = (text.lines())
-        .filter(|line| line.starts_with("[attached file: ") && !line.contains(" (image/"))
+    let shown = ["jpeg", "png", "gif", "webp"].map(|kind| format!(" (image/{kind}) at "));
+    let named = (text.split("[attached file: ").skip(1))
+        .filter(|note| !shown.iter().any(|kind| note.contains(kind)))
         .count();
     named + command["images"].as_array().map_or(0, Vec::len)
 }

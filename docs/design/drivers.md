@@ -839,7 +839,7 @@ args = []                            # for pi.sh: ["<model key file>", "<Pi's st
   `[attached file: <name> (<media_type>) at <path>]`, and Pi opens it with its own tools. A JPEG, PNG, GIF or
   WebP image of up to 5 MiB in base64 also goes along in the command's `images`. Pi makes it smaller where the
   model needs that, and leaves it out for a model that takes no images. The files of a slash command follow it on
-  its own line, as its arguments. A picture that cannot be read refuses the prompt as failed. In the container,
+  the same line, as its arguments. A picture that has gone is only named, as is one that is too large. In the container,
   `pi.sh` mounts the folder of the chat's own files read-only at the same path, and no other chat's. It finds the
   folder by the agent's home, named in `MARMOT_AGENT_HOME`, and the chat, named in `MARMOT_AGENT_CHAT`; asking
   the version mounts none.

@@ -124,7 +124,9 @@ own_folder() {
 inbox=""
 if [ -n "${MARMOT_AGENT_HOME:-}" ] && [ -n "${MARMOT_AGENT_CHAT:-}" ] && [ "$last" != "--version" ]; then
     agent_home=$(realpath -m "$MARMOT_AGENT_HOME")
-    inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+    # As the core does, a runtime folder that is not absolute is passed over.
+    inbox_base=${XDG_RUNTIME_DIR:-}
+    case $inbox_base in /*) ;; *) inbox_base=${TMPDIR:-/tmp} ;; esac
     inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$agent_home" | sha256sum | cut -c1-16)"
     case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
     own_folder "$inbox"

@@ -6881,7 +6881,8 @@ under which Pi took no files. The Pi driver advertises `files_in = "any"`.
   `[attached file: <name> (<media_type>) at <path>]`. Pi opens it from there with its own tools. A path that is not
   absolute, or that holds a control character, is refused as `invalid`.
 - **A picture also goes along as an image**, in the `images` of Pi's `prompt` command: JPEG, PNG, GIF and WebP, of up to
-  5 MiB in base64, the limit Claude Code and the ACP agents have. A larger one is only named.
+  5 MiB in base64, the limit Claude Code and the ACP agents have. A larger one is only named, and so is one that has
+  gone: the core drops the oldest files when it holds too many.
 - **A slash command's files follow it on the same line**, as its arguments. A slash command without files goes exactly as
   typed ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness)).
 - **Each chat's files are staged in a folder of its own** in the core's inbox, for every harness. The folder is named by
@@ -6890,8 +6891,8 @@ under which Pi took no files. The Pi driver advertises `files_in = "any"`.
 - **Pi in a container** gets its own chat's folder mounted read-only at the same path, and no other chat's.
   `install/pi.sh --container` names the agent's home in `MARMOT_AGENT_HOME`, from which `tools/pi/pi.sh` finds the inbox.
   An agent installed before this gets it only when Pi's installer runs again, as a restart brings neither the new
-  launcher nor `MARMOT_AGENT_HOME`. An update of the core through any harness's installer names such agents, with the
-  command to run.
+  launcher nor `MARMOT_AGENT_HOME`. An install through any harness's script looks for both, as either can be from before
+  the other, and names each agent that lacks one, with the command to run.
 
 **Why.** Pi reads files with its own tools and takes images in its prompt command, so nothing on its side was missing.
 Pictures are named as well as shown for two reasons. Pi leaves an image out for a model that takes none, and the agent
@@ -6904,6 +6905,9 @@ Pi's command has one text, unlike Codex's input, so the files of a slash command
 reach a skill, a prompt template that takes arguments, and an extension's command. They stay on its line because Pi
 takes everything up to the first space for the name of an extension's command.
 
-**Accepted limit.** A prompt template that takes no arguments drops the notes, as it drops anything else typed after it.
+**Accepted limits.** A prompt template that takes no arguments drops the notes, as it drops anything else typed after it.
+An installer from before this does not name the agents that need Pi's installer again; the next one that is newer does. A
+core from before this does not clear the chats' folders, so files that a crash left there stay after a downgrade until
+the system clears its runtime or temporary folder.
 
 Provisional, 2026-12-29, recommended by the builder for the project owner's review.

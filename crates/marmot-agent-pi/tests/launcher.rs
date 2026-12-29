@@ -219,6 +219,8 @@ fn only_the_files_of_the_chat_are_mounted_and_read_only() {
     let (work, outside, key, state) = folders();
     let home = outside.path().join("agent-home");
     std::fs::create_dir(&home).unwrap();
+    let tmp = outside.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
     let run_in = |docker: &str, runtime: &Path, last: &str, chat: Option<&str>| {
         let docker = outside.path().join(docker);
         // Its Pi ends when the script is told to: the stand-in runs until its container is removed.
@@ -228,6 +230,7 @@ fn only_the_files_of_the_chat_are_mounted_and_read_only() {
             .arg(last)
             .env("MARMOT_AGENT_HOME", &home)
             .env("XDG_RUNTIME_DIR", runtime)
+            .env("TMPDIR", &tmp)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -283,6 +286,14 @@ fn only_the_files_of_the_chat_are_mounted_and_read_only() {
         let mode = std::fs::metadata(folder).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "only its owner opens it");
     }
+
+    // The core passes over a runtime folder that is not absolute, and so does the script.
+    let (_, log) = run("relative", Path::new("run"), "rpc");
+    let folder = tmp.join(format!("marmot-agent-inbox-{hash}")).join(&one);
+    assert!(
+        log.contains(&format!("source={},", folder.display())),
+        "{log}"
+    );
 
     // A link in its place could lead anywhere, and a folder in the agent's home lies with its keys.
     std::fs::remove_dir(inbox.join(&one)).unwrap();
