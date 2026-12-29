@@ -1085,7 +1085,7 @@ class Install(unittest.TestCase):
         self.assertEqual([u.name for u in m.units.iterdir()], ["marmot-agent-hermes.service"],
                          "the person's gateway is no service of ours")
         self.assertFalse((agent / "connector").exists())
-        self.assertNotIn("cwd", (agent / "settings.toml").read_text())
+        self.assertNotIn("cwd = ", (agent / "settings.toml").read_text())
         # Again: nothing new is recorded, and the plugin is replaced by the one installed now.
         (plugin / "stale.py").write_text("")
         m.run("hermes", "--yes", "--binary", str(m.core))

@@ -7,6 +7,7 @@ pub mod connector;
 pub mod driver;
 pub mod mdk;
 pub mod rules;
+pub mod spins;
 pub mod state_file;
 pub mod taken;
 
@@ -23,6 +24,7 @@ use marmot_app::{
     AccountSetupRequest, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
 };
 use nostr_relay_builder::prelude::{BoxedFuture, Event, Kind, PolicyResult, WritePolicy};
+use spins::unless_it_spins;
 use state_file::store_in;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -347,13 +349,10 @@ impl Running {
         M: Side,
     {
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            core.run(live, async {
-                let _ = stopped.await;
-                tokio::time::Instant::now()
-            })
-            .await
-        });
+        let task = tokio::spawn(unless_it_spins(core.run(live, async {
+            let _ = stopped.await;
+            tokio::time::Instant::now()
+        })));
         Self { stop, task }
     }
 
@@ -380,10 +379,10 @@ impl Running {
     }
 
     /// Ends the core as a crash does: at once, closing nothing and saving nothing more. Its
-    /// harness goes with it.
+    /// harness goes with it. A panic before that fails.
     pub async fn crash(self) {
         self.task.abort();
-        let _ = self.task.await;
+        assert!(!self.task.await.is_err_and(|e| e.is_panic()));
     }
 }
 

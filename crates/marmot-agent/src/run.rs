@@ -2928,6 +2928,7 @@ async fn serve_on(
 mod common {
     pub mod driver;
     pub mod mdk;
+    pub mod spins;
     pub mod state_file;
     pub mod taken;
 }
@@ -2936,6 +2937,7 @@ mod common {
 mod tests {
     use super::common::driver::{Handed, Script, Scripted, Takes, plain, scripted};
     use super::common::mdk::{Call, Goes, Mdk, Sent, config, group, owner, someone, written};
+    use super::common::spins::unless_it_spins;
     use super::common::state_file::store_in;
     use super::*;
     use crate::carrier::Asked;
@@ -3010,7 +3012,7 @@ mod tests {
             stop.await;
             Instant::now()
         };
-        core.run(live, stop).await.unwrap();
+        unless_it_spins(core.run(live, stop)).await.unwrap();
         assert_eq!(side.posted_in("g"), [""; 0]);
         assert_eq!(side.reads().all, 0);
     }
@@ -3487,10 +3489,22 @@ mod tests {
     ) {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let live = core.marmot.subscribe(since);
-        let running = tokio::spawn(core.run(live, async {
+        let running = tokio::spawn(unless_it_spins(core.run(live, async {
             stopped.await.unwrap_or_else(|_| Instant::now())
-        }));
+        })));
         (stop, running)
+    }
+
+    // #333. Catches a guard that no longer ends a core that spins, which then hangs its test.
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "goes round and round")]
+    async fn a_core_that_spins_fails_its_test() {
+        unless_it_spins(async {
+            for _ in 0..20_000 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 
     impl OnDesk {
@@ -5098,7 +5112,7 @@ mod tests {
         desk.harness.emit(words(chat, 1));
         tokio::time::sleep(Duration::from_secs(1)).await;
         desk.running.abort();
-        assert!(desk.running.await.is_err(), "it crashed");
+        assert!(desk.running.await.unwrap_err().is_cancelled());
 
         desk.side.sends(Sends::Silent);
         let store = store_in(desk.state.path());
