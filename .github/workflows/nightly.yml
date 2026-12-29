@@ -601,8 +601,8 @@ jobs:
     name: Cut release candidates
     # D-202: once the night's checks pass on canary's commit, every track with release-impacting
     # changes since its last release candidate gets one, built from that commit by release.yml.
-    # The model double's cassettes and the coverage report say nothing about the code shipped, so
-    # they do not hold a release candidate back.
+    # The mutation testing, the model double's cassettes and the coverage report say nothing about
+    # the code shipped, so they do not hold a release candidate back (D-252).
     if: github.event_name == 'schedule'
     needs:
       - resolve
@@ -610,7 +610,6 @@ jobs:
       - properties
       - fuzzing
       - models
-      - mutants
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

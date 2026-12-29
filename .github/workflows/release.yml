@@ -12,7 +12,7 @@ name: Release
 # line, so install scripts downloading from `/releases/latest` keep working. Manual
 # `workflow_dispatch` plans from the verified `canary` branch (`dry_run: true` by default) and can
 # cut `-rc.N` prereleases directly from `canary` once the track's manifest matches the planned base
-# version; nightly.yml dispatches it for every track after a night that passes, with the commit it
+# version; nightly.yml dispatches it for every track once its checks of the code pass (D-252), with the commit it
 # tested, and a track with nothing new since its last release candidate cuts nothing (D-202). Stable tags (`v*`, `claude-code-v*`, `openclaw-v*`, `hermes-v*` excluding `*-rc.*`) are
 # protected by the `Release tags` ruleset and must be pushed as signed tags.
 #

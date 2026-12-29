@@ -124,7 +124,7 @@ install/codex.sh --from-source --owner <your public key, hex or npub>
 
 The first build takes a while. To try what comes next, give `--channel staging`: the script then takes the
 newest release, stable or release candidate. A release candidate is cut from `master` after each nightly run
-that passes. Every install on the machine stays on staging until one is given `--channel stable`. An account
+whose checks of the code pass. Every install on the machine stays on staging until one is given `--channel stable`. An account
 home a release candidate has opened may be too new for an older release; the script then refuses to install that one.
 
 The script makes the agent's identity and prints its public key, for you to invite it from White Noise, and runs

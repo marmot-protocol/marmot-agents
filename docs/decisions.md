@@ -4937,6 +4937,8 @@ follow MDK's shape: one trunk that is the staging line, and a short-lived branch
 
 Extended by [D-239](#d-239-a-stable-release-is-built-only-from-a-commit-that-passed-the-full-gate): pull requests and
 pushes to a release branch run the full gate, and a stable tag is built only from a commit that passed it.
+Point 3 is changed by [D-252](#d-252-mutation-testing-holds-back-no-release-candidate): the nightly run's mutation
+testing no longer holds back a release candidate.
 
 **Why.** An account home that an MDK release candidate has migrated can be opened only by that MDK or a newer one
 (#356). So installs that run release candidates of today's connectors need a core built on the same MDK, while
@@ -6847,3 +6849,20 @@ files during pairing. The installer refuses ambiguous plugin state. If interrupt
 that would overwrite a registry plugin, it stops before replay and keeps the backup.
 
 Decided 2026-12-28 for [#666](https://github.com/marmot-protocol/marmot-agents/issues/666).
+
+## D-252 Mutation testing holds back no release candidate
+
+**Decision.** This changes point 3 of
+[D-202](#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch). The nightly run cuts its
+release candidates once the simulator, the property tests, the fuzzing and the TLA+ models have passed, whatever its
+mutation testing says. The mutation testing itself stays as it is
+([D-193](#d-193-nightly-missed-mutants-are-report-only-and-debugfmt-is-excluded)): a mutant that times out, or a test
+that fails without any mutant, still fails its job and opens an issue.
+
+**Why.** Mutation testing breaks the core on purpose to see whether its tests notice. It says how good the tests are,
+not whether the code that ships is right, and that code has passed the full gate before the night starts. From
+2026-12-11 to 2026-12-29 it alone held back the candidates of three nights in 19, each time because a test hung on a
+mutant or failed by chance, never because of a fault in the core. The coverage report and the model double's cassettes
+already held none back, for the same reason.
+
+Decided 2026-12-29 by the project owner.
