@@ -1,0 +1,28 @@
+{
+  "name": "@marmot-protocol/white-noise-pi",
+  "version": "0.1.0",
+  "description": "Instructions-only Pi package with an opt-in White Noise setup skill for marmot-agents",
+  "license": "MIT",
+  "homepage": "https://github.com/marmot-protocol/marmot-agents/tree/master/packages/pi-setup",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/marmot-protocol/marmot-agents.git",
+    "directory": "packages/pi-setup"
+  },
+  "keywords": [
+    "pi-package",
+    "white-noise",
+    "marmot"
+  ],
+  "files": [
+    "skills/white-noise-setup/SKILL.md"
+  ],
+  "pi": {
+    "skills": [
+      "skills/white-noise-setup/SKILL.md"
+    ]
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
