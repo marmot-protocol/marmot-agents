@@ -615,3 +615,48 @@ test("a message that joined the turn leaves no prompt for the command output aft
     [["notice", undefined]],
   );
 });
+
+// D-201. The labels are Claude Code's own names, and only for the options whose name differs.
+test("a model's display name labels its option, and the value stays the one to send", () => {
+  const translator = new Translator();
+  const init = (model: string): Line => ({
+    dir: "in",
+    via: "message",
+    msg: { type: "system", subtype: "init", session_id: "s1", claude_code_version: "9.9.9", model, slash_commands: [] },
+  });
+  const response = [
+    { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus 5.5" },
+    { value: "plain", displayName: "plain" },
+    { value: "empty", displayName: "" },
+    { value: "unnamed" },
+  ];
+  const events = feed(
+    translator,
+    init("opus"),
+    { dir: "in", via: "call", msg: { method: "supportedModels", response } },
+    init("claude-opus-5-5"),
+  );
+  const sessions = events.filter((e) => e.type === "session");
+  const { harness: _h, seq: _s, ...rest } = sessions[1] ?? assert.fail("no edit with the models");
+  assertValid("EventParams", JSON.parse(JSON.stringify({ ...rest, chat: "c-1" })), "a session with labels");
+  const model = (e: AgentEvent | undefined) => (e?.body["settings"] as Record<string, unknown>[])[0];
+  assert.equal("option_labels" in (model(sessions[0]) ?? {}), false);
+  assert.deepEqual(model(sessions[1]), {
+    id: "model",
+    label: "Model",
+    value: "opus",
+    options: ["opus", "plain", "empty", "unnamed"],
+    option_labels: { opus: "Opus 5.5" },
+  });
+  assert.equal(sessions[1]?.text, "Model: Opus 5.5");
+  // Claude Code reports the resolved id, which is not among the options, so nothing names it.
+  assert.equal(sessions[2]?.text, "Model: claude-opus-5-5");
+  // A later list replaces the labels of the first.
+  const later = feed(
+    translator,
+    init("opus"),
+    { dir: "in", via: "call", msg: { method: "supportedModels", response: [{ value: "opus" }] } },
+  ).filter((e) => e.type === "session");
+  assert.equal(later.at(-1)?.text, "Model: opus");
+  assert.equal("option_labels" in (model(later.at(-1)) ?? {}), false);
+});

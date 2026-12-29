@@ -559,6 +559,74 @@ fn a_list_of_models_that_arrives_late_reaches_the_session() {
     );
 }
 
+// D-201. The labels are Codex's own names, and only for the options whose name differs.
+#[test]
+fn a_models_display_name_labels_its_option_and_the_value_stays_the_id() {
+    let session = |value: &str| {
+        let started = r#"{"id": 100, "result": {"thread": {"id": "th1"}, "model": "VALUE"}}"#;
+        let events = feed(&[
+            (Direction::Out, PICK),
+            (Direction::In, &started.replace("VALUE", value)),
+            (
+                Direction::Out,
+                r#"{"id": 4, "method": "model/list", "params": {}}"#,
+            ),
+            (
+                Direction::In,
+                r#"{"id": 4, "result": {"data": [{"id": "m1", "displayName": "Model One"}, {"id": "m2", "displayName": "m2"}, {"id": "m3", "displayName": ""}, {"id": "m4"}]}}"#,
+            ),
+        ]);
+        let last = events.last().expect("an event");
+        let Body::Session(session) = last.body() else {
+            panic!("a session edit");
+        };
+        (last.header().text.clone(), session.settings[0].clone())
+    };
+    let (text, model) = session("m1");
+    assert_eq!(text, "Model: Model One");
+    assert_eq!(model.value.as_deref(), Some("m1"));
+    let options = ["m1", "m2", "m3", "m4"].map(String::from).to_vec();
+    assert_eq!(model.options, Some(options));
+    let labels = [("m1".to_string(), "Model One".to_string())];
+    assert_eq!(model.option_labels, labels.into());
+    // Nothing names a model that Codex does not list.
+    assert_eq!(session("m9").0, "Model: m9");
+}
+
+#[test]
+fn a_later_list_of_models_replaces_the_labels_of_the_first() {
+    let events = feed(&[
+        (Direction::Out, PICK),
+        (
+            Direction::In,
+            r#"{"id": 100, "result": {"thread": {"id": "th1"}, "model": "m1"}}"#,
+        ),
+        (
+            Direction::Out,
+            r#"{"id": 4, "method": "model/list", "params": {}}"#,
+        ),
+        (
+            Direction::In,
+            r#"{"id": 4, "result": {"data": [{"id": "m1", "displayName": "Model One"}, {"id": "m2", "displayName": "Model Two"}]}}"#,
+        ),
+        (
+            Direction::Out,
+            r#"{"id": 5, "method": "model/list", "params": {}}"#,
+        ),
+        (
+            Direction::In,
+            r#"{"id": 5, "result": {"data": [{"id": "m1"}, {"id": "m3", "displayName": "Model Three"}]}}"#,
+        ),
+    ]);
+    let last = events.last().expect("an event");
+    let Body::Session(session) = last.body() else {
+        panic!("a session edit");
+    };
+    assert_eq!(last.header().text, "Model: m1");
+    let labels = [("m3".to_string(), "Model Three".to_string())];
+    assert_eq!(session.settings[0].option_labels, labels.into());
+}
+
 #[test]
 fn a_question_that_outlived_its_turn_is_closed_in_that_turn() {
     let later = r#"{"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t2", "items": [], "status": "inProgress", "error": null}}}"#;

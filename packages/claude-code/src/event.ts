@@ -4,7 +4,7 @@
  * The packages `claude-code` and `openclaw` each have this file, the same in both, as each is installed on its own.
  */
 
-import { asText, isObject, word, type Json } from "./fields.ts";
+import { asText, isObject, object, word, type Json } from "./fields.ts";
 
 /** What an agent item is. */
 export type ItemType =
@@ -102,11 +102,15 @@ export function command(name: unknown, description: unknown = null, hint: unknow
   return { name: asText(name), description: asText(description), hint: asText(hint || "") };
 }
 
-/** A session item's text: its settings that have a value. */
+/** A session item's text: its settings that have a value, shown by its label if it has one (D-201). */
 export function settingsText(settings: Json[]): string {
   return settings
     .filter((x) => x["value"] !== null && x["value"] !== undefined)
-    .map((x) => `${word(x["label"])}: ${word(x["value"])}`)
+    .map((x) => {
+      const value = word(x["value"]);
+      const labels = object(x["option_labels"]);
+      return `${word(x["label"])}: ${Object.hasOwn(labels, value) ? word(labels[value]) : value}`;
+    })
     .join(", ");
 }
 

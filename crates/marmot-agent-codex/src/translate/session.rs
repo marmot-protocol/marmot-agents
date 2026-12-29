@@ -50,13 +50,19 @@ impl Translator {
                 let Some(list) = self.read::<ListReply>("reply", result) else {
                     return;
                 };
-                self.models = Some(
-                    list.data
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|x| x.id)
-                        .collect(),
-                );
+                self.model_labels.clear();
+                let mut models = Vec::new();
+                for model in list.data.unwrap_or_default() {
+                    let Some(id) = model.id else { continue };
+                    if let Some(name) = model.display_name
+                        && !name.is_empty()
+                        && name != id
+                    {
+                        self.model_labels.insert(id.clone(), name);
+                    }
+                    models.push(id);
+                }
+                self.models = Some(models);
                 self.publish_lists("model/list", result, out);
             }
             Some("collaborationMode/list") => {
@@ -170,7 +176,10 @@ impl Translator {
         }
         let k = &self.known;
         let settings = vec![
-            Setting::new("model", "Model", k.model.clone(), self.models.clone()),
+            Setting {
+                option_labels: self.model_labels.clone(),
+                ..Setting::new("model", "Model", k.model.clone(), self.models.clone())
+            },
             Setting::new("effort", "Reasoning effort", k.effort.clone(), None),
             Setting::new("mode", "Mode", k.mode.clone(), self.modes.clone()),
             Setting {
@@ -212,7 +221,7 @@ impl Translator {
         let text = session
             .settings
             .iter()
-            .filter_map(|s| s.value.as_ref().map(|v| format!("{}: {v}", s.label)))
+            .filter_map(|s| s.display_value().map(|v| format!("{}: {v}", s.label)))
             .collect::<Vec<_>>()
             .join(", ");
         let turn = self.turn.take(); // a session belongs to no turn

@@ -9,7 +9,7 @@
  */
 
 import { command, settingsText, toolTitle, written, type AgentEvent, type ItemType, type Kept, type State } from "./event.ts";
-import { asText, isObject, list, nonNegInt, object, plain, word, type Json } from "./fields.ts";
+import { asText, isObject, list, nonNegInt, object, plain, text, word, type Json } from "./fields.ts";
 
 /**
  * One message, as the recordings hold it (`fixtures/recordings/README.md`): `dir` is `out` for what the
@@ -253,6 +253,8 @@ export class Translator {
   /** Known context window sizes per model id seen in `result.modelUsage`. */
   private readonly contextWindows = new Map<string, number>();
   private models: unknown[] | null = null;
+  /** Claude Code's names for the models whose name is not their value (D-201). Left out when there are none. */
+  private modelLabels: Json | null = null;
   private version: unknown = null;
   private sessionKey: string | null = null;
 
@@ -388,7 +390,10 @@ export class Translator {
               command(object(c)["name"], object(c)["description"], object(c)["argumentHint"]),
             );
           } else {
-            this.models = response.map((x) => asText(object(x)["value"])).filter((x) => x !== null);
+            const named = response.map((x) => [asText(object(x)["value"]), object(x)["displayName"]] as [string | null, unknown]);
+            this.models = named.map(([value]) => value).filter((x) => x !== null);
+            const labels = named.filter(([value, name]) => value !== null && text(name) !== "" && name !== value);
+            this.modelLabels = labels.length > 0 ? Object.fromEntries(labels) : null;
           }
         }
         return this.announce(`result of ${word(method)}()`, m);
@@ -480,7 +485,14 @@ export class Translator {
     }
     if (this.sessionKey === null) this.sessionKey = this.session;
     const settings: Json[] = [
-      { id: "model", label: "Model", value: asText(this.settings["model"]), options: this.models, approve: false },
+      {
+        id: "model",
+        label: "Model",
+        value: asText(this.settings["model"]),
+        options: this.models,
+        option_labels: this.modelLabels,
+        approve: false,
+      },
       {
         id: "permission_mode",
         label: "Permission mode",
