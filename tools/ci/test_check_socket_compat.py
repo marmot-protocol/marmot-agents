@@ -60,6 +60,8 @@ def make_minimal_repo(root: Path, *, protocol: str = "marmot.agent-control.v3", 
             encoding="utf-8",
         )
 
+    (root / "install").mkdir()
+    (root / "install/openclaw.sh").write_text(f'CLAWHUB_SOCKET_PROTOCOL="{protocol}"\n', encoding="utf-8")
     (root / "python/pyproject.toml").write_text(
         f'[project]\nname = "marmot-hermes"\nversion = "{version}"\n\n'
         f'[tool.marmot]\nsocket_protocol = "{protocol}"\n',
@@ -169,6 +171,15 @@ class TrackChecks(unittest.TestCase):
             pkg.write_text(json.dumps(data), encoding="utf-8")
             _, _, errors = compat.check_tracks(root)
             self.assertTrue(any("packages/claude-code/package.json" in e for e in errors), errors)
+
+    def test_protocol_mismatch_in_clawhub_pairing_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_minimal_repo(root)
+            (root / "install/openclaw.sh").write_text('CLAWHUB_SOCKET_PROTOCOL="marmot.agent-control.v2"\n',
+                                                       encoding="utf-8")
+            _, _, errors = compat.check_tracks(root)
+            self.assertTrue(any("install/openclaw.sh" in error for error in errors), errors)
 
 
 class SchemaCompat(unittest.TestCase):

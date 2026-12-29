@@ -22,6 +22,8 @@ CONNECTOR_TRACK=openclaw
 OPENCLAW_LEAST=2026.11.5
 OPENCLAW_HOW="Install or update it (https://docs.openclaw.ai), set it up with: openclaw onboard, then run this again."
 OUR_PACKAGE=marmot-agent-openclaw
+CLAWHUB_PACKAGE=@marmot-protocol/marmot-agent-openclaw
+CLAWHUB_SOCKET_PROTOCOL="marmot.agent-control.v3"
 # Which approvals OpenClaw forwards to the chat they came from, when it forwards none: those of a Marmot
 # chat, whose session keys hold ":marmot:", and no others. Without forwarding, an approval waits unseen
 # (docs/reference/openclaw-messages.md).
@@ -38,7 +40,7 @@ OUR_CHANNEL_KEYS="enabled home"
 
 harness_check() {
     # What harness_connect reads, also when a dry run goes on without OpenClaw.
-    OLD_PLUGIN="" OUR_FOLDER="" CHANNEL_HOME="" OPENCLAW_FOUND=0 OWNER_LISTED=0
+    OLD_PLUGIN="" OUR_FOLDER="" CHANNEL_HOME="" OPENCLAW_FOUND=0 OWNER_LISTED=0 CLAWHUB_PLUGIN=0
     choose_files_from ""
     need_node
     OPENCLAW=$(program_path openclaw) || {
@@ -57,16 +59,25 @@ harness_check() {
     # Which OpenClaw this is, that a change of its plugin a run before left under way names; an upgrade
     # this run cannot finish goes back before anything below reads the OpenClaw (lib.sh).
     MA_GATEWAY=$("$OPENCLAW" config file 2>/dev/null) || MA_GATEWAY=""
+    lock_installs
+    local found package
+    found=$(plugin_found)
+    check_clawhub_recovery "$found"
+    check_clawhub_plugin "$found"
     upgrade_recover
-    finish_half_done_move
+    if [ "$CLAWHUB_PLUGIN" -eq 0 ]; then
+        finish_half_done_move
+        found=$(plugin_found)
+        check_clawhub_plugin "$found"
+    fi
+    require_plugin_inspection "$found"
     openclaw_files_from
     # One OpenClaw serves one agent: its marmot channel names one agent's home.
     CHANNEL_HOME=$(oc_get channels.marmot.home)
     if [ -n "$CHANNEL_HOME" ] && [ "$CHANNEL_HOME" != "$MA_HOME" ]; then
         die "your OpenClaw already connects to the agent whose home is $CHANNEL_HOME. One OpenClaw serves one agent: uninstall that one first (install/openclaw.sh --uninstall --name <its name>), or install into another OpenClaw (OPENCLAW_HOME)"
     fi
-    local found package
-    found=$(plugin_found)
+    [ "$CLAWHUB_PLUGIN" -eq 0 ] || return 0
     package=$(plugin_package "${found#* }")
     if [ -z "$found" ]; then
         :
@@ -91,6 +102,25 @@ harness_check() {
     fi
 }
 
+check_clawhub_plugin() {
+    case $1 in
+        "clawhub "*)
+            [ -n "$MA_GATEWAY" ] || die "OpenClaw did not say where it keeps its settings"
+            [ "$REPLACE_PLUGIN" -eq 0 ] || die "OpenClaw manages this plugin through ClawHub; omit --replace-plugin"
+            CLAWHUB_PLUGIN=1
+            ;;
+        "registry "*)
+            die "To pair, install a compatible $CLAWHUB_PACKAGE from clawhub.ai."
+            ;;
+        "installed "*|"found "*)
+            # A scoped package remains outside the manual installer even if its install record was lost.
+            if [ "$(plugin_package "${1#* }")" = "$CLAWHUB_PACKAGE" ]; then
+                die "To pair, install a compatible $CLAWHUB_PACKAGE from clawhub.ai."
+            fi
+            ;;
+    esac
+}
+
 # A move stopped part way, after our plugin went in and before the old plugin's settings came out of its
 # channel, leaves an OpenClaw that refuses to read or change any of its settings, or to start. With the
 # old plugin in, OpenClaw takes them, and harness_connect takes them out with OpenClaw's own command; here
@@ -100,13 +130,16 @@ finish_half_done_move() {
     local config leftovers refusal
     config=$("$OPENCLAW" config file 2>/dev/null) || return 0
     [ -f "$config" ] || return 0
+    # Invalid settings can hide a scoped install from inspection. Leave that profile to OpenClaw.
+    [ "$(plugin_package "${config%/*}/extensions/marmot")" != "$CLAWHUB_PACKAGE" ] || return 0
     leftovers=$(channel_leftovers "$config")
     [ -n "$leftovers" ] || return 0
     if refusal=$("$OPENCLAW" config get channels.marmot 2>&1); then return 0; fi
     case $refusal in *channels.marmot*) ;; *) return 0 ;; esac
     if [ "$DRY_RUN" -eq 1 ]; then
         say "would take $leftovers out of channels.marmot in $config, which OpenClaw refuses with our plugin in"
-        return 0
+        say "run without --dry-run to continue after repairing those settings"
+        exit 0
     fi
     # The core first: a run refused for an older one has changed nothing (D-226). Then a look again, as that puts
     # back what a killed run left, should this one not finish it, and the old plugin's settings are then its own.
@@ -177,17 +210,67 @@ changed_list() {
         if (list.includes(entry) !== add) process.stdout.write(JSON.stringify(add ? [...list, entry] : list.filter((e) => e !== entry)));' "$@"
 }
 
-# The plugin called marmot that OpenClaw has, if any, as "installed FOLDER" for one an install of its
-# own put there, or "found FOLDER" for one it finds in a folder it is pointed at, with no install record.
+# The active marmot plugin, as an ownership kind and a path. "clawhub" is our compatible package
+# from the public registry. "registry" is a ClawHub install we cannot use but still leave in place.
+# Only OpenClaw's explicit not-found result means there is no plugin.
 plugin_found() {
-    "$OPENCLAW" plugins inspect marmot --json 2>/dev/null | "$NODE" -e '
+    local report status=0
+    report=$("$OPENCLAW" plugins inspect marmot --json 2>/dev/null) || status=$?
+    "$NODE" -e '
         let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
           try {
-            const j = JSON.parse(s), p = j.plugin || {}, installed = j.install?.installPath;
+            const j = JSON.parse(s);
+            if (process.argv[2] !== "0" && j.ok === false && j.error?.type === "cli_error" &&
+                /^Plugin not found: marmot(?:\.|$)/.test(j.error.message)) return;
+            const p = j.plugin, install = j.install, installed = install?.installPath;
+            if (process.argv[2] !== "0" || p?.id !== "marmot") throw new Error();
             const folder = installed || p.rootDir || (p.source ? require("path").dirname(p.source) : "");
-            if (folder) process.stdout.write((installed ? "installed " : "found ") + folder);
-          } catch {}
-        });' || true
+            if (!require("path").isAbsolute(folder)) throw new Error();
+            if (install?.source === "clawhub" || install?.clawhubPackage) {
+              let matches = false;
+              try {
+                const fs = require("fs"), path = require("path");
+                const manifest = JSON.parse(fs.readFileSync(path.join(installed, "openclaw.plugin.json"), "utf8"));
+                const pkg = JSON.parse(fs.readFileSync(path.join(installed, "package.json"), "utf8"));
+                matches = install.source === "clawhub" &&
+                  ["https://clawhub.ai", "https://clawhub.ai/"].includes(install.clawhubUrl) &&
+                  install.clawhubFamily === "code-plugin" && install.clawhubPackage === process.argv[1] &&
+                  p.id === "marmot" && manifest.id === p.id && pkg.name === process.argv[1] &&
+                  typeof install.version === "string" && pkg.version === install.version &&
+                  pkg.marmot?.socketProtocol === process.argv[3] &&
+                  fs.realpathSync(p.rootDir) === fs.realpathSync(installed);
+              } catch {}
+              process.stdout.write((matches ? "clawhub " : "registry ") + folder);
+            } else {
+              process.stdout.write((installed ? "installed " : "found ") + folder);
+            }
+          } catch { process.stdout.write("unknown"); }
+        });' "$CLAWHUB_PACKAGE" "$status" "$CLAWHUB_SOCKET_PROTOCOL" <<<"$report"
+}
+
+require_plugin_inspection() {
+    [ "$1" != unknown ] ||
+        die "OpenClaw could not inspect the Marmot plugin. Check: openclaw plugins inspect marmot --json. Then run this again."
+}
+
+# If an interrupted manual install still holds a copy of the plugin, replaying it could put
+# those files over a package that ClawHub now owns. Keep the saved work for recovery.
+check_clawhub_recovery() {
+    local found=$1 record
+    while IFS= read -r record; do
+        [ -f "$record" ] || continue
+        check_registry_change "$record" || exit 1
+        if [[ "$found" == "clawhub "* ]] && CLAWHUB_GATEWAY="$MA_GATEWAY" awk -F '\t' '
+            $1 == "file" && $2 == ENVIRON["CLAWHUB_GATEWAY"] { same_gateway = 1 }
+            $1 == "folder" || $1 == "own" { has_plugin_copy = 1 }
+            END { exit !(same_gateway && has_plugin_copy) }
+        ' "$record"; then
+            die "an interrupted manual install still holds OpenClaw backups in $record. To recover the manual install, first remove the ClawHub plugin with OpenClaw."
+        fi
+    done < <(
+        printf '%s\n' "$MA_CHANGE" "$MA_UPGRADE/plugin-change"
+        if [ -f "$MA_UPGRADE/plugin-changes" ]; then cat "$MA_UPGRADE/plugin-changes"; fi
+    )
 }
 # The package name of the plugin in a folder; nothing for no folder.
 plugin_package() {
@@ -201,6 +284,7 @@ plugin_package() {
 # Builds the plugin as JavaScript and packs it, as a release of it is installed. The packages that only
 # build it are removed after.
 harness_prepare() {
+    [ "$CLAWHUB_PLUGIN" -eq 0 ] || return 0
     say "building the OpenClaw plugin"
     # shellcheck disable=SC2016 # expanded by that shell
     act sh -c 'cd "$1" && npm ci --no-fund --no-audit --loglevel=error && npm run --silent build &&
@@ -293,7 +377,15 @@ harness_connect() {
     [ -z "$OUR_FOLDER" ] || set -- "$@" own "$OUR_FOLDER"
     change_begin "$@"
     channel=$("$NODE" -e 'process.stdout.write(JSON.stringify({ enabled: true, home: process.argv[1] }))' "$MA_HOME")
-    put_plugin_in "$channel"
+    if [ "$CLAWHUB_PLUGIN" -eq 1 ]; then
+        say "pairing the Marmot plugin managed by ClawHub"
+        act "$OPENCLAW" config set channels.marmot "$channel" --strict-json
+        if [ "$(oc_get plugins.entries.marmot.enabled)" = false ]; then
+            say "your OpenClaw has the Marmot plugin switched off. To enable it, run openclaw plugins enable marmot"
+        fi
+    else
+        put_plugin_in "$channel"
+    fi
     list_owner
     approvals=$(oc_get approvals.exec --json)
     # On is true or "auto"; only one that is off or not set is switched on.
@@ -447,7 +539,7 @@ harness_uninstall() {
         return 0
     }
     NODE=$(program_path node) || NODE=node
-    local channel ours
+    local channel ours found remove_plugin=0
     # Stops here if OpenClaw cannot read its settings, which is not the same as having no agent of ours.
     channel=$(oc_read channels.marmot)
     ours=$("$NODE" -e 'process.stdout.write(JSON.stringify(process.argv[1]))' "$MA_HOME")
@@ -455,7 +547,14 @@ harness_uninstall() {
         say "your OpenClaw does not connect to this agent; it is left as it is"
         return 0
     fi
-    say "removing the Marmot plugin and its channel from your OpenClaw"
+    found=$(plugin_found)
+    require_plugin_inspection "$found"
+    if [ "${found%% *}" = installed ] && [ "$(plugin_package "${found#* }")" = "$OUR_PACKAGE" ]; then
+        remove_plugin=1
+        say "removing the Marmot plugin and its channel from your OpenClaw"
+    else
+        say "removing the Marmot channel from your OpenClaw"
+    fi
     unlist_owner
     if [ -f "$MA_AGENT_DIR/openclaw-approvals" ]; then
         local before now
@@ -474,12 +573,16 @@ harness_uninstall() {
         fi
         act rm -f "$MA_AGENT_DIR/openclaw-approvals"
     fi
-    act "$OPENCLAW" plugins uninstall --force marmot
+    if [ "$remove_plugin" -eq 1 ]; then
+        act "$OPENCLAW" plugins uninstall --force marmot
+    else
+        act "$OPENCLAW" config unset channels.marmot
+    fi
     case $(oc_get "$LEFT_OUT" --json) in *'"marmot"'*)
         say "OpenClaw still has your Marmot chats. Its nightly memory goes on leaving them out: $LEFT_OUT"
         ;;
     esac
-    say "Restart your OpenClaw gateway for it to drop the plugin: openclaw gateway restart"
+    say "Restart your OpenClaw gateway to apply the change: openclaw gateway restart"
 }
 
 main "$@"

@@ -49,6 +49,7 @@ PROTOCOL_RE = re.compile(r"^marmot\.agent-control\.v([1-9][0-9]*)$")
 
 RUST_PROTOCOL_RE = re.compile(r'pub\s+const\s+PROTOCOL\s*:\s*&str\s*=\s*"([^"]+)"\s*;')
 TS_PROTOCOL_RE = re.compile(r'export\s+const\s+PROTOCOL\s*=\s*"([^"]+)"\s*;')
+CLAWHUB_PROTOCOL_RE = re.compile(r'^CLAWHUB_SOCKET_PROTOCOL="([^"]+)"$', re.MULTILINE)
 PY_PROTOCOL_RE = re.compile(r'^PROTOCOL\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 PY_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 YAML_VERSION_RE = re.compile(r'^version:\s*["\']?([^\s"\'#]+)["\']?\s*$', re.MULTILINE)
@@ -230,6 +231,16 @@ def check_tracks(root: Path) -> tuple[dict[str, dict[str, str]], str | None, lis
 
         if isinstance(ver, str) and isinstance(proto, str):
             tracks[track] = {"version": ver, "socket_protocol": proto}
+
+    clawhub_proto, err = _extract_regex(
+        root / "install/openclaw.sh", CLAWHUB_PROTOCOL_RE, "OpenClaw installer"
+    )
+    if err:
+        errors.append(err)
+    elif canonical is not None and clawhub_proto != canonical:
+        errors.append(
+            f"install/openclaw.sh: CLAWHUB_SOCKET_PROTOCOL ({clawhub_proto!r}) != schema ({canonical!r})"
+        )
 
     # 4. hermes (Python plugin)
     pyproject_path = root / "python/pyproject.toml"

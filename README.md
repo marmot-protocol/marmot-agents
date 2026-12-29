@@ -181,6 +181,11 @@ listens to type commands on Marmot, and has OpenClaw forward the approvals of Ma
 also has OpenClaw's nightly memory leave those chats out. That one setting stays when you uninstall, because OpenClaw
 still has the chats.
 
+If OpenClaw has the compatible scoped package `@marmot-protocol/marmot-agent-openclaw` from ClawHub installed, run
+`install/openclaw.sh` to pair the existing plugin with a local Marmot core, then restart the gateway. Use OpenClaw
+for plugin updates. Rerunning the installer updates the core and its pairing settings. Running
+`install/openclaw.sh --uninstall` removes the pairing and preserves the registry package.
+
 ### Moving an install of the old connectors
 
 An install of the old connector for Codex, Claude Code, OpenCode, Pi or Goose moves over the same way, with no

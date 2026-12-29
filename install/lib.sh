@@ -537,16 +537,30 @@ $1
 EOF
 }
 
+# An older manual install can still have a backup of a path that OpenClaw now owns through ClawHub.
+check_registry_change() {
+    local record=$1 kind path
+    [ -f "$record" ] || return 0
+    while IFS='	' read -r kind path _; do
+        case $kind in folder | own) ;; *) continue ;; esac
+        if [ "$(json_file_field "$path/package.json" name)" = "@marmot-protocol/marmot-agent-openclaw" ]; then
+            printf 'error: %s\n' "an interrupted manual install still holds OpenClaw backups in $record. To recover the manual install, first remove the ClawHub plugin with OpenClaw." >&2
+            return 1
+        fi
+    done <"$record"
+}
+
 # Puts back what the record names (that of this run's change, or the one given), in its order; fails if
 # any of it could not be put back.
 put_back_change() {
-    local kind path copy ok=0
+    local kind path copy ok=0 record=${1:-$MA_CHANGE}
+    check_registry_change "$record" || return 1
     while IFS='	' read -r kind path copy; do
         case $kind in
             file) put_back_file "$copy" "$path" || ok=1 ;;
             folder | own) replace_dir "$copy" "$path" || ok=1 ;;
         esac
-    done <"${1:-$MA_CHANGE}"
+    done <"$record"
     return "$ok"
 }
 
@@ -1133,6 +1147,12 @@ upgrade_put_back() {
     local did="took the marmot-agent core out again, as there was none before it, and put the support files back as they were"
     # Gone already: upgrade_end took it away, and the upgrade is done.
     [ -f "$MA_UPGRADE/list" ] || return 0
+    while IFS= read -r record; do
+        check_registry_change "$record" || return 1
+    done < <(
+        printf '%s\n' "$MA_UPGRADE/plugin-change"
+        if [ -f "$MA_UPGRADE/plugin-changes" ]; then cat "$MA_UPGRADE/plugin-changes"; fi
+    )
     who="a run of another installer, or for another agent, before this one"
     [ "$why" != core ] || who="a run before this one, with another marmot-agent core, which kept a copy of an account home for that core,"
     records=$(store_records)

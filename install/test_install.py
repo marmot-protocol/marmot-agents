@@ -291,7 +291,9 @@ def valid():
     if not isinstance(load().get("gateway", {}).get("port", 0), int):
         sys.exit("OpenClaw config is invalid: gateway.port: Invalid input: expected number, received string")
     ours = plugin / "package.json"
-    if ours.is_file() and json.loads(ours.read_text()).get("name") == "marmot-agent-openclaw":
+    if ours.is_file() and json.loads(ours.read_text()).get("name") in (
+        "marmot-agent-openclaw", "@marmot-protocol/marmot-agent-openclaw",
+    ):
         extra = set(load().get("channels", {}).get("marmot", {})) - {"enabled", "home"}
         if extra:
             sys.exit("OpenClaw config is invalid: channels.marmot: invalid config for plugin marmot: "
@@ -392,12 +394,21 @@ elif args[:2] == ["plugins", "enable"]:
 elif args[:2] == ["plugins", "inspect"]:
     # One found in a folder of plugins.load.paths wins, and has no install record.
     valid()
+    fail()
+    if os.environ.get("FAKE_OPENCLAW_MALFORMED_INSPECT"):
+        print("not JSON")
+        sys.exit(0)
     found = [f for f in load().get("plugins", {}).get("load", {}).get("paths", []) if Path(f, "package.json").is_file()]
     if found:
         print(json.dumps({"plugin": {"id": "marmot", "rootDir": found[0], "source": found[0] + "/dist/index.js"}}))
     elif plugin.is_dir():
-        print(json.dumps({"plugin": {"id": "marmot", "rootDir": str(plugin)}, "install": {"installPath": str(plugin)}}))
+        record = {"source": "archive", "installPath": str(plugin)}
+        registry_record = state / "marmot-clawhub-install.json"
+        if registry_record.is_file():
+            record.update(json.loads(registry_record.read_text()))
+        print(json.dumps({"plugin": {"id": "marmot", "rootDir": str(plugin)}, "install": record}))
     else:
+        print(json.dumps({"ok": False, "error": {"type": "cli_error", "message": "Plugin not found: marmot."}}))
         sys.exit(1)
 elif args[:2] == ["plugins", "uninstall"]:
     note()
@@ -1191,6 +1202,164 @@ class Install(unittest.TestCase):
         self.assertIn(self.LEFT_OUT, out)
         self.assertNotIn("exec", config.get("approvals", {}))
         self.assertFalse((state / "extensions/marmot").exists())
+
+    def clawhub_plugin(self, m):
+        state = m.home / ".openclaw"
+        plugin = state / "extensions/marmot"
+        plugin.mkdir(parents=True)
+        package = "@marmot-protocol/marmot-agent-openclaw"
+        metadata = {
+            "name": package,
+            "version": "0.3.0",
+            "marmot": {"socketProtocol": "marmot.agent-control.v3"},
+        }
+        record = {
+            "source": "clawhub",
+            "clawhubUrl": "https://clawhub.ai",
+            "clawhubPackage": package,
+            "clawhubFamily": "code-plugin",
+            "version": metadata["version"],
+        }
+        files = {
+            plugin / "package.json": json.dumps(metadata),
+            plugin / "openclaw.plugin.json": json.dumps({"id": "marmot"}),
+            plugin / "runtime.js": "contents installed by ClawHub",
+            state / "marmot-clawhub-install.json": json.dumps(record),
+        }
+        for path, contents in files.items():
+            path.write_text(contents)
+        return state, files
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_pairs_without_replacing_clawhub_plugin(self):
+        m = Machine(self)
+        state, files = self.clawhub_plugin(m)
+        config_path = state / "openclaw.json"
+        other_channels = {"telegram": {"enabled": True}}
+        config_path.write_text(json.dumps({
+            "channels": other_channels,
+            "plugins": {"entries": {"marmot": {"enabled": False}}},
+        }))
+        agent = m.data / "agents/openclaw"
+        command = m.args("openclaw", "--binary", str(m.core))
+        out = m.run("openclaw", *command).stdout
+        self.assertIn("openclaw plugins enable marmot", out)
+        config = json.loads(config_path.read_text())
+        self.assertFalse(config["plugins"]["entries"]["marmot"]["enabled"])
+        self.assertEqual(config["channels"]["marmot"], {"enabled": True, "home": f"{agent}/home"})
+        self.assertEqual(config["commands"], self.OPENCLAW_COMMANDS)
+        m.run("openclaw", *command)
+        config = json.loads(config_path.read_text())
+        self.assertFalse(config["plugins"]["entries"]["marmot"]["enabled"])
+        m.run("openclaw", "--uninstall")
+        config = json.loads(config_path.read_text())
+        self.assertEqual(config["channels"], other_channels)
+        self.assertEqual(config.get("commands", {}), {})
+        self.assertNotIn("exec", config.get("approvals", {}))
+        self.assertFalse(config["plugins"]["entries"]["marmot"]["enabled"])
+        self.assertFalse([c for c in m.calls() if c.startswith((
+            "openclaw plugins install", "openclaw plugins uninstall",
+        ))])
+        for path, contents in files.items():
+            self.assertEqual(path.read_text(), contents)
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_clawhub_pairing_failure_restores_config(self):
+        m = Machine(self)
+        state, files = self.clawhub_plugin(m)
+        config = state / "openclaw.json"
+        previous = '{"channels":{"telegram":{"enabled":true}}}\n'
+        config.write_text(previous)
+        result = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core)),
+                       env={"FAKE_OPENCLAW_FAIL": "config set approvals.exec"}, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the openclaw stand-in fails config set approvals.exec", result.stderr)
+        self.assertEqual(config.read_text(), previous)
+        for path, contents in files.items():
+            self.assertEqual(path.read_text(), contents)
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_does_not_restore_manual_plugin_over_clawhub_install(self):
+        for config_contents in ("{}\n", '{"channels":{"marmot":{"socketPath":"/old/socket"}}}\n'):
+            with self.subTest(config_contents=config_contents):
+                m = Machine(self)
+                state, files = self.clawhub_plugin(m)
+                config = state / "openclaw.json"
+                config.write_text(config_contents)
+                Boundaries.imported(m, "openclaw", "OpenClaw")
+                change = m.data / "agents/openclaw/plugin-change"
+                config_copy, plugin_copy = m.dir / "config-copy", m.dir / "plugin-copy"
+                config_copy.write_text("{}\n")
+                plugin_copy.mkdir()
+                (plugin_copy / "package.json").write_text('{"name":"marmot-agent-openclaw"}')
+                previous = f"file\t{config}\t{config_copy}\nown\t{state / 'extensions/marmot'}\t{plugin_copy}\n"
+                change.write_text(previous)
+                result = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core)), check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("an interrupted manual install still holds OpenClaw backups", result.stderr)
+                self.assertEqual(change.read_text(), previous)
+                self.assertEqual(config.read_text(), config_contents)
+                self.assertEqual(m.calls(), [])
+                for path, contents in files.items():
+                    self.assertEqual(path.read_text(), contents)
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_refuses_pairing_and_detach_when_inspection_fails(self):
+        for env in (
+            {"FAKE_OPENCLAW_FAIL": "plugins inspect"},
+            {"FAKE_OPENCLAW_MALFORMED_INSPECT": "1"},
+        ):
+            with self.subTest(env=env):
+                m = Machine(self)
+                state, files = self.clawhub_plugin(m)
+                config = state / "openclaw.json"
+                config.write_text('{"channels":{"telegram":{"enabled":true}}}\n')
+                command = m.args("openclaw", "--binary", str(m.core))
+                before = config.read_bytes()
+                result = m.run("openclaw", *command, env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not inspect the Marmot plugin", result.stderr)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertEqual(m.calls(), [])
+                m.run("openclaw", *command)
+                before, call_count = config.read_bytes(), len(m.calls())
+                result = m.run("openclaw", "--uninstall", env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not inspect the Marmot plugin", result.stderr)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertFalse(any(call.startswith("openclaw ") for call in m.calls()[call_count:]))
+                m.run("openclaw", "--uninstall")
+                self.assertNotIn("marmot", json.loads(config.read_text())["channels"])
+                for path, contents in files.items():
+                    self.assertEqual(path.read_text(), contents)
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_refuses_unknown_clawhub_plugin_even_with_replace(self):
+        for changed in (
+            {"clawhubPackage": "@other-user/marmot"},
+            {"clawhubUrl": "https://example.com"},
+            {"version": "0.1.0"},
+            None,  # OpenClaw can still find the scoped package after losing its install record.
+        ):
+            with self.subTest(changed=changed):
+                m = Machine(self)
+                state, files = self.clawhub_plugin(m)
+                record = state / "marmot-clawhub-install.json"
+                if changed is None:
+                    record.unlink()
+                    del files[record]
+                else:
+                    files[record] = json.dumps({**json.loads(files[record]), **changed})
+                    record.write_text(files[record])
+                Boundaries.imported(m, "openclaw", "OpenClaw")
+                for flags in ((), ("--replace-plugin",)):
+                    result = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), *flags),
+                                   check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("To pair, install a compatible", result.stderr)
+                self.assertEqual(m.calls(), [])
+                for path, contents in files.items():
+                    self.assertEqual(path.read_text(), contents)
 
     @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
     def test_openclaw_has_the_plugin_on_for_an_agent_new_to_it(self):
@@ -2073,6 +2242,10 @@ class Boundaries(unittest.TestCase):
         m.write(m.dir / "older", OLDER_CORE)
         self.refused(m, "openclaw", *m.args("openclaw", "--binary", str(m.dir / "older"), "--replace-plugin"),
                      message="nothing was installed: ")
+        self.assertEqual(json.loads(config_file.read_text()), mine)
+        out = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service", "--replace-plugin",
+                                       "--dry-run")).stdout
+        self.assertIn("would take accountIdHex, dm, senderPolicy, socketPath out of channels.marmot", out)
         self.assertEqual(json.loads(config_file.read_text()), mine)
         out = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core), "--no-service", "--replace-plugin")).stdout
         config = json.loads(config_file.read_text())
@@ -4732,6 +4905,34 @@ class PutBack(unittest.TestCase):
     def lib(self, script: str, **env) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", "-c", f'. "{HERE}/lib.sh"; DRY_RUN=0\n{script}'],
                               capture_output=True, text=True, env={**os.environ, **env})
+
+    def test_another_installer_cannot_put_back_a_manual_plugin_over_clawhub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upgrade, plugin, backup = (root / name for name in ("upgrade", "plugin", "backup"))
+            for path in (upgrade, plugin, backup):
+                path.mkdir()
+            package = plugin / "package.json"
+            installed = json.dumps({"name": "@marmot-protocol/marmot-agent-openclaw"})
+            package.write_text(installed)
+            (backup / "package.json").write_text(json.dumps({"name": "marmot-agent-openclaw"}))
+            record = root / "plugin-change"
+            record.write_text(f"own\t{plugin}\t{backup}\n")
+            (upgrade / "list").touch()
+            (upgrade / "plugin-changes").write_text(f"{record}\n")
+            ran = self.lib(
+                'store_records() { echo "unexpected recovery" >&2; return 1; }\n'
+                'upgrade_put_back other; echo "upgrade status $?"\n'
+                'put_back_change "$RECORD"; echo "change status $?"',
+                MA_UPGRADE=str(upgrade), RECORD=str(record),
+            )
+            self.assertIn("upgrade status 1", ran.stdout)
+            self.assertIn("change status 1", ran.stdout)
+            self.assertIn("an interrupted manual install still holds OpenClaw backups", ran.stderr)
+            self.assertNotIn("unexpected recovery", ran.stderr)
+            self.assertEqual(package.read_text(), installed)
+            self.assertTrue(record.is_file())
+            self.assertTrue((backup / "package.json").is_file())
 
     def test_a_plugin_change_that_fails_to_go_back_keeps_the_ones_before_it(self):
         """The plugin changes an upgrade lists go back the last first, as each one's copies are of what

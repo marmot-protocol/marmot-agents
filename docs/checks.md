@@ -200,7 +200,7 @@ For any change under `install/` or `tools/release/`, or to `tools/tla/run.sh`, w
 [ShellCheck](https://github.com/koalaman/shellcheck) at the release CI names (it is a tool, like lychee):
 
 ```sh
-shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh tools/release/package_connector.sh tools/tla/run.sh
+shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh tools/release/package_connector.sh tools/release/package_clawhub.sh tools/tla/run.sh
 python3 -m unittest discover -s install -p 'test_*.py'   # runs each install script against a throwaway
                                                          # home, with stand-ins for what it calls
 ```
@@ -229,6 +229,12 @@ check its workflow, `.github/workflows/flake-report.yml`, with actionlint. It co
 individual failing tests from JUnit XML artifacts on trusted same-repository runs, reading no job logs, stdout,
 stderr, or failure messages. The workflow runs only from `master`; once it is there,
 `gh workflow run flake-report.yml` brings the tracker up to date by hand, and opens it if none is open.
+
+### ClawHub release archive preview
+
+Run `tools/release/package_clawhub.sh out` to build the existing plugin with Node 24 and stage a scoped `@marmot-protocol/marmot-agent-openclaw` archive. The script uses `openclaw --version` for the currently installed stable validation host. Inspect the built archive, run `clawhub package validate <unpacked package folder>`, and run `clawhub package publish <archive> --dry-run` with exact source repository and commit metadata.
+
+Install the same archive on a disposable OpenClaw profile and verify that `openclaw plugins inspect marmot --json` reports `plugin.id=marmot` and `plugin.status=loaded`. Test a first reply with a disposable identity and relay, then record the OpenClaw version before publishing. Publish from the approved project account.
 
 ## A function that a Kani proof covers
 

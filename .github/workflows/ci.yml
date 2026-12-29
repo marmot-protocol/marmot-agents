@@ -794,7 +794,7 @@ jobs:
       - name: The shell scripts pass ShellCheck
         run: |
           shellcheck --version
-          shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh tools/release/package_connector.sh tools/tla/run.sh
+          shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh tools/release/package_connector.sh tools/release/package_clawhub.sh tools/tla/run.sh
 
   install:
     name: Install scripts
@@ -959,7 +959,7 @@ jobs:
         with:
           persist-credentials: false
           # The flake report's tests read the workflows' job names (D-143),
-          # test_check_socket_compat.py reads the socket schema and per-track manifests (D-165),
+          # test_check_socket_compat.py reads the socket schema, per-track manifests and OpenClaw installer (D-165),
           # and test_tla_check.py runs the script that checks the models (#646).
           sparse-checkout: |
             tools/ci
@@ -970,6 +970,7 @@ jobs:
             crates/marmot-agent/src
             packages/claude-code
             packages/openclaw
+            install
             python
 
       - name: The gate's own check passes its tests
