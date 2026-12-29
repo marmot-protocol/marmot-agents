@@ -132,12 +132,16 @@ async fn claude_code_replays_a_recorded_turn() {
     }
     let double = Double::replay(&cassette()).await;
     let work = demo();
-    let said = one_turn(&Model::double(&double), work.path(), Some(&double)).await;
+    let said = one_turn(&double, work.path()).await;
     let asked = double.all_answered().await;
     double.all_used(&cassette()).await;
-    // The chat shows what the recorded model said last.
+    // The chat shows what the recorded model said last in the turn. The title may come after that.
     let exchanges = model_double::cassette_exchanges(&cassette());
-    let last: Vec<&str> = exchanges.last().unwrap()["reply"]
+    let last = exchanges
+        .iter()
+        .rfind(|x| x["key"]["kind"] == "main")
+        .unwrap();
+    let last: Vec<&str> = last["reply"]
         .as_array()
         .unwrap()
         .iter()
@@ -179,7 +183,7 @@ async fn record_claude_code_turn() {
         harness,
     )
     .await;
-    one_turn(&Model::double(&double), &work, None).await;
+    one_turn(&double, &work).await;
     let asked = double.all_answered().await;
     println!("recorded {asked} requests");
 }
@@ -229,9 +233,10 @@ fn demo() -> tempfile::TempDir {
     work
 }
 
-/// One turn in `work`: a command asked for, approved once and run, and the turn done. Gives back
-/// the agent's words in the chat.
-async fn one_turn(model: &Model, work: &Path, wait_for_side: Option<&Double>) -> Vec<String> {
+/// One turn in `work` on `double`: a command asked for, approved once and run, the turn done, and
+/// the chat's title asked for. Gives back the agent's words in the chat.
+async fn one_turn(double: &Double, work: &Path) -> Vec<String> {
+    let model = Model::double(double);
     let home = tempfile::tempdir().unwrap();
     let world = World::new("name = \"Claude\"\n[connector]\n").await;
     world.runtime.start().await.unwrap();
@@ -255,7 +260,7 @@ async fn one_turn(model: &Model, work: &Path, wait_for_side: Option<&Double>) ->
         )
         .await
     });
-    let mut claude = driver(home.path(), work, model);
+    let mut claude = driver(home.path(), work, &model);
     let group = world
         .runtime
         .start_direct_conversation(&world.person, &world.agent)
@@ -281,16 +286,15 @@ async fn one_turn(model: &Model, work: &Path, wait_for_side: Option<&Double>) ->
         .into_iter()
         .map(|m| m.plaintext)
         .collect();
-    if let Some(double) = wait_for_side {
-        // Wait for the background one-shot Haiku title request before tearing down the connector.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if double.log().await.iter().any(|e| e["kind"] == "side") {
-                break;
-            }
+    // The connector asks for the title beside the turn (D-215), and gives up after 20 seconds. If
+    // it stopped before the answer, a recording would lack that exchange.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !double.log().await.iter().any(|e| e["kind"] == "side") {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    }
+    })
+    .await
+    .expect("the connector asks for the chat's title");
     let _ = stop.send(());
     serving.await.unwrap().unwrap();
     let _ = claude.kill().await;
