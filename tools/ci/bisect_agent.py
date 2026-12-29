@@ -196,10 +196,7 @@ JOB_SPECS: dict[str, JobSpec] = {
         required_bins=("python3",),
     ),
     "ShellCheck": JobSpec(
-        command=(
-            "shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh "
-            "tools/release/package_connector.sh tools/release/package_clawhub.sh tools/tla/run.sh"
-        ),
+        command="shellcheck -x install/*.sh tools/release/*.sh tools/tla/run.sh",
         required_bins=("shellcheck",),
     ),
     "Install scripts": JobSpec(

@@ -284,7 +284,14 @@ plugin_package() {
 # Builds the plugin as JavaScript and packs it, as a release of it is installed. The packages that only
 # build it are removed after.
 harness_prepare() {
-    [ "$CLAWHUB_PLUGIN" -eq 0 ] || return 0
+    if [ "$CLAWHUB_PLUGIN" -eq 1 ]; then
+        [ "$DRY_RUN" -eq 0 ] || return 0
+        local protocol requirement="the installed plugin requires $CLAWHUB_SOCKET_PROTOCOL"
+        protocol=$(selected_core_protocol)
+        [ -n "$protocol" ] || die "$requirement, but the selected marmot-agent declares no socket protocol"
+        [ "$protocol" = "$CLAWHUB_SOCKET_PROTOCOL" ] || die "$requirement, but the selected marmot-agent declares $protocol"
+        return 0
+    fi
     say "building the OpenClaw plugin"
     # shellcheck disable=SC2016 # expanded by that shell
     act sh -c 'cd "$1" && npm ci --no-fund --no-audit --loglevel=error && npm run --silent build &&

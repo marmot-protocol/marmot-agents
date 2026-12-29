@@ -182,8 +182,9 @@ also has OpenClaw's nightly memory leave those chats out. That one setting stays
 still has the chats.
 
 If OpenClaw has the compatible scoped package `@marmot-protocol/marmot-agent-openclaw` from ClawHub installed, run
-`install/openclaw.sh` to pair the existing plugin with a local Marmot core, then restart the gateway. Use OpenClaw
-for plugin updates. Rerunning the installer updates the core and its pairing settings. Running
+`install/openclaw.sh` to pair the existing plugin with a local Marmot core, then restart the gateway. The installer
+requires the selected Marmot core to declare the same socket protocol as the plugin. Use OpenClaw for plugin
+updates. Rerunning the installer updates the core and its pairing settings. Running
 `install/openclaw.sh --uninstall` removes the pairing and preserves the registry package.
 
 ### Moving an install of the old connectors

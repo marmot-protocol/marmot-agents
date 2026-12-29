@@ -794,7 +794,7 @@ jobs:
       - name: The shell scripts pass ShellCheck
         run: |
           shellcheck --version
-          shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh tools/release/package_connector.sh tools/release/package_clawhub.sh tools/tla/run.sh
+          shellcheck -x install/*.sh tools/release/*.sh tools/tla/run.sh
 
   install:
     name: Install scripts

@@ -200,7 +200,7 @@ For any change under `install/` or `tools/release/`, or to `tools/tla/run.sh`, w
 [ShellCheck](https://github.com/koalaman/shellcheck) at the release CI names (it is a tool, like lychee):
 
 ```sh
-shellcheck -x install/*.sh tools/release/archive.sh tools/release/package.sh tools/release/package_connector.sh tools/release/package_clawhub.sh tools/tla/run.sh
+shellcheck -x install/*.sh tools/release/*.sh tools/tla/run.sh
 python3 -m unittest discover -s install -p 'test_*.py'   # runs each install script against a throwaway
                                                          # home, with stand-ins for what it calls
 ```

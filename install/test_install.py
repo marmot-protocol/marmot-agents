@@ -1204,6 +1204,7 @@ class Install(unittest.TestCase):
         self.assertFalse((state / "extensions/marmot").exists())
 
     def clawhub_plugin(self, m):
+        (m.dir / "latest.json").write_text(json.dumps({"socket_protocol": "marmot.agent-control.v3"}))
         state = m.home / ".openclaw"
         plugin = state / "extensions/marmot"
         plugin.mkdir(parents=True)
@@ -1262,6 +1263,29 @@ class Install(unittest.TestCase):
         ))])
         for path, contents in files.items():
             self.assertEqual(path.read_text(), contents)
+
+    @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
+    def test_openclaw_clawhub_pairing_requires_compatible_core_protocol(self):
+        for protocol in (None, "marmot.agent-control.v4"):
+            with self.subTest(protocol=protocol):
+                m = Machine(self)
+                state, files = self.clawhub_plugin(m)
+                metadata = m.dir / "latest.json"
+                if protocol is None:
+                    metadata.unlink()
+                else:
+                    metadata.write_text(json.dumps({"socket_protocol": protocol}))
+                config = state / "openclaw.json"
+                previous = '{"channels":{"telegram":{"enabled":true}}}\n'
+                config.write_text(previous)
+                result = m.run("openclaw", *m.args("openclaw", "--binary", str(m.core)), check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires marmot.agent-control.v3", result.stderr)
+                self.assertIn(protocol or "declares no socket protocol", result.stderr)
+                self.assertFalse((m.data / "lib").exists())
+                self.assertEqual(config.read_text(), previous)
+                for path, contents in files.items():
+                    self.assertEqual(path.read_text(), contents)
 
     @unittest.skipUnless(REAL_NODE, "the OpenClaw installer reads JSON with node")
     def test_openclaw_clawhub_pairing_failure_restores_config(self):

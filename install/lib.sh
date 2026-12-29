@@ -1686,6 +1686,16 @@ core_protocol_in() {
     fi
 }
 
+# A binary supplied on its own may keep its metadata beside it or one folder up, as in a release.
+selected_core_protocol() {
+    local protocol
+    protocol=$(core_protocol_in "$MA_CORE_PROTOCOL_ROOT")
+    if [ -z "$protocol" ] && [ -n "$BINARY_FROM" ]; then
+        protocol=$(core_protocol_in "$MA_CORE_PROTOCOL_ROOT/..")
+    fi
+    printf '%s' "$protocol"
+}
+
 # Reads the connector version bundled inside a core tree, if present.
 bundled_connector_version() {
     local tree=$1
@@ -2055,16 +2065,11 @@ install_core() {
         MA_STAGE=$MA_LIB
         return 0
     fi
+    MA_CORE_PROTOCOL_ROOT=$tree
+    if [ -n "$BINARY_FROM" ]; then MA_CORE_PROTOCOL_ROOT=$(dirname "$BINARY_FROM"); fi
     if [ -n "$CONNECTOR_VERSION" ] || { [ "$downloaded_core" -eq 1 ] && [ -n "${CONNECTOR_TRACK:-}" ]; }; then
         [ -n "${MA_WORK:-}" ] || MA_WORK=$(mktemp -d)
-        if [ -n "$BINARY_FROM" ]; then
-            local bin_dir
-            bin_dir=$(dirname "$BINARY_FROM")
-            core_protocol=$(core_protocol_in "$bin_dir")
-            [ -n "$core_protocol" ] || core_protocol=$(core_protocol_in "$bin_dir/..")
-        else
-            core_protocol=$(core_protocol_in "$tree")
-        fi
+        core_protocol=$(selected_core_protocol)
         connector_tree=$(resolve_connector_tree "$MA_WORK" "$core_protocol" "$downloaded_core" "$(bundled_connector_version "$tree")")
     fi
     # Nothing is written before the checks above, and nothing is read that another install changes
