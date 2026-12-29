@@ -4098,6 +4098,50 @@ class Older(unittest.TestCase):
                               f"claude-code, goose\nRestart them, which ends what they are doing: {restart}\n", out)
                 self.assertNotIn("still run", m.run("codex", *args, env=env).stdout)
 
+    def test_an_update_says_to_run_pis_installer_again_for_a_container_without_the_inbox(self):
+        """A new core tells Pi of the files people send, but a restart alone leaves a container installed before that
+        without them (D-253): its launcher and its environment are from before. The command named brings both, for an
+        agent that runs, one that is stopped and one without a service. A Pi outside a container only restarts."""
+        m = Machine(self)
+        way, _ = self.binary(m, OLDER_CORE)
+        m.run("codex", *m.args("codex", *way))
+        m.run("pi", *m.args("pi", *way, "--name", "native"))
+        contained = {"running": [], "stopped": [], "by-hand": ["--no-service"]}
+        for name, more in contained.items():
+            m.run("pi", *m.args("pi", *way, "--name", name, *more, container=True))
+            env = m.data / "agents" / name / "service.env"
+            before = "".join(line for line in env.read_text().splitlines(True) if "MARMOT_AGENT_HOME=" not in line)
+            self.assertNotEqual(before, env.read_text())
+            env.write_text(before)
+        services = m.dir / "services"
+        services.write_text("".join(line for line in services.read_text().splitlines(True) if "stopped" not in line))
+        launcher = m.data / "lib/tools/pi/pi.sh"
+        current = launcher.read_text()
+        launcher.write_text("# from before\n")
+
+        out = m.run("codex", *m.args("codex", "--binary", str(m.core))).stdout
+        self.assertEqual(launcher.read_text(), "# from before\n", "Codex's installer leaves Pi's launcher")
+        self.assertIn("Restart them, which ends what they are doing: systemctl --user restart "
+                      "marmot-agent-native.service\n", out)
+        self.assertIn("cannot open the files people send, also after a restart: by-hand, running, stopped\n", out)
+        commands = re.search("Run Pi's installer again for them, .*?: (.*)\n", out)[1].split(" && ")
+        self.assertEqual(len(commands), len(contained))
+        for name, command in zip(sorted(contained), commands):
+            script, *args = shlex.split(command)
+            self.assertEqual(Path(script).name, "pi.sh")
+            self.assertEqual(args, ["--name", name, "--binary", str(m.core), *contained[name]])
+            m.run("pi", *args, here=Path(script).parent)
+            self.assertIn(f"MARMOT_AGENT_HOME='{m.data}/agents/{name}/home'\n",
+                          (m.data / "agents" / name / "service.env").read_text())
+        self.assertEqual(launcher.read_text(), current)
+        self.assertFalse((m.units / "marmot-agent-by-hand.service").exists())
+
+        # Up to date, they only restart, as any other agent.
+        m.write(m.core, FAKE_CORE + "# newer\n")
+        out = m.run("codex", *m.args("codex", "--binary", str(m.core))).stdout
+        self.assertNotIn("Pi's installer", out)
+        self.assertIn("marmot-agent-native.service marmot-agent-running.service marmot-agent-stopped.service\n", out)
+
 
 class Ready(unittest.TestCase):
     """A start counts once the core, and Claude Code's connector, say they are ready (D-178): on Linux the core

@@ -3216,7 +3216,7 @@ main() {
     fi
     # An upgrade, and a change to the gateway's plugin, are done once the core is set up to start,
     # and started unless --no-start or --no-service said not to.
-    OTHERS="" RESTART=""
+    OTHERS="" RESTART="" RERUN_FOR="" RERUN=""
     if [ "$MA_UPGRADING" -eq 1 ]; then
         others_note
         upgrade_end
@@ -3235,12 +3235,18 @@ main() {
 # Notes for the summary the account's other agents whose services run, if this install brought another core:
 # they run the one before it until they are started again, which is left to the person (D-226), or which their
 # service manager has done meanwhile. Not after a downgrade, on whose core they may not start.
+# One that a restart does not bring up to date is noted apart, with the command that does.
 others_note() {
     local folder name service
     [ "$MA_OLDER" -eq 0 ] && ! cmp -s "$MA_UPGRADE/marmot-agent" "$MA_CORE" || return 0
     for folder in "$MA_DATA"/agents/*/; do
         name=$(basename "$folder")
         [ "$name" != "$NAME" ] || continue
+        if lacks_inbox "$folder"; then
+            RERUN_FOR="${RERUN_FOR:+$RERUN_FOR, }$name"
+            RERUN="${RERUN:+$RERUN && }$(rerun_pi "$name")"
+            continue
+        fi
         if [ "$OS" = Linux ]; then
             service=marmot-agent-$name.service
             systemctl --user is-active --quiet "$service" 2>/dev/null 9>&- || continue
@@ -3252,6 +3258,29 @@ others_note() {
         fi
         OTHERS="${OTHERS:+$OTHERS, }$name"
     done
+}
+
+# Whether the agent in a folder is a Pi in a container, installed before its container was given the files
+# people send (D-253). A new core tells Pi of each file, but only Pi's own installer brings the launcher and the
+# environment that let the container open it. So it is noted whether it runs or not.
+lacks_inbox() {
+    [ "$(cat "$1/harness" 2>/dev/null)" = pi ] && grep -qx 'CONTAINER=1' "$1/choices" 2>/dev/null &&
+        ! grep -q '^MARMOT_AGENT_HOME=' "$1/service.env" 2>/dev/null
+}
+
+# The command that runs Pi's installer again for an agent: the script beside this one, with the core this run
+# was given, and no service for an agent that has none.
+rerun_pi() {
+    local options=""
+    if [ -n "$BINARY_FROM" ]; then
+        options=" --binary $(sh_quote "$BINARY_FROM")"
+    elif [ "$FROM_SOURCE" -eq 1 ]; then
+        options=" --from-source"
+    elif [ -n "$VERSION" ]; then
+        options=" --version $(sh_quote "$VERSION")"
+    fi
+    [ -f "$MA_SYSTEMD_DIR/marmot-agent-$1.service" ] || options="$options --no-service"
+    say "$(sh_quote "$MA_HERE/pi.sh") --name $1$options"
 }
 
 summary() {
@@ -3285,5 +3314,9 @@ summary() {
     if [ -n "$OTHERS" ]; then
         say "These agents may still run the marmot-agent from before, until they are started again: $OTHERS"
         say "Restart them, which ends what they are doing: $RESTART"
+    fi
+    if [ -n "$RERUN_FOR" ]; then
+        say "These agents run Pi in a container that cannot open the files people send, also after a restart: $RERUN_FOR"
+        say "Run Pi's installer again for them, which starts those with a service again and ends what they are doing: $RERUN"
     fi
 }

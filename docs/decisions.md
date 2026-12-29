@@ -6889,7 +6889,9 @@ under which Pi took no files. The Pi driver advertises `files_in = "any"`.
   new session.
 - **Pi in a container** gets its own chat's folder mounted read-only at the same path, and no other chat's.
   `install/pi.sh --container` names the agent's home in `MARMOT_AGENT_HOME`, from which `tools/pi/pi.sh` finds the inbox.
-  An agent installed before this gets it when the installer runs again.
+  An agent installed before this gets it only when Pi's installer runs again, as a restart brings neither the new
+  launcher nor `MARMOT_AGENT_HOME`. An update of the core through any harness's installer names such agents, with the
+  command to run.
 
 **Why.** Pi reads files with its own tools and takes images in its prompt command, so nothing on its side was missing.
 Pictures are named as well as shown for two reasons. Pi leaves an image out for a model that takes none, and the agent

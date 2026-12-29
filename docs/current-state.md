@@ -517,7 +517,9 @@ Built in the core, the Codex driver and MDK ([D-141](decisions.md#d-141-subagent
   except from staging to stable. If one of the two gives any other answer, as when it fails or cannot be run, the
   install stops too. After an update the installer names the account's other agents whose services may still run the
   core from before, and how to restart them
-  ([D-226](decisions.md#d-226-an-older-core-is-refused-over-a-newer-one-unless-the-person-asks-for-it)).
+  ([D-226](decisions.md#d-226-an-older-core-is-refused-over-a-newer-one-unless-the-person-asks-for-it)). For Pi in a
+  container installed before it could open the files people send, it gives the command that runs Pi's installer again
+  ([D-253](decisions.md#d-253-pi-takes-any-file-by-its-path-and-pictures-as-images-too)).
 - A first install that fails or is stopped takes the agent's service out again and keeps the agent's folder, which
   holds its identity; a run again finishes with the same one. After a kill, the agent's own installer goes on with
   the install, and one for any other agent puts it back first ([D-227](decisions.md#d-227-a-first-install-that-fails-takes-its-service-out-again-and-keeps-the-agents-folder)).
