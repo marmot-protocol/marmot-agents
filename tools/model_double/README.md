@@ -52,6 +52,9 @@ cp "$work/raw/cassette.jsonl" "$work/scrub/cassettes/claude/approval.jsonl"
 python3 tools/record/scrub.py "$work/scrub" "$work/clean" --map "$work/demo=/work/demo" --map "$HOME=/home/user"
 ```
 
+Claude Code tells the model the folder it works in: choose a path that names nobody, for `$work` and for `TMPDIR`. A
+free model is often busy. When it turns a request away (`HTTPError 429`), the test fails: run it again.
+
 The scrubber writes its output even when it finds something, and then exits 1: that output must not be
 committed. Go on only if it exits 0, and read the cassette whole even then; a clean exit is not proof.
 
