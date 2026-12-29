@@ -142,8 +142,8 @@ What was built for it, provisional until the owner accepts what others can see:
   welcomes its owner once in their two-person chat
   ([D-192](decisions.md#d-192-the-agent-welcomes-its-owner-once-in-their-two-person-chat)). Built.
 - **Staging and stable releases.** `master` is the staging line on MDK's newest release candidate, with a daily
-  pull request that moves it to the next one, a release candidate after each nightly run that passes, stable
-  releases from a `release/vX.Y` branch on production MDK, and an installer channel for release candidates
+  pull request that moves it to the next one, a release candidate after each nightly run whose checks of the code pass,
+  stable releases from a `release/vX.Y` branch on production MDK, and an installer channel for release candidates
   ([D-202](decisions.md#d-202-one-trunk-daily-release-candidates-and-stable-releases-from-a-release-branch)).
   Built on 2026-12-11. `release/v0.2` is the first such branch, and 0.2.0 of 2026-12-28 the first stable release from
   one. Since then the release candidates cut from `master` are of 0.3.0.
