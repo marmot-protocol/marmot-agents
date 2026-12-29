@@ -418,6 +418,8 @@ pub(crate) struct ListReply {
 #[serde(default)]
 pub(crate) struct Listed {
     pub id: Option<String>,
+    #[serde(rename = "displayName")]
+    pub display_name: Option<String>,
     pub mode: Option<String>,
 }
 

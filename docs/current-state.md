@@ -199,8 +199,10 @@ a decision updates this page in the same change ([D-114](decisions.md#d-114-a-cu
   ([D-198](decisions.md#d-198-the-session-item-carries-how-full-the-context-window-is-and-the-core-throttles-mid-turn-edits),
   provisional).
 - A session `Setting` may carry an optional `option_labels` map (`value -> display label`, omitted when empty)
-  alongside the raw wire strings in `options`, populated by the ACP driver from `SessionConfigSelectOption.name` and
-  used in the session item's plain text; dropped after command descriptions if a session item exceeds 64 KB
+  alongside the raw wire strings in `options`, populated by the ACP driver from `SessionConfigSelectOption.name` and,
+  for models, by the Codex and Claude Code drivers from `displayName` in Codex's `model/list` and Claude Code's
+  `supportedModels()`; used in the session item's plain text; dropped after command descriptions if a session item
+  exceeds 64 KB
   ([D-201](decisions.md#d-201-session-settings-carry-optional-display-labels-alongside-raw-wire-option-values),
   provisional). It may also carry `owner_only` (omitted when false), which the core sets on its own settings
   alone and clears on any other; for display, as the core refuses anyone but the owner a change to its settings

@@ -36,7 +36,7 @@ use marmot_agent_events::{AgentEvent, Body, Header, Native, State};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Which way a message went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +196,8 @@ pub struct Translator {
     started_by: HashMap<Option<String>, StartedBy>,
     known: Known,
     models: Option<Vec<String>>,
+    /// Codex's names for the models whose name is not their id (D-201).
+    model_labels: BTreeMap<String, String>,
     modes: Option<Vec<String>>,
     /// Messages that could not be read as JSON-RPC at all.
     unreadable: u64,
