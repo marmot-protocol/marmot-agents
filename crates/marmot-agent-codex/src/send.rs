@@ -4,7 +4,7 @@
 //! session, such as a prompt or an answer, are built by the [`Translator`](crate::Translator),
 //! which knows the session; the ones here need nothing but their arguments.
 
-use marmot_agent_driver::{Prompt, Reason, Refusal};
+use marmot_agent_driver::{Prompt, Refusal};
 use serde_json::{Value, json};
 
 /// The sandbox a session starts in: what Codex's commands may touch without asking.
@@ -252,25 +252,14 @@ pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
     let mut slash_notes = String::new();
     let mut images = Vec::new();
     for attachment in &prompt.attachments {
-        if !attachment.path.is_absolute() {
-            return Err(Refusal::new(Reason::Invalid));
-        }
-        let Some(path) = attachment.path.to_str() else {
-            return Err(Refusal::new(Reason::Invalid));
-        };
-        if path.is_empty() || path.chars().any(char::is_control) {
-            return Err(Refusal::new(Reason::Invalid));
-        }
-        let media_type = normalize_media_type(&attachment.media_type);
-        if is_local_image(&media_type) {
-            images.push(json!({"type": "localImage", "path": path}));
+        if attachment.is_picture() {
+            images.push(json!({"type": "localImage", "path": attachment.place()?}));
         } else {
-            let name = sanitize_attachment_name(&attachment.name, &attachment.path);
             let target = if slash { &mut slash_notes } else { &mut body };
             if !target.is_empty() {
                 target.push('\n');
             }
-            target.push_str(&format!("[attached file: {name} ({media_type}) at {path}]"));
+            target.push_str(&attachment.note()?);
         }
     }
     let mut input = Vec::with_capacity(1 + usize::from(!slash_notes.is_empty()) + images.len());
@@ -280,52 +269,4 @@ pub(crate) fn input(prompt: &Prompt) -> Result<Value, Refusal> {
     }
     input.extend(images);
     Ok(input.into())
-}
-
-fn is_local_image(media_type: &str) -> bool {
-    matches!(
-        media_type,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-    )
-}
-
-fn collapse_newlines(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_break = false;
-    for ch in raw.chars() {
-        if ch == '\0' {
-            continue;
-        }
-        if matches!(ch, '\r' | '\n') {
-            if !in_break {
-                out.push(' ');
-                in_break = true;
-            }
-        } else {
-            out.push(ch);
-            in_break = false;
-        }
-    }
-    out.trim().to_string()
-}
-
-fn normalize_media_type(raw: &str) -> String {
-    let base = raw.split(';').next().unwrap_or("");
-    let normalized = collapse_newlines(base).to_ascii_lowercase();
-    if normalized.is_empty() {
-        "application/octet-stream".into()
-    } else {
-        normalized
-    }
-}
-
-fn sanitize_attachment_name(raw: &str, path: &std::path::Path) -> String {
-    let clean = collapse_newlines(raw);
-    if !clean.is_empty() {
-        return clean;
-    }
-    path.file_name()
-        .map(|n| collapse_newlines(&n.to_string_lossy()))
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "file".into())
 }

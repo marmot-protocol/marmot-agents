@@ -919,6 +919,8 @@ class DryRun(unittest.TestCase):
         self.assertIn("would run: docker build -q -t marmot-agents-pi", out)
         self.assertIn(f'    | program = "{m.data}/lib/tools/pi/pi.sh"', out)
         self.assertIn(f'    | args = ["{m.key}", "{m.data}/agents/pi/pi"]', out)
+        # The script finds the folder of the files people send by the agent's home (D-253).
+        self.assertIn(f"    | MARMOT_AGENT_HOME='{m.data}/agents/pi/home'", out)
         self.assertIn(str(m.key), out, "the key is named by its path")
         self.assertNotIn("not a real key", out, "the key is never read into a file")
         out = m.run("goose", *m.args("goose", "--binary", str(m.core), "--dry-run", "--model-url",

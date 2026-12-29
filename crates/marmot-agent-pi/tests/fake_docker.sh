@@ -5,7 +5,7 @@
 # - `image inspect` succeeds, so nothing is built.
 # - `ps -aq --filter label=<label>` lists the containers with that label.
 # - `rm -f <id>...` removes them, and logs `removed <id>` for each that was there.
-# - `run` logs each `-v` mount as `mount <mount>`. With FAKE_DOCKER_SLOW set it logs `creating`
+# - `run` logs each `-v` and `--mount` as `mount <mount>`. With FAKE_DOCKER_SLOW set it logs `creating`
 #   and takes a second to create the container. It writes the id to its `--cidfile`, then, if the
 #   last argument is `--version`, prints a version and ends; otherwise it runs until removed.
 set -u
@@ -34,7 +34,7 @@ run)
         case $1 in
         --cidfile) cid=$2; shift ;;
         --label) label=$2; shift ;;
-        -v) echo "mount $2" >>"$dir/log"; shift ;;
+        -v | --mount) echo "mount $2" >>"$dir/log"; shift ;;
         esac
         last=$1
         shift

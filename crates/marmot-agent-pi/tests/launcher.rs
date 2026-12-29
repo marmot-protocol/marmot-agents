@@ -5,7 +5,8 @@
 //! its version mounts none of the state, and that a container still being created when the script
 //! is stopped is removed.
 
-use std::os::unix::fs::symlink;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -207,4 +208,67 @@ fn the_drivers_extension_is_mounted_read_only_and_never_from_the_state() {
         .output()
         .unwrap();
     refused(&output, "must name a file");
+}
+
+// D-253: the core stages the files people send in a folder named after the agent's home. The script
+// mounts that folder, read-only, at the path a prompt gives.
+#[test]
+fn the_files_people_send_are_mounted_read_only() {
+    let (work, outside, key, state) = folders();
+    let home = outside.path().join("agent-home");
+    std::fs::create_dir(&home).unwrap();
+    let run = |docker: &str, runtime: &Path, last: &str| {
+        let docker = outside.path().join(docker);
+        // Its Pi ends when the script is told to: the stand-in runs until its container is removed.
+        let mut child = with_fake_docker(work.path(), &docker, &key, &state)
+            .arg(last)
+            .env("MARMOT_AGENT_HOME", &home)
+            .env("XDG_RUNTIME_DIR", runtime)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !log(&docker).contains("run --rm") && child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "docker run is called");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        (child.wait_with_output().unwrap(), log(&docker))
+    };
+
+    let runtime = tempfile::tempdir().unwrap();
+    // The name `Inbox::for_home` gives it: the first 16 digits of the hash of the home's path.
+    let real = std::fs::canonicalize(&home).unwrap();
+    let hash: String = Sha256::digest(real.as_os_str().as_encoded_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let inbox = runtime.path().join(format!("marmot-agent-inbox-{hash}"));
+    let wanted = format!(
+        "mount type=bind,source={0},target={0},readonly",
+        inbox.display()
+    );
+
+    // Asking Pi its version mounts, and makes, nothing.
+    let (_, log) = run("version", runtime.path(), "--version");
+    assert!(!log.contains("marmot-agent-inbox"), "{log}");
+    assert!(!inbox.exists());
+
+    let (_, log) = run("chat", runtime.path(), "rpc");
+    assert!(log.lines().any(|line| line == wanted), "{log}");
+    let mode = std::fs::metadata(&inbox).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "only its owner opens it");
+
+    // A link in its place could lead anywhere, and a folder in the agent's home lies with its keys.
+    std::fs::remove_dir(&inbox).unwrap();
+    symlink(outside.path(), &inbox).unwrap();
+    let (output, log) = run("link", runtime.path(), "rpc");
+    refused(&output, "must not be a symlink");
+    assert!(!log.contains("run --rm"), "{log}");
+    let (output, log) = run("inside", &real, "rpc");
+    refused(&output, "outside the agent's home");
+    assert!(!log.contains("run --rm"), "{log}");
 }

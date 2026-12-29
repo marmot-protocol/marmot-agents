@@ -8,6 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Encodes the pictures that go along with a prompt.
+base64 = "0.23"
 marmot-agent-driver = { path = "../marmot-agent-driver" }
 marmot-agent-events = { path = "../marmot-agent-events" }
 # `raw_value` keeps Pi's own record as the exact text it arrived as.
@@ -16,8 +18,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 # A private folder for the driver's extension, which each Pi loads.
 tempfile = "3"
-# Runs Pi.
-tokio = { version = "1", features = ["process"] }
+# Runs Pi, and reads the pictures that go along with a prompt.
+tokio = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 # Checks the translator against each recording's expected events.

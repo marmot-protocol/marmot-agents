@@ -834,14 +834,21 @@ args = []                            # for pi.sh: ["<model key file>", "<Pi's st
   own records. A dialog that names no path is refused at once, since the tool waits for its answer. If the
   turn is stopped while the core sends, the tool stops waiting; the file may still arrive. Built 2026-11-22;
   the tool's name, words and the dialog are provisional.
+- **Files people send** ([D-253](../decisions.md#d-253-pi-takes-any-file-by-its-path-and-pictures-as-images-too),
+  provisional). Each is named at the end of the prompt with the path the core staged it at, as
+  `[attached file: <name> (<media_type>) at <path>]`, and Pi opens it with its own tools. A JPEG, PNG, GIF or
+  WebP image of up to 5 MiB in base64 also goes along in the command's `images`. Pi makes it smaller where the
+  model needs that, and leaves it out for a model that takes no images. The files of a slash command follow it on
+  its own line, as its arguments. A picture that cannot be read refuses the prompt as failed. In the container,
+  `pi.sh` mounts the core's inbox read-only at the same path, which it finds by the agent's home, named in
+  `MARMOT_AGENT_HOME`; asking the version mounts none.
 - **Approvals.** Pi has none: it asks nobody before a tool runs, so `approvals` is no. An extension can ask
   through Pi's extension UI. A `select`, `confirm`, `input` or `editor` request becomes a question item,
   answered by the label chosen or the text typed; `notify` becomes a notice. With Pi's example permission
   gate loaded (`--extension …/permission-gate.ts` in `args`), a dangerous command asks the chat first.
 
 Its capabilities: it can interrupt; a message sent during a turn folds into it; the core names the sessions,
-and they can be resumed; no approvals; no files (`files_in` is `none`, provisional: Pi takes images, and
-passing them on is a later step); no approval commands.
+and they can be resumed; no approvals; any file (`files_in` is `any`); no approval commands.
 
 ## Channel plugins
 

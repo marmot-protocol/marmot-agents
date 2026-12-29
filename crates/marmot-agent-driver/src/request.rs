@@ -197,6 +197,55 @@ pub struct Attachment {
     pub media_type: String,
 }
 
+impl Attachment {
+    /// The media type in lowercase and without parameters, `application/octet-stream` when it has
+    /// none.
+    pub fn kind(&self) -> String {
+        let kind = one_line(self.media_type.split(';').next().unwrap_or("")).to_ascii_lowercase();
+        if kind.is_empty() {
+            "application/octet-stream".into()
+        } else {
+            kind
+        }
+    }
+
+    /// Whether it is an image of a kind that models are shown: JPEG, PNG, GIF or WebP.
+    pub fn is_picture(&self) -> bool {
+        matches!(
+            self.kind().as_str(),
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+        )
+    }
+
+    /// The path as text. One that is not absolute, or that does not fit on a line, is refused.
+    pub fn place(&self) -> Result<&str, Refusal> {
+        (self.path.to_str())
+            .filter(|path| self.path.is_absolute() && !path.chars().any(char::is_control))
+            .ok_or_else(|| Refusal::new(Reason::Invalid))
+    }
+
+    /// A line that names the file and says where it is, for a harness that reads it from there.
+    pub fn note(&self) -> Result<String, Refusal> {
+        let path = self.place()?;
+        let mut name = one_line(&self.name);
+        if name.is_empty() {
+            name = (self.path.file_name())
+                .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        }
+        Ok(format!(
+            "[attached file: {name} ({}) at {path}]",
+            self.kind()
+        ))
+    }
+}
+
+/// The text on one line, each line break a space.
+fn one_line(raw: &str) -> String {
+    let lines = raw.split(['\r', '\n']).filter(|line| !line.is_empty());
+    let line = lines.collect::<Vec<_>>().join(" ").replace('\0', "");
+    line.trim().to_string()
+}
+
 impl fmt::Debug for Chat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Chat")

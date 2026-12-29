@@ -4780,6 +4780,9 @@ Provisional, 2026-12-08, recommended by the builder for the project owner's revi
 Replaced in part by [D-236](#d-236-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file):
 Codex now advertises `files_in = "any"` and passes non-image files as staged path notes in the prompt text.
 
+Extended by [D-253](#d-253-pi-takes-any-file-by-its-path-and-pictures-as-images-too): Pi takes any file too, and its
+container gets the inbox.
+
 ## D-198 The session item carries how full the context window is, and the core throttles mid-turn edits
 
 **Decision.** The `session` item's own fields include an optional `context` object with two unsigned integer
@@ -6866,3 +6869,33 @@ mutant or failed by chance, never because of a fault in the core. The coverage r
 already held none back, for the same reason.
 
 Decided 2026-12-29 by the project owner.
+
+## D-253 Pi takes any file, by its path, and pictures as images too
+
+**Decision.** This extends
+[D-197](#d-197-inbound-attachments-are-downloaded-and-staged-outside-the-account-home-only-after-a-prompt-is-admitted),
+under which Pi took no files. The Pi driver advertises `files_in = "any"`.
+
+- **Every file is named in the prompt** with the path the core staged it at, as Codex's other files are
+  ([D-236](#d-236-addressed-replies-forward-active-quoted-attachments-and-codex-accepts-any-inbound-file)):
+  `[attached file: <name> (<media_type>) at <path>]`. Pi opens it from there with its own tools. A path that is not
+  absolute, or that holds a control character, is refused as `invalid`.
+- **A picture also goes along as an image**, in the `images` of Pi's `prompt` command: JPEG, PNG, GIF and WebP, of up to
+  5 MiB in base64, the limit Claude Code and the ACP agents have. A larger one is only named.
+- **A slash command's files follow it on the same line**, as its arguments. A slash command without files goes exactly as
+  typed ([D-031](#d-031-a-slash-command-is-a-message-for-the-harness)).
+- **Pi in a container** gets the core's inbox mounted read-only at the same path, as Goose, Hermes and OpenClaw do.
+  `install/pi.sh --container` names the agent's home in `MARMOT_AGENT_HOME`, from which `tools/pi/pi.sh` finds the inbox.
+  An agent installed before this gets it when the installer runs again.
+
+**Why.** Pi reads files with its own tools and takes images in its prompt command, so nothing on its side was missing.
+Pictures are named as well as shown for two reasons. Pi leaves an image out for a model that takes none, and the agent
+would then not know where the file is. And people ask for something to be done with a picture, not only what is on it.
+
+Pi's command has one text, unlike Codex's input, so the files of a slash command cannot go beside it. As arguments they
+reach a skill, a prompt template that takes arguments, and an extension's command. They stay on its line because Pi
+takes everything up to the first space for the name of an extension's command.
+
+**Accepted limit.** A prompt template that takes no arguments drops the notes, as it drops anything else typed after it.
+
+Provisional, 2026-12-29, recommended by the builder for the project owner's review.

@@ -18,6 +18,9 @@
 # - MARMOT_AGENT_PI_EXTENSION, when set (the driver sets it), names one file, the driver's own Pi
 #   extension, which is mounted read-only at the name given, so that `--extension <it>` loads it. It
 #   must be an ordinary file outside the state folder.
+# - MARMOT_AGENT_HOME, when set (install/pi.sh --container sets it), names the agent's home. The folder
+#   where the core puts the files people send, which is outside that home, is then mounted read-only at
+#   the same path, so that Pi can open a file by the path a prompt gives.
 # - The model key is mounted read-only. It is never built into the image, never put in an
 #   environment variable, and never written anywhere.
 # - Docker keeps no log of the container: what Pi writes holds prompts, replies and tool output.
@@ -28,7 +31,7 @@
 #
 # MODEL_BASE_URL and MODEL_NAME, both required, name the endpoint and the model; PI_IMAGE the image.
 set -eu
-[ $# -ge 2 ] || { sed -n '2,29p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,32p' "$0"; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 key=$(realpath "$1"); state=$(realpath -m "$2"); shift 2
 image=${PI_IMAGE:-marmot-agents-pi}
@@ -105,6 +108,34 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The files people send, read-only: the folder the core stages them in (`Inbox::for_home`). Asking Pi
+# its version needs none.
+inbox=""
+if [ -n "${MARMOT_AGENT_HOME:-}" ] && [ "$last" != "--version" ]; then
+    agent_home=$(realpath -m "$MARMOT_AGENT_HOME")
+    inbox_base=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+    inbox="${inbox_base%/}/marmot-agent-inbox-$(printf %s "$agent_home" | sha256sum | cut -c1-16)"
+    case $inbox in *,*) echo "error: the inbound attachment inbox path must not contain a comma" >&2; exit 2 ;; esac
+    if [ -L "$inbox" ]; then
+        echo "error: the inbound attachment inbox must not be a symlink" >&2; exit 2
+    fi
+    # Another chat's Pi can start at the same moment and make it first.
+    [ -e "$inbox" ] || mkdir -m 0700 "$inbox" 2>/dev/null || true
+    if [ -L "$inbox" ] || [ ! -d "$inbox" ] || [ ! -O "$inbox" ]; then
+        echo "error: the inbound attachment inbox must be an owned directory" >&2; exit 2
+    fi
+    inbox_real=$(realpath "$inbox")
+    if inside "$inbox_real" "$agent_home" || inside "$agent_home" "$inbox_real"; then
+        echo "error: the inbound attachment inbox must stay outside the agent's home" >&2; exit 2
+    fi
+    if [ -n "${MARMOT_AGENT_DATA:-}" ]; then
+        if inside "$inbox_real" "$data" || inside "$data" "$inbox_real"; then
+            echo "error: the inbound attachment inbox must stay outside MARMOT_AGENT_DATA" >&2; exit 2
+        fi
+    fi
+    chmod 0700 "$inbox"
+fi
+
 docker image inspect "$image" >/dev/null 2>&1 || docker build -q -t "$image" "$here" >&2
 mkdir -p "$state"
 # A chat's container left over from a run whose script was killed outright, as SIGKILL does.
@@ -119,6 +150,7 @@ docker run --rm -i --name "$name" --label "marmot-agents.pi.run=$run" --cidfile 
     -v "$state:/state" \
     -v "$work:$work" -w "$work" \
     ${extension:+-v "$extension:$extension_at:ro"} \
+    ${inbox:+--mount "type=bind,source=$inbox,target=$inbox,readonly"} \
     -e MODEL_BASE_URL="$MODEL_BASE_URL" \
     -e MODEL_NAME="$MODEL_NAME" \
     -e THINKING="${THINKING:-low}" \

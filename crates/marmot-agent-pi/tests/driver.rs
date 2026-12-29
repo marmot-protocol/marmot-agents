@@ -5,12 +5,13 @@
 //! when Pi refuses it or an extension cancels it, and by an error when Pi stops before acting.
 
 use marmot_agent_driver::{
-    Action, Answer, Chat, ChatId, Control, Driver, Emitted, FilesIn, Given, MidTurn, Next, Note,
-    Output, Person, Prompt, Reason, Refusal, Reply, SendFile, Sessions, Unstarted,
+    Action, Answer, Attachment, Chat, ChatId, Control, Driver, Emitted, FilesIn, Given, MidTurn,
+    Next, Note, Output, Person, Prompt, Reason, Refusal, Reply, SendFile, Sessions, Unstarted,
 };
 use marmot_agent_events::body::{Body, StartedBy};
 use marmot_agent_events::{SessionId, State, TurnId};
 use marmot_agent_pi::{Pi, Setup};
+use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -152,7 +153,7 @@ async fn a_prompt_opens_a_session_and_a_turn_that_names_it() {
     assert!(caps.interrupt && caps.resume && !caps.approvals);
     assert_eq!(caps.mid_turn, MidTurn::Fold);
     assert_eq!(caps.sessions, Sessions::Core);
-    assert_eq!(caps.files_in, FilesIn::None);
+    assert_eq!(caps.files_in, FilesIn::Any);
 
     let mut hello = prompt("c-1", "m-1", "hello");
     hello.chat.group = true;
@@ -1183,4 +1184,135 @@ async fn outputs_are_handed_over_in_the_order_they_reached_the_driver() {
             "an output was handed over after one that reached the driver later: {handed:?}"
         );
     }
+}
+
+/// The JSON lines the fake wrote to `file` in `work`.
+fn heard(work: &Path, file: &str) -> Vec<serde_json::Value> {
+    let lines = std::fs::read_to_string(work.join(file)).unwrap_or_default();
+    (lines.lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// A file of `bytes`, as the core stages one that somebody sent.
+fn staged(folder: &Path, name: &str, media_type: &str, bytes: &[u8]) -> Attachment {
+    let path = folder.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    Attachment {
+        path,
+        name: name.into(),
+        media_type: media_type.into(),
+    }
+}
+
+// D-253: every file is named with its path, and a picture goes along as Pi's own image too, in a
+// prompt that starts a turn and in one that is steered into it.
+#[tokio::test]
+async fn files_reach_pi_by_their_path_and_pictures_as_images_too() {
+    let (mut pi, work) = start().await;
+    let inbox = tempfile::tempdir().unwrap();
+    let place = |name: &str| inbox.path().join(name).display().to_string();
+    let mut first = prompt("c-1", "m-1", "ask about these");
+    first.attachments = vec![
+        staged(inbox.path(), "shot.png", "IMAGE/PNG; q=1", b"a picture"),
+        staged(inbox.path(), "spec.pdf", "application/pdf", b"%PDF-1.4"),
+        staged(inbox.path(), "plan.svg", "image/svg+xml", b"<svg/>"),
+    ];
+    pi.prompt(first).await.unwrap();
+    let session = session_of(&until(&mut pi, |e| is_turn(e, State::Running)).await);
+    until(&mut pi, |e| matches!(e.event.body(), Body::Question(_))).await;
+    // Files alone, with no words, joining the turn.
+    let mut second = prompt("c-1", "m-2", "");
+    second.attachments = vec![staged(inbox.path(), "cat.jpg", "image/jpeg", b"a cat")];
+    pi.prompt(second).await.unwrap();
+    // The fake has read the second once it has answered a request that came after it.
+    pi.control(set("r-1", &session, "thinking", "high"))
+        .await
+        .unwrap();
+    until(&mut pi, |e| e.settles.contains(&"r-1".into())).await;
+
+    let (shot, spec, plan) = (place("shot.png"), place("spec.pdf"), place("plan.svg"));
+    assert_eq!(
+        heard(work.path(), ".fake-prompts"),
+        [
+            format!(
+                "ask about these\n[attached file: shot.png (image/png) at {shot}]\n\
+                 [attached file: spec.pdf (application/pdf) at {spec}]\n\
+                 [attached file: plan.svg (image/svg+xml) at {plan}]"
+            ),
+            format!(
+                "[attached file: cat.jpg (image/jpeg) at {}]",
+                place("cat.jpg")
+            ),
+        ]
+    );
+    assert_eq!(
+        heard(work.path(), ".fake-images"),
+        [
+            json!([{"type": "image", "data": "YSBwaWN0dXJl", "mimeType": "image/png"}]),
+            json!([{"type": "image", "data": "YSBjYXQ=", "mimeType": "image/jpeg"}]),
+        ]
+    );
+}
+
+// D-253: Pi reads all up to the first space as the name of an extension's command, so a file sent
+// with a slash command follows it on the same line.
+#[tokio::test]
+async fn a_slash_command_keeps_its_name_when_a_file_comes_with_it() {
+    let (mut pi, work) = start().await;
+    let inbox = tempfile::tempdir().unwrap();
+    let mut command = prompt("c-1", "m-1", "/fake");
+    command.attachments = vec![staged(inbox.path(), "a.txt", "", b"a")];
+    pi.prompt(command).await.unwrap();
+    pi.prompt(prompt("c-1", "m-2", "hello")).await.unwrap();
+    until(&mut pi, |e| is_turn(e, State::Done)).await;
+    let path = inbox.path().join("a.txt").display().to_string();
+    assert_eq!(
+        heard(work.path(), ".fake-prompts")[0],
+        format!("/fake [attached file: a.txt (application/octet-stream) at {path}]")
+    );
+}
+
+// D-253: a picture over 5 MiB in base64 is named, and does not go along. One byte less does.
+#[tokio::test]
+async fn a_picture_that_is_too_large_is_only_named() {
+    let (mut pi, work) = start().await;
+    let inbox = tempfile::tempdir().unwrap();
+    let most = 5 * 1024 * 1024 * 3 / 4;
+    let mut large = prompt("c-1", "m-1", "hello");
+    large.attachments = vec![
+        staged(inbox.path(), "most.png", "image/png", &vec![0; most]),
+        staged(inbox.path(), "more.png", "image/png", &vec![0; most + 1]),
+        staged(inbox.path(), "none.png", "image/png", b""),
+    ];
+    pi.prompt(large).await.unwrap();
+    until(&mut pi, |e| is_turn(e, State::Done)).await;
+    let text = heard(work.path(), ".fake-prompts")[0].to_string();
+    assert_eq!(text.matches("[attached file: ").count(), 3);
+    let images = &heard(work.path(), ".fake-images")[0];
+    assert_eq!(images.as_array().unwrap().len(), 1);
+    assert_eq!(images[0]["data"].as_str().unwrap().len(), 5 * 1024 * 1024);
+}
+
+// A picture that has gone by the time the prompt is handed over, and a path that is not whole, are
+// refused, and nothing reaches Pi.
+#[tokio::test]
+async fn a_prompt_whose_file_cannot_be_read_is_refused() {
+    let (mut pi, work) = start().await;
+    let mut prompts = [prompt("c-1", "m-1", "hello"), prompt("c-1", "m-2", "hello")];
+    prompts[0].attachments = vec![Attachment {
+        path: work.path().join("gone.png"),
+        name: "gone.png".into(),
+        media_type: "image/png".into(),
+    }];
+    prompts[1].attachments = vec![Attachment {
+        path: "spec.pdf".into(),
+        name: "spec.pdf".into(),
+        media_type: "application/pdf".into(),
+    }];
+    let [gone, part] = prompts;
+    let reason = |refused: Result<(), Refusal>| refused.unwrap_err().reason;
+    assert_eq!(reason(pi.prompt(gone).await), Reason::Failed);
+    assert_eq!(reason(pi.prompt(part).await), Reason::Invalid);
+    assert!(heard(work.path(), ".fake-prompts").is_empty());
 }

@@ -2,7 +2,7 @@
 """A stand-in for `pi --mode rpc`, for the driver's tests. It speaks the records the recordings in
 fixtures/recordings/pi show, and nothing else, and needs no model.
 
-What a prompt does depends on its words:
+What a prompt does depends on its words, up to the first file it names:
 
 - "sleep": runs a `bash` tool that waits until the run is aborted, or for 30 seconds;
 - "ask": an extension asks Yes or No before a tool, and the run ends with what was answered;
@@ -42,7 +42,8 @@ asks in its start-up handler; it then waits for good. A `.fake-start` file in th
 how the next fake to start fails, which takes the file away: with "exit" it exits at once, with
 "silent" it reads, and never answers, and with "flood" it writes 300 records of 1 MiB, noted as above,
 and never answers. Each fake writes its process id to `.fake-pid`, so a test can see that it was stopped, and adds each prompt's text it hears, as one
-JSON string per line, to `.fake-prompts`, so a test can see every prompt that reached a Pi, and a
+JSON string per line, to `.fake-prompts`, so a test can see every prompt that reached a Pi, the images that
+came along to `.fake-images`, one JSON list per line for each prompt that had any, and a
 line to `.fake-settled` each time a run has settled.
 """
 
@@ -157,6 +158,11 @@ def extension_loaded():
     return 'name: "send_file"' in source and "marmot-agent send_file" in source
 
 
+def words(text):
+    """What a prompt says before the files it names: their paths could hold any word."""
+    return text.split("[attached file: ")[0]
+
+
 def run(text):
     keep_session()
     send({"type": "agent_start"})
@@ -164,6 +170,7 @@ def run(text):
     send({"type": "message_start", "message": user})
     send({"type": "message_end", "message": user})
     reply = f"ok: {text}"
+    text = words(text)
     if "file:" in text:
         reply = send_file(text)
     if "auto" in text:
@@ -296,12 +303,15 @@ def main():
             text = cmd.get("message", "")
             with open(".fake-prompts", "a") as heard:
                 heard.write(json.dumps(text) + "\n")
+            if cmd.get("images"):
+                with open(".fake-images", "a") as images:
+                    images.write(json.dumps(cmd["images"]) + "\n")
             if text == "/ask":
                 threading.Thread(target=ask_command, args=(cmd,), daemon=True).start()
             elif text.startswith("/"):
                 state["veto"] = state["veto"] or text == "/veto"
                 respond(cmd, data={"disposition": "handled"})
-            elif "hangup" in text:
+            elif "hangup" in words(text):
                 state["running"] = True
                 respond(cmd, data={"disposition": "started"})
                 os.close(0)  # sys.stdin does not own it
@@ -311,10 +321,10 @@ def main():
                 respond(cmd, data={"disposition": "queued"})
             else:
                 state["running"], state["aborted"], state["answer"] = True, False, None
-                state["crash_on_abort"] = "crash" in text
+                state["crash_on_abort"] = "crash" in words(text)
                 respond(cmd, data={"disposition": "started"})
                 threading.Thread(target=run, args=(text,), daemon=True).start()
-                if "deaf" in text or "leave" in text:
+                if "deaf" in words(text) or "leave" in words(text):
                     while True:
                         time.sleep(60)
         elif t == "abort":
