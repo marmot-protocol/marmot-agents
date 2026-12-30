@@ -365,7 +365,7 @@ fn send(
             Some(item.event.header().state),
             match item.event.body() {
                 Body::Notice(n) if matches!(n.kind, NoticeKind::Refused | NoticeKind::Warning) => {
-                    n.reason.clone()
+                    Some(n.reason.clone().unwrap_or_default())
                 }
                 _ => None,
             },

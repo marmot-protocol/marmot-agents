@@ -261,3 +261,43 @@ fn a_core_that_waits_for_mdk_at_the_last_stop_has_its_time() {
     }
     assert!(waited, "every core had asked before its last stop");
 }
+
+// `mixed/v9/52670425640/3977` (#680). The owner's second Stop restarts the harness, and the notice
+// that says so answers the Stop (D-247). MDK refused that notice and then the one in its place, which
+// is the last, so nothing is left to answer it. The simulator counted only refused notices that give
+// a reason, and this one gives none, so it found the Stop never settled (L1).
+#[test]
+fn a_second_stop_is_let_off_once_both_its_notices_are_refused() {
+    let stop = What::Interrupt { item: false };
+    let messages = [What::Prompt { approval: false }, stop, stop];
+    let emit = Action::Emit {
+        pick: 0,
+        force: false,
+    };
+    let refused = Action::Send {
+        outcome: Outcome::Refused,
+    };
+    let steps = vec![
+        Action::Invite { chat: 0 },
+        Action::Store { msg: 0 },
+        Action::Hear { msg: 0 },
+        // The session, and the turn, which goes on after the first Stop. The chat is told so.
+        emit,
+        emit,
+        Action::Ignore,
+        Action::Store { msg: 1 },
+        Action::Ask { msg: 1 },
+        Action::Tick { ms: 26_000 },
+        refused,
+        refused,
+        Action::Store { msg: 2 },
+        Action::Ask { msg: 2 },
+    ];
+    let messages = messages.map(|what| Posted { chat: 0, what });
+    let report = run(&schedule(messages.to_vec(), steps));
+    let given_up = report.trace.iter().skip_while(|t| t.what != "GivesUp");
+    let notices = given_up.filter(|t| t.what.starts_with("Send(c0 core-"));
+    let refused = notices.take_while(|t| t.what.ends_with("Refused")).count();
+    assert_eq!(refused, 2, "{:#?}", report.trace);
+    assert_eq!(property(&report), None, "{:#?}", report.trace);
+}

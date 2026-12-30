@@ -107,7 +107,7 @@ fn commented(world: &mut World, chat: usize, text: &str) -> EventKey {
 /// A send of `item` in `chat` that MDK refused for good.
 fn refused(world: &mut World, chat: usize, item: &Item) {
     let notice = match item.event.body() {
-        Body::Notice(n) => n.reason.clone(),
+        Body::Notice(n) => Some(n.reason.clone().unwrap_or_default()),
         _ => None,
     };
     world.refused.push(RefusedSend {
