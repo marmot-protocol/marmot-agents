@@ -42,6 +42,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -265,26 +266,6 @@ checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
 
 [[package]]
 name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags 2.13.2",
- "cexpr",
- "clang-sys",
- "itertools",
- "log",
- "prettyplease 0.2.37",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash",
- "shlex 1.3.0",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "bindgen"
 version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
@@ -293,12 +274,12 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash",
- "shlex 2.0.1",
+ "shlex",
  "syn 3.0.10",
 ]
 
@@ -515,7 +496,7 @@ dependencies = [
  "find-msvc-tools",
  "jobserver",
  "libc",
- "shlex 2.0.1",
+ "shlex",
 ]
 
 [[package]]
@@ -548,11 +529,11 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cgka-engine"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "base64 0.22.1",
  "cgka-traits",
- "chacha20poly1305 0.10.1",
+ "chacha20poly1305 0.11.0",
  "ed25519-dalek",
  "hex",
  "hpke-rs",
@@ -571,7 +552,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tls_codec",
  "tracing",
@@ -582,16 +563,15 @@ dependencies = [
 [[package]]
 name = "cgka-traits"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "async-trait",
- "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hex",
  "openmls_traits",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "url",
  "web-time",
@@ -620,6 +600,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -645,6 +626,7 @@ dependencies = [
  "chacha20 0.10.2",
  "cipher 0.5.2",
  "poly1305 0.9.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -679,6 +661,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout 0.2.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -782,23 +765,11 @@ dependencies = [
 
 [[package]]
 name = "crabgrind"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "035c801dc4b418e1d857a6536dc88b4d1929c7a1fd163389766e18d322d34a84"
-dependencies = [
- "bindgen 0.72.1",
- "cc",
- "pkg-config",
- "rustversion",
-]
-
-[[package]]
-name = "crabgrind"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3f4bc9b199b6cfdf87ef7960ac7be99306a1ad4d6c442b1c3701cddb22ea47d"
 dependencies = [
- "bindgen 0.73.2",
+ "bindgen",
  "cc",
  "pkg-config",
  "rustversion",
@@ -1232,21 +1203,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
-name = "foreign-types"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
-dependencies = [
- "foreign-types-shared",
-]
-
-[[package]]
-name = "foreign-types-shared"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
-
-[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1258,7 +1214,7 @@ dependencies = [
 [[package]]
 name = "fs-private"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "libc",
 ]
@@ -1629,7 +1585,7 @@ dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-libcrux",
  "hpke-rs-rust-crypto",
- "libcrux-sha3 0.0.12",
+ "libcrux-sha3",
  "log",
  "serde",
  "subtle",
@@ -1660,8 +1616,8 @@ dependencies = [
  "libcrux-hmac-drbg",
  "libcrux-kem",
  "libcrux-p384",
- "libcrux-sha3 0.0.12",
- "libcrux-traits 0.0.10",
+ "libcrux-sha3",
+ "libcrux-traits",
  "rand 0.10.4",
 ]
 
@@ -2003,15 +1959,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2244,8 +2191,8 @@ checksum = "4670ccc1c140172ef7f18d6b9751910b0a8304b948fe8580de20f95bfc4158f7"
 dependencies = [
  "libcrux-aes",
  "libcrux-chacha20poly1305",
- "libcrux-secrets 0.0.8",
- "libcrux-traits 0.0.10",
+ "libcrux-secrets",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2254,10 +2201,10 @@ version = "0.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd421cee7cda4921fdcb732104f9ce74ebaaf04bfb27bed8b9061f39b88f712c"
 dependencies = [
- "libcrux-intrinsics 0.0.10",
+ "libcrux-intrinsics",
  "libcrux-platform",
- "libcrux-secrets 0.0.8",
- "libcrux-traits 0.0.10",
+ "libcrux-secrets",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2269,8 +2216,8 @@ dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
  "libcrux-poly1305",
- "libcrux-secrets 0.0.8",
- "libcrux-traits 0.0.10",
+ "libcrux-secrets",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2281,8 +2228,8 @@ checksum = "03c041d754efacdaa80814b216e9f4378c80ee8d2d92348f2316db549b5deff7"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
- "libcrux-secrets 0.0.8",
- "libcrux-traits 0.0.10",
+ "libcrux-secrets",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2304,7 +2251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3af5b5f805000fda917050e58b09822db569b778c95fd7eb22cb28bd5b8f2e25"
 dependencies = [
  "libcrux-p256",
- "libcrux-secrets 0.0.8",
+ "libcrux-secrets",
  "libcrux-sha2",
  "rand 0.10.4",
 ]
@@ -2338,7 +2285,7 @@ checksum = "489c3077fbf3f63f68351d1ba0fa810b091444d00bda6d1c55bb63e77d436d76"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-hmac",
- "libcrux-secrets 0.0.8",
+ "libcrux-secrets",
 ]
 
 [[package]]
@@ -2350,8 +2297,8 @@ dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
  "libcrux-sha2",
- "libcrux-sha3 0.0.12",
- "libcrux-traits 0.0.10",
+ "libcrux-sha3",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2362,16 +2309,6 @@ checksum = "79917d8e5bd4955c1747d61747f9cb58b7c7abc1645c85886f9b8d3d7641785a"
 dependencies = [
  "libcrux-hmac",
  "rand 0.10.4",
-]
-
-[[package]]
-name = "libcrux-intrinsics"
-version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de82722c9c7419a311e84ee902e9643a15e39a6fcaade87f21e94f8d0f30fa70"
-dependencies = [
- "core-models",
- "hax-lib 0.4.2",
 ]
 
 [[package]]
@@ -2392,10 +2329,10 @@ checksum = "14065afc5ea03484c481adf662ea1e1a7874f2c45791e942429970c4797e6041"
 dependencies = [
  "libcrux-curve25519",
  "libcrux-ecdh",
- "libcrux-ml-kem 0.0.12",
+ "libcrux-ml-kem",
  "libcrux-p256",
- "libcrux-sha3 0.0.12",
- "libcrux-traits 0.0.10",
+ "libcrux-sha3",
+ "libcrux-traits",
  "rand 0.10.4",
 ]
 
@@ -2417,26 +2354,12 @@ checksum = "dd80cac96e7f4a231afcb3369332c3f0718dfba76cf03312506f4388c9de91fa"
 dependencies = [
  "core-models",
  "hax-lib 0.4.2",
- "libcrux-intrinsics 0.0.10",
+ "libcrux-intrinsics",
  "libcrux-macros",
  "libcrux-platform",
- "libcrux-secrets 0.0.8",
- "libcrux-sha3 0.0.12",
+ "libcrux-secrets",
+ "libcrux-sha3",
  "tls_codec",
-]
-
-[[package]]
-name = "libcrux-ml-kem"
-version = "0.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ceed00367748ec0b545bc4a7b0521f8c9fd476d02484340f0a95b0f45f828cd"
-dependencies = [
- "hax-lib 0.4.2",
- "libcrux-intrinsics 0.0.9",
- "libcrux-platform",
- "libcrux-secrets 0.0.7",
- "libcrux-sha3 0.0.11",
- "libcrux-traits 0.0.9",
 ]
 
 [[package]]
@@ -2446,11 +2369,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3"
 dependencies = [
  "hax-lib 0.4.2",
- "libcrux-intrinsics 0.0.10",
+ "libcrux-intrinsics",
  "libcrux-platform",
- "libcrux-secrets 0.0.8",
- "libcrux-sha3 0.0.12",
- "libcrux-traits 0.0.10",
+ "libcrux-secrets",
+ "libcrux-sha3",
+ "libcrux-traits",
  "rand 0.10.4",
  "tls_codec",
 ]
@@ -2463,9 +2386,9 @@ checksum = "bee2eda64c3f3a0a1d825e1da106bdae0bf45507df0f4cca9b502651f590412f"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
- "libcrux-secrets 0.0.8",
+ "libcrux-secrets",
  "libcrux-sha2",
- "libcrux-traits 0.0.10",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2474,7 +2397,7 @@ version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "853725bf4a4a655e64d17e0251ca5cdf31fa03e8c5a822dfadd05aa762c66a22"
 dependencies = [
- "libcrux-secrets 0.0.8",
+ "libcrux-secrets",
  "rand 0.10.4",
 ]
 
@@ -2499,21 +2422,11 @@ dependencies = [
 
 [[package]]
 name = "libcrux-secrets"
-version = "0.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03c4ba47b3596f2771213ff162c792e9b93ddc0cdd178a2e407e00bb8ae4afcd"
-dependencies = [
- "crabgrind 0.3.1",
- "hax-lib 0.4.2",
-]
-
-[[package]]
-name = "libcrux-secrets"
 version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38ae376c1514520cad255b2b199f9163c1825822df7d42efb9c835b0332af546"
 dependencies = [
- "crabgrind 0.4.0",
+ "crabgrind",
  "hax-lib 0.4.2",
 ]
 
@@ -2525,19 +2438,7 @@ checksum = "265e84d299a82d5c1ad8dbabff693dbd667ae71bbbeb1af45b1447d95acc2428"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
- "libcrux-traits 0.0.10",
-]
-
-[[package]]
-name = "libcrux-sha3"
-version = "0.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c8117e86e1f03417d8ebe50ed298c6ee0b05557783a75697d0c59a2ef2dcfc6"
-dependencies = [
- "hax-lib 0.4.2",
- "libcrux-intrinsics 0.0.9",
- "libcrux-platform",
- "libcrux-traits 0.0.9",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2547,19 +2448,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32"
 dependencies = [
  "hax-lib 0.4.2",
- "libcrux-intrinsics 0.0.10",
+ "libcrux-intrinsics",
  "libcrux-platform",
- "libcrux-traits 0.0.10",
-]
-
-[[package]]
-name = "libcrux-traits"
-version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8958bb5c3780eb7c3355aeeb051629b830e47bfefd36befed93c81b53366bbc4"
-dependencies = [
- "libcrux-secrets 0.0.7",
- "rand 0.10.4",
+ "libcrux-traits",
 ]
 
 [[package]]
@@ -2568,7 +2459,7 @@ version = "0.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14512aa663bde41efb5ec4a709f768530441ec25b7159d3bb8fe4145081c6b3d"
 dependencies = [
- "libcrux-secrets 0.0.8",
+ "libcrux-secrets",
  "rand 0.10.4",
 ]
 
@@ -2595,10 +2486,9 @@ dependencies = [
 [[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
-source = "git+https://github.com/rusqlite/rusqlite.git?rev=0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58#0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "cc",
- "openssl-sys",
  "pkg-config",
  "sqlcipher-src",
  "vcpkg",
@@ -2643,7 +2533,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "marmot-account"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -2655,7 +2545,7 @@ dependencies = [
  "nostr 0.45.7",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tracing",
  "windows-native-keyring-store",
@@ -2839,18 +2729,19 @@ dependencies = [
 [[package]]
 name = "marmot-app"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bip39",
  "bytes",
  "cgka-traits",
- "chacha20poly1305 0.10.1",
+ "chacha20 0.10.2",
+ "chacha20poly1305 0.11.0",
  "fs-private",
  "futures",
  "hex",
- "hkdf 0.12.4",
+ "hkdf 0.13.0",
  "hpke-rs",
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
@@ -2865,15 +2756,15 @@ dependencies = [
  "nostr 0.45.7",
  "nostr-directory",
  "nostr-sdk",
- "openssl",
+ "poly1305 0.9.1",
  "psl",
- "rand 0.8.8",
+ "rand 0.10.4",
  "reqwest",
  "rusqlite",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "storage-sqlite",
  "tempfile",
  "thiserror 2.0.21",
@@ -2891,21 +2782,21 @@ dependencies = [
 [[package]]
 name = "marmot-forensics"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "fs-private",
  "hex",
  "libc",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "web-time",
 ]
 
 [[package]]
 name = "marmot-markdown"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "serde",
 ]
@@ -2913,16 +2804,16 @@ dependencies = [
 [[package]]
 name = "marmot-observability"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "cgka-traits",
  "hex",
  "marmot-forensics",
- "rand 0.8.8",
+ "rand 0.10.4",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -2937,15 +2828,15 @@ dependencies = [
 [[package]]
 name = "marmot-pairing"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "cgka-traits",
  "hex",
- "hkdf 0.12.4",
- "hmac 0.12.1",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "x25519-dalek",
  "zeroize",
@@ -2954,7 +2845,7 @@ dependencies = [
 [[package]]
 name = "marmot-session"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "async-trait",
  "cgka-engine",
@@ -2962,7 +2853,7 @@ dependencies = [
  "futures",
  "hex",
  "marmot-forensics",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "storage-sqlite",
  "thiserror 2.0.21",
  "tokio",
@@ -2983,14 +2874,15 @@ dependencies = [
 [[package]]
 name = "media-store"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
+ "chacha20poly1305 0.11.0",
  "fs-private",
+ "getrandom 0.4.3",
  "hex",
- "hkdf 0.12.4",
+ "hkdf 0.13.0",
  "libc",
- "openssl",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tracing",
  "zeroize",
@@ -3057,6 +2949,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha3",
  "shake",
+ "zeroize",
 ]
 
 [[package]]
@@ -3166,7 +3059,7 @@ dependencies = [
 [[package]]
 name = "nostr-directory"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "base64 0.22.1",
  "cgka-engine",
@@ -3180,7 +3073,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "storage-sqlite",
  "thiserror 2.0.21",
  "tokio",
@@ -3392,7 +3285,7 @@ dependencies = [
  "libcrux-hmac-drbg",
  "libcrux-ml-dsa",
  "libcrux-sha2",
- "libcrux-traits 0.0.10",
+ "libcrux-traits",
  "openmls_memory_storage",
  "openmls_traits",
  "rand 0.10.4",
@@ -3481,53 +3374,6 @@ dependencies = [
  "maybe-async",
  "serde",
  "tls_codec",
-]
-
-[[package]]
-name = "openssl"
-version = "0.10.82"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "foreign-types",
- "libc",
- "openssl-macros",
- "openssl-sys",
-]
-
-[[package]]
-name = "openssl-macros"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "openssl-src"
-version = "300.6.1+3.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "openssl-sys"
-version = "0.9.118"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
-dependencies = [
- "cc",
- "libc",
- "openssl-src",
- "pkg-config",
- "vcpkg",
 ]
 
 [[package]]
@@ -3660,6 +3506,7 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.1",
  "universal-hash 0.6.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -3710,16 +3557,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
-]
-
-[[package]]
-name = "prettyplease"
-version = "0.2.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
-dependencies = [
- "proc-macro2",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -4679,6 +4516,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4721,12 +4569,6 @@ dependencies = [
  "keccak",
  "sponge-cursor",
 ]
-
-[[package]]
-name = "shlex"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shlex"
@@ -4812,6 +4654,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlcipher-crypto"
+version = "0.26.0-dev"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
+dependencies = [
+ "aes 0.9.4",
+ "cbc 0.2.1",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "pbkdf2 0.13.0",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
+ "zeroize",
+]
+
+[[package]]
 name = "sqlcipher-src"
 version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4849,7 +4706,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "storage-sqlite"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "cgka-traits",
  "fs-private",
@@ -4861,7 +4718,8 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
+ "sqlcipher-crypto",
  "thiserror 2.0.21",
  "tracing",
  "zeroize",
@@ -5335,7 +5193,7 @@ dependencies = [
 [[package]]
 name = "transport-nostr"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "async-trait",
  "cgka-traits",
@@ -5356,7 +5214,7 @@ dependencies = [
 [[package]]
 name = "transport-nostr-adapter"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "async-trait",
  "async-wsocket 0.17.0",
@@ -5364,15 +5222,15 @@ dependencies = [
  "cgka-traits",
  "futures",
  "hex",
- "libcrux-ml-kem 0.0.11",
  "marmot-pairing",
+ "ml-kem",
  "nostr 0.45.7",
  "nostr-gossip",
  "nostr-sdk",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "socket2",
  "tokio",
  "tokio-happy-eyeballs",
@@ -5388,12 +5246,12 @@ dependencies = [
 [[package]]
 name = "transport-nostr-peeler"
 version = "0.26.0-dev"
-source = "git+https://github.com/marmot-protocol/mdk.git?rev=019889c2795b8a66b5365591c5188362134eb956#019889c2795b8a66b5365591c5188362134eb956"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=ebf4b7f82a86a304f9963437c0f524f1788073a4#ebf4b7f82a86a304f9963437c0f524f1788073a4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "cgka-traits",
- "chacha20poly1305 0.10.1",
+ "chacha20poly1305 0.11.0",
  "hex",
  "hpke-rs",
  "hpke-rs-crypto",
@@ -5402,7 +5260,7 @@ dependencies = [
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -5427,7 +5285,7 @@ dependencies = [
  "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
- "sha1",
+ "sha1 0.10.7",
  "thiserror 2.0.21",
  "utf-8",
 ]
@@ -5446,7 +5304,7 @@ dependencies = [
  "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
- "sha1",
+ "sha1 0.10.7",
  "thiserror 2.0.21",
  "utf-8",
 ]

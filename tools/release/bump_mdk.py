@@ -32,13 +32,14 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def pinned_files(root: Path) -> list[Path]:
-    return sorted(p for p in (root / "crates").glob("*/Cargo.toml") if PIN_RE.search(p.read_text(encoding="utf-8")))
+    candidates = [root / "Cargo.toml", *sorted((root / "crates").glob("*/Cargo.toml"))]
+    return [p for p in candidates if p.is_file() and PIN_RE.search(p.read_text(encoding="utf-8"))]
 
 
 def current_pin(root: Path) -> str:
     revs = {m.group(2) for p in pinned_files(root) for m in PIN_RE.finditer(p.read_text(encoding="utf-8"))}
     if len(revs) != 1:
-        raise ValueError(f"the crates pin {len(revs)} MDK revisions, expected one: {sorted(revs)}")
+        raise ValueError(f"the manifests pin {len(revs)} MDK revisions, expected one: {sorted(revs)}")
     return revs.pop()
 
 
@@ -81,10 +82,16 @@ def drift(root: Path, mdk_cargo: str) -> list[str]:
     own = own_crates(mdk_cargo)
     ours = copied((root / "Cargo.toml").read_text(encoding="utf-8"), own)
     theirs = copied(mdk_cargo, own)
+    pin = current_pin(root)
     for table in ours:
         for name in sorted(set(ours[table]) | set(theirs[table])):
             here, there = ours[table].get(name), theirs[table].get(name)
-            if here != there:
+            expected = (
+                {"git": MDK_GIT, "rev": pin}
+                if table == "patch.crates-io" and isinstance(there, dict) and set(there) == {"path"}
+                else there
+            )
+            if here != expected:
                 found.append(f"`[{table}]` `{name}`: here {json.dumps(here)}, MDK {json.dumps(there)}")
     return found
 

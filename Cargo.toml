@@ -17,21 +17,42 @@ publish = false
 # Change them together with that revision.
 [patch.crates-io]
 hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
-# libsqlite3-sys 0.39.1 on crates.io pins sqlcipher-src =419.0.6 (RUSTSEC-2026-0502 /
-# SQLite CVE-2026-119375). Pin the upstream 0.39.1 commit that bumps sqlcipher-src to
-# 420.0.0 (SQLCipher 4.20.0 / SQLite 3.54.1), matching MDK's rusqlite 0.41.0.
+# MDK vendors libsqlite3-sys 0.39.1 (sqlcipher-src =420.0.0) and defaults `bundled-sqlcipher`
+# to MDK's pure-Rust `sqlcipher-crypto` provider (`mdk_sqlcipher_provider_setup`), skipping
+# OpenSSL / CommonCrypto linking. Pin MDK's own copy at the same revision as the MDK crates.
 # `cargo tree -i libsqlite3-sys` shows which is built.
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
+libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "ebf4b7f82a86a304f9963437c0f524f1788073a4" }
 
 # Test builds spend most of their time in the code of MDK and of what it depends on, so all dependencies
-# are optimised a little there, and SQLite fully. MDK does the same, but Cargo reads profiles only from
-# the workspace it builds, so these are copied from MDK's Cargo.toml too.
+# are optimised a little there, and SQLite and its RustCrypto provider fully. MDK does the same, but
+# Cargo reads profiles only from the workspace it builds, so these are copied from MDK's Cargo.toml too.
 # `tools/release/bump_mdk.py` says when MDK's differ.
 [profile.dev.package."*"]
 debug = false
 opt-level = 1
 
 [profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.sqlcipher-crypto]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.cbc]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 # "*" also covers MDK's own crates, which are dependencies here. The three largest stay unoptimised, as in
