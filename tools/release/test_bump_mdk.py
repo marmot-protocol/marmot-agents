@@ -42,13 +42,19 @@ class BumpMdkTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_moves_every_crates_pin_and_nothing_else(self) -> None:
-        make_repo(self.root)
+        patch = PATCH + f'libsqlite3-sys = {{ git = "{bump_mdk.MDK_GIT}", rev = "{OLD}" }}\n'
+        make_repo(self.root, patch=patch)
         changed = bump_mdk.set_pin(self.root, NEW)
-        self.assertEqual(sorted(changed), ["crates/marmot-agent-sim/Cargo.toml", "crates/marmot-agent/Cargo.toml"])
+        self.assertEqual(
+            sorted(changed),
+            ["Cargo.toml", "crates/marmot-agent-sim/Cargo.toml", "crates/marmot-agent/Cargo.toml"],
+        )
         self.assertEqual(bump_mdk.current_pin(self.root), NEW)
         core = (self.root / "crates/marmot-agent/Cargo.toml").read_text(encoding="utf-8")
         self.assertEqual(core.count(NEW), 2)
         self.assertIn('serde = "1"', core)
+        root_cargo = (self.root / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn(f'libsqlite3-sys = {{ git = "{bump_mdk.MDK_GIT}", rev = "{NEW}" }}', root_cargo)
 
     def test_crates_that_disagree_on_the_pin_are_refused(self) -> None:
         # The revision moves as one; a half-moved tree is a builder's mistake to look at, not to bump.
@@ -73,6 +79,17 @@ class BumpMdkTests(unittest.TestCase):
         self.assertEqual(len(found), 2, found)
         self.assertTrue(any("hax-lib-macros" in line for line in found))
         self.assertTrue(any("`extra`" in line for line in found))
+
+    def test_matches_mdk_vendored_path_patch_against_pinned_mdk_git_patch(self) -> None:
+        patch = PATCH + f'libsqlite3-sys = {{ git = "{bump_mdk.MDK_GIT}", rev = "{OLD}" }}\n'
+        make_repo(self.root, patch=patch)
+        mdk_cargo = f'[workspace]\n{PATCH}libsqlite3-sys = {{ path = "vendor/libsqlite3-sys" }}\n'
+        self.assertEqual(bump_mdk.drift(self.root, mdk_cargo), [])
+
+        # Removing the vendored patch in MDK, or adding a second one we do not mirror, still drifts.
+        self.assertEqual(len(bump_mdk.drift(self.root, f"[workspace]\n{PATCH}")), 1)
+        extra = mdk_cargo + 'other = { path = "vendor/other" }\n'
+        self.assertEqual(len(bump_mdk.drift(self.root, extra)), 1)
 
     def test_names_settings_for_dependencies_that_moved_in_mdk(self) -> None:
         ours = '[profile.dev.package."*"]\nopt-level = 1\n[profile.dev.package.libsqlite3-sys]\nopt-level = 3\n'
