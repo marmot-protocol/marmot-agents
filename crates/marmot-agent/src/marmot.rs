@@ -304,6 +304,9 @@ pub enum Fault {
     PlaceFails,
     /// MDK cannot give what it stored for a group, the next time the core reads it.
     StoredFails,
+    /// MDK cannot give what the chat shows of the agent's words, the next time the core reads them
+    /// for a reaction.
+    WordsFail,
     /// The relays cannot be read for the agent's profile, the next time the core reads it.
     ProfileFails,
     /// The relays that answer hold no profile for the agent, the next time the core reads it.
@@ -353,6 +356,7 @@ impl Faults {
         self.next(|f| match f {
             Fault::PlaceFails
             | Fault::StoredFails
+            | Fault::WordsFail
             | Fault::ProfileFails
             | Fault::ProfileMissing
             | Fault::NameFails
@@ -407,8 +411,9 @@ impl Marmot {
     /// What a message is for the conversation, if anything: a chat message, an answer or a
     /// control for this agent, a session item, or a reaction to the agent's words, from someone
     /// else, in a group the agent has accepted. [`NotNow`] when MDK could not say where its group
-    /// is, or what it quotes or is a reaction to, for a passing failure: the message is read again
-    /// later, never taken as one that is not for the agent.
+    /// is, or what it quotes, for a passing failure: the message is read again later, never taken as
+    /// one that is not for the agent. A reaction holds up nothing: when MDK cannot say what it is
+    /// to, it is taken as one to the agent's words, and [`Marmot::reactions`] looks again.
     pub async fn incoming(&self, message: Message) -> Result<Option<Incoming>, NotNow> {
         if message.sender == self.agent {
             return Ok(None);
@@ -416,7 +421,7 @@ impl Marmot {
         let is_request = message.kind == REQUEST_KIND;
         let session_item = carrier::is_session_item(message.kind, &message.tags);
         let reacted_to = match message.kind {
-            REACTION => self.agents_words(&message)?,
+            REACTION => self.agents_words(&message),
             _ => None,
         };
         if message.kind != CHAT && !is_request && !session_item && reacted_to.is_none() {
@@ -591,18 +596,21 @@ impl Marmot {
 
     /// The message of the agent's own that a reaction is to: words it sent, which the chat still
     /// shows. `None` for a reaction to anything else, an item such as an approval among them,
-    /// where an emoji could be taken for an answer (D-237).
-    fn agents_words(&self, reaction: &Message) -> Result<Option<EventKey>, NotNow> {
-        let Some(target) = reaction.target() else {
-            return Ok(None);
-        };
-        let shown = self.shown_words(&reaction.group, &target)?;
-        Ok(shown.map(|_| target))
+    /// where an emoji could be taken for an answer (D-237). When MDK cannot be read for a moment,
+    /// it may be to anything: [`Marmot::reactions`] tells before the agent learns of it.
+    fn agents_words(&self, reaction: &Message) -> Option<EventKey> {
+        let target = reaction.target()?;
+        let nothing = matches!(self.shown_words(&reaction.group, &target), Ok(None));
+        (!nothing).then_some(target)
     }
 
     /// The text of a chat message of the agent's own as the chat shows it now, without the files
     /// it carries. `None` when it is no such message, or the chat no longer shows it.
     fn shown_words(&self, group: &GroupKey, message: &EventKey) -> Result<Option<String>, NotNow> {
+        let fails = self.faults.next(|f| matches!(f, Fault::WordsFail));
+        if fails.is_some() {
+            return Err(NotNow);
+        }
         let shown = (self.runtime)
             .message_target(&self.label, group.as_str(), message.as_str())
             .map_err(|_| NotNow)?;
@@ -613,7 +621,7 @@ impl Marmot {
     }
 
     /// Those of `held` that the chat still shows, as it shows them now: one taken back is gone, as
-    /// is one whose message is gone (D-237).
+    /// is one whose message is gone, or was never the agent's words (D-237).
     pub fn reactions(
         &self,
         group: &GroupKey,

@@ -1367,6 +1367,52 @@ async fn reactions_come_with_the_next_message_as_the_chat_shows_them_then() {
     world.runtime.shutdown().await;
 }
 
+// When MDK cannot say for a moment what a reaction is to, the message after it does not wait: it goes
+// without the reaction, and the one after that brings it. A reaction to something else is not brought
+// either way.
+// Catches a chat held up by a reaction that cannot be read, and one lost or passed on unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reaction_that_cannot_be_read_for_a_moment_holds_up_no_message() {
+    let world = World::new("[codex]\ncwd = \"/unused\"\n").await;
+    world.runtime.start().await.unwrap();
+    let (driver, harness) = scripted("reader", plain());
+    let core = world.start(driver);
+    let chat = world
+        .runtime
+        .start_direct_conversation(&world.person, &world.agent)
+        .await
+        .unwrap();
+    let group = GroupKey(world.joined(&chat).await);
+    let own = world.say(&chat, "hello").await;
+    eventually(|| harness.prompts().first().cloned()).await;
+    let (words, token) = (rules::words("Done.", None), rules::token("said", None));
+    let said = world.send(&group, &words, &token).await.unwrap();
+    core.stop().await;
+
+    // Stored before the core starts again, so it reads them in this order.
+    world.react(&group, &said, "👍").await;
+    world.react(&group, &own, "😀").await;
+    world.say(&chat, "go on").await;
+    // As each reaction comes, and once more as the message goes.
+    for _ in 0..3 {
+        world.marmot.faults.push(Fault::WordsFail);
+    }
+    let (driver, harness) = scripted("reader", plain());
+    let core = world.start(driver);
+    eventually(|| harness.prompts().first().cloned()).await;
+    assert!(world.marmot.faults.is_empty());
+    world.say(&chat, "and then?").await;
+    let prompts = eventually(|| Some(harness.prompts()).filter(|p| p.len() > 1)).await;
+    let brought = prompts.iter().map(|prompt| {
+        let emoji: Vec<&str> = prompt.reactions.iter().map(|r| &*r.emoji).collect();
+        (&*prompt.text, emoji)
+    });
+    let brought: Vec<_> = brought.collect();
+    assert_eq!(brought, [("go on", vec![]), ("and then?", vec!["👍"])]);
+    core.stop().await;
+    world.runtime.shutdown().await;
+}
+
 // An edit whose token names no edits, as the core gives one for words an older core sent without
 // a token, goes out as MDK's plain edit of the message: the person sees the new text in the
 // message's place.

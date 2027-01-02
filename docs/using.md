@@ -32,8 +32,10 @@ Write to it as you would to a person; it answers in the same chat.
 - **While it works,** a message goes to the harness at once. Codex, Claude Code, Pi, Hermes, OpenCode and
   Antigravity (1.5.28 or newer) take it into the running work; OpenClaw holds it until the turn ends, unless it
   answers a question; another ACP harness ends the turn and starts again with it.
-- **An emoji reaction** to one of its messages does not make it answer. It sees the reaction together with the next
-  message it gets in that chat. One you take back before then it never sees.
+- **An emoji reaction** to one of its messages does not make it answer. It normally sees the reaction together with the
+  next message it gets in that chat. One you take back before then it never sees. It also misses one when that message
+  is lost, when Hermes takes the message into work that is still running, when Hermes or OpenClaw takes it as the answer
+  to a question, and when OpenClaw takes it as a command behind the agent's name.
 - **Approvals and questions** appear in the chat with their choices. Tap one to answer. An answer from someone
   without the right is refused, with the reason. A secret answer is taken only in a chat of you and the agent
   alone.

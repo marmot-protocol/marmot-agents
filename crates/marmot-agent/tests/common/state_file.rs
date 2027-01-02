@@ -130,3 +130,17 @@ pub fn state_in(home: &Path) -> Value {
     }
     state_file(&store_in(home).load().expect("a state"))
 }
+
+/// The events of the reactions that the core in `home` holds for the next prompt in `group`.
+pub fn reactions_held(home: &Path, group: &str) -> Vec<String> {
+    let saved = store_in(home).load().expect("a state");
+    let rows = saved.rows().expect("JSON").into_iter();
+    let group = json!(group).to_string();
+    let chats = rows.filter(|(kind, key, _)| *kind == "chat" && *key == group);
+    let held = chats.flat_map(|(_, _, chat)| {
+        let chat: Value = serde_json::from_str(&chat).expect("JSON");
+        chat["reactions"].as_array().cloned().unwrap_or_default()
+    });
+    held.map(|reaction| reaction["event"].as_str().expect("an event").into())
+        .collect()
+}

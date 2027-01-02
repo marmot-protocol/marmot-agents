@@ -30,7 +30,7 @@ mod model_double;
 mod person;
 mod real_gateway;
 
-use common::state_file::{remove_state, state_in};
+use common::state_file::{reactions_held, remove_state, state_in};
 use marmot_agent::EventKey;
 use marmot_agent::carrier::{self, Asked, EDIT_KIND, ITEM_KIND};
 use marmot_agent::rights::{Right, needed_for};
@@ -272,16 +272,27 @@ impl Invited {
     }
 
     /// The person reacts to the agent's first answer and writes on. The model is told of the reaction
-    /// with that message, once, and right after it which answer it is to (D-237).
-    async fn reaction_passed_on(&self, model: &Model) {
+    /// with that message, once, and right after it which answer it is to (D-237). They write once
+    /// `turn`, which gave that answer, is over, since Hermes takes a message into a turn that runs
+    /// without its reactions, and once the core holds the reaction, since it may arrive after a
+    /// message that was sent later.
+    async fn reaction_passed_on(&self, model: &Model, turn: &str) {
+        self.wait_for(&self.group_hex, "the end of its first turn", |r| {
+            let header = r.item.event.header();
+            matches!(r.item.event.body(), Body::Turn(_))
+                && header.turn.as_ref().is_some_and(|t| t.as_str() == turn)
+                && header.state == marmot_agent_events::State::Done
+        })
+        .await;
         let first = chat_messages(&self.person_runtime, &self.person, &self.group_hex)
             .into_iter()
             .find(|m| m.sender == self.agent && m.plaintext.contains(FIRST_ANSWER))
             .expect("the agent's first answer");
-        (self.person_runtime)
+        let sent = (self.person_runtime)
             .react_to_message(&self.person, &self.group, &first.message_id_hex, REACTION)
             .await
             .unwrap();
+        self.holds_reaction(&sent.message_ids[0]).await;
         self.exchange_after(&self.group, &self.group_hex, REACTED, OTHER_ANSWER)
             .await;
         let log = model.double.log().await;
@@ -295,6 +306,19 @@ impl Invited {
         }
         let once = matches!(&*told, [after] if after.contains(FIRST_ANSWER));
         assert!(once, "{told:?}");
+    }
+
+    /// Waits until the core holds the reaction `event` for the chat's next message.
+    async fn holds_reaction(&self, event: &str) {
+        for _ in 0..ANSWER * 2 {
+            let held = reactions_held(&self.home, &self.group_hex);
+            if held.iter().any(|reaction| reaction == event) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.show_log();
+        panic!("the core never held the reaction");
     }
 
     /// What the core keeps of its conversations.
@@ -710,11 +734,11 @@ async fn a_fresh_install_works_in_hermes() {
     let (install, core) = installed(person, &mut gateway).await;
     lap("the agent installed, invited and there");
     let (group, group_hex) = (install.group.clone(), install.group_hex.clone());
-    install
+    let turn = install
         .exchange_after(&group, &group_hex, FIRST, FIRST_ANSWER)
         .await;
     lap("its first answer");
-    install.reaction_passed_on(&model).await;
+    install.reaction_passed_on(&model, &turn).await;
     lap("a reaction to it");
 
     // From here on, everybody in a chat may prompt it.
@@ -965,11 +989,11 @@ async fn a_fresh_install_works_in_openclaw() {
     let (install, core) = installed(person, &mut gateway).await;
     lap("the agent installed, invited and there");
     let (group, group_hex) = (install.group.clone(), install.group_hex.clone());
-    install
+    let turn = install
         .exchange_after(&group, &group_hex, FIRST, FIRST_ANSWER)
         .await;
     lap("its first answer");
-    install.reaction_passed_on(&model).await;
+    install.reaction_passed_on(&model, &turn).await;
     lap("a reaction to it");
 
     // OpenClaw's owner on Marmot is the owner in their own chat, and it takes typed commands from
