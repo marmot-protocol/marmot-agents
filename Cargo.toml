@@ -21,7 +21,7 @@ hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e5
 # to MDK's pure-Rust `sqlcipher-crypto` provider (`mdk_sqlcipher_provider_setup`), skipping
 # OpenSSL / CommonCrypto linking. Pin MDK's own copy at the same revision as the MDK crates.
 # `cargo tree -i libsqlite3-sys` shows which is built.
-libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "ebf4b7f82a86a304f9963437c0f524f1788073a4" }
+libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "6d828cc543de34d9dedb2c2ac5d6a1aef0a3b053" }
 
 # Test builds spend most of their time in the code of MDK and of what it depends on, so all dependencies
 # are optimised a little there, and SQLite and its RustCrypto provider fully. MDK does the same, but
