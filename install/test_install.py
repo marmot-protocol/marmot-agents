@@ -919,6 +919,8 @@ class DryRun(unittest.TestCase):
         self.assertIn("would run: docker build -q -t marmot-agents-pi", out)
         self.assertIn(f'    | program = "{m.data}/lib/tools/pi/pi.sh"', out)
         self.assertIn(f'    | args = ["{m.key}", "{m.data}/agents/pi/pi"]', out)
+        # The script finds the folder of the files people send by the agent's home (D-253).
+        self.assertIn(f"    | MARMOT_AGENT_HOME='{m.data}/agents/pi/home'", out)
         self.assertIn(str(m.key), out, "the key is named by its path")
         self.assertNotIn("not a real key", out, "the key is never read into a file")
         out = m.run("goose", *m.args("goose", "--binary", str(m.core), "--dry-run", "--model-url",
@@ -4095,6 +4097,83 @@ class Older(unittest.TestCase):
                 self.assertIn("These agents may still run the marmot-agent from before, until they are started again: "
                               f"claude-code, goose\nRestart them, which ends what they are doing: {restart}\n", out)
                 self.assertNotIn("still run", m.run("codex", *args, env=env).stdout)
+
+    def containers(self) -> Machine:
+        """Codex, a Pi of the person's own, and three Pis in containers: one runs, one is stopped and one has no
+        service."""
+        m = Machine(self)
+        way, _ = self.binary(m, OLDER_CORE)
+        m.run("codex", *m.args("codex", *way))
+        m.run("pi", *m.args("pi", *way, "--name", "native"))
+        for name, more in (("running", []), ("stopped", []), ("by-hand", ["--no-service"])):
+            m.run("pi", *m.args("pi", *way, "--name", name, *more, container=True))
+        services = m.dir / "services"
+        services.write_text("".join(line for line in services.read_text().splitlines(True) if "stopped" not in line))
+        return m
+
+    def rerun(self, m: Machine, out: str) -> None:
+        """Runs the commands an install printed for the three containers, and checks what they leave."""
+        self.assertIn("cannot open the files people send, also after a restart: by-hand, running, stopped\n", out)
+        self.assertIn("Then start these again yourself, as they have no service: by-hand\n", out)
+        commands = re.search("Run Pi's installer again for them, .*?: (.*)\n", out)[1].split(" && ")
+        own = {"by-hand": ["--no-service"], "running": [], "stopped": ["--no-start"]}
+        self.assertEqual(len(commands), len(own))
+        for (name, more), command in zip(own.items(), commands):
+            script, *args = shlex.split(command)
+            self.assertEqual(Path(script), HERE / "pi.sh")
+            self.assertEqual(args, ["--name", name, "--binary", str(m.core), *more])
+            last = m.run("pi", *args, here=Path(script).parent).stdout
+            self.assertIn(f"MARMOT_AGENT_HOME='{m.data}/agents/{name}/home'\n",
+                          (m.data / "agents" / name / "service.env").read_text())
+        self.assertNotIn("Pi's installer", last)
+        self.assertEqual((m.data / "lib/tools/pi/pi.sh").read_text(), (ROOT / "tools/pi/pi.sh").read_text())
+        self.assertFalse((m.units / "marmot-agent-by-hand.service").exists())
+        self.assertNotIn("running marmot-agent-stopped", "\n".join(m.services()), "a stopped agent stays stopped")
+
+    def test_an_install_names_each_pi_container_that_lacks_a_part_of_the_inbox(self):
+        """The core tells Pi of the files people send, but a container opens them only with a launcher that mounts
+        them and an environment that names the agent's home (D-253). A restart brings neither. Either can be from
+        before the other, as after Pi's installer took an older release or was put back. The commands named bring
+        both. A Pi outside a container only restarts."""
+        for old_launcher, old_environment in ((True, True), (True, False), (False, True)):
+            with self.subTest(old_launcher=old_launcher, old_environment=old_environment):
+                m = self.containers()
+                launcher = m.data / "lib/tools/pi/pi.sh"
+                if old_launcher:
+                    launcher.write_text("# from before\n")
+                for name in ("running", "stopped", "by-hand") if old_environment else ():
+                    env = m.data / "agents" / name / "service.env"
+                    lines = env.read_text().splitlines(True)
+                    env.write_text("".join(line for line in lines if "MARMOT_AGENT_HOME=" not in line))
+                args = m.args("codex", "--binary", str(m.core))
+                out = m.run("codex", *args).stdout
+                self.assertIn("Restart them, which ends what they are doing: systemctl --user restart "
+                              "marmot-agent-native.service\n", out)
+                # Said until it is done, also by an install that brings no other core.
+                out = m.run("codex", *args).stdout
+                self.assertNotIn("still run", out)
+                self.rerun(m, out)
+
+                # Up to date, they only restart, as any other agent.
+                m.write(m.core, FAKE_CORE + "# newer\n")
+                out = m.run("codex", *args).stdout
+                self.assertNotIn("Pi's installer", out)
+                self.assertIn(" marmot-agent-native.service marmot-agent-running.service\n", out)
+
+    def test_an_install_names_no_script_that_would_bring_an_old_launcher_again(self):
+        """The installed scripts can be newer than the Pi launcher installed beside them, which they would copy onto
+        itself, for this run's own agent too. A release whose launcher does not mount the files has a core that tells
+        Pi of none, so nothing is said."""
+        m = self.containers()
+        (m.data / "lib/tools/pi/pi.sh").write_text("# from before\n")
+        for harness, args in (("codex", m.args("codex")), ("pi", ["--yes", "--name", "running"])):
+            with self.subTest(harness):
+                out = m.run(harness, *args, "--binary", str(m.core), here=m.data / "lib/install").stdout
+                self.assertIn("after a restart: by-hand, running, stopped\n", out)
+                self.assertIn("The support files beside this script are too old for it: use a newer checkout", out)
+                self.assertIn(f": install/pi.sh --name by-hand --binary '{m.core}' --no-service && ", out)
+        way, how = self.source(m, FAKE_CORE + "# newer\n")
+        self.assertNotIn("Pi's installer", m.run("codex", *m.args("codex", *way), **how).stdout)
 
 
 class Ready(unittest.TestCase):

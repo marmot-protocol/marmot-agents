@@ -29,6 +29,7 @@
 
 use crate::translate::DIALOGS;
 use crate::{Direction, Translator};
+use base64::Engine as _;
 use marmot_agent_driver::{
     Action, Answer, Capabilities, ChatId, Control, Driver, Emitted, Ending, Exit, FilesIn, Harness,
     Link, LinkEvent, MessageId, MidTurn, Next, Note, Output, PATIENCE, Prompt, Ready, Reason,
@@ -36,7 +37,6 @@ use marmot_agent_driver::{
 };
 use marmot_agent_events::{AgentEvent, Body, State};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
@@ -66,6 +66,10 @@ pub const SEND_FILE_REQUEST: &str = "marmot-agent send_file";
 /// What the chat is told when Pi cannot open a session that held messages: its file has gone, or
 /// Pi stopped as it started.
 const HISTORY_GONE: &str = "Pi could not open this session's history, which may have been deleted. Start a new session to go on.";
+
+/// The largest picture that goes along with a prompt, in bytes: 5 MiB in base64, as for the other
+/// harnesses. Pi's `read` tool opens a larger one from its path, and makes it smaller.
+const MAX_PICTURE: u64 = 5 * 1024 * 1024 * 3 / 4;
 
 /// How Pi is run.
 #[derive(Clone)]
@@ -100,18 +104,10 @@ impl Setup {
         command
             .args(&self.args)
             .current_dir(folder.unwrap_or(&self.cwd))
-            .env(CHAT_VARIABLE, chat_key(chat))
+            .env(CHAT_VARIABLE, chat.key())
             .env(EXTENSION_VARIABLE, extension);
         command
     }
-}
-
-/// The name a chat's own state goes by: a hash of its id, so the id itself is not in it.
-fn chat_key(chat: &ChatId) -> String {
-    Sha256::digest(chat.0.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// What shows that a control has had its effect.
@@ -807,10 +803,6 @@ impl Pi {
             return true;
         }
         let chat = &prompt.chat.id;
-        if !prompt.attachments.is_empty() {
-            self.waits.refuse(chat, Refusal::new(Reason::NotSupported));
-            return true;
-        }
         // The core names a session only to resume it (D-065), so it is the chat's from now on, not
         // only once a Pi has it open. One that belongs to another chat would show its history here.
         let wanted = prompt.session.as_ref().map(|s| s.as_str().to_string());
@@ -890,6 +882,46 @@ impl Pi {
     }
 }
 
+/// What Pi reads for a prompt: its words, with a note for each file that says where it is, and the
+/// pictures themselves (D-253). A picture has a note too: Pi leaves it out for a model that takes no
+/// images, and the agent may be asked to do something with the file.
+///
+/// Pi's command has one text, so the notes of a slash command follow it as its arguments. They go on
+/// the same line: Pi takes all up to the first space for the name of an extension's command.
+async fn message(prompt: &Prompt) -> Result<(String, Vec<Value>), Refusal> {
+    let mut text = prompt.words();
+    let between = if prompt.text.starts_with('/') {
+        ' '
+    } else {
+        '\n'
+    };
+    let mut images = Vec::new();
+    for file in &prompt.attachments {
+        if !text.is_empty() {
+            text.push(between);
+        }
+        text.push_str(&file.note()?);
+        if file.is_picture()
+            && let Some(data) = picture(&file.path).await
+        {
+            images.push(json!({"type": "image", "data": data, "mimeType": file.kind()}));
+        }
+    }
+    Ok((text, images))
+}
+
+/// A picture as Pi takes it, in base64, or `None` for one that does not go along: it is empty or too
+/// large, or it has gone. The core drops the oldest files when it holds too many, which can happen while
+/// a prompt waits for its Pi to start, and the words must still arrive.
+async fn picture(path: &Path) -> Option<String> {
+    let size = tokio::fs::metadata(path).await.ok()?.len();
+    if size == 0 || size > MAX_PICTURE {
+        return None;
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 /// The driver's answer to the `send_file` tool's dialog: whether the file was sent, and if not, why,
 /// in words the model reads, as the tool gives them.
 fn file_reply(dialog: &str, result: &Result<(), Refusal>) -> String {
@@ -929,7 +961,7 @@ impl Driver for Pi {
             resume: true,
             // Pi asks nobody before it acts.
             approvals: false,
-            files_in: FilesIn::None,
+            files_in: FilesIn::Any,
             subagents: false,
             stop_subagent: false,
             approval_commands: Vec::new(),
@@ -956,17 +988,25 @@ impl Driver for Pi {
     }
 
     async fn prompt(&mut self, prompt: Prompt) -> Result<(), Refusal> {
+        // Checked first, so that a prompt which is refused starts no Pi.
+        for file in &prompt.attachments {
+            file.place()?;
+        }
         self.until_ready(&prompt).await?;
         let chat = prompt.chat.id.clone();
+        let (message, images) = message(&prompt).await?;
         let id = self.id();
         // Steering is ignored while Pi is idle, and needed while it runs: always ask for it, so
         // a prompt sent as a run starts or ends is never refused.
-        let record = json!({
+        let mut record = json!({
             "id": id,
             "type": "prompt",
-            "message": prompt.words(),
+            "message": message,
             "streamingBehavior": "steer",
         });
+        if !images.is_empty() {
+            record["images"] = images.into();
+        }
         let sent = Sent {
             record: record.to_string(),
             // Pi's response says which turn responds to it.

@@ -2065,6 +2065,7 @@ install_core() {
         MA_STAGE=$MA_LIB
         return 0
     fi
+    if gives_inbox "$tree"; then MA_GIVES_INBOX=1; fi
     MA_CORE_PROTOCOL_ROOT=$tree
     if [ -n "$BINARY_FROM" ]; then MA_CORE_PROTOCOL_ROOT=$(dirname "$BINARY_FROM"); fi
     if [ -n "$CONNECTOR_VERSION" ] || { [ "$downloaded_core" -eq 1 ] && [ -n "${CONNECTOR_TRACK:-}" ]; }; then
@@ -3144,7 +3145,7 @@ main() {
     check_harness
     # MA_STAGED says whether this run made the folder in MA_STAGE: a dry run names the installed one.
     MA_WORK="" MA_STAGE="" MA_STAGED=0 MA_CHANGING=0 MA_UPGRADING=0 MA_PREPARED=0 MA_CHANGE_STATUS="" MA_LOCKED=0
-    MA_MADE_DATA=0 MA_OLDER=0
+    MA_MADE_DATA=0 MA_OLDER=0 MA_GIVES_INBOX=0
     trap 'finish $?' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
@@ -3214,6 +3215,8 @@ main() {
         if [ "$OS" = Linux ]; then systemd_units; else launchd_agents; fi
         start_services
     fi
+    RERUN_FOR="" RERUN="" RERUN_BY_HAND=""
+    inbox_note
     # An upgrade, and a change to the gateway's plugin, are done once the core is set up to start,
     # and started unless --no-start or --no-service said not to.
     OTHERS="" RESTART=""
@@ -3235,12 +3238,14 @@ main() {
 # Notes for the summary the account's other agents whose services run, if this install brought another core:
 # they run the one before it until they are started again, which is left to the person (D-226), or which their
 # service manager has done meanwhile. Not after a downgrade, on whose core they may not start.
+# One that a restart does not bring up to date is noted apart (inbox_note).
 others_note() {
     local folder name service
     [ "$MA_OLDER" -eq 0 ] && ! cmp -s "$MA_UPGRADE/marmot-agent" "$MA_CORE" || return 0
     for folder in "$MA_DATA"/agents/*/; do
         name=$(basename "$folder")
         [ "$name" != "$NAME" ] || continue
+        case ", $RERUN_FOR, " in *", $name, "*) continue ;; esac
         if [ "$OS" = Linux ]; then
             service=marmot-agent-$name.service
             systemctl --user is-active --quiet "$service" 2>/dev/null 9>&- || continue
@@ -3252,6 +3257,54 @@ others_note() {
         fi
         OTHERS="${OTHERS:+$OTHERS, }$name"
     done
+}
+
+# Whether the Pi launcher in a tree of support files gives Pi's container the files people send (D-253).
+gives_inbox() {
+    grep -q 'marmot-agent-inbox-' "$1/tools/pi/pi.sh" 2>/dev/null
+}
+
+# Notes for the summary every agent that runs Pi in a container which cannot open the files people send (D-253),
+# this run's own too, whether it runs or not. The core tells Pi of each file, but the container gets them only
+# from a launcher that mounts them, in $MA_LIB, and an environment that names the agent's home. Each can be from
+# before the other: an install from an older release or one that was put back leaves an old launcher beside a new
+# environment. Only Pi's own installer brings both. Not after a downgrade, nor with a release whose launcher does
+# not mount them, as the core in it tells Pi of none. A --binary may be any core.
+inbox_note() {
+    local folder name
+    [ "$DRY_RUN" -eq 0 ] && [ "$MA_OLDER" -eq 0 ] || return 0
+    [ "$MA_GIVES_INBOX" -eq 1 ] || [ -n "$BINARY_FROM" ] || return 0
+    for folder in "$MA_DATA"/agents/*/; do
+        [ "$(cat "$folder/harness" 2>/dev/null)" = pi ] || continue
+        grep -qx 'CONTAINER=1' "$folder/choices" 2>/dev/null || continue
+        if gives_inbox "$MA_LIB" && grep -q '^MARMOT_AGENT_HOME=' "$folder/service.env" 2>/dev/null; then continue; fi
+        name=$(basename "$folder")
+        RERUN_FOR="${RERUN_FOR:+$RERUN_FOR, }$name"
+        RERUN="${RERUN:+$RERUN && }$(rerun_pi "$name")"
+        [ -f "$MA_SYSTEMD_DIR/marmot-agent-$name.service" ] ||
+            RERUN_BY_HAND="${RERUN_BY_HAND:+$RERUN_BY_HAND, }$name"
+    done
+}
+
+# The command that runs Pi's installer again for an agent, with the core this run was given. It leaves a stopped
+# agent stopped, and one without a service without one. The script is the one beside this one, unless the files it
+# would install are no better, as when this one runs from $MA_LIB: then the person has to find one.
+rerun_pi() {
+    local script=install/pi.sh options=""
+    [ "$MA_GIVES_INBOX" -eq 0 ] || script=$(sh_quote "$MA_HERE/pi.sh")
+    if [ -n "$BINARY_FROM" ]; then
+        options=" --binary $(sh_quote "$BINARY_FROM")"
+    elif [ "$FROM_SOURCE" -eq 1 ]; then
+        options=" --from-source"
+    elif [ -n "$VERSION" ]; then
+        options=" --version $(sh_quote "$VERSION")"
+    fi
+    if [ ! -f "$MA_SYSTEMD_DIR/marmot-agent-$1.service" ]; then
+        options="$options --no-service"
+    elif ! systemctl --user is-active --quiet "marmot-agent-$1.service" 2>/dev/null 9>&-; then
+        options="$options --no-start"
+    fi
+    say "$script --name $1$options"
 }
 
 summary() {
@@ -3285,5 +3338,12 @@ summary() {
     if [ -n "$OTHERS" ]; then
         say "These agents may still run the marmot-agent from before, until they are started again: $OTHERS"
         say "Restart them, which ends what they are doing: $RESTART"
+    fi
+    if [ -n "$RERUN_FOR" ]; then
+        say "These agents run Pi in a container that cannot open the files people send, also after a restart: $RERUN_FOR"
+        [ "$MA_GIVES_INBOX" -eq 1 ] ||
+            say "The support files beside this script are too old for it: use a newer checkout or unpacked release"
+        say "Run Pi's installer again for them, which restarts those that run and ends what they are doing: $RERUN"
+        [ -z "$RERUN_BY_HAND" ] || say "Then start these again yourself, as they have no service: $RERUN_BY_HAND"
     fi
 }

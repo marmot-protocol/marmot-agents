@@ -277,7 +277,7 @@ impl Protocol for Pi {
                     session: self.session.clone(),
                     text: text.clone(),
                     refused: false,
-                    attachments: 0,
+                    attachments: count_attachments(command, &text),
                 });
                 if let Some(run) = &mut self.run {
                     run.steered.push(text);
@@ -378,6 +378,16 @@ impl Protocol for Pi {
             ),
         }
     }
+}
+
+/// The files of a prompt: each picture that came along, and each other file its text names, which a slash
+/// command has on its own line. A picture that is only named, as one that is too large, is not counted.
+fn count_attachments(command: &Value, text: &str) -> usize {
+    let shown = ["jpeg", "png", "gif", "webp"].map(|kind| format!(" (image/{kind}) at "));
+    let named = (text.split("[attached file: ").skip(1))
+        .filter(|note| !shown.iter().any(|kind| note.contains(kind)))
+        .count();
+    named + command["images"].as_array().map_or(0, Vec::len)
 }
 
 /// Where Pi's driver finds the fake: a listener on a Unix socket, and the relay program.

@@ -592,7 +592,9 @@ struct StagedFile {
 }
 
 /// Bounded temporary storage for decrypted inbound attachments, kept outside the account home and
-/// removed when a chat starts a new session or the core stops.
+/// removed when a chat starts a new session or the core stops. Each chat's files are in a folder of
+/// its own, named by [`ChatId::key`], so that a container that serves one chat can be given that
+/// chat's alone (`tools/pi/pi.sh`, D-253).
 pub struct Inbox {
     root: PathBuf,
     /// The account home, when known, so the inbox never stages files inside it.
@@ -693,7 +695,7 @@ impl Inbox {
         Ok(())
     }
 
-    /// Removes any leftover files from a previous crashed run in `self.root`, only after
+    /// Removes any leftover files and chats' folders of a previous run from `self.root`, only after
     /// verifying ownership, `0o700` permissions, and that it lies outside `self.home`.
     fn purge_stale(&self) {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -706,9 +708,30 @@ impl Inbox {
         }
         if let Ok(entries) = std::fs::read_dir(&self.root) {
             for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+                // A link is no folder here: it is removed, and what it leads to is left alone.
+                let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                };
             }
         }
+    }
+
+    /// Opens the folder of `chat`'s files, and makes it first if need be: the chat's container can
+    /// have made it already. A link in its place is refused.
+    fn chat_dir(&self, key: &str) -> Result<File, StageError> {
+        let root = self.dir.as_ref().ok_or(StageError::Io)?;
+        match rustix::fs::mkdirat(root.as_fd(), key, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(_) => return Err(StageError::Io),
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(root.as_fd(), key, flags, Mode::empty())
+            .map_err(|_| StageError::Io)?;
+        let dir = File::from(fd);
+        self.verify_private_dir(&dir)?;
+        Ok(dir)
     }
 
     /// Writes `bytes` into the inbox for `chat`, evicting the oldest staged files first if needed
@@ -732,7 +755,8 @@ impl Inbox {
             let _ = std::fs::remove_file(&old.path);
             self.total_bytes = self.total_bytes.saturating_sub(old.size);
         }
-        let dir = self.dir.as_ref().ok_or(StageError::Io)?;
+        let key = chat.key();
+        let dir = self.chat_dir(&key)?;
         self.seq += 1;
         let file_name = format!("{:06}-{}", self.seq, safe_file_name(name));
         let flags =
@@ -741,7 +765,7 @@ impl Inbox {
         let fd =
             rustix::fs::openat(dir.as_fd(), &file_name, flags, mode).map_err(|_| StageError::Io)?;
         let mut file = File::from(fd);
-        let full_path = self.root.join(&file_name);
+        let full_path = self.root.join(key).join(&file_name);
         if file.write_all(bytes).is_err() {
             drop(file);
             let _ = std::fs::remove_file(&full_path);
@@ -760,7 +784,8 @@ impl Inbox {
         })
     }
 
-    /// Removes every staged file belonging to `chat`.
+    /// Removes every staged file belonging to `chat`. Its folder stays: the chat's container, which
+    /// goes on with the new session, has it mounted.
     pub fn clear_chat(&mut self, chat: &ChatId) {
         let mut kept = VecDeque::with_capacity(self.staged.len());
         while let Some(item) = self.staged.pop_front() {
@@ -1357,7 +1382,9 @@ mod tests {
                 .unwrap();
             assert_eq!(att.name, "../../evil/shot.png");
             assert_eq!(att.media_type, "image/png");
-            assert_eq!(att.path.parent(), Some(root.as_path()));
+            let folder = root.join(ChatId::from("c-1").key());
+            assert_eq!(att.path.parent(), Some(folder.as_path()));
+            assert_eq!(std::fs::metadata(&folder).unwrap().mode() & 0o777, 0o700);
             assert!(
                 att.path
                     .file_name()
@@ -1406,6 +1433,44 @@ mod tests {
         inbox.clear_chat(&ChatId::from("c-2"));
         assert!(!b.path.exists());
         assert!(!c.path.exists());
+        // The chats' files were never in one folder, and a chat's folder outlives its files: the
+        // same one, as its container has it mounted.
+        assert_ne!(a.path.parent(), b.path.parent());
+        assert_eq!(b.path.parent(), c.path.parent());
+        let folder = b.path.parent().unwrap();
+        let before = std::fs::metadata(folder).unwrap().ino();
+        inbox
+            .stage(&ChatId::from("c-2"), "d.txt", "text/plain", b"1")
+            .unwrap();
+        assert_eq!(std::fs::metadata(folder).unwrap().ino(), before);
+    }
+
+    // A harness that runs as the person could put a link where a chat's folder goes.
+    #[test]
+    fn inbox_follows_no_link_in_place_of_a_chats_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, home) = (dir.path().join("inbox"), dir.path().join("home"));
+        let target = dir.path().join("target");
+        for folder in [&home, &target] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut inbox = Inbox::with_limits(root.clone(), Some(&home), 1024, 2048);
+        let chat = ChatId::from("c-1");
+        inbox
+            .stage(&ChatId::from("c-2"), "a.txt", "text/plain", b"a")
+            .unwrap();
+        let link = root.join(chat.key());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            inbox.stage(&chat, "b.txt", "text/plain", b"b"),
+            Err(StageError::Io)
+        );
+        // The next start takes the link away, and nothing of what it leads to.
+        std::fs::write(target.join("kept"), "x").unwrap();
+        inbox.purge_stale();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.join("kept").exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]
@@ -1434,7 +1499,9 @@ mod tests {
 
         let second = Inbox::for_home(Some(home.path()));
         assert!(!stale_path.exists(), "startup must purge stale inbox files");
-        let root = stale_path.parent().unwrap().to_path_buf();
+        let folder = stale_path.parent().unwrap();
+        assert!(!folder.exists(), "and the folders they were in");
+        let root = folder.parent().unwrap().to_path_buf();
         let ino_before = std::fs::metadata(&root).unwrap().ino();
         drop(second);
         assert!(

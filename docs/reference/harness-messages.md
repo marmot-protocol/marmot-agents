@@ -877,6 +877,13 @@ When Pi responds, read in Pi 1.6.0's own code (`dist/modes/rpc/rpc-mode.js` and
   takes the message.
 - **`set_thinking_level`** sends `thinking_level_changed` only if the level changes, and with the level set,
   which can be a lower one than asked for, when the model does not have it. The response says neither.
+- **`images`** on `prompt` is a list of `{"type": "image", "data": <base64>, "mimeType": …}`. Pi resizes each to at most
+  2000 by 2000 pixels unless its settings or the model say otherwise, and says so in a line under the text. For a model
+  that takes no images it sends "(image omitted: model does not support images)" instead. An extension's command does
+  not get them. Read in `docs/rpc-commands.md` and `core/agent-session.js`, and seen with Pi 1.6.0 on a stand-in for a
+  model on 2026-12-29; no recording holds one.
+- **The name of an extension's command** is all between the slash and the first space, line breaks included. A prompt
+  template's name ends at any white space.
 - **`new_session`** answers `{"cancelled": true}` with `success: true` when an extension keeps the session.
 - **Standard input closing** ends Pi, which disposes of its session and exits. Measured with Pi in
   `tools/pi/pi.sh`'s container: with a `bash` command running, the container was gone within a second when

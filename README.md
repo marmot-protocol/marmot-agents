@@ -218,7 +218,9 @@ home, makes no new one, and runs the agent as a service.
   a `marmot-agent` that can open only older stores than the one you have, and changes nothing. `--allow-downgrade`
   installs it all the same. `marmot-agent version` says which one you have.
   Your other agents run the `marmot-agent` from before an update until they are started again. The script ends by
-  naming those that run as a service, with the command that restarts them.
+  naming those that run as a service, with the command that restarts them. If a Pi in a container was installed
+  before it could open the files you send, a restart is not enough, and the script prints the command that runs Pi's
+  installer again.
 - A first install that fails or is stopped takes the agent's service out again, so that nothing keeps trying to
   start it. The agent's folder stays, because it holds the agent's identity, and the script says where it is. Run the
   script again once what failed is fixed, and it goes on from there.

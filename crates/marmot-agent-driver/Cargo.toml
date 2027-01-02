@@ -11,6 +11,8 @@ publish.workspace = true
 marmot-agent-events = { path = "../marmot-agent-events" }
 # Asks a harness to end with SIGTERM, which a script that runs it elsewhere cleans up on.
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
+# Names each chat's own folders by a hash of its id.
+sha2 = "0.10"
 # Runs a harness, and reads it and writes to it without blocking the core.
 tokio = { version = "1", features = ["io-util", "process", "rt", "time"] }
 
